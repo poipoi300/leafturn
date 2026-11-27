@@ -2,10 +2,10 @@ use std::cell::RefCell;
 use std::fs;
 use std::rc::Rc;
 
+use gpui_kit::base::test_support::texts;
 use gpui_kit::{TestApp, TestAppWindow};
 use lt_settings::native::SettingsFile;
 use lt_settings::neeview::apply::ProfileTarget;
-use lt_settings::neeview::paths::PathStyle;
 use lt_settings::neeview::report::DeclineCategory;
 use lt_theme::{BackgroundMode, ColorToken, ThemeType};
 
@@ -53,6 +53,10 @@ fn sample_neeview_dir(root: &std::path::Path) {
       "LastAccessTime": "2026-08-13T08:00:00.0000000+09:00",
       "Page": "005.jpg",
       "Props": "IsWide"
+    },
+    {
+      "Path": "relative/Vol 03.cbz",
+      "LastAccessTime": "2026-08-12T08:00:00.0000000+09:00"
     }
   ],
   "BookshelfSearchHistory": ["manga"]
@@ -73,7 +77,7 @@ fn open_wizard(
     let sink = Rc::clone(&events);
     app.update(gpui_kit::init);
     let mut window = app.open_window(move |window, cx| {
-        let controller = ImportWizardController::new(target).with_path_style(PathStyle::Posix);
+        let controller = ImportWizardController::new(target);
         ImportWizardView::new(
             controller,
             built_in_theme(ThemeType::Dark, true),
@@ -102,6 +106,11 @@ fn wizard_walks_welcome_source_mapping_review_apply_and_idempotent_rerun() {
     let profile_dir = dir.path().join("leafturn-profile");
     let target = ProfileTarget::single(&profile_dir);
 
+    let work = source.parent().unwrap();
+    let manga_rule = format!(r"D:\Manga={}", work.join("mnt-manga").display());
+    let comics_rule = format!(r"\\NAS\Comics={}", work.join("mnt-comics").display());
+    let extra_rule = format!(r"E:\Extra={}", work.join("mnt-extra").display());
+
     let mut app = TestApp::new();
     let (mut window, events) = open_wizard(&mut app, target.clone());
 
@@ -125,9 +134,9 @@ fn wizard_walks_welcome_source_mapping_review_apply_and_idempotent_rerun() {
     // Configure source path and Windows drive + UNC mappings.
     window.update(|view, window, cx| {
         view.set_source(source.to_str().unwrap(), window, cx);
-        view.add_rule(r"D:\Manga=/mnt/manga", cx).unwrap();
-        view.add_rule(r"\\NAS\Comics=/mnt/comics", cx).unwrap();
-        view.add_rule(r"E:\Extra=/mnt/extra", cx).unwrap();
+        view.add_rule(&manga_rule, cx).unwrap();
+        view.add_rule(&comics_rule, cx).unwrap();
+        view.add_rule(&extra_rule, cx).unwrap();
         view.remove_rule(2, cx);
         assert_eq!(view.controller().path_rules().len(), 2);
     });
@@ -154,8 +163,23 @@ fn wizard_walks_welcome_source_mapping_review_apply_and_idempotent_rerun() {
         );
     });
 
-    // Apply via keyboard Enter on focused Apply Import button -> Complete step.
-    window.simulate_keystroke("enter");
+    window.update(|view, window, _| {
+        let plan = view.controller().plan().unwrap();
+        let [path] = plan.report.unresolvable.as_slice() else {
+            panic!("expected one unresolvable path");
+        };
+        let painted = texts(window);
+        for expected in ["Unresolvable paths", path.as_str()] {
+            assert!(
+                painted.iter().any(|item| item.text() == expected),
+                "{expected}"
+            );
+        }
+    });
+
+    // The review is focused for keyboard scrolling. Ctrl+Enter applies.
+    window.simulate_keystroke("pagedown");
+    window.simulate_keystroke("ctrl-enter");
     window.draw();
     window.read(|view, _| {
         assert_eq!(view.step(), WizardStep::Complete);
@@ -182,8 +206,8 @@ fn wizard_walks_welcome_source_mapping_review_apply_and_idempotent_rerun() {
     second_window.update(|view, window, cx| {
         view.begin(window, cx);
         view.set_source(source.to_str().unwrap(), window, cx);
-        view.add_rule(r"D:\Manga=/mnt/manga", cx).unwrap();
-        view.add_rule(r"\\NAS\Comics=/mnt/comics", cx).unwrap();
+        view.add_rule(&manga_rule, cx).unwrap();
+        view.add_rule(&comics_rule, cx).unwrap();
         view.preview(window, cx).unwrap();
         view.confirm_apply(window, cx).unwrap();
     });
@@ -215,6 +239,7 @@ fn escape_navigates_back_and_skips_from_welcome() {
     assert!(window.read(|v, _| v.controller().is_skipped()));
     assert_eq!(events.borrow().as_slice(), &[ImportWizardEvent::Skipped]);
     assert!(!target.settings_path().exists());
+    assert!(!target.needs_first_run_import());
 }
 
 #[test]

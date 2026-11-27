@@ -1,10 +1,12 @@
 //! GPUI Kit view for the first-run NeeView import wizard.
 
+use gpui_kit::base::TestTextExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Div, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
     component::Theme as KitTheme,
     component::input::{Input, InputEvent, InputState},
     div, px, size, transparent_black,
@@ -21,6 +23,7 @@ use super::controller::{ImportWizardController, WizardStep};
 
 /// Width of keyboard focus rings. Controls reserve it so layout never shifts.
 const RING: f32 = 2.0;
+const REVIEW_ROWS: usize = 24;
 
 /// Events emitted when the first-run import wizard finishes or is skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +78,9 @@ pub struct ImportWizardView {
     primary_focus: FocusHandle,
     secondary_focus: FocusHandle,
     add_rule_focus: FocusHandle,
+    review_focus: FocusHandle,
+    remove_rule_focus: Vec<FocusHandle>,
+    review_scroll: gpui_kit::ScrollHandle,
     source_input: Entity<InputState>,
     rule_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -89,6 +95,12 @@ impl Focusable for ImportWizardView {
 }
 
 impl ImportWizardView {
+    /// Reader palette for a first-run wizard, before there is a reader window.
+    #[must_use]
+    pub fn default_theme() -> ReaderTheme {
+        crate::reader::theme::built_in_theme(lt_theme::ThemeType::Dark, true)
+    }
+
     /// Opens a standalone wizard window targeting `target` with `theme`.
     ///
     /// # Errors
@@ -128,6 +140,11 @@ impl ImportWizardView {
         cx: &mut Context<Self>,
     ) -> Self {
         let source_default = controller.source_path().to_owned();
+        let remove_rule_focus = controller
+            .path_rules()
+            .iter()
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
         let source_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Path to NeeView profile folder or backup.nvzip")
@@ -142,19 +159,35 @@ impl ImportWizardView {
         let primary_focus = cx.focus_handle().tab_stop(true);
         let secondary_focus = cx.focus_handle().tab_stop(true);
         let add_rule_focus = cx.focus_handle().tab_stop(true);
+        let review_focus = cx.focus_handle().tab_stop(true);
         primary_focus.focus(window, cx);
 
-        let subscriptions = vec![cx.subscribe_in(
-            &source_input,
-            window,
-            |view, input, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value().to_string();
-                    view.controller.set_source_path(value);
-                    cx.notify();
-                }
-            },
-        )];
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &source_input,
+                window,
+                |view, input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let value = input.read(cx).value().to_string();
+                        view.controller.set_source_path(value);
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &rule_input,
+                window,
+                |view, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { secondary, .. } = event {
+                        if *secondary {
+                            let _ = view.preview(window, cx);
+                        } else {
+                            let _ = view.add_rule_from_input(window, cx);
+                        }
+                    }
+                },
+            ),
+        ];
 
         Self {
             controller,
@@ -163,6 +196,9 @@ impl ImportWizardView {
             primary_focus,
             secondary_focus,
             add_rule_focus,
+            review_focus,
+            remove_rule_focus,
+            review_scroll: gpui_kit::ScrollHandle::new(),
             source_input,
             rule_input,
             _subscriptions: subscriptions,
@@ -199,14 +235,21 @@ impl ImportWizardView {
     /// Adds a path mapping rule directly (for programmatic/headless driving).
     pub fn add_rule(&mut self, rule: &str, cx: &mut Context<Self>) -> Result<(), String> {
         let result = self.controller.add_mapping_rule(rule);
+        if self.remove_rule_focus.len() < self.controller.path_rules().len() {
+            self.remove_rule_focus
+                .push(cx.focus_handle().tab_stop(true));
+        }
         cx.notify();
         result
     }
 
     /// Removes the path mapping rule at `index`.
     pub fn remove_rule(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.controller.remove_mapping_rule(index);
-        cx.notify();
+        if index < self.remove_rule_focus.len() {
+            self.remove_rule_focus.remove(index);
+            self.controller.remove_mapping_rule(index);
+            cx.notify();
+        }
     }
 
     /// Advances from Welcome to SourceAndMapping.
@@ -219,9 +262,12 @@ impl ImportWizardView {
 
     /// Runs the dry-run preview and advances to Review on success.
     pub fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.add_rule_from_input(window, cx)?;
         let result = self.controller.run_dry_run().map(|_| ());
         if result.is_ok() {
-            self.primary_focus.focus(window, cx);
+            self.review_scroll
+                .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+            self.review_focus.focus(window, cx);
         }
         cx.notify();
         result
@@ -242,8 +288,9 @@ impl ImportWizardView {
 
     /// Skips the wizard and emits [`ImportWizardEvent::Skipped`].
     pub fn skip(&mut self, cx: &mut Context<Self>) {
-        self.controller.skip();
-        cx.emit(ImportWizardEvent::Skipped);
+        if self.controller.skip().is_ok() {
+            cx.emit(ImportWizardEvent::Skipped);
+        }
         cx.notify();
     }
 
@@ -266,14 +313,23 @@ impl ImportWizardView {
         }
     }
 
-    fn add_rule_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_rule_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let text = self.rule_input.read(cx).value().to_string();
-        if self.controller.add_mapping_rule(&text).is_ok() {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let result = self.add_rule(&text, cx);
+        if result.is_ok() {
             self.rule_input.update(cx, |input, cx| {
                 input.set_value(String::new(), window, cx);
             });
         }
         cx.notify();
+        result
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -290,12 +346,30 @@ impl ImportWizardView {
                 self.activate_primary(window, cx);
                 cx.stop_propagation();
             }
+            "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+                if self.controller.step() == WizardStep::Review
+                    && self.review_focus.is_focused(window) =>
+            {
+                let offset = self.review_scroll.offset();
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => px(32.0),
+                    "down" => px(-32.0),
+                    "pageup" => self.review_scroll.bounds().size.height,
+                    "pagedown" => -self.review_scroll.bounds().size.height,
+                    "home" => -offset.y,
+                    _ => -self.review_scroll.max_offset().y - offset.y,
+                };
+                let y = (offset.y + delta).clamp(-self.review_scroll.max_offset().y, px(0.0));
+                self.review_scroll.set_offset(gpui_kit::point(offset.x, y));
+                cx.notify();
+                cx.stop_propagation();
+            }
             "enter" if self.secondary_focus.is_focused(window) => {
                 self.back_or_skip(window, cx);
                 cx.stop_propagation();
             }
             "enter" if self.add_rule_focus.is_focused(window) => {
-                self.add_rule_from_input(window, cx);
+                let _ = self.add_rule_from_input(window, cx);
                 cx.stop_propagation();
             }
             _ => {}
@@ -311,7 +385,7 @@ impl ImportWizardView {
             WizardStep::Review => {
                 let _ = self.confirm_apply(window, cx);
             }
-            WizardStep::Complete => {}
+            WizardStep::Complete => window.remove_window(),
         }
     }
 
@@ -381,11 +455,11 @@ impl ImportWizardView {
                 .child(
                     div()
                         .text_color(palette.muted())
-                        .child("• Every change is staged and applied atomically with automatic rollback on error."),
+                        .child("• If saving fails, Leafturn restores the profile files it changed."),
                 ),
             WizardStep::SourceAndMapping => {
                 let mut rules_list = div().flex().flex_col().gap(px(6.0));
-                for (idx, rule) in self.controller.path_rules().iter().enumerate() {
+                for (idx, (rule, focus)) in self.controller.path_rules().iter().zip(&self.remove_rule_focus).enumerate() {
                     let rule_text = rule.clone();
                     rules_list = rules_list.child(
                         div()
@@ -404,6 +478,20 @@ impl ImportWizardView {
                                     .id(("remove-rule", idx))
                                     .role(Role::Button)
                                     .aria_label(format!("Remove rule {rule}"))
+                                    .track_focus(focus)
+                                    .border(px(1.0))
+                                    .border_color(if focus.is_focused(window) {
+                                        palette.ink
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                            view.remove_rule(idx, cx);
+                                            view.add_rule_focus.focus(window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
                                     .cursor(CursorStyle::PointingHand)
                                     .px(px(8.0))
                                     .py(px(2.0))
@@ -459,7 +547,7 @@ impl ImportWizardView {
                                         &self.add_rule_focus,
                                         palette,
                                         window,
-                                        |view, _, window, cx| view.add_rule_from_input(window, cx),
+                                        |view, _, window, cx| { let _ = view.add_rule_from_input(window, cx); },
                                         cx,
                                     )),
                             )
@@ -477,10 +565,10 @@ impl ImportWizardView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(format!(
                                     "Files read: {} · Declined: {} · Unmapped: {} · Conflicts: {}",
-                                    report.files.len(),
-                                    report.declined.len(),
-                                    report.unmapped.len(),
-                                    report.conflicts.len()
+                                    report.files.len() + report.files_not_listed,
+                                    report.declined.len() + report.declined_not_listed,
+                                    report.unmapped.len() + report.unmapped_not_listed,
+                                    report.conflicts.len() + report.conflicts_not_listed
                                 )),
                         )
                         .child(
@@ -495,35 +583,30 @@ impl ImportWizardView {
                                 .child(format!("  {kind}: {amount}")),
                         );
                     }
-                    if !report.unresolved_roots.is_empty() {
-                        body = body.child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.ink)
-                                .child("Unresolved Windows roots:"),
-                        );
-                        for (root, count) in &report.unresolved_roots {
-                            body = body.child(
-                                div()
-                                    .text_color(palette.muted())
-                                    .child(format!("  {root} ({count} locations)")),
-                            );
-                        }
-                    }
-                    if !report.declined.is_empty() {
-                        body = body.child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.ink)
-                                .child("Explicitly declined items:"),
-                        );
-                        for item in report.declined.iter().take(6) {
-                            body = body.child(div().text_color(palette.muted()).child(format!(
-                                "  [{}] {}: {}",
-                                item.category, item.at, item.reason
-                            )));
-                        }
-                    }
+                    body = body.child(review_list(
+                        "Unresolved Windows roots", report.unresolved_roots.len(), report.unresolved_roots_not_listed,
+                        report.unresolved_roots.iter().map(|(root, count)| format!("{root} ({count} locations)")), palette,
+                    ))
+                    .child(review_list(
+                        "Unresolvable paths", report.unresolvable.len(), report.unresolvable_not_listed,
+                        report.unresolvable.iter().cloned(), palette,
+                    ))
+                    .child(review_list(
+                        "Declined", report.declined.len(), report.declined_not_listed,
+                        report.declined.iter().map(|item| format!("[{}] {} {}: {}", item.category, item.file, item.at, item.reason)), palette,
+                    ))
+                    .child(review_list(
+                        "Unmapped", report.unmapped.len(), report.unmapped_not_listed,
+                        report.unmapped.iter().map(|item| format!("{} {}: {}", item.file, item.at, item.why)), palette,
+                    ))
+                    .child(review_list(
+                        "Conflicts", report.conflicts.len(), report.conflicts_not_listed,
+                        report.conflicts.iter().map(|item| format!("{} {}: {}", item.file, item.at, item.detail)), palette,
+                    ))
+                    .child(review_list(
+                        "Notes", report.notes.len(), report.notes_not_listed, report.notes.iter().cloned(), palette,
+                    ));
+
                 }
                 body
             }
@@ -533,7 +616,7 @@ impl ImportWizardView {
                     let headline = if report.is_noop() {
                         "Already up to date — no files were modified."
                     } else {
-                        "Import committed cleanly in a single staged transaction."
+                        "Import complete."
                     };
                     body = body
                         .child(
@@ -677,6 +760,41 @@ impl ImportWizardView {
     }
 }
 
+fn review_list(
+    title: &'static str,
+    listed: usize,
+    overflow: usize,
+    entries: impl Iterator<Item = String>,
+    palette: Palette,
+) -> Div {
+    let mut section = div().flex().flex_col().gap(px(3.0));
+    if listed + overflow == 0 {
+        return section;
+    }
+    section = section.child(
+        div()
+            .font_weight(FontWeight::MEDIUM)
+            .child(title.test_text(title)),
+    );
+    for entry in entries.take(REVIEW_ROWS) {
+        let entry = SharedString::from(entry);
+        section = section.child(
+            div()
+                .text_color(palette.ink)
+                .child(entry.clone().test_text(entry)),
+        );
+    }
+    let remaining = listed.saturating_sub(REVIEW_ROWS) + overflow;
+    if remaining > 0 {
+        section = section.child(
+            div()
+                .text_color(palette.ink)
+                .child(format!("{remaining} more items")),
+        );
+    }
+    section
+}
+
 impl Render for ImportWizardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(&self.theme);
@@ -715,11 +833,31 @@ impl Render for ImportWizardView {
                             .child(step.title()),
                     ),
             )
-            .child(div().flex_1().child(self.render_body(palette, window, cx)));
+            .child(
+                div()
+                    .id("wizard-content")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.review_scroll)
+                    .when(step == WizardStep::Review, |body| {
+                        body.track_focus(&self.review_focus)
+                            .border(px(1.0))
+                            .border_color(if self.review_focus.is_focused(window) {
+                                palette.ink
+                            } else {
+                                transparent_black()
+                            })
+                            .aria_label("Import review details")
+                    })
+                    .child(self.render_body(palette, window, cx)),
+            );
 
         if let Some(error) = self.controller.error() {
             root = root.child(
                 div()
+                    .id("wizard-error")
+                    .role(Role::Alert)
                     .px(px(12.0))
                     .py(px(8.0))
                     .rounded(px(6.0))

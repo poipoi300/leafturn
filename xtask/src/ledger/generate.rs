@@ -795,6 +795,7 @@ fn schema(extraction: &Extraction) -> String {
             record(&[
                 ("name", action.name.clone().into()),
                 ("default_key", action.default_key.clone().into()),
+                ("parameter", action.parameter.clone().into()),
             ])
         })
         .collect();
@@ -1129,7 +1130,9 @@ pub(crate) mod tests {
         assert_eq!(
             schema["drag_actions"],
             json!([
-                { "name": "Move", "default_key": "LeftButton" }, { "name": "Gesture", "default_key": "RightButton" }, { "name": "Other", "default_key": "" }
+                { "name": "Move", "default_key": "LeftButton", "parameter": "MoveDragActionParameter" },
+                { "name": "Gesture", "default_key": "RightButton", "parameter": null },
+                { "name": "Other", "default_key": "", "parameter": null }
             ])
         );
         assert_eq!(

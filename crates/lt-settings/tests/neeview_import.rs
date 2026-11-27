@@ -139,14 +139,25 @@ fn current_profile_stages_every_file_with_nothing_lost_but_the_search_history() 
             ("playlists", 1),
             ("quick access entries", 3),
             ("quick access folders", 1),
-            ("scripts (disabled until reviewed)", 2),
+            ("scripts found", 2),
             ("search history entries", 1),
             ("settings changed from default", 16),
             ("themes", 1),
         ]
     );
     assert!(report.unmapped.is_empty());
-    assert!(report.declined.is_empty());
+    assert!(
+        report
+            .declined
+            .iter()
+            .any(|item| item.file == "Themes/Paper.json")
+    );
+    assert!(
+        report
+            .declined
+            .iter()
+            .any(|item| item.file.starts_with("Scripts/"))
+    );
     assert_eq!(
         plan.search_histories.get("BookshelfSearchHistory"),
         Some(&vec!["vol".to_owned()])
@@ -1175,7 +1186,7 @@ fn files_that_disagree_are_reported_and_resolved_as_neeview_would() {
     let quick = json!({ "Format": "NeeView.QuickAccess/46.3.0", "Items": [
         { "Name": "Twice", "Children": [] }, { "Name": "Twice", "Children": [{ "Name": "no path" }] }, { "Path": "relative\\place" }
     ]});
-    let playlist = json!({ "Format": "NeeView.Playlist/3.0.0", "Items": [{ "Path": "D:\\a.zip\\001.jpg" }, 7] });
+    let playlist = json!({ "Format": "NeeView.Playlist/3.0.0", "Items": [{ "Path": "D:\\a.zip\\001.jpg" }, { "Path": "" }] });
     let pagemark = json!({ "Format": "NeeView.Pagemark/38.0.0", "Nodes": { "Children": [{ "Path": "", "EntryName": "x" }] } });
     let profile = Profile::from_files([
         ("History.json".to_owned(), history.to_string().into_bytes()),
@@ -1359,7 +1370,14 @@ fn a_file_neeview_would_refuse_stops_the_import_and_names_the_file() {
             "QuicAccess.json",
             r#"{ "Format": "NeeView.Folders/46.3.0" }"#,
         ),
-        ("Playlists\\Default.nvpls", r#"{ "Items": [] }"#),
+        (
+            "Playlists\\Default.nvpls",
+            r#"{ "Format": null, "Items": [] }"#,
+        ),
+        (
+            "Playlists\\Default.nvpls",
+            r#"{ "Format": "NeeView.Playlist/2.x" }"#,
+        ),
         ("Pagemark.json", r#"{ "Format": "NeeView/38.0.0" }"#),
     ] {
         let error = dry_run(&profile_with(&[(file, text)]), schema(), &no_map(), None).unwrap_err();
@@ -1463,6 +1481,8 @@ fn malformed_tables_and_lists_are_reported_not_skipped() {
     let bookmark = json!({ "Format": "NeeView.Bookmark/46.3.0", "Nodes": { "Children": { "Path": "D:\\a.zip" } } });
     let folders = json!({ "Format": "NeeView.Folders/46.3.0", "Folders": [null] });
     let playlist = json!({ "Format": "NeeView.Playlist/2.0.1", "Items": {} });
+    let broken =
+        json!({ "Format": "NeeView.Playlist/2.0.1", "Items": [{ "Path": "D:\\a.zip" }, 7] });
     let profile = Profile::from_files([
         (
             "UserSetting.json".to_owned(),
@@ -1478,8 +1498,16 @@ fn malformed_tables_and_lists_are_reported_not_skipped() {
             "Playlists\\Default.nvpls".to_owned(),
             playlist.to_string().into_bytes(),
         ),
+        (
+            "Playlists\\Broken.nvpls".to_owned(),
+            broken.to_string().into_bytes(),
+        ),
     ]);
     let plan = dry_run(&profile, &mini_schema(), &no_map(), None).unwrap();
+    assert!(
+        plan.records.playlists.is_empty(),
+        "a playlist NeeView cannot read stages nothing"
+    );
     let found: Vec<_> = plan
         .report
         .unmapped
@@ -1505,6 +1533,13 @@ fn malformed_tables_and_lists_are_reported_not_skipped() {
             ("History.json", "Items[0]", object.clone()),
             ("Foldres.json", "Folders[0]", object),
             ("Bookmark.json", "Nodes.Children", list.clone()),
+            (
+                "Playlists/Broken.nvpls",
+                "Items[1]",
+                Why::WrongType {
+                    expected: "an object"
+                }
+            ),
             ("Playlists/Default.nvpls", "Items", list),
         ]
     );
@@ -1579,9 +1614,13 @@ fn the_slider_section_is_staged_and_read_as_native_slider_settings() {
             is_sync_page_mode: true,
             mouse_wheel_action: SliderMouseWheelAction::CommandDependent,
             is_linked_film_strip: false,
+            is_hide_page_slider: true,
+            is_hide_page_slider_in_auto_hide_mode: false,
+            opacity: 0.5,
         }
     );
-    // The keys with no native setting stay staged under NeeView's paths.
+    // Every key also stays staged under its NeeView path, including the one
+    // with no native setting.
     for (path, value) in [
         ("Slider.IsHidePageSlider", json!(true)),
         ("Slider.IsHidePageSliderInAutoHideMode", json!(false)),
@@ -1609,6 +1648,17 @@ fn the_slider_section_is_staged_and_read_as_native_slider_settings() {
     for (given, taken) in [("3", 15.0), ("90.5", 50.0), ("15", 15.0), ("50", 50.0)] {
         let plan = plan_for(&format!(r#"{{ "Thickness": {given} }}"#));
         assert_eq!(plan.settings.slider().thickness, taken, "{given}");
+    }
+    // `Opacity` is rounded as upstream's setter rounds it, and kept within the
+    // range its settings page offers.
+    for (given, taken) in [
+        ("0.123456789", 0.12346),
+        ("1.5", 1.0),
+        ("-2", 0.0),
+        ("1", 1.0),
+    ] {
+        let plan = plan_for(&format!(r#"{{ "Opacity": {given} }}"#));
+        assert_eq!(plan.settings.slider().opacity, taken, "{given}");
     }
 
     // A member outside an enumeration reads as its zero member, as upstream's
@@ -1655,7 +1705,7 @@ fn cache_binaries_and_windows_features_are_explicitly_declined_never_dropped_sil
                 },
                 "DragActions": {
                     "Move": { "Parameter": { "$type": "Move", "IsInertiaEnabled": true } },
-                    "Scale": { "Parameter": { "$type": "Sensitive", "Sensitivity": 1.25 } },
+                    "ScaleSlider": { "Parameter": { "$type": "Sensitive", "Sensitivity": 1.25 } },
                     "MoveScale": { "Parameter": { "$type": "MoveScale", "Sensitivity": 0.9, "IsInertiaEnabled": false } }
                 },
                 "ContextMenu": { "Children": [] },
@@ -1718,6 +1768,12 @@ fn cache_binaries_and_windows_features_are_explicitly_declined_never_dropped_sil
             ("SusiePlugins", DeclineCategory::Susie),
             ("Cache.db", DeclineCategory::CacheOrBinary),
             ("Plugins/ifjpeg.spi", DeclineCategory::CacheOrBinary),
+            ("DragActions.Move", DeclineCategory::UnsupportedFeature),
+            ("DragActions.MoveScale", DeclineCategory::UnsupportedFeature),
+            (
+                "DragActions.ScaleSlider",
+                DeclineCategory::UnsupportedFeature
+            ),
         ]
     );
 
@@ -1726,4 +1782,175 @@ fn cache_binaries_and_windows_features_are_explicitly_declined_never_dropped_sil
     assert_eq!(first.search_histories_changed, 3);
     let second = plan.apply(&mut staged);
     assert!(second.is_noop());
+}
+
+#[test]
+fn playlists_stage_as_neeview_and_the_catalog_read_them() {
+    let old = json!({ "Format": "NeeView.Playlist/2.0.0", "Items": [
+        { "Path": "\\\\Nas\\Comics\\a.zip\\001.jpg", "Name": "001.jpg" },
+        { "Invalid": true, "Path": "\\\\nas\\COMICS\\b.zip" },
+        { "Path": "\\\\Nas\\Comics\\c.zip", "Name": "the cover", "Invalid": true }
+    ]});
+    let unstamped = json!({ "Items": [{ "Path": "D:\\a.zip" }] });
+    let foreign = json!({ "Format": "NeeView.History/46.3.0", "Items": [{ "Path": "D:\\b.zip" }] });
+    let profile = Profile::from_files([
+        (
+            "Playlists\\Old.nvpls".to_owned(),
+            old.to_string().into_bytes(),
+        ),
+        (
+            "Playlists\\Unstamped.nvpls".to_owned(),
+            unstamped.to_string().into_bytes(),
+        ),
+        (
+            "Playlists\\Foreign.nvpls".to_owned(),
+            foreign.to_string().into_bytes(),
+        ),
+    ]);
+    let plan = dry_run(&profile, &mini_schema(), &no_map(), None).unwrap();
+
+    let old: Vec<_> = plan.records.playlists["Old.nvpls"]
+        .iter()
+        .map(|item| (item.name.as_deref(), item.unlinked))
+        .collect();
+    assert_eq!(
+        old,
+        [(None, false), (None, false), (Some("the cover"), true)],
+        "a respelt root clears Invalid, one as first spelt keeps it, and a name that is the \
+         file name is none"
+    );
+    assert_eq!(
+        plan.records.locations[&plan.records.playlists["Old.nvpls"][1].target].original,
+        r"\\Nas\Comics\b.zip",
+        "the root takes the spelling first met in the file"
+    );
+    assert_eq!(plan.records.playlists["Unstamped.nvpls"].len(), 1);
+    assert_eq!(plan.records.playlists["Foreign.nvpls"].len(), 1);
+    assert!(
+        plan.report
+            .notes
+            .iter()
+            .any(|note| note.starts_with("Playlists/Foreign.nvpls: format NeeView.History/46.3.0"))
+    );
+    assert_eq!(plan.report.counts["playlists"], 3);
+}
+
+#[test]
+fn invalid_per_book_scales_leave_other_memory_fields_and_books_intact() {
+    let plan = import(&[(
+        "History.json",
+        r#"{"Format":"NeeView.History/46.3.0","Items":[
+            {"Path":"D:\\zero","Page":"one.jpg","Props":"Base=0 IsRecursive"},
+            {"Path":"D:\\nonfinite","Page":"two.jpg","Props":"Base=NaN Base=inf"},
+            {"Path":"D:\\malformed","Page":"three.jpg","Props":"Base=oops"},
+            {"Path":"D:\\valid","Page":"four.jpg","Props":"Base=2"}
+        ]}"#,
+    )]);
+    for name in ["zero", "nonfinite", "malformed"] {
+        let setting = &plan.records.books[&key(&format!(r"D:\{name}"))].setting;
+        assert_eq!(setting.base_scale, 1.0, "{name}");
+    }
+    assert!(
+        plan.records.books[&key(r"D:\zero")]
+            .setting
+            .recursive_folder
+    );
+    assert_eq!(
+        plan.records.books[&key(r"D:\valid")].setting.base_scale,
+        2.0
+    );
+    assert_eq!(plan.report.unmapped.len(), 4);
+
+    let legacy = import(&[(
+        "History.json",
+        r#"{"Format":"NeeView.History/39.5.0",
+            "Books":[{"Path":"D:\\legacy","Page":"five.jpg","BaseScale":-1}],
+            "Items":[{"Path":"D:\\legacy"}]}"#,
+    )]);
+    let setting = &legacy.records.books[&key(r"D:\legacy")].setting;
+    assert_eq!(setting.base_scale, 1.0);
+    assert_eq!(setting.page, "five.jpg");
+    assert!(
+        legacy
+            .report
+            .unmapped
+            .iter()
+            .any(|item| item.at == "Books[0].BaseScale")
+    );
+}
+
+#[test]
+fn blank_tree_folder_names_are_reported_and_valid_siblings_apply() {
+    let plan = import(&[
+        (
+            "Bookmark.json",
+            r#"{"Format":"NeeView.Bookmark/46.3.0","Nodes":{"Children":[
+            {"Name":"  ","Children":[{"Path":"D:\\under-blank"}]},
+            {"Name":"Kept","Children":[{"Path":"D:\\bookmark"}]}
+        ]}}"#,
+        ),
+        (
+            "QuicAccess.json",
+            r#"{"Format":"NeeView.QuickAccess/46.3.0","Items":[
+            {"Children":[]},{"Name":42,"Children":[]},{"Name":"\t","Children":[]},
+            {"Name":"Kept","Children":[{"Path":"D:\\access"}]}
+        ]}"#,
+        ),
+    ]);
+    assert_eq!(
+        plan.records.bookmark_folders.keys().collect::<Vec<_>>(),
+        [&vec!["Kept".to_owned()]]
+    );
+    assert_eq!(
+        plan.records.quick_access_folders.keys().collect::<Vec<_>>(),
+        [&vec!["Kept".to_owned()]]
+    );
+    assert_eq!(plan.records.bookmarks.len(), 1);
+    assert_eq!(plan.records.quick_access.len(), 1);
+    assert_eq!(plan.report.unmapped.len(), 4);
+    assert!(
+        plan.report
+            .unmapped
+            .iter()
+            .all(|item| item.at.ends_with(".Name"))
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let target = lt_settings::neeview::apply::ProfileTarget::single(dir.path());
+    let applied = lt_settings::neeview::apply::apply_to_profile(&plan, &target).unwrap();
+    assert_eq!(applied.bookmarks_written, 1);
+}
+
+#[test]
+fn invalid_native_numbers_are_reported_while_the_settings_file_stays_whole() {
+    let profile = Profile::from_files([("UserSetting.json".into(), br#"{
+        "Format":"NeeView/46.3.0","Config":{
+            "BookSetting":{"BaseScale":0,"EffectProfileId":2147483648},
+            "BookSettingDefault":{"BaseScale":-1,"EffectProfileId":-2147483649},
+            "View":{"AngleFrequency":-1,"ViewOriginCenterRatio":0,"ScrollDuration":-1,"PageMoveDuration":-1},
+            "Loupe":{"MinimumScale":0,"MaximumScale":-1,"DefaultScale":-1,"ScaleStep":0,"Speed":-1},
+            "Mouse":{"LongButtonDownTime":0},
+            "Theme":{"ThemeType":"Light"}
+        }}"#.to_vec())]);
+    let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+    assert!(plan.whole.settings && plan.whole.commands);
+    assert_eq!(
+        plan.settings.values.keys().collect::<Vec<_>>(),
+        ["Theme.ThemeType"]
+    );
+    assert_eq!(plan.report.unmapped.len(), 14);
+    assert!(
+        plan.report
+            .unmapped
+            .iter()
+            .all(|item| !matches!(item.why, Why::WrongType { .. }))
+    );
+    let defaults = lt_settings::native::NativeSettings::default();
+    let (settings, _) =
+        lt_settings::neeview::apply::apply_settings_to_native(&plan.settings, true, &defaults);
+    assert_eq!(settings.current_book, defaults.current_book);
+    assert_eq!(settings.default_book, defaults.default_book);
+    assert_eq!(settings.view_transforms, defaults.view_transforms);
+    assert_eq!(settings.loupe, defaults.loupe);
+    assert_eq!(settings.mouse, defaults.mouse);
+    assert_eq!(settings.theme, lt_theme::ThemeType::Light);
 }

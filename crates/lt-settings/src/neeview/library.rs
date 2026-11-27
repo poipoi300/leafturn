@@ -13,9 +13,12 @@
 
 use std::collections::BTreeMap;
 
-use lt_catalog::library::{
-    BookRecord, Bookmark, BookmarkFolder, FolderPath, FolderState, Located, LocatorKey,
-    PlaylistItem, QuickAccess, Records, Resolution, Timestamp, TreeLeafId,
+use lt_catalog::{
+    library::{
+        BookRecord, Bookmark, BookmarkFolder, FolderPath, FolderState, Located, LocatorKey,
+        PlaylistItem, QuickAccess, Records, Resolution, Timestamp, TreeLeafId,
+    },
+    playlist::{DocumentError, FORMAT_NAME, FORMAT_VERSION, PlaylistFile},
 };
 use lt_core::book_setting::BookSetting;
 use serde_json::{Map, Value};
@@ -60,14 +63,8 @@ impl<'a> Stage<'a> {
         let resolution = self.map.resolve(&location);
         if resolution == Resolution::Unresolved {
             match &location.root {
-                Root::Drive(root) | Root::Share(root) => {
-                    *self
-                        .report
-                        .unresolved_roots
-                        .entry(root.clone())
-                        .or_default() += 1
-                }
-                Root::None => self.report.unresolvable.push(location.key.0.clone()),
+                Root::Drive(root) | Root::Share(root) => self.report.unresolved_root(root),
+                Root::None => self.report.unresolvable_path(&location.key.0),
             }
         }
         let located = Located {
@@ -137,6 +134,27 @@ fn is_folder(node: &Map<String, Value>, file: &str, at: &str, report: &mut Repor
     }
 }
 
+/// Reads a name the native catalog can use as a tree folder.
+fn tree_folder_name<'v>(
+    node: &'v Map<String, Value>,
+    file: &str,
+    at: &str,
+    report: &mut Report,
+) -> Option<&'v str> {
+    let value = node.get("Name").unwrap_or(&Value::Null);
+    let why = match value {
+        Value::String(name) if !name.trim().is_empty() => return Some(name),
+        Value::String(_) | Value::Null => Why::InvalidValue {
+            expected: "a nonblank folder name",
+        },
+        _ => Why::WrongType {
+            expected: "a folder name string",
+        },
+    };
+    report.unmapped(file, format!("{at}.Name"), value, why);
+    None
+}
+
 /// Reads an optional date property: absent is `default(DateTime)`, a date
 /// without offset is reported and treated the same.
 fn instant(
@@ -179,7 +197,7 @@ fn legacy_books(
         books.insert(location.key, memory);
     }
     if kept_wide_off > 0 {
-        stage.report.notes.push(format!(
+        stage.report.note(format!(
             "{file}: legacy book records with wide-page support off: {kept_wide_off}; kept, although NeeView 46.3 turns it back on when it converts them"
         ));
     }
@@ -330,7 +348,7 @@ pub(crate) fn read_bookmark(
     };
     let legacy = legacy_books(root, &format, BOOKMARK, stage);
     if format.before(44, 0, 0) {
-        stage.report.notes.push(format!(
+        stage.report.note(format!(
             "{BOOKMARK}: written before 44.0; file order is kept, where NeeView 46.3 would re-sort each folder by entry time"
         ));
     }
@@ -366,8 +384,11 @@ fn read_bookmark_children(
         let mut entry_time = instant(node, "EntryTime", BOOKMARK, &at, &mut stage.report);
 
         if is_folder(node, BOOKMARK, &at, &mut stage.report) {
+            let Some(name) = tree_folder_name(node, BOOKMARK, &at, &mut stage.report) else {
+                continue;
+            };
             let mut path = folder.to_vec();
-            path.push(text(node, "Name").unwrap_or_default().to_owned());
+            path.push(name.to_owned());
             let color = text(node, "Color").map(str::to_owned);
             if walk.folder_times_from_children {
                 entry_time = node
@@ -590,8 +611,11 @@ fn read_quick_access_children(
     for (index, node) in objects(parent, list, file, at, &mut stage.report) {
         let at = format!("{at}[{index}]");
         if is_folder(node, file, &at, &mut stage.report) {
+            let Some(name) = tree_folder_name(node, file, &at, &mut stage.report) else {
+                continue;
+            };
             let mut path = folder.to_vec();
-            path.push(text(node, "Name").unwrap_or_default().to_owned());
+            path.push(name.to_owned());
             if stage
                 .records
                 .quick_access_folders
@@ -645,54 +669,56 @@ fn read_quick_access_children(
     }
 }
 
-/// One `Playlists/*.nvpls` file: format `NeeView.Playlist/2.0.1`, or the
-/// string list of `NeeViewPlaylist.1`.
+/// One `Playlists/*.nvpls` file, read as [`PlaylistFile::from_value`] reads
+/// it for the catalog. A file NeeView cannot read is reported and stages
+/// nothing; a `Format` stamp it cannot parse fails the dry run, as for every
+/// other save file.
 pub(crate) fn read_playlist(
     name: &str,
     document: &Value,
     stage: &mut Stage<'_>,
 ) -> Result<(), FormatError> {
     let file = format!("Playlists/{name}");
-    let format = FormatVersion::of(document, &["NeeView.Playlist", "NeeViewPlaylist.1"])?;
-    if format.name == "NeeView.Playlist" && !format.up_to(2, 0, 1) && format.number != (45, 0, 3981)
-    {
-        stage.report.notes.push(format!(
+    let playlist = match PlaylistFile::from_value(document) {
+        Ok(playlist) => playlist,
+        Err(DocumentError::FormatType(_)) => return Err(FormatError::Missing),
+        Err(DocumentError::FormatNumber(text)) => return Err(FormatError::NotNumeric { text }),
+        Err(DocumentError::Shape {
+            at,
+            expected,
+            found,
+        }) => {
+            stage
+                .report
+                .unmapped(&file, at, &found, Why::WrongType { expected });
+            return Ok(());
+        }
+    };
+    let format = &playlist.format;
+    if format.name != FORMAT_NAME {
+        stage.report.note(format!(
+            "{file}: format {format} is another kind of file; NeeView reads it as a playlist"
+        ));
+    } else if format.version > FORMAT_VERSION {
+        stage.report.note(format!(
             "{file}: format {format} is newer than 2.0.1; read as 2.0.1"
         ));
     }
-    let entries = match document.get("Items") {
-        None | Some(Value::Null) => &[][..],
-        Some(Value::Array(entries)) => entries.as_slice(),
-        Some(other) => {
-            stage
-                .report
-                .unmapped(&file, "Items", other, Why::WrongType { expected: "a list" });
-            &[]
-        }
-    };
     let mut items = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let (path, name, unlinked) = match entry {
-            Value::String(path) => (Some(path.as_str()), None, false),
-            Value::Object(item) => (
-                text(item, "Path"),
-                text(item, "Name"),
-                item.get("Invalid")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ),
-            _ => (None, None, false),
-        };
-        let Some(location) = path.and_then(|path| stage.locate(path)) else {
-            stage
-                .report
-                .unmapped(&file, format!("Items[{index}]"), entry, Why::EmptyTarget);
+    for (index, item) in playlist.items.iter().enumerate() {
+        let Some(location) = stage.locate(&item.path) else {
+            stage.report.unmapped(
+                &file,
+                format!("Items[{index}]"),
+                &document["Items"][index],
+                Why::EmptyTarget,
+            );
             continue;
         };
         items.push(PlaylistItem {
             target: location.key,
-            name: name.map(str::to_owned),
-            unlinked,
+            name: item.given_name().map(str::to_owned),
+            unlinked: item.invalid,
         });
     }
     stage.report.count("playlist entries", items.len());

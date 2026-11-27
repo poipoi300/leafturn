@@ -85,6 +85,20 @@ impl Under {
     }
 }
 
+/// Runs `ffmpeg` to make a clip the fixtures crate cannot.
+pub fn ffmpeg(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
+    let out = dir.join(name);
+    let status = std::process::Command::new("ffmpeg")
+        .env_remove("LD_LIBRARY_PATH")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(args)
+        .arg(&out)
+        .status()
+        .expect("ffmpeg must be installed to run the media suite");
+    assert!(status.success(), "ffmpeg {args:?}");
+    out
+}
+
 pub fn clip(dir: &Path, container: Container, edit: impl FnOnce(&mut Clip)) -> PathBuf {
     let mut clip = Clip::new(container);
     edit(&mut clip);
@@ -617,6 +631,7 @@ pub fn a_seek_past_the_end_of_the_audio_keeps_the_clock_running(under: Under) {
     let path = dir.path().join("short-audio.mp4");
     let filters = pattern::lavfi_filters(640, 360, 30);
     let status = std::process::Command::new("ffmpeg")
+        .env_remove("LD_LIBRARY_PATH")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args([
             "-f",

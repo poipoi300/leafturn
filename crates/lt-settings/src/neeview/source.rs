@@ -11,10 +11,16 @@
 //! and nothing in the source is written.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use cap_fs_ext::OpenOptionsSyncExt as _;
+use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
 use lt_catalog::library::SourceFingerprint;
 use lt_provider_zip::{
     DEFAULT_INDEX_BUDGET, NameEncoding, ZipError, ZipIndex, decode_name, locate_directory,
@@ -59,19 +65,20 @@ const DECLINED_EXTENSIONS: [&str; 8] = [
 ];
 
 /// What one profile may hold in memory. A backup is compressed, so its size
-/// on disk says nothing about what its save files expand to.
-#[derive(Clone, Copy, Debug)]
-struct Limits {
-    /// A backup archive as stored, checked before parsing.
-    archive_bytes: u64,
-    /// Largest single save file after decompression.
-    file_bytes: u64,
-    /// All save files together after decompression.
-    total_bytes: u64,
+/// on disk says nothing about what its save files expand to. Parsing a save
+/// file holds its JSON tree as well, which can take many times its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// A backup archive as stored. The ZIP reader keeps the ZIP64 end
+    /// record's extensible data in memory, and that record lies inside the
+    /// archive, so this bounds what opening one allocates.
+    pub archive_bytes: u64,
+    /// Largest single save file.
+    pub file_bytes: u64,
+    /// All save files together.
+    pub total_bytes: u64,
     /// Entries of a backup, or files of a profile folder, looked at.
-    entries: usize,
-    /// Memory budget for the ZIP central-directory index.
-    index_budget: usize,
+    pub entries: usize,
 }
 
 const LIMITS: Limits = Limits {
@@ -79,8 +86,14 @@ const LIMITS: Limits = Limits {
     file_bytes: 256 * 1024 * 1024,
     total_bytes: 512 * 1024 * 1024,
     entries: 100_000,
-    index_budget: DEFAULT_INDEX_BUDGET,
 };
+
+impl Default for Limits {
+    /// The limits [`Profile::open`] applies.
+    fn default() -> Self {
+        LIMITS
+    }
+}
 
 /// A profile that cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -93,24 +106,44 @@ pub enum SourceError {
         /// The underlying error.
         source: io::Error,
     },
+    /// A recognized profile path has the wrong filesystem type.
+    #[error("{path} must be a real profile directory or a regular file")]
+    FileType {
+        /// The rejected path.
+        path: PathBuf,
+    },
+    /// An archive names the same known file more than once.
+    #[error("backup contains multiple entries named {0}")]
+    Duplicate(String),
     /// The backup is not a readable ZIP.
     #[error("cannot read backup archive: {0}")]
     Zip(#[from] ZipError),
     /// The backup archive itself exceeds the limit on what is opened.
-    #[error("the backup archive is larger than {} bytes", LIMITS.archive_bytes)]
-    ArchiveTooLarge,
+    #[error("the backup archive is larger than {limit} bytes")]
+    ArchiveTooLarge {
+        /// [`Limits::archive_bytes`].
+        limit: u64,
+    },
     /// A save file exceeds the in-memory limit.
-    #[error("{name} is larger than {} bytes", LIMITS.file_bytes)]
+    #[error("{name} is larger than {limit} bytes")]
     TooLarge {
         /// Name inside the profile.
         name: String,
+        /// [`Limits::file_bytes`].
+        limit: u64,
     },
     /// The save files together exceed the in-memory limit.
-    #[error("the save files together are larger than {} bytes", LIMITS.total_bytes)]
-    TotalTooLarge,
+    #[error("the save files together are larger than {limit} bytes")]
+    TotalTooLarge {
+        /// [`Limits::total_bytes`].
+        limit: u64,
+    },
     /// The backup or a profile folder holds more entries than are examined.
-    #[error("more than {} entries", LIMITS.entries)]
-    TooManyEntries,
+    #[error("more than {limit} entries")]
+    TooManyEntries {
+        /// [`Limits::entries`].
+        limit: usize,
+    },
     /// Neither a directory nor a ZIP holding any NeeView save file.
     #[error("{path} holds no NeeView save file")]
     Empty {
@@ -123,8 +156,7 @@ pub enum SourceError {
 #[derive(Clone, Debug, Eq)]
 pub struct Profile {
     files: BTreeMap<String, Vec<u8>>,
-    /// Cache databases and plugin binaries noticed by name only (never opened),
-    /// so dry-run reports can explicitly decline them.
+    /// Entries noticed by name only, so dry-run reports can decline them.
     skipped_artifacts: BTreeSet<String>,
 }
 
@@ -168,7 +200,7 @@ fn wanted(name: &str) -> bool {
     })
 }
 
-fn is_declined_artifact(name: &str) -> bool {
+pub(super) fn is_declined_artifact(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     DECLINED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
@@ -183,32 +215,114 @@ fn read_limited(
 ) -> io::Result<Result<Vec<u8>, SourceError>> {
     let allowed = limits.file_bytes.min(limits.total_bytes - *used);
     let mut bytes = Vec::new();
-    reader.take(allowed + 1).read_to_end(&mut bytes)?;
+    reader
+        .take(allowed.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     let read = bytes.len() as u64;
     if read > limits.file_bytes {
         return Ok(Err(SourceError::TooLarge {
             name: name.to_owned(),
+            limit: limits.file_bytes,
         }));
     }
     if read > allowed {
-        return Ok(Err(SourceError::TotalTooLarge));
+        return Ok(Err(SourceError::TotalTooLarge {
+            limit: limits.total_bytes,
+        }));
     }
     *used += read;
     Ok(Ok(bytes))
 }
 
+fn source_io(path: &Path, source: io::Error) -> SourceError {
+    SourceError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn regular_file(
+    directory: &Dir,
+    name: &Path,
+    display: &Path,
+) -> Result<std::fs::File, SourceError> {
+    let metadata = directory
+        .symlink_metadata(name)
+        .map_err(|error| source_io(display, error))?;
+    if !metadata.is_file() {
+        return Err(SourceError::FileType {
+            path: display.to_owned(),
+        });
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.nonblock(true);
+    let file = directory
+        .open_with(name, &options)
+        .map_err(|error| source_io(display, error))?
+        .into_std();
+    if !file
+        .metadata()
+        .map_err(|error| source_io(display, error))?
+        .is_file()
+    {
+        return Err(SourceError::FileType {
+            path: display.to_owned(),
+        });
+    }
+    Ok(file)
+}
+
+fn count_entry(seen: &mut usize, limits: Limits) -> Result<(), SourceError> {
+    if *seen == limits.entries {
+        return Err(SourceError::TooManyEntries {
+            limit: limits.entries,
+        });
+    }
+    *seen += 1;
+    Ok(())
+}
+
+fn read_profile_file(
+    directory: &Dir,
+    name: &str,
+    logical: String,
+    path: &Path,
+    limits: Limits,
+    used: &mut u64,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), SourceError> {
+    let file = regular_file(directory, Path::new(name), path)?;
+    let bytes =
+        read_limited(&logical, file, limits, used).map_err(|source| source_io(path, source))??;
+    files.insert(logical, bytes);
+    Ok(())
+}
+
 impl Profile {
-    /// Opens a profile directory, or a backup ZIP when `path` is a file.
+    /// Opens a profile directory, or a backup ZIP when `path` is a regular file.
     pub fn open(path: &Path) -> Result<Self, SourceError> {
-        let io_error = |source| SourceError::Io {
-            path: path.to_owned(),
-            source,
-        };
-        let profile = if fs::metadata(path).map_err(io_error)?.is_dir() {
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| source_io(path, error))?;
+        let profile = if metadata.is_dir() {
             Self::from_directory(path)?
-        } else {
-            let source = FileSource::open(path).map_err(io_error)?;
+        } else if metadata.is_file() {
+            let parent = path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let directory = Dir::open_ambient_dir(parent, ambient_authority())
+                .map_err(|error| source_io(parent, error))?;
+            let name = Path::new(path.file_name().ok_or_else(|| SourceError::FileType {
+                path: path.to_owned(),
+            })?);
+            let file = regular_file(&directory, name, path)?;
+            let source = FileSource::from_file(file).map_err(|error| source_io(path, error))?;
             Self::from_zip_source(&source)?
+        } else {
+            return Err(SourceError::FileType {
+                path: path.to_owned(),
+            });
         };
         if profile.files.is_empty() {
             return Err(SourceError::Empty {
@@ -219,78 +333,81 @@ impl Profile {
     }
 
     /// Reads the known files of a profile directory without mutating it or
-    /// opening thumbnail caches / plugin binaries.
+    /// opening thumbnail caches or plugin binaries.
     pub fn from_directory(directory: &Path) -> Result<Self, SourceError> {
         Self::from_directory_within(directory, LIMITS)
     }
 
-    fn from_directory_within(directory: &Path, limits: Limits) -> Result<Self, SourceError> {
-        let mut candidates: Vec<(String, PathBuf)> = ROOT_FILES
-            .iter()
-            .map(|&name| (name.to_owned(), directory.join(name)))
-            .collect();
-        let mut skipped_artifacts = BTreeSet::new();
-        // Inspect top-level names only to note declined caches/binaries without opening them.
-        if let Ok(root_entries) = fs::read_dir(directory) {
-            for entry in root_entries.flatten() {
-                if let Some(file_name) = entry.file_name().to_str()
-                    && !wanted(file_name)
-                    && is_declined_artifact(file_name)
-                {
-                    skipped_artifacts.insert(file_name.to_owned());
-                }
+    fn from_directory_within(path: &Path, limits: Limits) -> Result<Self, SourceError> {
+        let root = match path.file_name() {
+            Some(name) => {
+                let parent = path
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let parent = Dir::open_ambient_dir(parent, ambient_authority())
+                    .map_err(|error| source_io(path, error))?;
+                parent
+                    .open_dir_nofollow(name)
+                    .map_err(|error| source_io(path, error))?
             }
-        }
-        // Every directory entry counts, including names that are skipped.
+            None => Dir::open_ambient_dir(path, ambient_authority())
+                .map_err(|error| source_io(path, error))?,
+        };
+        let mut files = BTreeMap::new();
+        let mut skipped_artifacts = BTreeSet::new();
         let mut seen = 0;
-        for folder in FOLDERS_READ
-            .iter()
-            .map(|&(folder, _)| folder)
-            .chain(SKIPPED_SCAN_FOLDERS)
-        {
-            let folder_path = directory.join(folder);
-            let entries = match fs::read_dir(&folder_path) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(source) => {
-                    return Err(SourceError::Io {
-                        path: folder_path,
-                        source,
-                    });
+        let mut used = 0;
+        for entry in root.entries().map_err(|error| source_io(path, error))? {
+            let entry = entry.map_err(|error| source_io(path, error))?;
+            count_entry(&mut seen, limits)?;
+            let name = entry.file_name();
+            let display = path.join(&name);
+            match name.to_str() {
+                Some(name) if ROOT_FILES.contains(&name) => {
+                    read_profile_file(
+                        &root,
+                        name,
+                        name.to_owned(),
+                        &display,
+                        limits,
+                        &mut used,
+                        &mut files,
+                    )?;
                 }
-            };
-            for entry in entries {
-                let entry = entry.map_err(|source| SourceError::Io {
-                    path: folder_path.clone(),
-                    source,
-                })?;
-                seen += 1;
-                if seen > limits.entries {
-                    return Err(SourceError::TooManyEntries);
-                }
-                if let Some(file_name) = entry.file_name().to_str() {
-                    let logical = format!("{folder}/{file_name}");
-                    if wanted(&logical) {
-                        candidates.push((logical, entry.path()));
-                    } else if is_declined_artifact(&logical) {
-                        skipped_artifacts.insert(logical);
+                Some(folder)
+                    if FOLDERS_READ.iter().any(|&(read, _)| read == folder)
+                        || SKIPPED_SCAN_FOLDERS.contains(&folder) =>
+                {
+                    let dir = root
+                        .open_dir_nofollow(folder)
+                        .map_err(|error| source_io(&display, error))?;
+                    for entry in dir.entries().map_err(|error| source_io(&display, error))? {
+                        let entry = entry.map_err(|error| source_io(&display, error))?;
+                        count_entry(&mut seen, limits)?;
+                        let name = entry.file_name();
+                        let logical = format!("{folder}/{}", name.to_string_lossy());
+                        if let Some(name) = name.to_str().filter(|_| wanted(&logical)) {
+                            read_profile_file(
+                                &dir,
+                                name,
+                                logical,
+                                &display.join(name),
+                                limits,
+                                &mut used,
+                                &mut files,
+                            )?;
+                        } else {
+                            skipped_artifacts.insert(logical);
+                        }
                     }
+                }
+                _ => {
+                    skipped_artifacts.insert(name.to_string_lossy().into_owned());
                 }
             }
         }
 
-        let mut files = BTreeMap::new();
-        let mut used = 0;
-        for (name, path) in candidates.into_iter().filter(|(name, _)| wanted(name)) {
-            let file = match fs::File::open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(source) => return Err(SourceError::Io { path, source }),
-            };
-            let bytes = read_limited(&name, file, limits, &mut used)
-                .map_err(|source| SourceError::Io { path, source })??;
-            files.insert(name, bytes);
-        }
         Ok(Self {
             files,
             skipped_artifacts,
@@ -310,19 +427,31 @@ impl Profile {
         Self::from_zip_within(reader, LIMITS)
     }
 
-    fn from_zip_within(mut reader: impl Read + Seek, limits: Limits) -> Result<Self, SourceError> {
+    /// Reads known backup entries within the supplied limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns source, ZIP or budget errors.
+    pub fn from_zip_within(
+        mut reader: impl Read + Seek,
+        limits: Limits,
+    ) -> Result<Self, SourceError> {
         let length = reader.seek(SeekFrom::End(0)).map_err(ZipError::Io)?;
         if length > limits.archive_bytes {
-            return Err(SourceError::ArchiveTooLarge);
+            return Err(SourceError::ArchiveTooLarge {
+                limit: limits.archive_bytes,
+            });
         }
         reader.seek(SeekFrom::Start(0)).map_err(ZipError::Io)?;
         let mut buffer = Vec::new();
         reader
-            .take(limits.archive_bytes + 1)
+            .take(limits.archive_bytes.saturating_add(1))
             .read_to_end(&mut buffer)
             .map_err(ZipError::Io)?;
         if buffer.len() as u64 > limits.archive_bytes {
-            return Err(SourceError::ArchiveTooLarge);
+            return Err(SourceError::ArchiveTooLarge {
+                limit: limits.archive_bytes,
+            });
         }
         Self::from_zip_source_within(&SliceSource(&buffer), limits)
     }
@@ -337,13 +466,17 @@ impl Profile {
             )));
         };
         if length > limits.archive_bytes {
-            return Err(SourceError::ArchiveTooLarge);
+            return Err(SourceError::ArchiveTooLarge {
+                limit: limits.archive_bytes,
+            });
         }
         let location = locate_directory(source)?;
         if location.entry_count > limits.entries as u64 {
-            return Err(SourceError::TooManyEntries);
+            return Err(SourceError::TooManyEntries {
+                limit: limits.entries,
+            });
         }
-        let index = ZipIndex::open(source, limits.index_budget)?;
+        let index = ZipIndex::open(source, DEFAULT_INDEX_BUDGET)?;
         let mut files = BTreeMap::new();
         let mut skipped_artifacts = BTreeSet::new();
         let mut used = 0_u64;
@@ -351,7 +484,7 @@ impl Profile {
             let name = decode_name(view.entry.name, view.name_is_utf8(), NameEncoding::Utf8)
                 .replace('\\', "/");
             if !wanted(&name) {
-                if is_declined_artifact(&name) {
+                if !name.ends_with('/') {
                     skipped_artifacts.insert(name);
                 }
                 continue;
@@ -359,15 +492,22 @@ impl Profile {
             // Reject declared sizes above the cap before allocating/decompressing,
             // then still enforce `read_limited` against lying headers.
             if view.entry.uncompressed_size > limits.file_bytes {
-                return Err(SourceError::TooLarge { name });
+                return Err(SourceError::TooLarge {
+                    name,
+                    limit: limits.file_bytes,
+                });
             }
             if used.saturating_add(view.entry.uncompressed_size) > limits.total_bytes {
-                return Err(SourceError::TotalTooLarge);
+                return Err(SourceError::TotalTooLarge {
+                    limit: limits.total_bytes,
+                });
             }
             let member = index.open_member(source, view.ordinal)?;
             let bytes = read_limited(&name, member, limits, &mut used)
                 .map_err(ZipError::from_member_io)??;
-            files.insert(name, bytes);
+            if files.insert(name.clone(), bytes).is_some() {
+                return Err(SourceError::Duplicate(name));
+            }
         }
         Ok(Self {
             files,
@@ -384,7 +524,7 @@ impl Profile {
             let name = raw_name.replace('\\', "/");
             if wanted(&name) {
                 kept.insert(name, bytes);
-            } else if is_declined_artifact(&name) {
+            } else if !name.ends_with('/') {
                 skipped_artifacts.insert(name);
             }
         }
@@ -408,8 +548,7 @@ impl Profile {
         })
     }
 
-    /// Disposable cache databases and plugin binaries noticed in the source
-    /// and skipped without ever reading their bytes.
+    /// Source entries skipped without reading their bytes.
     #[must_use]
     pub fn skipped_artifacts(&self) -> &BTreeSet<String> {
         &self.skipped_artifacts
@@ -439,7 +578,7 @@ impl Profile {
 mod tests {
     use super::*;
     use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
-    use std::io::Cursor;
+    use std::{fs, io::Cursor};
 
     fn backup(entries: &[(&str, &[u8])]) -> Cursor<Vec<u8>> {
         let mut builder = ZipBuilder::new(Cursor::new(Vec::new()));
@@ -485,7 +624,13 @@ mod tests {
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["Cache.db", "Plugins/ifjpeg.spi", "Scripts/evil.dll"]
+            [
+                "Cache.db",
+                "Playlists/.nvpls",
+                "Playlists/nested/x.nvpls",
+                "Plugins/ifjpeg.spi",
+                "Scripts/evil.dll"
+            ]
         );
     }
 
@@ -545,21 +690,22 @@ mod tests {
         file_bytes: 4,
         total_bytes: 6,
         entries: 3,
-        index_budget: DEFAULT_INDEX_BUDGET,
     };
 
     #[test]
     fn a_file_over_its_limit_is_refused() {
         let mut used = 0;
         let large = read_limited("History.json", &b"12345"[..], SMALL, &mut used).unwrap();
-        assert!(matches!(large, Err(SourceError::TooLarge { name }) if name == "History.json"));
+        assert!(
+            matches!(large, Err(SourceError::TooLarge { name, limit: 4 }) if name == "History.json")
+        );
         let fits = read_limited("History.json", &b"1234"[..], SMALL, &mut used).unwrap();
         assert_eq!((fits.unwrap(), used), (b"1234".to_vec(), 4));
 
         let big_entry = backup(&[("History.json", b"12345")]);
         assert!(matches!(
             Profile::from_zip_within(big_entry, SMALL),
-            Err(SourceError::TooLarge { name }) if name == "History.json"
+            Err(SourceError::TooLarge { name, limit: 4 }) if name == "History.json"
         ));
     }
 
@@ -574,12 +720,12 @@ mod tests {
         let bomb = backup(&[("History.json", b"1234"), ("Bookmark.json", b"123")]);
         assert!(matches!(
             Profile::from_zip_within(bomb, SMALL),
-            Err(SourceError::TotalTooLarge)
+            Err(SourceError::TotalTooLarge { limit: 6 })
         ));
         let crowded = backup(&[("a", b""), ("b", b""), ("c", b""), ("d", b"")]);
         assert!(matches!(
             Profile::from_zip_within(crowded, SMALL),
-            Err(SourceError::TooManyEntries)
+            Err(SourceError::TooManyEntries { limit: 3 })
         ));
         // Three entries are allowed; the limit is on entries, not on distinct names.
         let exact = backup(&[("a", b""), ("History.json", b"12"), ("c", b"")]);
@@ -588,7 +734,10 @@ mod tests {
             1
         );
         assert_eq!(
-            SourceError::TotalTooLarge.to_string(),
+            SourceError::TotalTooLarge {
+                limit: Limits::default().total_bytes
+            }
+            .to_string(),
             "the save files together are larger than 536870912 bytes"
         );
     }
@@ -616,20 +765,20 @@ mod tests {
         let padded = with_comment(1024);
         assert!(matches!(
             Profile::from_zip_within(padded, SMALL),
-            Err(SourceError::ArchiveTooLarge)
+            Err(SourceError::ArchiveTooLarge { limit: 1024 })
         ));
         // The limit is on the bytes given, whatever they are.
         assert!(matches!(
             Profile::from_zip_within(Cursor::new(vec![0; 1025]), SMALL),
-            Err(SourceError::ArchiveTooLarge)
+            Err(SourceError::ArchiveTooLarge { limit: 1024 })
         ));
         assert!(matches!(
             Profile::from_zip_within(Cursor::new(vec![0; 1024]), SMALL),
             Err(SourceError::Zip(_))
         ));
         assert_eq!(
-            SourceError::ArchiveTooLarge.to_string(),
-            "the backup archive is larger than 268435456 bytes"
+            SourceError::ArchiveTooLarge { limit: 1024 }.to_string(),
+            "the backup archive is larger than 1024 bytes"
         );
     }
 
@@ -652,13 +801,30 @@ mod tests {
     }
 
     #[test]
+    fn ignored_root_entries_count_toward_the_profile_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join(HISTORY), b"{}").unwrap();
+        fs::write(directory.path().join("notes.txt"), b"").unwrap();
+        assert!(matches!(
+            Profile::from_directory_within(
+                directory.path(),
+                Limits {
+                    entries: 1,
+                    ..LIMITS
+                }
+            ),
+            Err(SourceError::TooManyEntries { limit: 1 })
+        ));
+    }
+
+    #[test]
     fn a_profile_directory_is_held_to_the_same_limits() {
         let directory = tempfile::tempdir().unwrap();
         fs::write(directory.path().join(HISTORY), b"1234").unwrap();
         fs::write(directory.path().join(BOOKMARK), b"123").unwrap();
         assert!(matches!(
             Profile::from_directory_within(directory.path(), SMALL),
-            Err(SourceError::TotalTooLarge)
+            Err(SourceError::TotalTooLarge { limit: 6 })
         ));
 
         fs::write(directory.path().join(BOOKMARK), b"12").unwrap();
@@ -666,15 +832,19 @@ mod tests {
         for name in ["a.nvjs", "b.txt", "c.nvjs"] {
             fs::write(directory.path().join("Scripts").join(name), b"").unwrap();
         }
-        let within = Profile::from_directory_within(directory.path(), SMALL).unwrap();
+        let limits = Limits {
+            entries: 6,
+            ..SMALL
+        };
+        let within = Profile::from_directory_within(directory.path(), limits).unwrap();
         assert_eq!(within.folder("Scripts").count(), 2);
 
         fs::create_dir(directory.path().join("Themes")).unwrap();
         fs::write(directory.path().join("Themes").join("notes.txt"), b"").unwrap();
         assert!(
             matches!(
-                Profile::from_directory_within(directory.path(), SMALL),
-                Err(SourceError::TooManyEntries)
+                Profile::from_directory_within(directory.path(), limits),
+                Err(SourceError::TooManyEntries { limit: 6 })
             ),
             "skipped names count too"
         );

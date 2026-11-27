@@ -1724,11 +1724,13 @@
   "drag_actions": [
     {
       "name": "Move",
-      "default_key": "LeftButton"
+      "default_key": "LeftButton",
+      "parameter": "MoveDragActionParameter"
     },
     {
       "name": "Gesture",
-      "default_key": "RightButton"
+      "default_key": "RightButton",
+      "parameter": null
     }
   ],
   "drag_parameters": {

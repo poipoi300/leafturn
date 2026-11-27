@@ -77,6 +77,7 @@ pub enum Axis {
 
 /// One child of a split, with its share of the split's extent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Slot {
     /// The relative size; only the ratio between siblings matters.
     pub weight: f32,
@@ -86,7 +87,7 @@ pub struct Slot {
 
 /// A node of the dock tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
 pub enum DockTree {
     /// Children laid out along an axis.
     Split {
@@ -257,16 +258,94 @@ impl DockTree {
 
     /// Add `panel` to the first tab group in document order and show it.
     pub fn insert_into_first_tabs(&mut self, panel: PanelId) {
+        self.add_to_first_tabs(panel, true);
+    }
+
+    /// Add `panel` at the end of the first tab group in document order,
+    /// showing it only when `show` is set.
+    pub fn add_to_first_tabs(&mut self, panel: PanelId, show: bool) {
         match self {
             Self::Tabs { panels, active } => {
                 panels.push(panel);
-                *active = panels.len() - 1;
+                if show {
+                    *active = panels.len() - 1;
+                }
             }
             Self::Split { slots, .. } => {
                 if let Some(slot) = slots.first_mut() {
-                    slot.node.insert_into_first_tabs(panel);
+                    slot.node.add_to_first_tabs(panel, show);
                 }
             }
+        }
+    }
+
+    /// The shown panel of the first tab group in document order: where
+    /// keyboard focus lands when it enters this tree.
+    pub fn active_panel(&self) -> Option<&PanelId> {
+        match self {
+            Self::Tabs { panels, active } => panels.get(*active),
+            Self::Split { slots, .. } => slots.first().and_then(|slot| slot.node.active_panel()),
+        }
+    }
+
+    /// The shown panel of every tab group, in document order: what is on
+    /// screen while the tree is.
+    pub fn active_panels(&self) -> Vec<&PanelId> {
+        match self {
+            Self::Tabs { panels, active } => panels.get(*active).into_iter().collect(),
+            Self::Split { slots, .. } => slots
+                .iter()
+                .flat_map(|slot| slot.node.active_panels())
+                .collect(),
+        }
+    }
+
+    /// Whether `panel` is the shown tab of its group.
+    pub fn is_shown(&self, panel: &PanelId) -> bool {
+        match self {
+            Self::Tabs { panels, active } => panels.get(*active) == Some(panel),
+            Self::Split { slots, .. } => slots.iter().any(|slot| slot.node.is_shown(panel)),
+        }
+    }
+
+    /// Show `panel` in its tab group. Returns whether the tree holds it.
+    pub fn activate(&mut self, panel: &PanelId) -> bool {
+        match self {
+            Self::Tabs { panels, active } => {
+                match panels.iter().position(|candidate| candidate == panel) {
+                    Some(index) => {
+                        *active = index;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Self::Split { slots, .. } => slots.iter_mut().any(|slot| slot.node.activate(panel)),
+        }
+    }
+
+    /// Move `panel` to `index` within its tab group (clamped to the group),
+    /// keeping the shown panel shown. Returns whether the tree holds it.
+    pub fn move_tab(&mut self, panel: &PanelId, index: usize) -> bool {
+        match self {
+            Self::Tabs { panels, active } => {
+                let Some(from) = panels.iter().position(|candidate| candidate == panel) else {
+                    return false;
+                };
+                let shown = panels.get(*active).cloned();
+                let moved = panels.remove(from);
+                panels.insert(index.min(panels.len()), moved);
+                if let Some(shown) = shown {
+                    *active = panels
+                        .iter()
+                        .position(|candidate| *candidate == shown)
+                        .unwrap_or(0);
+                }
+                true
+            }
+            Self::Split { slots, .. } => slots
+                .iter_mut()
+                .any(|slot| slot.node.move_tab(panel, index)),
         }
     }
 }
@@ -453,6 +532,73 @@ mod tests {
         if let DockTree::Split { slots, .. } = &tree {
             assert!(matches!(&slots[0].node, DockTree::Tabs { active: 1, .. }));
         }
+    }
+
+    #[test]
+    fn adding_without_showing_keeps_the_shown_tab() {
+        let mut tree = DockTree::split(Axis::Horizontal, [tabs(&["a", "b"]), tabs(&["c"])]);
+        tree.add_to_first_tabs(id("n"), false);
+        assert_eq!(tree.active_panel(), Some(&id("a")));
+        assert!(tree.contains(&id("n")) && !tree.is_shown(&id("n")));
+    }
+
+    #[test]
+    fn the_active_panel_is_the_shown_tab_of_the_first_group() {
+        let tree = DockTree::split(
+            Axis::Vertical,
+            [
+                DockTree::Tabs {
+                    panels: vec![id("a"), id("b")],
+                    active: 1,
+                },
+                tabs(&["c"]),
+            ],
+        );
+        assert_eq!(tree.active_panel(), Some(&id("b")));
+        assert_eq!(tree.active_panels(), [&id("b"), &id("c")]);
+        assert!(tree.is_shown(&id("b")) && tree.is_shown(&id("c")));
+        assert!(!tree.is_shown(&id("a")) && !tree.is_shown(&id("z")));
+        let past = DockTree::Tabs {
+            panels: vec![id("a")],
+            active: 3,
+        };
+        assert_eq!(past.active_panel(), None);
+        assert!(past.active_panels().is_empty());
+    }
+
+    #[test]
+    fn activating_shows_a_tab_wherever_it_is() {
+        let mut tree = DockTree::split(Axis::Horizontal, [tabs(&["a", "b"]), tabs(&["c", "d"])]);
+        assert!(tree.activate(&id("d")));
+        assert!(tree.is_shown(&id("d")) && tree.is_shown(&id("a")));
+        assert!(tree.activate(&id("b")));
+        assert_eq!(tree.active_panel(), Some(&id("b")));
+        assert!(!tree.activate(&id("z")));
+    }
+
+    #[test]
+    fn moving_a_tab_reorders_its_group_and_keeps_the_shown_tab() {
+        let mut tree = DockTree::Tabs {
+            panels: vec![id("a"), id("b"), id("c")],
+            active: 1,
+        };
+        assert!(tree.move_tab(&id("a"), 2));
+        assert_eq!(
+            tree,
+            DockTree::Tabs {
+                panels: vec![id("b"), id("c"), id("a")],
+                active: 0
+            }
+        );
+        assert!(tree.move_tab(&id("c"), 0));
+        assert_eq!(tree.active_panel(), Some(&id("b")));
+        assert_eq!(tree.panels(), [&id("c"), &id("b"), &id("a")]);
+        assert!(!tree.move_tab(&id("z"), 0));
+        let mut split = DockTree::split(Axis::Horizontal, [tabs(&["a"]), tabs(&["b", "c"])]);
+        assert!(split.move_tab(&id("c"), 0));
+        assert_eq!(split.panels(), [&id("a"), &id("c"), &id("b")]);
+        assert!(split.is_shown(&id("b")));
+        assert!(!split.move_tab(&id("z"), 0));
     }
 
     #[test]

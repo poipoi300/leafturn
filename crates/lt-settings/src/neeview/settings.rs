@@ -7,11 +7,12 @@
 
 use std::collections::BTreeMap;
 
-use lt_core::book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, SelectMode};
+use lt_core::book_setting::{BookSetting, BookSettingKey, BookSettingPolicy, SelectMode};
+use lt_core::loupe::LongButtonDownMode;
 use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
 use serde_json::{Map, Value};
 
-use crate::native::SliderSettings;
+use crate::native::{LoupeSettings, MouseSettings, SliderSettings};
 
 use super::props;
 use super::report::{DeclineCategory, Report, Why};
@@ -140,6 +141,34 @@ fn explicit_decline(path: &str) -> Option<(DeclineCategory, &'static str)> {
     }
 }
 
+fn invalid_native_number(path: &str, value: &Value) -> Option<Why> {
+    let (valid, expected) = match path {
+        "BookSetting.BaseScale"
+        | "BookSettingDefault.BaseScale"
+        | "View.ViewOriginCenterRatio"
+        | "Loupe.MinimumScale"
+        | "Loupe.MaximumScale"
+        | "Loupe.DefaultScale"
+        | "Loupe.ScaleStep"
+        | "Mouse.LongButtonDownTime" => (
+            value.as_f64().is_some_and(props::positive_number),
+            "a finite positive number",
+        ),
+        "View.AngleFrequency" | "View.ScrollDuration" | "View.PageMoveDuration" | "Loupe.Speed" => {
+            (
+                value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
+                "a finite nonnegative number",
+            )
+        }
+        "BookSetting.EffectProfileId" | "BookSettingDefault.EffectProfileId" => (
+            value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
+            "a 32-bit signed integer",
+        ),
+        _ => return None,
+    };
+    (!valid).then_some(Why::InvalidValue { expected })
+}
+
 fn walk(
     object: &Map<String, Value>,
     prefix: &str,
@@ -167,6 +196,14 @@ fn walk(
             if let Some(fallback) = fallback {
                 staged.values.insert(path, fallback);
             }
+            continue;
+        }
+        if let Some(why) = invalid_native_number(&path, value) {
+            report.unmapped(USER_SETTING, at, value, why);
+            continue;
+        }
+        if path == "EffectProfiles" {
+            staged.values.insert(path, value.clone());
             continue;
         }
         match value
@@ -203,9 +240,10 @@ impl StagedSettings {
     /// NeeView's setter takes it, clamped to 15 to 50 and rounded to five
     /// places. The enumerations arrive already read as upstream's fuzzy
     /// converter reads them, an unknown member as its zero member.
-    /// `IsHidePageSlider`, `IsHidePageSliderInAutoHideMode`, `Opacity` and
-    /// `IsVisiblePlaylistMark` have no native setting and stay staged under
-    /// their NeeView paths.
+    /// `Opacity` is rounded as NeeView's setter rounds it and clamped to 0 to
+    /// 1, the range its settings page offers and the native file accepts.
+    /// `IsVisiblePlaylistMark` has no native setting and stays staged under
+    /// its NeeView path.
     #[must_use]
     pub fn slider(&self) -> SliderSettings {
         let default = SliderSettings::default();
@@ -241,6 +279,114 @@ impl StagedSettings {
             },
             is_linked_film_strip: self
                 .flag(&at("IsSliderLinkedFilmStrip"), default.is_linked_film_strip),
+            is_hide_page_slider: self.flag(&at("IsHidePageSlider"), default.is_hide_page_slider),
+            is_hide_page_slider_in_auto_hide_mode: self.flag(
+                &at("IsHidePageSliderInAutoHideMode"),
+                default.is_hide_page_slider_in_auto_hide_mode,
+            ),
+            opacity: self
+                .values
+                .get(&at("Opacity"))
+                .and_then(Value::as_f64)
+                .map_or(default.opacity, |opacity| {
+                    (opacity.clamp(0.0, 1.0) * 1e5).round_ties_even() / 1e5
+                }),
+        }
+    }
+
+    /// The `Loupe` section as native settings.
+    ///
+    /// Missing keys take NeeView 46.3's defaults. Numeric values are rounded to
+    /// five places as upstream's setters round them and clamped into the native
+    /// schema bounds (`MinimumScale <= DefaultScale <= MaximumScale`), with
+    /// non-finite or non-positive values falling back to their defaults.
+    #[must_use]
+    pub fn loupe(&self) -> LoupeSettings {
+        use lt_core::loupe::{
+            MAX_SCALE, MAX_SCALE_STEP, MAX_SPEED, MIN_SCALE, MIN_SCALE_STEP, MIN_SPEED,
+        };
+
+        let default = LoupeSettings::default();
+        let at = |name: &str| format!("Loupe.{name}");
+        let round = |v: f64| (v * 1e5).round_ties_even() / 1e5;
+        let positive = |key: &str, min: f64, max: f64, fallback: f64| {
+            self.values
+                .get(&at(key))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map_or(fallback, |v| round(v.clamp(min, max)))
+        };
+        let minimum_scale = positive("MinimumScale", MIN_SCALE, MAX_SCALE, default.minimum_scale);
+        let maximum_scale = positive("MaximumScale", MIN_SCALE, MAX_SCALE, default.maximum_scale)
+            .max(minimum_scale);
+        let default_scale = positive("DefaultScale", MIN_SCALE, MAX_SCALE, default.default_scale)
+            .clamp(minimum_scale, maximum_scale);
+        let scale_step = positive(
+            "ScaleStep",
+            MIN_SCALE_STEP,
+            MAX_SCALE_STEP,
+            default.scale_step,
+        );
+        let speed = self
+            .values
+            .get(&at("Speed"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(default.speed, |v| round(v.clamp(MIN_SPEED, MAX_SPEED)));
+        LoupeSettings {
+            is_loupe_center: self.flag(&at("IsLoupeCenter"), default.is_loupe_center),
+            minimum_scale,
+            maximum_scale,
+            default_scale,
+            scale_step,
+            is_reset_by_restart: self.flag(&at("IsResetByRestart"), default.is_reset_by_restart),
+            is_reset_by_page_changed: self.flag(
+                &at("IsResetByPageChanged"),
+                default.is_reset_by_page_changed,
+            ),
+            is_wheel_scaling_enabled: self.flag(
+                &at("IsWheelScalingEnabled"),
+                default.is_wheel_scaling_enabled,
+            ),
+            speed,
+            is_escape_key_enabled: self
+                .flag(&at("IsEscapeKeyEnabled"), default.is_escape_key_enabled),
+            is_visible_loupe_info: self
+                .flag(&at("IsVisibleLoupeInfo"), default.is_visible_loupe_info),
+            is_base_on_original: self.flag(&at("IsBaseOnOriginal"), default.is_base_on_original),
+        }
+    }
+
+    /// The long-press fields of the `Mouse` section as native settings.
+    ///
+    /// Upstream `LongButtonDownMode` variants not yet implemented (`AutoScroll`,
+    /// `Repeat`) map to `None` so an unimplemented mode never activates loupe
+    /// unexpectedly.
+    #[must_use]
+    pub fn mouse(&self) -> MouseSettings {
+        use lt_core::loupe::{MAX_LONG_BUTTON_DOWN_TIME_SECS, MIN_LONG_BUTTON_DOWN_TIME_SECS};
+
+        let default = MouseSettings::default();
+        let long_button_down_mode = match self.name("Mouse.LongButtonDownMode") {
+            Some("Loupe") => LongButtonDownMode::Loupe,
+            Some(_) => LongButtonDownMode::None,
+            None => default.long_button_down_mode,
+        };
+        let long_button_down_time = self
+            .values
+            .get("Mouse.LongButtonDownTime")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(default.long_button_down_time, |v| {
+                let clamped = v.clamp(
+                    MIN_LONG_BUTTON_DOWN_TIME_SECS,
+                    MAX_LONG_BUTTON_DOWN_TIME_SECS,
+                );
+                (clamped * 1e5).round_ties_even() / 1e5
+            });
+        MouseSettings {
+            long_button_down_mode,
+            long_button_down_time,
         }
     }
 
@@ -277,6 +423,7 @@ impl StagedSettings {
                 .values
                 .get(&at("BaseScale"))
                 .and_then(Value::as_f64)
+                .filter(|&n| props::positive_number(n))
                 .unwrap_or(default.base_scale),
             effect_profile_id: self
                 .values
@@ -290,36 +437,35 @@ impl StagedSettings {
     /// `BookSettingPolicy` as a typed per-field policy.
     #[must_use]
     pub fn book_setting_policy(&self) -> BookSettingPolicy {
-        let default = BookSettingPolicy::default();
-        let mode = |name: &str, default: SelectMode| match self
-            .name(&format!("BookSettingPolicy.{name}"))
-        {
-            Some("Default") => SelectMode::Default,
-            Some("Continue") => SelectMode::Continue,
-            Some("RestoreOrDefault") => SelectMode::RestoreOrDefault,
-            Some("RestoreOrContinue") => SelectMode::RestoreOrContinue,
-            Some("RestoreOrDefaultReset") => SelectMode::RestoreOrDefaultReset,
-            _ => default,
-        };
-        BookSettingPolicy {
-            page: match self.name("BookSettingPolicy.Page") {
-                Some("Default") => PageSelectMode::Default,
-                Some("RestoreOrDefault") => PageSelectMode::RestoreOrDefault,
-                Some("RestoreOrDefaultReset") => PageSelectMode::RestoreOrDefaultReset,
-                _ => default.page,
-            },
-            page_mode: mode("PageMode", default.page_mode),
-            read_order: mode("BookReadOrder", default.read_order),
-            divide_page: mode("IsSupportedDividePage", default.divide_page),
-            single_first_page: mode("IsSupportedSingleFirstPage", default.single_first_page),
-            single_last_page: mode("IsSupportedSingleLastPage", default.single_last_page),
-            wide_page: mode("IsSupportedWidePage", default.wide_page),
-            recursive_folder: mode("IsRecursiveFolder", default.recursive_folder),
-            sort_mode: mode("SortMode", default.sort_mode),
-            auto_rotate: mode("AutoRotate", default.auto_rotate),
-            base_scale: mode("BaseScale", default.base_scale),
-            effect_profile_id: mode("EffectProfileId", default.effect_profile_id),
+        let mut policy = BookSettingPolicy::default();
+        for (key, name) in [
+            (BookSettingKey::Page, "Page"),
+            (BookSettingKey::PageMode, "PageMode"),
+            (BookSettingKey::ReadOrder, "BookReadOrder"),
+            (BookSettingKey::DividePage, "IsSupportedDividePage"),
+            (
+                BookSettingKey::SingleFirstPage,
+                "IsSupportedSingleFirstPage",
+            ),
+            (BookSettingKey::SingleLastPage, "IsSupportedSingleLastPage"),
+            (BookSettingKey::WidePage, "IsSupportedWidePage"),
+            (BookSettingKey::RecursiveFolder, "IsRecursiveFolder"),
+            (BookSettingKey::SortMode, "SortMode"),
+            (BookSettingKey::AutoRotate, "AutoRotate"),
+            (BookSettingKey::BaseScale, "BaseScale"),
+            (BookSettingKey::EffectProfileId, "EffectProfileId"),
+        ] {
+            let mode = match self.name(&format!("BookSettingPolicy.{name}")) {
+                Some("Default") => SelectMode::Default,
+                Some("Continue") => SelectMode::Continue,
+                Some("RestoreOrDefault") => SelectMode::RestoreOrDefault,
+                Some("RestoreOrContinue") => SelectMode::RestoreOrContinue,
+                Some("RestoreOrDefaultReset") => SelectMode::RestoreOrDefaultReset,
+                _ => policy.mode_for(key),
+            };
+            policy.set_mode(key, mode);
         }
+        policy
     }
 }
 
@@ -327,7 +473,7 @@ impl StagedSettings {
 mod tests {
     use super::*;
     use crate::neeview::schema::testing::mini;
-    use lt_core::book_setting::{AutoRotate, PageMode, PageSortMode, ReadOrder};
+    use lt_core::book_setting::{AutoRotate, PageMode, PageSelectMode, PageSortMode, ReadOrder};
     use serde_json::json;
 
     fn read(config: Value) -> (StagedSettings, Report) {
@@ -569,5 +715,90 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn loupe_and_mouse_long_press_settings_map_from_staged_neeview_config() {
+        let mut staged = StagedSettings::default();
+        assert_eq!(staged.loupe(), LoupeSettings::default());
+        assert_eq!(staged.mouse(), MouseSettings::default());
+
+        staged
+            .values
+            .insert("Loupe.DefaultScale".into(), json!(3.5));
+        staged
+            .values
+            .insert("Loupe.MinimumScale".into(), json!(1.5));
+        staged
+            .values
+            .insert("Loupe.MaximumScale".into(), json!(15.0));
+        staged.values.insert("Loupe.ScaleStep".into(), json!(0.25));
+        staged.values.insert("Loupe.Speed".into(), json!(0.0));
+        staged
+            .values
+            .insert("Loupe.IsLoupeCenter".into(), json!(true));
+        staged
+            .values
+            .insert("Loupe.IsBaseOnOriginal".into(), json!(true));
+        staged
+            .values
+            .insert("Loupe.IsVisibleLoupeInfo".into(), json!(false));
+        staged
+            .values
+            .insert("Mouse.LongButtonDownMode".into(), json!("AutoScroll"));
+        staged
+            .values
+            .insert("Mouse.LongButtonDownTime".into(), json!(0.6));
+
+        let loupe = staged.loupe();
+        assert_eq!(loupe.default_scale, 3.5);
+        assert_eq!(loupe.minimum_scale, 1.5);
+        assert_eq!(loupe.maximum_scale, 15.0);
+        assert_eq!(loupe.scale_step, 0.25);
+        assert_eq!(loupe.speed, 0.0);
+        assert!(loupe.is_loupe_center);
+        assert!(loupe.is_base_on_original);
+        assert!(!loupe.is_visible_loupe_info);
+
+        let mouse = staged.mouse();
+        assert_eq!(mouse.long_button_down_mode, LongButtonDownMode::None);
+        assert_eq!(mouse.long_button_down_time, 0.6);
+
+        // Invalid non-positive values fall back to upstream defaults.
+        staged
+            .values
+            .insert("Loupe.DefaultScale".into(), json!(0.0));
+        staged
+            .values
+            .insert("Mouse.LongButtonDownMode".into(), json!("Loupe"));
+        staged
+            .values
+            .insert("Mouse.LongButtonDownTime".into(), json!(-1.0));
+        assert_eq!(
+            staged.loupe().default_scale,
+            LoupeSettings::default().default_scale
+        );
+        assert_eq!(
+            staged.mouse().long_button_down_mode,
+            LongButtonDownMode::Loupe
+        );
+        // Out-of-range or inverted upstream values clamp cleanly into valid native bounds.
+        staged
+            .values
+            .insert("Loupe.MinimumScale".into(), json!(8.0));
+        staged
+            .values
+            .insert("Loupe.MaximumScale".into(), json!(2.0));
+        staged
+            .values
+            .insert("Loupe.DefaultScale".into(), json!(1e200));
+        staged
+            .values
+            .insert("Mouse.LongButtonDownTime".into(), json!(5.0));
+        let clamped_loupe = staged.loupe();
+        assert_eq!(clamped_loupe.minimum_scale, 8.0);
+        assert_eq!(clamped_loupe.maximum_scale, 8.0);
+        assert_eq!(clamped_loupe.default_scale, 8.0);
+        assert_eq!(staged.mouse().long_button_down_time, 2.0);
     }
 }

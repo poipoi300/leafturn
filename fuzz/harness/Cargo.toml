@@ -1,0 +1,40 @@
+[package]
+name = "lt-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["heif"]
+# The HEIF provider links the system libheif. OSS-Fuzz builds without it,
+# because libheif is fuzzed there as a project of its own.
+heif = ["dep:lt-heif"]
+
+[dependencies]
+crc32fast = "1.5"
+lt-core.workspace = true
+lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
+lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
+lt-input = { path = "../../crates/lt-input", version = "0.1.0" }
+lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
+lt-provider-zip.workspace = true
+lt-raster.workspace = true
+lt-settings = { path = "../../crates/lt-settings", version = "0.1.0" }
+lt-source.workspace = true
+lt-theme = { path = "../../crates/lt-theme", version = "0.1.0" }
+serde = "1.0.229"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lt-heif = { path = "../../providers/lt-heif", version = "0.1.0", optional = true }
+
+[dev-dependencies]
+# Seed bytes must match workspace tests, where hayro selects zlib-rs.
+flate2 = { version = "1.1", features = ["zlib-rs"] }
+image = { workspace = true, features = ["bmp", "gif", "ico", "jpeg", "qoi", "tiff", "webp"] }
+lt-provider-zip = { workspace = true, features = ["builder"] }
+png = "0.18.1"
+toml = "1.1.2"
+
+[lints]
+workspace = true

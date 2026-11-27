@@ -593,6 +593,20 @@ fn drag_action_fault<'v>(
     })
 }
 
+fn drag_parameter_class<'s>(parameter: &Value, schema: &'s Schema) -> Option<&'s str> {
+    let (tag, name) = parameter.as_object()?.iter().next()?;
+    let name = name.as_str()?;
+    let parameter = match tag.as_str() {
+        "$type" => schema.drag_parameters.get(name),
+        "Type" => schema
+            .drag_parameters
+            .values()
+            .find(|parameter| parameter.class == name),
+        _ => None,
+    }?;
+    Some(&parameter.class)
+}
+
 /// Reads `Commands` and `DragActions`.
 pub(crate) fn read_keymap(
     document: &Map<String, Value>,
@@ -724,7 +738,7 @@ pub(crate) fn read_keymap(
         }
     }
     report.count("command bindings staged", keymap.commands.len());
-    report.count("scripts (disabled until reviewed)", keymap.scripts.len());
+    report.count("scripts found", keymap.scripts.len());
     report_gesture_conflicts(&resolver.defaults, &keymap, report);
 
     for (name, action) in section(document, "DragActions", report)
@@ -737,14 +751,32 @@ pub(crate) fn read_keymap(
         if let Some((member, value, expected)) = drag_action_fault(action, schema) {
             let at = format!("{at}{member}");
             report.unmapped(USER_SETTING, at, value, Why::WrongType { expected });
-        } else if !schema.drag_actions.contains(name) {
-            report.unmapped(USER_SETTING, at, action, Why::UnknownKey);
-        } else if action.is_null() {
-            // `DragAction.Restore` returns on a null memento.
-            keymap.untouched_drag_actions.insert(name.clone());
-        } else {
-            keymap.drag_actions.insert(name.clone(), action.clone());
+            continue;
         }
+        let Some(expected) = schema.drag_actions.get(name) else {
+            report.unmapped(USER_SETTING, at, action, Why::UnknownKey);
+            continue;
+        };
+        let Some(memento) = action.as_object() else {
+            keymap.untouched_drag_actions.insert(name.clone());
+            continue;
+        };
+        let mut staged = memento.clone();
+        if let Some(parameter) = memento.get("Parameter")
+            && let Some(class) = drag_parameter_class(parameter, schema)
+            && expected.as_deref() != Some(class)
+        {
+            report.unmapped(
+                USER_SETTING,
+                format!("{at}.Parameter"),
+                parameter,
+                Why::ParameterMismatch,
+            );
+            staged.remove("Parameter");
+        }
+        keymap
+            .drag_actions
+            .insert(name.clone(), Value::Object(staged));
     }
     report.count("drag actions changed", keymap.drag_actions.len());
     for (name, category, reason) in [
@@ -759,13 +791,8 @@ pub(crate) fn read_keymap(
             "Susie plugins are Windows-only native binaries and are not imported",
         ),
     ] {
-        if let Some(value) = document.get(name).filter(|value| !value.is_null()) {
-            report.decline(
-                USER_SETTING,
-                name,
-                category,
-                format!("{reason} ({} bytes of JSON)", value.to_string().len()),
-            );
+        if section(document, name, report).is_some() {
+            report.decline(USER_SETTING, name, category, reason);
         }
     }
     keymap
@@ -1306,6 +1333,25 @@ mod tests {
                 ("DragActions", Why::WrongType { expected }),
             ]
         );
+    }
+
+    #[test]
+    fn a_parameter_for_another_drag_action_keeps_the_mouse_binding() {
+        let (keymap, report) = read(
+            json!({
+                "DragActions": {
+                    "Move": { "MouseButton": "MiddleButton", "Parameter": { "$type": "Sensitive", "Sensitivity": 1.5 } }
+                }
+            }),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            keymap.drag_actions["Move"],
+            json!({ "MouseButton": "MiddleButton" })
+        );
+        assert_eq!(report.unmapped[0].why, Why::ParameterMismatch);
+        assert_eq!(report.unmapped[0].at, "DragActions.Move.Parameter");
     }
 
     #[test]

@@ -7,30 +7,38 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use lt_catalog::store::{BookResolution, Catalog};
-use lt_command::{InputScheme, PageReadOrder, Preset};
+use lt_catalog::library::Timestamp;
+use lt_catalog::store::{
+    BookResolution, BookmarkNodeKind, Catalog, LocationState, SavedOccurrence,
+};
+use lt_command::{CommandId, InputScheme, PageReadOrder, Preset};
 use lt_core::book_setting::{
     AutoRotate, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder, SelectMode,
+};
+use lt_core::locator::{
+    FileStamp, OccurrenceLocator, PageEvidence, PageLocator, PageSelector, RootLocator,
 };
 use lt_core::notice::ShowMessageStyle;
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::reading::PageEndAction;
 use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
+use lt_core::spread::Half;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter};
-use lt_input::Overrides;
+use lt_input::{Keymap, Overrides, Slot};
 use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
 use lt_settings::keymap::KeymapFile;
 use lt_settings::native::{NativeSettings, SettingsFile};
 use lt_settings::neeview::apply::{
     CommitStep, IMPORT_STATE_FILE, PersistedImportState, ProfileApplyError, ProfileTarget,
-    apply_settings_to_native, apply_to_profile, apply_to_profile_with_fault,
+    apply_keymap_to_overrides, apply_settings_to_native, apply_to_profile,
+    apply_to_profile_with_fault,
 };
 use lt_settings::neeview::paths::{PathMap, PathStyle};
 use lt_settings::neeview::report::DeclineCategory;
 use lt_settings::neeview::schema::Schema;
 use lt_settings::neeview::source::Profile;
 use lt_settings::neeview::{dry_run, settings::StagedSettings};
-use lt_theme::{BackgroundMode, ThemeType};
+use lt_theme::{BackgroundMode, BrushType, ThemeType};
 use sha2::{Digest, Sha256};
 
 /// Realistic redacted NeeView 46.3 backup entries exercising every supported
@@ -41,7 +49,7 @@ fn realistic_redacted_entries() -> Vec<(String, Vec<u8>)> {
     vec![
         (
             "UserSetting.json".to_owned(),
-            br#"{
+            br##"{
   "Format": "NeeView/46.3.0",
   "Config": {
     "Book": {
@@ -105,7 +113,29 @@ fn realistic_redacted_entries() -> Vec<(String, Vec<u8>)> {
       "ThemeType": "Light"
     },
     "Background": {
-      "BackgroundType": "Black"
+      "BackgroundType": "Custom",
+      "CustomBackground": {
+        "Type": "ImageUniform",
+        "Color": "#FF183048",
+        "ImageFileName": "D:\\Manga\\Backdrops\\paper.png"
+      }
+    },
+    "EffectProfiles": {
+      "IdCounter": 3,
+      "Profiles": [
+        {},
+        {
+          "Id": 3,
+          "Name": "Evening",
+          "ImageTrim": { "IsEnabled": true },
+          "ImageEffect": {
+            "IsEnabled": true,
+            "Layers": [
+              { "Effect": { "$type": "Swirl", "Center": "0.25,0.5", "TwistAmount": 10.0 } }
+            ]
+          }
+        }
+      ]
     },
     "Performance": {
       "IsLoadingPageVisible": false
@@ -175,7 +205,7 @@ fn realistic_redacted_entries() -> Vec<(String, Vec<u8>)> {
   },
   "DragActions": {
     "Move": { "MouseButton": "LeftButton", "Parameter": { "$type": "Move", "IsInertiaEnabled": true } },
-    "Scale": { "MouseButton": "RightButton", "Parameter": { "$type": "Sensitive", "Sensitivity": 1.4 } },
+    "ScaleSlider": { "MouseButton": "RightButton", "Parameter": { "$type": "Sensitive", "Sensitivity": 1.4 } },
     "MoveScale": { "MouseButton": "MiddleButton", "Parameter": { "$type": "MoveScale", "Sensitivity": 0.85, "IsInertiaEnabled": false } }
   },
   "ContextMenu": {
@@ -186,7 +216,7 @@ fn realistic_redacted_entries() -> Vec<(String, Vec<u8>)> {
   "SusiePlugins": {
     "ifjpeg.spi": { "IsEnabled": true }
   }
-}"#
+}"##
             .to_vec(),
         ),
         (
@@ -344,10 +374,29 @@ fn tree_snapshot(root: &Path) -> BTreeMap<PathBuf, ([u8; 32], SystemTime)> {
     result
 }
 
+fn native_mount(name: &str, relative: &str) -> PathBuf {
+    let mounts = if cfg!(windows) {
+        r"X:\Leafturn-fixture"
+    } else {
+        "/mnt"
+    };
+    relative
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .fold(PathBuf::from(mounts).join(name), |path, segment| {
+            path.join(segment)
+        })
+}
+
 fn mapped_rules() -> PathMap {
-    let mut map = PathMap::new(PathStyle::Posix);
-    map.add_rule(r"D:\Manga=/mnt/manga").unwrap();
-    map.add_rule(r"\\NAS\Comics=/mnt/comics").unwrap();
+    let mut map = PathMap::new(PathStyle::native());
+    map.add(r"D:\Manga", native_mount("manga", "").to_str().unwrap())
+        .unwrap();
+    map.add(
+        r"\\NAS\Comics",
+        native_mount("comics", "").to_str().unwrap(),
+    )
+    .unwrap();
     map
 }
 
@@ -486,7 +535,27 @@ fn full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immut
     assert_eq!(settings.view_transforms.movement, MovementConstraint::Snap);
     assert_eq!(settings.view_transforms.page_move_type, PageMoveType::Fade);
     assert_eq!(settings.theme, ThemeType::Light);
-    assert_eq!(settings.background, BackgroundMode::Black);
+    assert_eq!(settings.background, BackgroundMode::Custom);
+    assert_eq!(settings.canvas.custom.brush, BrushType::ImageUniform);
+    assert_eq!(settings.canvas.custom.color, [0x18, 0x30, 0x48, 0xff]);
+    assert_eq!(
+        settings.canvas.custom.image,
+        Some(native_mount("manga", "Backdrops/paper.png"))
+    );
+    let evening = settings.effect_profiles.get(3).unwrap();
+    assert_eq!(evening.name, "Evening");
+    assert!(evening.effects.enabled);
+    assert_eq!(
+        evening.effects.layers[0].kind(),
+        Some(lt_core::effect::EffectType::Swirl)
+    );
+    assert!(
+        plan_zip
+            .report
+            .declined
+            .iter()
+            .any(|item| item.at.ends_with(".ImageTrim"))
+    );
     assert!(!settings.loading_page_visible);
     assert_eq!(settings.loading_style, ShowMessageStyle::Tiny);
     assert_eq!(settings.film_strip.image_width, 128.0);
@@ -520,7 +589,7 @@ fn full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immut
     assert_eq!(
         catalog.book(manga_id).unwrap().unwrap().resolution,
         BookResolution::Mapped {
-            path: PathBuf::from("/mnt/manga/Series A/Vol 01.zip"),
+            path: native_mount("manga", "Series A/Vol 01.zip"),
             confirmed: false,
         }
     );
@@ -531,7 +600,7 @@ fn full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immut
     assert_eq!(
         catalog.book(unc_id).unwrap().unwrap().resolution,
         BookResolution::Mapped {
-            path: PathBuf::from("/mnt/comics/Series B/Vol 02.cbz"),
+            path: native_mount("comics", "Series B/Vol 02.cbz"),
             confirmed: false,
         }
     );
@@ -543,9 +612,25 @@ fn full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immut
         catalog.book(unresolved_id).unwrap().unwrap().resolution,
         BookResolution::Unresolved
     );
+    let favorites = catalog.find_playlist("Favorites.nvpls").unwrap().unwrap();
+    let entries = catalog.playlist_entries(favorites).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[1].place.state,
+        LocationState::MappedHint(native_mount("comics", "Series B/Vol 02.cbz/ch1/004.jpg"))
+    );
+    assert!(
+        catalog
+            .bookmark_children(None)
+            .unwrap()
+            .iter()
+            .any(|node| { matches!(node.kind, BookmarkNodeKind::Folder { .. }) })
+    );
+    assert!(!catalog.quick_access_children(None).unwrap().is_empty());
+    assert!(!catalog.folder_configs().unwrap().is_empty());
     drop(catalog);
 
-    // Verify import state persisted playlists, search histories, themes, scripts, and source fingerprint.
+    // Only import metadata and search histories live outside the catalog.
     let state: PersistedImportState =
         serde_json::from_slice(&fs::read(target.import_state_path()).unwrap()).unwrap();
     assert!(state.sources.contains(&plan_zip.fingerprint.0));
@@ -553,13 +638,20 @@ fn full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immut
         state.search_histories["BookshelfSearchHistory"],
         vec!["series a", "vol"]
     );
-    assert_eq!(state.playlists["Favorites.nvpls"].len(), 2);
-    assert_eq!(
-        state.playlists["Favorites.nvpls"][1].mapped_path.as_deref(),
-        Some("/mnt/comics/Series B/Vol 02.cbz/ch1/004.jpg")
+    assert!(
+        plan_zip
+            .report
+            .declined
+            .iter()
+            .any(|item| item.file == "Themes/Midnight.json")
     );
-    assert!(state.themes.contains("Midnight.json"));
-    assert!(state.scripts.contains("QuickTag"));
+    assert!(
+        plan_zip
+            .report
+            .declined
+            .iter()
+            .any(|item| item.file == "Scripts/QuickTag.nvjs")
+    );
 
     // Snapshot target profile bytes + mtimes before second apply.
     let config_after_first = tree_snapshot(&config_dir);
@@ -572,21 +664,71 @@ fn full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immut
     assert_eq!(tree_snapshot(&config_dir), config_after_first);
     assert_eq!(tree_snapshot(&data_dir), data_after_first);
 
+    // Simulate newer reader activity while holding the live catalog connection.
+    let mut catalog = Catalog::open(&target.library_path()).unwrap();
+    let mut newer = catalog.book(manga_id).unwrap().unwrap().memory.unwrap();
+    newer.setting.page = "chapter/099.jpg".into();
+    newer.half = Some(Half::Right);
+    newer.occurrence = Some(SavedOccurrence::Exact(PageLocator {
+        root: RootLocator {
+            path: native_mount("manga", "Series A/Vol 01.zip"),
+            stamp: FileStamp {
+                id: None,
+                links: None,
+                size: 512,
+                modified: None,
+                changed: None,
+            },
+        },
+        occurrence: OccurrenceLocator {
+            selector: PageSelector::Member {
+                raw_name: b"chapter/099.jpg"[..].into(),
+                duplicate: 0,
+            },
+            evidence: PageEvidence::Member {
+                size: Some(128),
+                digest: None,
+            },
+        },
+    }));
+    let observed = Timestamp(30_000_000_000_000_000);
+    catalog
+        .write(|writer| {
+            writer.set_memory(manga_id, &newer, Some(observed))?;
+            writer.set_history(manga_id, Some(observed))
+        })
+        .unwrap();
+
     // Re-applying with a newly mapped E:\ root resolves only the previously unresolved book.
     let mut expanded_map = mapped_rules();
-    expanded_map.add_rule(r"E:\=/mnt/e").unwrap();
+    expanded_map
+        .add(r"E:\", native_mount("e", "").to_str().unwrap())
+        .unwrap();
     let plan_expanded = dry_run(&from_zip, Schema::neeview_46_3(), &expanded_map, None).unwrap();
     let third = apply_to_profile(&plan_expanded, &target).unwrap();
     assert!(!third.is_noop());
     assert!(!third.settings_written);
     assert!(!third.keymap_written);
+    assert_eq!(third.keymap, Default::default());
     assert!(third.catalog_written);
-    let catalog = Catalog::open(&target.library_path()).unwrap();
+    let current = catalog.book(manga_id).unwrap().unwrap();
+    assert_eq!(current.memory, Some(newer));
+    assert_eq!(current.remembered_at, Some(observed));
+    assert_eq!(
+        catalog
+            .history()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.book == manga_id)
+            .unwrap()
+            .last_access,
+        observed
+    );
     let resolved = catalog.book(unresolved_id).unwrap().unwrap();
     assert_eq!(
         resolved.resolution,
         BookResolution::Mapped {
-            path: PathBuf::from("/mnt/e/Unmapped/Vol 03.zip"),
+            path: native_mount("e", "Unmapped/Vol 03.zip"),
             confirmed: false,
         }
     );
@@ -648,6 +790,9 @@ fn commit_failure_at_any_step_rolls_back_fresh_and_existing_profiles_completely(
             theme: ThemeType::Dark,
             ..NativeSettings::default()
         };
+        SettingsFile::new(existing_target.settings_path())
+            .save(&NativeSettings::default())
+            .unwrap();
         prior_settings.film_strip.image_width = 72.0;
         SettingsFile::new(existing_target.settings_path())
             .save(&prior_settings)
@@ -671,6 +816,7 @@ fn commit_failure_at_any_step_rolls_back_fresh_and_existing_profiles_completely(
 
         let prior_bytes: BTreeMap<PathBuf, Vec<u8>> = [
             existing_target.settings_path(),
+            existing_target.config_dir.join("settings.toml.previous"),
             existing_target.keymap_path(),
             existing_target.library_path(),
             existing_target.import_state_path(),
@@ -762,7 +908,41 @@ fn corrupt_existing_profile_files_are_refused_without_touching_anything() {
 }
 
 #[test]
-fn unsupported_custom_theme_and_checkered_background_are_explicitly_declined() {
+fn gesture_only_and_null_command_mementos_preserve_native_key_bindings() {
+    let profile = Profile::from_files([(
+        "UserSetting.json".into(),
+        br#"{
+        "Format": "NeeView/46.3.0",
+        "Commands": {
+            "NextPage": { "MouseGesture": "UD" },
+            "PrevPage": null
+        }
+    }"#
+        .to_vec(),
+    )]);
+    let preset = Preset::default();
+    let defaults = Keymap::preset(preset).unwrap();
+    let next = Slot {
+        command: CommandId::NextPage,
+        variant: 0,
+    };
+    let prev = Slot {
+        command: CommandId::PreviousPage,
+        variant: 0,
+    };
+    let mut base = Overrides::new(preset);
+    base.unbind(prev);
+    let plan = dry_run(&profile, Schema::neeview_46_3(), &mapped_rules(), None).unwrap();
+    let (overrides, summary) =
+        apply_keymap_to_overrides(&plan.keymap, &plan.settings, plan.whole.commands, &base);
+    let imported = Keymap::new(preset, &overrides).unwrap();
+    assert_eq!(summary.slots_mapped, 0);
+    assert_eq!(imported.assignments(next), defaults.assignments(next));
+    assert!(imported.assignments(prev).is_empty());
+}
+
+#[test]
+fn import_preserves_native_preferences_and_maps_supported_settings() {
     let mut staged = StagedSettings::default();
     staged
         .values
@@ -771,19 +951,175 @@ fn unsupported_custom_theme_and_checkered_background_are_explicitly_declined() {
         "Background.BackgroundType".into(),
         serde_json::json!("CheckDark"),
     );
-    let (native, declined) = apply_settings_to_native(&staged, true, &NativeSettings::default());
-    assert_eq!(native.theme, ThemeType::Dark);
-    assert_eq!(native.background, BackgroundMode::Themed);
-    assert_eq!(declined.len(), 2);
-    assert_eq!(declined[0].category, DeclineCategory::UnsupportedFeature);
-    assert_eq!(declined[1].category, DeclineCategory::UnsupportedFeature);
-
-    // When `whole` is false, existing settings stay completely untouched.
-    let existing = NativeSettings {
+    staged
+        .values
+        .insert("Loupe.DefaultScale".into(), serde_json::json!(3.5));
+    let mut existing = NativeSettings {
         theme: ThemeType::Light,
         ..NativeSettings::default()
     };
+    existing.nested_archive.limits.max_depth = 1;
+    let (native, declined) = apply_settings_to_native(&staged, true, &existing);
+    assert_eq!(native.theme, ThemeType::Dark);
+    assert_eq!(native.background, BackgroundMode::CheckDark);
+    assert_eq!(native.loupe.default_scale, 3.5);
+    assert_eq!(native.nested_archive, existing.nested_archive);
+    assert_eq!(declined.len(), 1);
+    assert_eq!(declined[0].category, DeclineCategory::UnsupportedFeature);
+
+    // Importing custom values retains the native canvas's other preferences.
+    existing.canvas.black = [1, 2, 3, 255];
+    existing.canvas.white = [240, 250, 251, 255];
+    existing.canvas.auto_intensity = 0.5;
+    staged.values.insert(
+        "Background.BackgroundType".into(),
+        serde_json::json!("Custom"),
+    );
+    staged.values.insert(
+        "Background.CustomBackground.Color".into(),
+        serde_json::json!("#FF0A0B0C"),
+    );
+    staged.values.insert(
+        "EffectProfiles".into(),
+        serde_json::json!({
+            "Profiles": vec![serde_json::json!({}); lt_core::effect::MAX_PROFILES + 1]
+        }),
+    );
+    let (visual, declined) = apply_settings_to_native(&staged, true, &existing);
+    assert_eq!(visual.background, BackgroundMode::Custom);
+    assert_eq!(visual.canvas.black, existing.canvas.black);
+    assert_eq!(visual.canvas.white, existing.canvas.white);
+    assert_eq!(visual.canvas.auto_intensity, existing.canvas.auto_intensity);
+    assert_eq!(visual.canvas.custom.color, [10, 11, 12, 255]);
+    assert_eq!(visual.effect_profiles, existing.effect_profiles);
+    assert!(
+        declined
+            .iter()
+            .any(|item| item.at == "Config.EffectProfiles")
+    );
+
+    // When `whole` is false, existing settings stay completely untouched.
     let (unchanged, declined) = apply_settings_to_native(&staged, false, &existing);
     assert_eq!(unchanged, existing);
     assert!(declined.is_empty());
+}
+
+#[test]
+fn repeat_resolves_only_the_pending_custom_background_image() {
+    let profile = Profile::from_files([(
+        "UserSetting.json".into(),
+        br#"{
+        "Format":"NeeView/46.3.0","Config":{
+            "Theme":{"ThemeType":"Light"},
+            "Background":{"BackgroundType":"Custom","CustomBackground":{
+                "Type":"ImageUniform","ImageFileName":"D:\\paper.png"
+            }}
+        }}"#
+        .to_vec(),
+    )]);
+    let schema = Schema::neeview_46_3();
+    let mut map = PathMap::new(PathStyle::native());
+    let unresolved = dry_run(&profile, schema, &map, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = ProfileTarget::single(dir.path());
+    let file = SettingsFile::new(target.settings_path());
+    assert!(
+        apply_to_profile(&unresolved, &target)
+            .unwrap()
+            .settings_written
+    );
+    assert!(apply_to_profile(&unresolved, &target).unwrap().is_noop());
+    let mut edited = file.load().unwrap().settings().clone();
+    assert!(edited.canvas.custom.image.is_none());
+    edited.theme = ThemeType::Dark;
+    edited.canvas.custom.color = [4, 3, 2, 255];
+    file.save(&edited).unwrap();
+
+    map.add(r"D:\", dir.path().to_str().unwrap()).unwrap();
+    let mapped = dry_run(&profile, schema, &map, None).unwrap();
+    assert_eq!(mapped.fingerprint, unresolved.fingerprint);
+    let applied = apply_to_profile(&mapped, &target).unwrap();
+    assert!(applied.settings_written);
+    assert!(!applied.keymap_written);
+    edited.canvas.custom.image = Some(dir.path().join("paper.png"));
+    assert_eq!(file.load().unwrap().settings(), &edited);
+    assert!(apply_to_profile(&mapped, &target).unwrap().is_noop());
+
+    edited.canvas.custom.image = None;
+    file.save(&edited).unwrap();
+    assert!(apply_to_profile(&mapped, &target).unwrap().is_noop());
+    assert_eq!(file.load().unwrap().settings(), &edited);
+
+    let other = ProfileTarget::single(dir.path().join("other"));
+    let other_file = SettingsFile::new(other.settings_path());
+    assert!(
+        apply_to_profile(&unresolved, &other)
+            .unwrap()
+            .settings_written
+    );
+    edited.canvas.custom.image = Some(dir.path().join("local.png"));
+    other_file.save(&edited).unwrap();
+    assert!(!apply_to_profile(&mapped, &other).unwrap().settings_written);
+    assert_eq!(other_file.load().unwrap().settings(), &edited);
+}
+
+#[test]
+fn a_whole_settings_import_defaults_omitted_effect_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = ProfileTarget::single(dir.path());
+    let file = SettingsFile::new(target.settings_path());
+    let mut existing = NativeSettings::default();
+    existing.effect_profiles.duplicate(0).unwrap();
+    file.save(&existing).unwrap();
+
+    let library_only = Profile::from_files([]);
+    let map = PathMap::new(PathStyle::native());
+    let schema = Schema::neeview_46_3();
+    let plan = dry_run(&library_only, schema, &map, None).unwrap();
+    assert!(!apply_to_profile(&plan, &target).unwrap().settings_written);
+    assert_eq!(file.load().unwrap().settings(), &existing);
+
+    let whole = Profile::from_files([(
+        "UserSetting.json".into(),
+        br#"{"Format":"NeeView/46.3.0"}"#.to_vec(),
+    )]);
+    let plan = dry_run(&whole, schema, &map, None).unwrap();
+    assert!(apply_to_profile(&plan, &target).unwrap().settings_written);
+    assert_eq!(file.load().unwrap().settings(), &NativeSettings::default());
+}
+
+#[test]
+fn apply_does_not_repeat_preview_conversion_declines() {
+    let profile = Profile::from_files([(
+        "UserSetting.json".into(),
+        br##"{
+        "Format":"NeeView/46.3.0",
+        "Config":{"Background":{"CustomBackground":{"Color":"#80FFFFFF"}}},
+        "Commands":{"NextPage":{"ShortCutKey":"NotAKey"}}
+    }"##
+        .to_vec(),
+    )]);
+    let plan = dry_run(
+        &profile,
+        Schema::neeview_46_3(),
+        &PathMap::new(PathStyle::native()),
+        None,
+    )
+    .unwrap();
+    for at in [
+        "Config.Background.CustomBackground.Color",
+        "Commands.NextPage.ShortCutKey",
+    ] {
+        assert!(
+            plan.report.declined.iter().any(|item| item.at == at),
+            "{at}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let target = ProfileTarget::single(dir.path());
+    let applied = apply_to_profile(&plan, &target).unwrap();
+    assert_eq!(
+        (applied.declined.len(), applied.declined_not_listed),
+        (0, 0)
+    );
 }

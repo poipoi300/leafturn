@@ -50,6 +50,28 @@ impl Default for FolderLimits {
     }
 }
 
+/// Marker payload attached to `io::Error` when a snapshotted folder root or
+/// file changed on disk since listing.
+#[derive(Debug)]
+struct FolderChanged(&'static str);
+
+impl std::fmt::Display for FolderChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FolderChanged {}
+
+/// Whether an `io::Error` from [`FolderSnapshot::open`] reports a changed
+/// folder root or file revision rather than a general IO error.
+#[must_use]
+pub fn is_folder_changed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<FolderChanged>())
+}
+
 /// Folder scan failure.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -94,6 +116,7 @@ pub struct FolderSnapshot {
     root: RootLocator,
     files: Vec<FolderFile>,
     recursive: bool,
+    examined_entries: u64,
 }
 
 impl FolderSnapshot {
@@ -151,6 +174,7 @@ impl FolderSnapshot {
             root,
             files: scan.files,
             recursive,
+            examined_entries: scan.entries as u64,
         })
     }
 
@@ -172,6 +196,12 @@ impl FolderSnapshot {
         self.recursive
     }
 
+    /// Total directory entries examined during the scan, including excluded entries and subdirectories.
+    #[must_use]
+    pub const fn examined_entries(&self) -> u64 {
+        self.examined_entries
+    }
+
     /// Opens a snapshotted regular file and checks that it still matches the observed evidence.
     ///
     /// # Errors
@@ -184,7 +214,9 @@ impl FolderSnapshot {
             .ok_or_else(|| io::Error::other("file outside folder snapshot"))?;
         let source = FileSource::from_file(open_member(&self.root, &file.relative)?)?;
         if source.stamp() != file.stamp {
-            return Err(io::Error::other("folder page changed since listing"));
+            return Err(io::Error::other(FolderChanged(
+                "folder page changed since listing",
+            )));
         }
         Ok(source)
     }
@@ -249,7 +281,9 @@ fn open_chain(root: &Dir, relative: &Path) -> io::Result<Vec<Dir>> {
 fn open_member(root: &RootLocator, relative: &Path) -> io::Result<fs::File> {
     let directory = Dir::open_ambient_dir(&root.path, ambient_authority())?;
     if metadata_stamp(&directory.dir_metadata()?).id != root.stamp.id {
-        return Err(io::Error::other("folder root changed since listing"));
+        return Err(io::Error::other(FolderChanged(
+            "folder root changed since listing",
+        )));
     }
     let parent = relative.parent().expect("a scanned file has a parent");
     let ancestors = open_chain(&directory, parent)?;

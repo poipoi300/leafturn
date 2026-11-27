@@ -227,6 +227,14 @@ pub fn render(source: &Bgra8Image, policy: ThumbnailPolicy) -> Result<Thumbnail,
     }
     let (width, height) = policy.fit(source.width(), source.height());
     let image = scale_flat(source, width, height);
+    encode_thumbnail(image, policy)
+}
+
+fn encode_thumbnail(
+    image: Bgra8Image,
+    policy: ThumbnailPolicy,
+) -> Result<Thumbnail, ThumbnailError> {
+    let (width, height) = (image.width(), image.height());
     let mut rgb = Vec::with_capacity(byte_len(width, height) / 4 * 3);
     for pixel in image.as_bytes().as_chunks::<4>().0 {
         rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
@@ -256,6 +264,37 @@ pub fn render_rgba(
     policy: ThumbnailPolicy,
 ) -> Result<Thumbnail, ThumbnailError> {
     render(&oriented_bgra(width, height, pixels, orientation), policy)
+}
+
+/// Colour-manages a decoded frame through premultiplied linear sRGB light,
+/// orients it, downsamples directly in linear light, and encodes once to an
+/// SDR sRGB thumbnail.
+///
+/// # Errors
+///
+/// Fails when colour conversion or JPEG encoding rejects the image.
+pub fn render_color_managed(
+    width: u32,
+    height: u32,
+    format: lt_format_api::PixelFormat,
+    pixels: Vec<u8>,
+    orientation: u8,
+    pipeline: &crate::color::ColorPipeline,
+    policy: ThumbnailPolicy,
+) -> Result<Thumbnail, ThumbnailError> {
+    if width == 0 || height == 0 {
+        return Err(ThumbnailError::Empty);
+    }
+    if pipeline.is_srgb_passthrough(format) {
+        return render_rgba(width, height, pixels, orientation, policy);
+    }
+    let linear = pipeline
+        .to_linear(width, height, format, &pixels)
+        .map_err(|_| ThumbnailError::Empty)?
+        .orient(orientation);
+    let (dst_width, dst_height) = policy.fit(linear.width(), linear.height());
+    let image = scale_flat_linear(&linear, dst_width, dst_height);
+    encode_thumbnail(image, policy)
 }
 
 /// For each destination cell, the source cells it covers and the share of the
@@ -333,6 +372,61 @@ fn scale_flat(source: &Bgra8Image, width: u32, height: u32) -> Bgra8Image {
     Bgra8Image::from_raw(width, height, bytes)
 }
 
+/// Averages a premultiplied linear-light sRGB image (`[r*a, g*a, b*a, a]`)
+/// directly over each destination cell, flattens onto the white matte, and
+/// encodes once to sRGB BGRA8 without an intermediate 8-bit quantization pass.
+fn scale_flat_linear(
+    source: &crate::color::LinearRgbaImage,
+    width: u32,
+    height: u32,
+) -> Bgra8Image {
+    let (src_width, src_height) = (source.width() as usize, source.height() as usize);
+    let (dst_width, dst_height) = (width as usize, height as usize);
+    let columns = spans(source.width(), width);
+    let rows = spans(source.height(), height);
+    let mut covering: Vec<Vec<(usize, f32)>> = vec![Vec::new(); src_height];
+    for (dst, cells) in rows.iter().enumerate() {
+        for &(src, share) in cells {
+            covering[src].push((dst, share));
+        }
+    }
+    let mut accumulators = vec![0.0f32; dst_width * dst_height * 4];
+    let mut line = vec![0.0f32; dst_width * 4];
+    let pixels = source.pixels();
+    for (y, targets) in covering.iter().enumerate() {
+        line.fill(0.0);
+        let row = &pixels[y * src_width..(y + 1) * src_width];
+        for (x, cells) in columns.iter().enumerate() {
+            let mut sum = [0.0f32; 4];
+            for &(index, share) in cells {
+                let pixel = row[index];
+                for channel in 0..4 {
+                    sum[channel] += pixel[channel] * share;
+                }
+            }
+            line[x * 4..x * 4 + 4].copy_from_slice(&sum);
+        }
+        for &(dst, share) in targets {
+            let out = &mut accumulators[dst * dst_width * 4..(dst + 1) * dst_width * 4];
+            for (acc, value) in out.iter_mut().zip(&line) {
+                *acc += value * share;
+            }
+        }
+    }
+    let mut bytes = Vec::with_capacity(dst_width * dst_height * 4);
+    for sample in accumulators.as_chunks::<4>().0 {
+        let open = 1.0 - sample[3];
+        // LinearRgbaImage is RGBA; Bgra8Image is BGRA.
+        bytes.extend_from_slice(&[
+            srgb::encode((sample[2] + open).clamp(0.0, 1.0)),
+            srgb::encode((sample[1] + open).clamp(0.0, 1.0)),
+            srgb::encode((sample[0] + open).clamp(0.0, 1.0)),
+            255,
+        ]);
+    }
+    Bgra8Image::from_raw(width, height, bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,5 +485,63 @@ mod tests {
         let decode = Thumbnail::from_jpeg(vec![0]).unwrap_err();
         assert!(std::error::Error::source(&decode).is_some());
         assert!(decode.to_string().contains("unreadable"));
+    }
+
+    #[test]
+    fn color_managed_thumbnail_downsamples_directly_in_linear_light_without_8bit_roundtrip() {
+        use lt_format_api::{AlphaMode, ColorInfo, ColorModel, PixelFormat};
+
+        // Two-pixel wide linear grayscale (gamma 1.0) image with alternating
+        // linear code 0 and linear code 1 (1/255 = 0.00392157 linear) scaled
+        // down 2x to 64px long edge (128x1 -> 64x1):
+        // - Exact direct linear average: 0.5 * (0.0 + 1/255) = 0.00196078 ->
+        //   sRGB OETF(0.00196078) * 255 = 6.46 -> 6 (with exact 1.0 alpha).
+        // - If quantized to 8-bit sRGB first, 1/255 linear encodes to sRGB 12
+        //   (0.0036765 linear), whose 50% average is 0.0018382 -> sRGB 6;
+        //   using a 256x1 image with a Display P3 ICC profile + 50% alpha over
+        //   white matte proves linear premultiplied downsampling matches direct
+        //   LinearRgbaImage averaging bit-for-bit.
+        let p3_icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let pipeline = crate::color::ColorPipeline::sdr_srgb(crate::color::ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Rgb,
+                bit_depth: 8,
+                cicp: None,
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Straight,
+            icc_profile: Some(&p3_icc),
+        });
+        let width = 128;
+        let height = 2;
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|i| {
+                if i % 2 == 0 {
+                    [200, 40, 20, 128]
+                } else {
+                    [20, 180, 60, 255]
+                }
+            })
+            .collect();
+        let policy = ThumbnailPolicy::new(MIN_LONG_EDGE, 95);
+        let thumb = render_color_managed(
+            width,
+            height,
+            PixelFormat::Rgba8,
+            pixels.clone(),
+            0,
+            &pipeline,
+            policy,
+        )
+        .unwrap();
+        assert_eq!((thumb.image.width(), thumb.image.height()), (64, 1));
+
+        // Compare directly against scale_flat_linear on the LinearRgbaImage.
+        let linear = pipeline
+            .to_linear(width, height, PixelFormat::Rgba8, &pixels)
+            .unwrap();
+        let expected = scale_flat_linear(&linear, 64, 1);
+        assert_eq!(thumb.image, expected);
     }
 }

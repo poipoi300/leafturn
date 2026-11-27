@@ -18,7 +18,7 @@ use lt_core::atlas_budget::AtlasLimits;
 use lt_core::page_order::PageRequest;
 use lt_core::pyramid::{Pyramid, TileGrid};
 use lt_core::{book_setting::PageSortMode, page_order::PageListing};
-use lt_format_api::{FormatProvider, PixelFormat};
+use lt_format_api::FormatProvider;
 use lt_format_host::{
     book::{
         Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, FolderOptions,
@@ -33,8 +33,13 @@ use lt_platform::{
     profile::{Environment, Profile, ProfileMode},
 };
 use lt_provider_zip::{Encoding, NamePolicy};
-use lt_raster::source::{LevelSprites, RegionSprites, TileRead, oriented_bgra};
+use lt_raster::{
+    color::{ColorMetadata, ColorPipeline},
+    source::{RegionSprites, TileRead},
+};
 use lt_sched::still::{Bytes, Device, Limits, Work};
+use lt_ui::import_wizard::{ImportWizardEvent, ImportWizardView};
+use lt_ui::pacing::{WindowRole, inactive_frame_interval};
 use lt_ui::reader::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
     LoadedPage, Quality, ReaderOptions, ReaderView, ScheduledBook, Shown, StartPage, ThemeSource,
@@ -45,9 +50,12 @@ const MIB: u64 = 1 << 20;
 const STAGING_BYTES: u64 = 2 * MIB;
 
 mod adjacent;
+mod archive;
 mod book_open;
 mod bookmark;
 mod import;
+#[cfg(test)]
+mod reader_benchmark_tests;
 mod remember;
 mod routing;
 mod session;
@@ -57,7 +65,7 @@ use book_open::{Opening, ReaderLaunch};
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.cbr>...")
+        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr>...")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, V flips vertically, = and - zoom, Shift+R resets the view, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
@@ -65,7 +73,7 @@ fn arguments() -> clap::Command {
                 .value_parser(value_parser!(OsString))
                 .help("Books to open. Put -- before one whose name starts with -")
                 .long_help(
-                    "Books to open: folders, images, ZIP, CBZ or CBR files, or file:// URIs. \
+                    "Books to open: folders, images, ZIP, CBZ, RAR or CBR files, or file:// URIs. \
                      The first opens in the running program's selected window, or in a new one \
                      with --new-window, and each other opens in a window of its own. Put -- \
                      before a name that starts with -.",
@@ -94,6 +102,13 @@ fn arguments() -> clap::Command {
                 .long("blank")
                 .action(ArgAction::SetTrue)
                 .help("Start with an empty window when no book is given"),
+        )
+        .arg(
+            Arg::new("import-wizard")
+                .long("import-wizard")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["probe", "settings", "library"])
+                .help("Open the NeeView import wizard for this profile"),
         )
         .arg(
             Arg::new("settings")
@@ -390,18 +405,25 @@ fn command_line_request(args: &clap::ArgMatches, base: &Path) -> OpenRequest {
     OpenRequest::new(OpenSource::CommandLine, queue, new_window)
 }
 
-/// The profile `--portable` or the user's own directories select. A native
-/// profile that cannot be found is reported and the launch goes on with the
-/// files its command line names; `--portable` has no such fallback.
+/// Selects the profile for launches that use its settings, keymap or library.
+/// A native profile that cannot be found is reported and the launch goes on
+/// with the files its command line names; `--portable` has no such fallback.
 fn selected_profile(args: &clap::ArgMatches) -> Result<Option<Profile>, ExitCode> {
+    selected_profile_in(args, &Environment::from_process())
+}
+
+fn selected_profile_in(
+    args: &clap::ArgMatches,
+    environment: &Environment,
+) -> Result<Option<Profile>, ExitCode> {
     let portable = args.get_flag("portable");
     let mode = if portable {
         ProfileMode::Portable
     } else {
         ProfileMode::Native
     };
-    match Profile::resolve(mode, &Environment::from_process()) {
-        Ok(profile) => Ok(Some(profile)),
+    match Profile::resolve(mode, environment) {
+        Ok(profile) => Ok(import::uses_profile_files(args, &profile).then_some(profile)),
         Err(error) if portable => {
             eprintln!("{error}");
             Err(ExitCode::from(2))
@@ -483,6 +505,10 @@ fn single_instance(
 }
 
 fn main() -> ExitCode {
+    lt_platform::allocator::fix_mmap_threshold();
+    // The probe times the open from here, as close to the launch as the
+    // program can see.
+    let launched = std::time::Instant::now();
     let args = arguments().get_matches();
     if let Some(("import", sub)) = args.subcommand() {
         return import::run(sub);
@@ -515,11 +541,32 @@ fn main() -> ExitCode {
                 .expect("--probe requires --probe-out")
                 .clone(),
             windows: usize::from(*args.get_one::<u8>("probe-windows").expect("defaulted")),
+            launched,
         });
     let blank = args.get_flag("blank");
-    if let Some(reasons) = launch_refusal(&request, &launch, blank, probe.is_some()) {
+    let explicit_import = args.get_flag("import-wizard");
+    let target = profile.as_ref().map(import::profile_target);
+    if explicit_import && target.is_none() {
+        eprintln!("The import wizard needs a Leafturn profile.");
+        return ExitCode::from(2);
+    }
+    if let Some(reasons) =
+        launch_refusal(&request, &launch, blank || explicit_import, probe.is_some())
+    {
         eprintln!("{reasons}\n{}", arguments().render_usage());
         return ExitCode::from(2);
+    }
+    // An explicit import needs the profile before participating in the
+    // ordinary hand-off. Keep that hand-off available when the reader opens.
+    let mut _profile_lock = None;
+    if explicit_import {
+        match import::session_lock(target.as_ref().expect("explicit import requires a profile")) {
+            Ok(lock) => _profile_lock = Some(lock),
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     // A measurement run is its own program, never the one a book is sent to.
     let primary = if probe.is_some() {
@@ -530,8 +577,33 @@ fn main() -> ExitCode {
             None => return ExitCode::SUCCESS,
         }
     };
-    // Only the program that will run opens the library, which has one writer.
-    run(request, launch.with_library(), probe, primary)
+    if !explicit_import && let Some(target) = &target {
+        match import::session_lock(target) {
+            Ok(lock) => _profile_lock = Some(lock),
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let reload_profile = target.is_some();
+    let wizard = target.filter(|target| {
+        explicit_import
+            || (probe.is_none()
+                && args.get_one::<PathBuf>("settings").is_none()
+                && args.get_one::<PathBuf>("library").is_none()
+                && target.needs_first_run_import())
+    });
+    // Re-read the profile under its lock. When the wizard runs, wait to load
+    // the reader settings and library until the import has finished.
+    let load = move || {
+        if reload_profile {
+            ReaderLaunch::from_args_with(&args, profile.as_ref())
+        } else {
+            Ok(launch)
+        }
+    };
+    run(request, load, wizard, probe, primary)
 }
 
 /// A hidden measurement run: the reader windows, scripted and recorded.
@@ -539,6 +611,8 @@ struct Probing {
     config: ReaderProbeConfig,
     out: PathBuf,
     windows: usize,
+    /// When the program started.
+    launched: std::time::Instant,
 }
 
 fn extension_is(path: &Path, extension: &str) -> bool {
@@ -549,13 +623,14 @@ fn extension_is(path: &Path, extension: &str) -> bool {
 
 fn run(
     request: OpenRequest,
-    launch: ReaderLaunch,
+    load: impl FnOnce() -> Result<ReaderLaunch, book_open::LaunchError> + 'static,
+    wizard: Option<lt_settings::neeview::apply::ProfileTarget>,
     probe: Option<Probing>,
     primary: Option<Primary>,
 ) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
-    let library = launch.library();
+    let wizard_failed = Arc::clone(&failed);
     // Requests that arrive while the program runs: a second launch's
     // hand-off, and the open events a macOS shell sends.
     let (outgoing, incoming) = async_channel::unbounded::<OpenRequest>();
@@ -569,48 +644,98 @@ fn run(
     let app = gpui_kit::application().with_quit_mode(QuitMode::LastWindowClosed);
     app.on_open_urls(move |urls| session::open_urls(&urls, &outgoing));
     app.run(move |cx| {
-        launch.bind_open(cx);
-        let opened = session::start(&launch, &request, probe.as_ref().map(|p| p.windows), cx);
-        let windows = match opened {
-            Ok(windows) => windows,
-            Err(error) => {
-                eprintln!("Could not open the reader window: {error}");
+        let start = move |cx: &mut gpui_kit::App| {
+            let result = load()
+                .map_err(|error| error.to_string())
+                .and_then(|launch| {
+                    start_reader(launch, &request, incoming, probe, &window_failed, cx)
+                });
+            if let Err(error) = result {
+                eprintln!("Could not start the reader: {error}");
                 window_failed.store(true, Ordering::Relaxed);
                 cx.quit();
-                return;
             }
         };
-        session::serve(launch.clone(), incoming, cx);
-        if let Some(probe) = probe {
-            let sink = match std::fs::File::create(&probe.out) {
-                Ok(file) => Box::new(std::io::BufWriter::new(file)),
-                Err(error) => {
-                    eprintln!("Could not create {}: {error}", probe.out.display());
-                    window_failed.store(true, Ordering::Relaxed);
-                    cx.quit();
-                    return;
-                }
-            };
-            let flag = Arc::clone(&window_failed);
-            let task = ReaderProbe::new(windows, probe.config, sink, cx).run(cx);
-            cx.spawn(async move |_| {
-                if let Err(error) = task.await {
-                    eprintln!("Recording failed: {error}");
-                    flag.store(true, Ordering::Relaxed);
-                }
-            })
-            .detach();
+        if let Some(target) = wizard {
+            if let Err(error) = start_import_wizard(target, start, cx) {
+                eprintln!("Could not open the import wizard: {error}");
+                wizard_failed.store(true, Ordering::Relaxed);
+                cx.quit();
+            }
+        } else {
+            start(cx);
         }
     });
-    // The last window closing ends the run; the library writes what waits.
-    if let Some(library) = library {
-        library.flush();
-    }
     if failed.load(Ordering::Relaxed) {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn start_import_wizard(
+    target: lt_settings::neeview::apply::ProfileTarget,
+    start: impl FnOnce(&mut gpui_kit::App) + 'static,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Result<()> {
+    let window = ImportWizardView::open(target, ImportWizardView::default_theme(), cx)?;
+    let root = window.update(cx, |_, _, cx| cx.entity())?;
+    let proceed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let finish = proceed.clone();
+    cx.subscribe(&root, move |_, event: &ImportWizardEvent, cx| {
+        finish.set(true);
+        if matches!(event, ImportWizardEvent::Skipped) {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    })
+    .detach();
+    let mut start = Some(start);
+    cx.on_window_closed(move |cx, id| {
+        if id == window.window_id()
+            && proceed.get()
+            && let Some(start) = start.take()
+        {
+            start(cx);
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+fn start_reader(
+    launch: ReaderLaunch,
+    request: &OpenRequest,
+    incoming: async_channel::Receiver<OpenRequest>,
+    probe: Option<Probing>,
+    failed: &Arc<AtomicBool>,
+    cx: &mut gpui_kit::App,
+) -> Result<(), String> {
+    let launch = launch.with_library();
+    launch.bind_open(cx);
+    let windows = session::start(&launch, request, probe.as_ref().map(|p| p.windows), cx)
+        .map_err(|error| error.to_string())?;
+    session::serve(launch, incoming, cx);
+    if let Some(probe) = probe {
+        let file = std::fs::File::create(&probe.out)
+            .map_err(|error| format!("Could not create {}: {error}", probe.out.display()))?;
+        let flag = Arc::clone(failed);
+        let task = ReaderProbe::new(
+            windows,
+            probe.config,
+            Box::new(std::io::BufWriter::new(file)),
+            cx,
+        )
+        .launched_at(probe.launched)
+        .run(cx);
+        cx.spawn(async move |_| {
+            if let Err(error) = task.await {
+                eprintln!("Recording failed: {error}");
+                flag.store(true, Ordering::Relaxed);
+            }
+        })
+        .detach();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -631,9 +756,11 @@ fn open_window_with(
     open_window_for(Opening::book(path), launch, probing, cx)
 }
 
-/// Opens a reader window. A probe window keeps drawing at the display rate
-/// while it is not the active window, as the spike B probe did, because a
-/// headless compositor never focuses it and GPUI would cap it at 30 fps.
+/// Opens a reader window. An inactive reader is capped at GPUI's 30 fps; a
+/// probe window keeps the display rate, as the spike B probe did, because a
+/// headless compositor never focuses it (see `lt_ui::pacing`). It also opens
+/// at its display's size, so a compositor that makes it fullscreen does not
+/// resize it while the probe times its first frames.
 fn open_window_for(
     opening: Opening,
     launch: ReaderLaunch,
@@ -641,15 +768,18 @@ fn open_window_for(
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
     gpui_kit::init(cx);
-    let bounds = Bounds::centered(None, size(px(900.0), px(720.0)), cx);
+    let display = probing
+        .then(|| cx.displays().first().map(|display| display.bounds()))
+        .flatten();
+    let bounds = display.unwrap_or_else(|| Bounds::centered(None, size(px(900.0), px(720.0)), cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
-        inactive_frame_interval: if probing {
-            None
+        inactive_frame_interval: inactive_frame_interval(if probing {
+            WindowRole::Probe
         } else {
-            WindowOptions::default().inactive_frame_interval
-        },
+            WindowRole::Reader
+        }),
         titlebar: Some(TitlebarOptions {
             title: Some(if opening.path.as_os_str().is_empty() {
                 "Leafturn".into()
@@ -658,6 +788,7 @@ fn open_window_for(
             }),
             ..Default::default()
         }),
+        app_id: Some(lt_platform::APP_ID.to_owned()),
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
@@ -666,27 +797,28 @@ fn open_window_for(
 }
 
 fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, String> {
-    if path.is_dir() {
-        return Book::open_folder(
-            path,
-            stills,
-            &FolderOptions {
-                recursion: options.recursion,
-                ..FolderOptions::default()
-            },
-        )
-        .map_err(|error| format!("Could not open folder — {error}"));
-    }
-    if options.zip.matches(path) {
-        return Book::open_zip(path, stills, &options.zip)
-            .map_err(|error| format!("Could not open book — {error}"));
-    }
+    let is_folder = path.is_dir();
     let mut archives = Registry::default();
-    if extension_is(path, "cbr") {
-        register(&mut archives, rar_worker()?, Executor::Worker);
+    if is_folder || options.zip.matches(path) || archive::is_rar(path) {
+        archives
+            .register_zip(&options.zip)
+            .expect("fresh registry accepts ZIP");
+        archive::register_rar(&mut archives, path)?;
     }
-    Book::open(path, &mut archives, stills)
-        .map_err(|error| format!("Could not open book — {error}"))
+    let nested = options.zip.nested;
+    let book_options = lt_format_host::book::BookOptions {
+        folder: FolderOptions {
+            recursion: options.recursion,
+            nested,
+            ..FolderOptions::default()
+        },
+        nested,
+        ..lt_format_host::book::BookOptions::default()
+    };
+    Book::open_with_options(path, &mut archives, stills, &book_options).map_err(|error| {
+        let item = if is_folder { "folder" } else { "book" };
+        format!("Could not open {item} — {error}")
+    })
 }
 
 struct ReaderBook {
@@ -861,14 +993,15 @@ impl ScheduledBook for ReaderBook {
                     _ => DecodeFailure::Page(error.to_string()),
                 })?;
             if let Some(regions) = decoded.regions.take() {
-                return Ok(region_page(
+                return region_page(
                     decoded,
                     regions,
                     Arc::clone(&page),
                     policy.clone(),
                     budget,
                     input,
-                ));
+                )
+                .map_err(DecodeFailure::Page);
             }
             display_page(decoded, page.name().to_owned(), quality, input)
                 .map_err(DecodeFailure::Page)
@@ -943,7 +1076,7 @@ fn still_version(policy: &StillPolicy) -> Arc<str> {
     let png = lt_png::PngProvider::default();
     let image = lt_image::ImageProvider::default();
     format!(
-        "{}@{};{}@{};{:?};{}",
+        "{}@{};{}@{};{:?};{};icc-srgb-v1",
         png.info().id,
         png.info().version,
         image.info().id,
@@ -976,7 +1109,62 @@ fn stills(policy: StillPolicy) -> Registry {
         Box::new(lt_image::ImageProvider::reader()),
         Executor::Builtin,
     );
+    #[cfg(target_os = "linux")]
+    if let Some(worker) = video_pages() {
+        register(&mut stills, Box::new(worker), Executor::Worker);
+    }
     stills
+}
+
+/// The media pack's page worker, started on first use and shared by every
+/// still registry, so a video is a page that shows its poster. `None` when
+/// the pack is not installed or does not start; videos are then not pages.
+#[cfg(target_os = "linux")]
+fn video_pages() -> Option<lt_format_host::worker::WorkerProvider> {
+    static WORKER: std::sync::OnceLock<Option<lt_format_host::worker::WorkerProvider>> =
+        std::sync::OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            media_program(
+                std::env::var_os("LEAFTURN_MEDIA_WORKER"),
+                std::env::current_exe(),
+            )
+            .and_then(start_video_pages)
+        })
+        .clone()
+}
+
+/// Starts the page worker at `program`, reading videos in place.
+#[cfg(target_os = "linux")]
+fn start_video_pages(program: PathBuf) -> Option<lt_format_host::worker::WorkerProvider> {
+    use lt_format_host::worker::{WorkerProvider, WorkerSpec};
+
+    let mut spec = WorkerSpec::new(program.clone());
+    spec.large_sources = true;
+    WorkerProvider::start(spec)
+        .inspect_err(|error| {
+            eprintln!(
+                "Videos are not pages: the media pack at {} did not start — {error}",
+                program.display()
+            );
+        })
+        .ok()
+}
+
+/// The page worker's executable: `LEAFTURN_MEDIA_WORKER`, or
+/// `lt-media-format` beside this one, when the file exists.
+#[cfg(target_os = "linux")]
+fn media_program(
+    configured: Option<std::ffi::OsString>,
+    current_exe: std::io::Result<PathBuf>,
+) -> Option<PathBuf> {
+    let program = match configured {
+        Some(path) => PathBuf::from(path),
+        None => current_exe.ok()?.with_file_name("lt-media-format"),
+    };
+    std::fs::canonicalize(program)
+        .ok()
+        .filter(|program| program.is_file())
 }
 
 #[cfg(test)]
@@ -998,14 +1186,20 @@ fn region_page(
     policy: StillPolicy,
     mut budget: DecodeBudget,
     input: u64,
-) -> DecodeOutput {
+) -> Result<DecodeOutput, String> {
     let frame = decoded.frame;
-    let preview = oriented_bgra(
+    let pipeline = Arc::new(ColorPipeline::sdr_srgb(ColorMetadata {
+        info: decoded.color,
+        alpha: frame.shape.alpha,
+        icc_profile: decoded.icc_profile.as_deref(),
+    }));
+    let preview = pipeline.convert_to_oriented_bgra(
         frame.shape.width,
         frame.shape.height,
+        frame.shape.format,
         frame.pixels,
         decoded.orientation,
-    );
+    )?;
     let bytes = preview.as_bytes().len() as u64;
     let name = page.name().to_owned();
     let size = regions.size;
@@ -1019,6 +1213,8 @@ fn region_page(
         serial: page.serial(),
     };
     let guard = page.read_guard();
+    let diagnostics = pipeline.diagnostics().clone();
+    let tile_pipeline = Arc::clone(&pipeline);
     let sprites = RegionSprites::new(
         size,
         decoded.detail_size,
@@ -1027,20 +1223,27 @@ fn region_page(
         read,
         regions.limits.chunks,
         Box::new(move |xs, ys, cancelled| {
-            page.decode_samples(
-                &mut stills(policy.clone()),
-                &regions,
-                xs,
-                ys,
-                budget,
-                cancelled,
+            let tile = page
+                .decode_samples(
+                    &mut stills(policy.clone()),
+                    &regions,
+                    xs,
+                    ys,
+                    budget,
+                    cancelled,
+                )
+                .map_err(|error| error.to_string())?;
+            tile_pipeline.convert_to_rgba8(
+                tile.shape.width,
+                tile.shape.height,
+                tile.shape.format,
+                tile.pixels,
             )
-            .map(|frame| frame.pixels)
-            .map_err(|error| error.to_string())
         }),
     )
-    .with_guard(guard);
-    DecodeOutput {
+    .with_guard(guard)
+    .with_color_diagnostics(diagnostics);
+    Ok(DecodeOutput {
         page: LoadedPage {
             name,
             pixel_aspect: decoded.pixel_aspect,
@@ -1049,7 +1252,7 @@ fn region_page(
         bytes,
         display_size: decoded.display_size,
         detail: None,
-    }
+    })
 }
 
 fn display_page(
@@ -1061,9 +1264,6 @@ fn display_page(
     use lt_raster::source::SpriteSource as _;
 
     let frame = page.frame;
-    if frame.shape.format != PixelFormat::Rgba8 {
-        return Err("Unsupported pixel format".into());
-    }
     let (width, height) = (frame.shape.width, frame.shape.height);
     let (w, h) = page.detail_size;
     let detail = (quality == DecodeQuality::Preview && (w, h) != (width, height)).then(|| {
@@ -1091,7 +1291,18 @@ fn display_page(
             scratch: page.scratch_bytes,
         }
     });
-    let sprites = LevelSprites::from_rgba(width, height, frame.pixels, page.orientation);
+    let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
+        info: page.color,
+        alpha: frame.shape.alpha,
+        icc_profile: page.icc_profile.as_deref(),
+    });
+    let sprites = pipeline.build_level_sprites(
+        width,
+        height,
+        frame.shape.format,
+        frame.pixels,
+        page.orientation,
+    )?;
     let bytes = pyramid_bytes(sprites.pyramid());
     Ok(DecodeOutput {
         page: LoadedPage {
@@ -1115,53 +1326,6 @@ fn register(registry: &mut Registry, provider: Box<dyn FormatProvider>, executor
         .expect("built-in providers have unique IDs");
 }
 
-#[cfg(target_os = "linux")]
-fn rar_worker() -> Result<Box<dyn FormatProvider>, String> {
-    use lt_format_host::{
-        book::MEMBER_BYTES,
-        worker::{WorkerProvider, WorkerSpec},
-    };
-
-    let program = rar_program(
-        std::env::var_os("LEAFTURN_RAR_WORKER"),
-        std::env::current_exe(),
-    )?;
-    let mut spec = WorkerSpec::new(program.clone());
-    spec.arena_bytes = u64::from(MEMBER_BYTES);
-    let worker = WorkerProvider::start(spec).map_err(|error| {
-        format!(
-            "Could not start archive pack at {} — {error}",
-            program.display()
-        )
-    })?;
-    Ok(Box::new(worker))
-}
-
-#[cfg(target_os = "linux")]
-fn rar_program(
-    configured: Option<std::ffi::OsString>,
-    current_exe: std::io::Result<PathBuf>,
-) -> Result<PathBuf, String> {
-    let program = match configured {
-        Some(path) => PathBuf::from(path),
-        None => current_exe
-            .map_err(|error| error.to_string())?
-            .with_file_name("lt-archive-worker"),
-    };
-    if !program.is_file() {
-        return Err(format!(
-            "CBR needs the archive pack at {}. Set LEAFTURN_RAR_WORKER to its path.",
-            program.display()
-        ));
-    }
-    std::fs::canonicalize(program).map_err(|error| error.to_string())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn rar_worker() -> Result<Box<dyn FormatProvider>, String> {
-    Err("The CBR archive worker currently supports Linux".into())
-}
-
 #[cfg(test)]
 #[path = "../../../fixtures/large-stills/tiled_tiff.rs"]
 mod tiled_fixture;
@@ -1174,6 +1338,32 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/kill-test")
             .join(name)
+    }
+
+    #[test]
+    fn skipping_first_run_closes_the_wizard_and_starts_the_reader() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = lt_settings::neeview::apply::ProfileTarget::single(directory.path());
+        assert!(target.needs_first_run_import());
+        let started = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ready = started.clone();
+        let app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            start_import_wizard(target.clone(), move |_| ready.set(true), cx).unwrap();
+            cx.windows()
+                .into_iter()
+                .next()
+                .unwrap()
+                .downcast::<ImportWizardView>()
+                .unwrap()
+        });
+        app.run_until_parked();
+        assert!(!started.get());
+        app.update(|cx| window.update(cx, |wizard, _, cx| wizard.skip(cx)).unwrap());
+        app.run_until_parked();
+        assert!(started.get());
+        assert!(!target.needs_first_run_import());
+        assert!(app.update(|cx| cx.windows().is_empty()));
     }
 
     #[test]
@@ -1467,6 +1657,104 @@ mod tests {
         let retry = job(DecodeUrgency::Retry(credit));
         assert!(retry.work.bytes.input <= limits.input);
         assert_eq!(run(retry).unwrap().display_size, (2048.0, 2048.0));
+    }
+
+    #[test]
+    fn a_6_mp_comic_page_refines_to_full_resolution_under_low_memory() {
+        use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
+        use lt_sched::still::{Demand, Group, Scheduler, Subscriber, Subscription};
+        use std::time::Duration;
+
+        let (width, height) = (1988_u32, 3056_u32);
+        let pixels: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| [x, y, x ^ y].map(|v| v.to_le_bytes()[0] | 7))
+            })
+            .collect();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .encode(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("manga.cbz");
+        let mut zip = ZipBuilder::new(std::fs::File::create(&path).unwrap());
+        zip.add(MemberSpec::stored(b"001.jpg"), &jpeg).unwrap();
+        zip.finish(b"", Zip64::Auto).unwrap();
+
+        let book = scheduled_book(&path);
+        let limits = Limits::low_memory();
+        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        // Learn the preview's input and scratch credit the way the reader does.
+        let mut urgency = DecodeUrgency::Visible;
+        let preview = loop {
+            let job = book
+                .job(0, Quality::Preview, None, urgency, limits)
+                .unwrap();
+            match run(&job) {
+                Err(DecodeFailure::Credit { bytes, .. }) => urgency = DecodeUrgency::Retry(bytes),
+                _ => break job,
+            }
+        };
+
+        let mut scheduler: Scheduler<_, _, DecodeOutput> = Scheduler::new(limits);
+        let reader = Subscriber { owner: 1, epoch: 0 };
+        scheduler.advance(reader);
+        let demand = |group| Demand {
+            group,
+            deadline: Duration::ZERO,
+            earliest: Duration::ZERO,
+            after: vec![],
+            distance: 0,
+        };
+        let subscription = scheduler.subscribe(
+            reader,
+            preview.key,
+            demand(Group::VisiblePreview),
+            preview.work,
+        );
+        assert!(matches!(subscription, Subscription::Waiting));
+        let work = scheduler.dispatch(Duration::ZERO).unwrap();
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+            panic!("the preview decodes");
+        };
+        let hint = output.detail.expect("a scaled preview offers detail");
+        let bytes = output.bytes;
+        scheduler
+            .complete(work.attempt, Duration::ZERO, Some((output, bytes)))
+            .unwrap();
+
+        // The provider's 46.35 MiB full-frame workspace plus 2 MiB staging
+        // once exceeded the 48 MiB scratch share and was refused as too large.
+        let detail = book
+            .job(
+                0,
+                Quality::Detail,
+                Some(hint),
+                DecodeUrgency::Visible,
+                limits,
+            )
+            .unwrap();
+        let scratch = detail.work.bytes.scratch;
+        let subscription = scheduler.subscribe(
+            reader,
+            detail.key,
+            demand(Group::VisibleRefinement),
+            detail.work,
+        );
+        assert!(matches!(subscription, Subscription::Waiting));
+        assert!(scratch < 22 * MIB);
+        let work = scheduler.dispatch(Duration::ZERO).unwrap();
+        // The resident preview and the detail reservation together stay
+        // within the decode share of the 192 MiB host profile.
+        assert!(scheduler.charged_bytes() <= limits.bytes);
+        assert!(limits.bytes < 192 * MIB);
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+            panic!("the detail decodes");
+        };
+        let pyramid = output.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (width, height));
+        assert_eq!(output.display_size, (f64::from(width), f64::from(height)));
+        assert!(output.detail.is_none());
     }
 
     #[test]
@@ -1790,6 +2078,44 @@ mod tests {
     }
 
     #[test]
+    fn open_folder_expands_direct_archives_without_recursing_into_subdirectories() {
+        let temporary = tempfile::tempdir().unwrap();
+        let nested_dir = temporary.path().join("bonus");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let sample = fixture("sample.cbz");
+        std::fs::copy(&sample, temporary.path().join("Vol 10.cbz")).unwrap();
+        std::fs::copy(&sample, temporary.path().join("Vol 2.cbz")).unwrap();
+        std::fs::copy(&sample, nested_dir.join("hidden.cbz")).unwrap();
+        let png = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
+        std::fs::write(nested_dir.join("hidden.png"), png).unwrap();
+
+        let defaults = OpenOptions::default();
+        assert_eq!(defaults.recursion, FolderRecursion::Unremembered);
+        let mut book = open(temporary.path(), &defaults, stills(StillPolicy::default())).unwrap();
+        // Each sample.cbz has 3 pages; bonus/ is NOT traversed under default Unremembered.
+        assert_eq!(book.count(), 6);
+        assert!(
+            book.name(0).as_deref().unwrap().starts_with("Vol 2.cbz/"),
+            "{:?}",
+            book.name(0)
+        );
+        assert!(
+            book.name(3).as_deref().unwrap().starts_with("Vol 10.cbz/"),
+            "{:?}",
+            book.name(3)
+        );
+        for index in 0..book.count() {
+            assert!(
+                !book.name(index).as_deref().unwrap().contains("bonus/"),
+                "subdirectories must not be pulled in without recursion: {:?}",
+                book.name(index)
+            );
+        }
+        let first = book.order().request(0).unwrap();
+        assert!(load_page(&mut book, first).is_ok());
+    }
+
+    #[test]
     fn recursion_and_still_policy_work_together_for_folder_and_loose_pages() {
         let temporary = tempfile::tempdir().unwrap();
         let nested = temporary.path().join("chapter");
@@ -1873,16 +2199,29 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_archive_pack_path_can_be_overridden_and_must_exist() {
+    fn the_media_pack_is_optional_and_a_broken_one_leaves_videos_out() {
         let path = std::env::current_exe().unwrap();
-        let result = rar_program(Some(path.clone().into_os_string()), Ok(PathBuf::new()));
-        assert_eq!(result, Ok(path.canonicalize().unwrap()));
-        assert!(
-            rar_program(None, Ok(fixture("lt-app")))
-                .unwrap_err()
-                .contains("lt-archive-worker")
+        assert_eq!(
+            media_program(Some(path.clone().into_os_string()), Ok(PathBuf::new())),
+            Some(path.canonicalize().unwrap())
         );
-        assert!(rar_program(None, Err(std::io::Error::other("no executable path"))).is_err());
+        assert_eq!(media_program(None, Ok(fixture("lt-app"))), None);
+        assert_eq!(
+            media_program(None, Err(std::io::Error::other("no executable path"))),
+            None
+        );
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+        assert_eq!(
+            media_program(Some(directory.into_os_string()), Ok(PathBuf::new())),
+            None
+        );
+        // A program that is not a worker never says hello.
+        assert!(start_video_pages(PathBuf::from("/bin/true")).is_none());
+        // Without a pack beside the test binary, stills have no video provider.
+        assert!(
+            !stills(StillPolicy::default())
+                .supports_extension(lt_format_api::MediaClass::Video, "mp4")
+        );
     }
 
     fn portable_launch(program: &Path) -> (ReaderLaunch, clap::ArgMatches) {
@@ -1946,6 +2285,102 @@ mod tests {
             let outcome = single_instance(&launch, &args, &request, true, directory.path());
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert!(matches!(outcome, Some(None)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_routing_tests {
+    use super::*;
+    use lt_platform::profile::Os;
+
+    #[test]
+    fn only_independent_dual_overrides_are_standalone() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            os: Os::Linux,
+            home: None,
+            xdg_config_home: Some(dir.path().join("config")),
+            xdg_data_home: Some(dir.path().join("data")),
+            app_data: None,
+            executable_directory: Some(dir.path().join("program")),
+        };
+        let native = Profile::resolve(ProfileMode::Native, &environment).unwrap();
+        let settings = dir.path().join("session/settings.toml");
+        let library = dir.path().join("session/library.sqlite");
+        let beside_live_keymap = native.settings_path().with_file_name("session.toml");
+        let select = |flags: &[&str], settings: Option<&Path>, library: Option<&Path>| {
+            let mut args = vec![OsString::from("lt-app"), OsString::from("--blank")];
+            args.extend(flags.iter().map(OsString::from));
+            for (flag, path) in [("--settings", settings), ("--library", library)] {
+                if let Some(path) = path {
+                    args.extend([OsString::from(flag), path.as_os_str().to_owned()]);
+                }
+            }
+            selected_profile_in(
+                &arguments().try_get_matches_from(args).unwrap(),
+                &environment,
+            )
+            .unwrap()
+        };
+        assert_eq!(select(&[], Some(&settings), Some(&library)), None);
+        assert_eq!(
+            select(&["--portable"], Some(&settings), Some(&library)),
+            None
+        );
+        for (settings, library) in [
+            (None, None),
+            (Some(settings.as_path()), None),
+            (None, Some(library.as_path())),
+            (Some(beside_live_keymap.as_path()), Some(library.as_path())),
+            (
+                Some(settings.as_path()),
+                Some(native.library_path().as_path()),
+            ),
+        ] {
+            assert_eq!(select(&[], settings, library), Some(native.clone()));
+        }
+        assert_eq!(
+            select(&["--import-wizard"], None, None),
+            Some(native.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target = import::profile_target(&native);
+            let _lock = import::session_lock(&target).unwrap();
+            let linked_config = dir.path().join("linked-config");
+            symlink(&target.config_dir, &linked_config).unwrap();
+            let via_link = linked_config.join("session.toml");
+            assert_eq!(
+                select(&[], Some(&via_link), Some(&library)),
+                Some(native.clone())
+            );
+            assert!(import::session_lock(&target).is_err());
+
+            let data_parent = target.data_dir.parent().unwrap();
+            std::fs::create_dir_all(data_parent).unwrap();
+            let linked_data = dir.path().join("linked-data");
+            symlink(data_parent, &linked_data).unwrap();
+            let via_uncreated_dir = linked_data
+                .join(target.data_dir.file_name().unwrap())
+                .join(target.library_path().file_name().unwrap());
+            assert!(!target.data_dir.exists());
+            assert_eq!(
+                select(&[], Some(&settings), Some(&via_uncreated_dir)),
+                Some(native.clone())
+            );
+
+            std::fs::create_dir_all(&target.data_dir).unwrap();
+            std::fs::write(target.library_path(), []).unwrap();
+            let linked_library = dir.path().join("linked-library.sqlite");
+            std::fs::hard_link(target.library_path(), &linked_library).unwrap();
+            assert_eq!(
+                select(&[], Some(&settings), Some(&linked_library)),
+                Some(native)
+            );
         }
     }
 }

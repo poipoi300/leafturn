@@ -1,14 +1,16 @@
 //! Headless `import neeview <dir|backup.zip>` CLI subcommand.
 //!
 //! Runs completely without opening any GUI window, display connection, audio
-//! sink, or single-instance lock.
+//! sink.
 
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use lt_platform::profile::{Environment, Profile as PlatformProfile, ProfileMode};
+use lt_settings::keymap::KeymapFile;
 use lt_settings::neeview::apply::{ImportSummary, ProfileTarget, apply_to_profile};
 use lt_settings::neeview::dry_run;
 use lt_settings::neeview::paths::{Entry, PathMap, PathStyle, Probe};
@@ -132,17 +134,88 @@ fn resolve_target(args: &ArgMatches, environment: &Environment) -> Result<Profil
         ProfileMode::Native
     };
     let resolved = PlatformProfile::resolve(mode, environment).map_err(|e| e.to_string())?;
-    let config_dir = resolved
-        .settings_path()
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let data_dir = resolved
-        .library_path()
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    Ok(ProfileTarget::new(config_dir, data_dir))
+    Ok(profile_target(&resolved))
+}
+
+pub(super) fn profile_target(profile: &PlatformProfile) -> ProfileTarget {
+    ProfileTarget::new(
+        profile.instance_directory(),
+        profile
+            .library_path()
+            .parent()
+            .expect("profile has a data directory"),
+    )
+}
+
+/// Independent settings and library overrides can run in their own session.
+pub(super) fn uses_profile_files(args: &ArgMatches, profile: &PlatformProfile) -> bool {
+    let (Some(settings), Some(library)) = (
+        args.get_one::<PathBuf>("settings"),
+        args.get_one::<PathBuf>("library"),
+    ) else {
+        return true;
+    };
+    let profile_settings = profile.settings_path();
+    same_profile_file(settings, &profile_settings)
+        || same_profile_file(
+            KeymapFile::beside(settings).path(),
+            KeymapFile::beside(&profile_settings).path(),
+        )
+        || same_profile_file(library, &profile.library_path())
+}
+
+fn same_profile_file(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(left), Ok(right)) = (left.metadata(), right.metadata())
+            && (left.dev(), left.ino()) == (right.dev(), right.ino())
+        {
+            return true;
+        }
+    }
+
+    let resolve = |path: &Path| {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        absolute.canonicalize().unwrap_or_else(|_| {
+            // The reader may create both the file and its parent directories.
+            // Resolve any alias in the nearest existing directory.
+            absolute
+                .ancestors()
+                .skip(1)
+                .filter(|ancestor| ancestor.is_dir())
+                .find_map(|ancestor| {
+                    let resolved = ancestor.canonicalize().ok()?;
+                    let suffix = absolute.strip_prefix(ancestor).ok()?;
+                    Some(resolved.join(suffix))
+                })
+                .unwrap_or(absolute)
+        })
+    };
+    let (left, right) = (resolve(left), resolve(right));
+    if cfg!(windows) {
+        left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
+    } else {
+        left == right
+    }
+}
+
+/// Prevents a headless import from changing the files behind a running
+/// reader's settings model. The interactive wizard holds this same lock.
+pub(super) fn session_lock(target: &ProfileTarget) -> Result<File, String> {
+    let directory = &target.config_dir;
+    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let path = directory.join("neeview-import-session.lock");
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    lock.try_lock().map_err(|error| {
+        format!("Could not acquire the profile lock. Close other Leafturn sessions using this profile and retry. {}: {error}", path.display())
+    })?;
+    Ok(lock)
 }
 
 fn run_neeview(
@@ -188,6 +261,7 @@ fn run_neeview(
     }
 
     let target = resolve_target(args, environment)?;
+    let _lock = session_lock(&target)?;
     let apply_report = apply_to_profile(&plan, &target).map_err(|error| error.to_string())?;
 
     if json_output {

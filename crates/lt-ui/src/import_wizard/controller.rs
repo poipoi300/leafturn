@@ -139,10 +139,16 @@ impl ImportWizardController {
         }
     }
 
-    /// Marks the wizard skipped without writing anything.
-    pub fn skip(&mut self) {
+    /// Records the first-run dismissal without changing settings or library.
+    pub fn skip(&mut self) -> Result<(), String> {
+        self.target.dismiss_first_run_import().map_err(|error| {
+            let message = format!("Could not save the import dismissal: {error}");
+            self.error = Some(message.clone());
+            message
+        })?;
         self.skipped = true;
         self.error = None;
+        Ok(())
     }
 
     /// Sets the source profile directory or backup `.nvzip` path.
@@ -161,15 +167,19 @@ impl ImportWizardController {
             self.error = Some(message.clone());
             return Err(message);
         }
-        let mut validator = PathMap::new(self.path_style);
-        validator.add_rule(trimmed).map_err(|error| {
-            let message = error.to_string();
-            self.error = Some(message.clone());
-            message
-        })?;
-        if !self.path_rules.iter().any(|existing| existing == trimmed) {
-            self.path_rules.push(trimmed.to_owned());
+        if self.path_rules.iter().any(|existing| existing == trimmed) {
+            self.error = None;
+            return Ok(());
         }
+        let mut validator = PathMap::new(self.path_style);
+        for rule in self.path_rules.iter().map(String::as_str).chain([trimmed]) {
+            validator.add_rule(rule).map_err(|error| {
+                let message = error.to_string();
+                self.error = Some(message.clone());
+                message
+            })?;
+        }
+        self.path_rules.push(trimmed.to_owned());
         self.plan = None;
         self.error = None;
         Ok(())

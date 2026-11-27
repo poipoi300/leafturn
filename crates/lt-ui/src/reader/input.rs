@@ -38,6 +38,8 @@ pub(super) enum Owner {
     Sort,
     PageList,
     History,
+    Effects,
+    FileInfo,
     PageSlider,
     Filmstrip,
     Jump,
@@ -45,22 +47,29 @@ pub(super) enum Owner {
     Settings,
     Book,
     Palette,
+    QuickOpen,
+    BindingInspector,
     Window,
+    Loupe,
+    Inspector,
 }
 
 impl Owner {
     /// The dispatcher that runs `id`, if the reader runs it.
     pub(super) const fn of(id: CommandId) -> Option<Self> {
         use CommandId::{
-            ActualSize, CommandPalette, CycleStretch, FillWindow, FirstPage, FitToArea,
-            FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical, FocusReader,
-            Fullscreen, JumpPage, LastPage, MaximizeWindow, NextOnePage, NextPage, NextScrollPage,
-            OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage, PreviousPage,
-            PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight, SetBackground,
-            SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName,
-            ToggleDividePages, ToggleFilmstrip, ToggleHideFilmstrip, ToggleHistory, TogglePageList,
+            ActualSize, BindingInspector, CommandPalette, CycleStretch, FillWindow, FirstPage,
+            FitToArea, FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical,
+            FocusReader, Fullscreen, JumpPage, LastPage, LoupeOff, LoupeOn, LoupeScaleDown,
+            LoupeScaleUp, MaximizeWindow, NextEffectProfile, NextOnePage, NextPage, NextScrollPage,
+            OpenSettings, PageLeft, PageRight, PanView, PreviousEffectProfile, PreviousOnePage,
+            PreviousPage, PreviousScrollPage, QuickOpen, RefitView, ResetView, RotateLeft,
+            RotateRight, SetBackground, SetEffectProfile, SetFacingPages, SetReadOrder,
+            SetSinglePage, SortPagesByEntry, SortPagesByName, ToggleBackground, ToggleDividePages,
+            ToggleEffects, ToggleEffectsPanel, ToggleFileInfo, ToggleFilmstrip,
+            ToggleHideFilmstrip, ToggleHidePageSlider, ToggleHistory, ToggleLoupe, TogglePageList,
             TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages,
-            ZoomIn, ZoomOut,
+            TokenInspector, ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -75,15 +84,25 @@ impl Owner {
             TogglePageSort | SortPagesByEntry | SortPagesByName => Self::Sort,
             TogglePageList => Self::PageList,
             ToggleHistory => Self::History,
-            TogglePageSlider => Self::PageSlider,
+            ToggleEffects
+            | NextEffectProfile
+            | PreviousEffectProfile
+            | SetEffectProfile
+            | ToggleEffectsPanel => Self::Effects,
+            ToggleFileInfo => Self::FileInfo,
+            TogglePageSlider | ToggleHidePageSlider => Self::PageSlider,
             ToggleFilmstrip | ToggleHideFilmstrip => Self::Filmstrip,
             JumpPage => Self::Jump,
-            SetBackground => Self::Background,
+            SetBackground | ToggleBackground => Self::Background,
+            TokenInspector => Self::Inspector,
             OpenSettings => Self::Settings,
             TogglePageMode | SetSinglePage | SetFacingPages | ToggleReadOrder | SetReadOrder
             | ToggleWidePages | ToggleDividePages => Self::Book,
             CommandPalette => Self::Palette,
+            QuickOpen => Self::QuickOpen,
+            BindingInspector => Self::BindingInspector,
             Fullscreen | MaximizeWindow | FocusReader => Self::Window,
+            ToggleLoupe | LoupeOn | LoupeOff | LoupeScaleUp | LoupeScaleDown => Self::Loupe,
             _ => return None,
         })
     }
@@ -190,18 +209,27 @@ impl ReaderView {
     }
 
     pub(super) fn scene(&self, window: &mut Window, cx: &mut App) -> Scene {
-        // The open palette is a text field even while a click inside it
-        // has left its field without focus. An input method that is
-        // composing in it owns every key.
-        let context = if self.palette_composing(window, cx) {
+        // The open palette, quick-open and inspector are text fields even
+        // while a click inside one has left its field without focus. An
+        // input method that is composing in one owns every key.
+        let context = if self.palette_composing(window, cx)
+            || self.quick_open_composing(window, cx)
+            || self.inspector_composing(window, cx)
+        {
             lt_input::Context::Composing
         } else if self.palette_open()
+            || self.quick_open_open()
+            || self.inspector_open()
             || self
                 .text_inputs
                 .iter()
                 .any(|handle| handle.is_focused(window))
         {
             lt_input::Context::TextInput
+        } else if self.loupe.is_active() {
+            lt_input::Context::ViewerLoupe {
+                wheel_scaling: self.loupe.config().is_wheel_scaling_enabled,
+            }
         } else {
             lt_input::Context::Viewer
         };
@@ -212,14 +240,19 @@ impl ReaderView {
         }
     }
 
-    /// Runs what the router decided. Returns whether the event is used up.
-    fn apply_input(
+    /// Runs what the router decided, and shows or hides which-key for the
+    /// key sequence it now waits in. Returns whether the event is used up.
+    pub(super) fn apply_input(
         &mut self,
         outcome: Outcome,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        match outcome {
+        // A chord that waits again waits afresh, with a new time limit.
+        if matches!(outcome, Outcome::Pending(_)) {
+            self.which_key.shown = None;
+        }
+        let handled = match outcome {
             Outcome::Run { invocation, times } => {
                 // A wheel that completed no notch still ran a binding.
                 let mut handled = times == 0;
@@ -228,9 +261,13 @@ impl ReaderView {
                 }
                 handled
             }
-            Outcome::Held | Outcome::AccessKey => true,
+            // A chord that starts, continues or ends a key sequence without
+            // completing it belongs to the sequence.
+            Outcome::Held | Outcome::AccessKey | Outcome::Pending(_) | Outcome::Cancelled => true,
             Outcome::Captured | Outcome::Unbound => false,
-        }
+        };
+        self.sync_which_key(window, cx);
+        handled
     }
 
     /// Hands a registered command to the dispatcher that owns it. Returns
@@ -268,14 +305,44 @@ impl ReaderView {
             Owner::Sort => self.dispatch_sort(command, window, cx),
             Owner::PageList => self.dispatch_page_list(command, window, cx),
             Owner::History => self.dispatch_history(command, window, cx),
+            Owner::Effects => self.dispatch_effects(command, window, cx),
+            Owner::FileInfo => self.dispatch_file_info(command, window, cx),
             Owner::PageSlider => self.dispatch_page_slider(command, window, cx),
             Owner::Filmstrip => self.dispatch_filmstrip(command, window, cx),
             Owner::Jump => self.dispatch_jump(command, window, cx),
             Owner::Background => self.dispatch_background(command, cx),
             Owner::Settings => self.dispatch_settings(command, window, cx),
             Owner::Book => self.dispatch_book(command, window, cx),
-            Owner::Palette => self.dispatch_palette(command, window, cx),
+            Owner::Palette => {
+                self.close_overlays(owner, window, cx);
+                self.dispatch_palette(command, window, cx)
+            }
+            Owner::QuickOpen => {
+                self.close_overlays(owner, window, cx);
+                self.dispatch_quick_open(command, window, cx)
+            }
+            Owner::BindingInspector => {
+                self.close_overlays(owner, window, cx);
+                self.dispatch_inspector(command, window, cx)
+            }
             Owner::Window => self.dispatch_window(command, window, cx),
+            Owner::Loupe => self.dispatch_loupe(command, window, cx),
+            Owner::Inspector => self.dispatch_token_inspector(command, window, cx),
+        }
+    }
+
+    /// Closes the palette, quick-open and the binding inspector, except the
+    /// one `keep` names, so one overlay at a time has the keyboard. Each gives
+    /// the keyboard back as it closes, so the next one returns it there too.
+    fn close_overlays(&mut self, keep: Owner, window: &mut Window, cx: &mut Context<Self>) {
+        if keep != Owner::Palette {
+            self.close_palette(window, cx);
+        }
+        if keep != Owner::QuickOpen {
+            self.close_quick_open(window, cx);
+        }
+        if keep != Owner::BindingInspector {
+            self.close_binding_inspector(window, cx);
         }
     }
 
@@ -339,7 +406,11 @@ impl ReaderView {
         };
         let scene = self.scene(window, cx);
         let outcome = self.input.key(scene, chord, event.is_held);
-        self.apply_input(outcome, window, cx)
+        // An overlay this key opens ignores the key's own repeats.
+        self.binding_inspector.pressing = Some(event.keystroke.key.clone());
+        let handled = self.apply_input(outcome, window, cx);
+        self.binding_inspector.pressing = None;
+        handled
     }
 
     pub(super) fn button_pressed(
@@ -352,19 +423,25 @@ impl ReaderView {
             return;
         };
         let scene = self.scene(window, cx);
-        if scene.context == lt_input::Context::Viewer {
+        if scene.context.in_viewer() {
             // A click on the page puts the keyboard there, as NeeView does.
             self.focus.focus(window, cx);
         }
+        let logical = point(event.position);
+        let scale = f64::from(window.scale_factor());
+        let device = lt_core::geom::Point::new(logical.x * scale, logical.y * scale);
         let outcome = self.input.press(
             scene,
             button,
-            point(event.position),
+            logical,
             modifiers(event.modifiers),
             event.click_count,
         );
         if self.apply_input(outcome, window, cx) {
+            self.loupe.cancel_hold();
             cx.stop_propagation();
+        } else if scene.context == lt_input::Context::Viewer && button == Button::Left {
+            self.arm_hold_loupe(button, logical, device, window, cx);
         }
     }
 
@@ -377,10 +454,19 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
+        self.loupe.cancel_hold();
+        let was_hold = self.loupe.is_hold();
         let scene = self.scene(window, cx);
         let outcome = self
             .input
             .release(scene, button, modifiers(event.modifiers));
+        if was_hold {
+            if !self.input.held().contains(Button::Left) {
+                self.exit_loupe(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.apply_input(outcome, window, cx) {
             cx.stop_propagation();
         }
@@ -390,21 +476,31 @@ impl ReaderView {
     pub(super) fn button_released_away(
         &mut self,
         event: &MouseUpEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
+        self.loupe.cancel_hold();
         if let Some(button) = button(event.button) {
             self.input.release_elsewhere(button);
+        }
+        if self.loupe.is_hold() && !self.input.held().contains(Button::Left) {
+            self.exit_loupe(window, cx);
         }
     }
 
     pub(super) fn pointer_moved(
         &mut self,
         event: &MouseMoveEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        self.input.moved(point(event.position));
+        let logical = point(event.position);
+        self.input.moved(logical);
+        let scale = f64::from(window.scale_factor());
+        let device = lt_core::geom::Point::new(logical.x * scale, logical.y * scale);
+        if self.loupe.note_pointer(logical, device) {
+            cx.notify();
+        }
     }
 
     /// The wheel: each axis is a trigger of its own, and what is bound to it
@@ -430,6 +526,7 @@ impl ReaderView {
             }
         }
         if handled {
+            self.loupe.cancel_hold();
             cx.stop_propagation();
         }
     }

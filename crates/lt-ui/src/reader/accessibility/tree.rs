@@ -24,13 +24,14 @@ use gpui_kit::{
     A11yCallbacks, AnyWindowHandle, App, Application, ApplicationHandle, BackgroundExecutor,
     Bounds, Capslock, ClipboardItem, CursorStyle, DispatchEventResult, DummyKeyboardMapper,
     ForegroundExecutor, GpuSpecs, HeadlessAtlas, IntoElement, Keymap, Keystroke, Menu, MenuItem,
-    Modifiers, NoopTextSystem, OperatingSystem, PathPromptOptions, Pixels, Platform, PlatformAtlas,
-    PlatformDisplay, PlatformInfo, PlatformInput, PlatformInputHandler, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, Point,
-    PromptButton, PromptLevel, Render, RequestFrameOptions, Result, Role, Scene, Size, Task,
-    TestDispatcher, ThermalState, Window, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowHandle, WindowOptions, WindowParams, WindowVisibility,
-    accesskit::{Live, NodeId, TreeUpdate},
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, NoopTextSystem, OperatingSystem,
+    PathPromptOptions, Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformInfo,
+    PlatformInput, PlatformInputHandler, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTarget, PlatformTextSystem, PlatformWindow, Point, PromptButton, PromptLevel, Render,
+    RequestFrameOptions, Result, Role, Scene, Size, Task, TestDispatcher, ThermalState, Window,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle,
+    WindowOptions, WindowParams, WindowVisibility,
+    accesskit::{Live, NodeId, Rect, TreeUpdate},
     point, px, size,
 };
 
@@ -131,6 +132,42 @@ impl AccessKitApp {
         self.frame();
     }
 
+    /// Clicks the middle of the node with `role` named `name`, as a pointer
+    /// user does.
+    pub fn click<V: 'static>(&mut self, window: WindowHandle<V>, role: Role, name: &str) {
+        let rect = self
+            .tree(window)
+            .0
+            .into_iter()
+            .find(|node| node.role == role && node.name.as_deref() == Some(name))
+            .and_then(|node| node.bounds)
+            .unwrap_or_else(|| panic!("no {role:?} named {name:?} is on screen"));
+        #[expect(clippy::cast_possible_truncation, reason = "window pixels fit an f32")]
+        let position = point(
+            px(((rect.x0 + rect.x1) / 2.0) as f32),
+            px(((rect.y0 + rect.y1) / 2.0) as f32),
+        );
+        self.input(
+            window,
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+        );
+        self.input(
+            window,
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+        );
+    }
+
     /// Settles the tasks, then answers each window's request for a frame the
     /// way a compositor does. A window that nothing invalidated draws nothing.
     pub fn frame(&mut self) {
@@ -173,8 +210,12 @@ impl AccessKitApp {
 pub(crate) struct Accessible {
     pub role: Role,
     pub name: Option<String>,
+    /// What is announced after the name.
+    pub description: Option<String>,
     pub live: Live,
     pub focused: bool,
+    /// Where it is, in window pixels: the recording window's scale is 1.
+    pub bounds: Option<Rect>,
 }
 
 /// The nodes reachable from a window's root, in tree order.
@@ -254,8 +295,10 @@ impl WindowState {
             out.push(Accessible {
                 role: node.role(),
                 name: node.label().map(str::to_owned),
+                description: node.description().map(str::to_owned),
                 live: node.live().unwrap_or(Live::Off),
                 focused: update.focus == id,
+                bounds: node.bounds(),
             });
             pending.extend(node.children().iter().rev());
         }

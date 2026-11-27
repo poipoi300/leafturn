@@ -11,6 +11,9 @@ use crate::chord::{Chord, Key, Modifiers, NamedKey};
 /// The scope every region falls back to.
 pub const GLOBAL_SCOPE: &str = "global";
 
+/// The scope active when magnifying glass (loupe) mode is open over the page.
+pub const VIEWER_LOUPE_SCOPE: &str = "viewer.loupe";
+
 /// A region's identity, such as `content` or `dock.left`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RegionId(String);

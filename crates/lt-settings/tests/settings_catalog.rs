@@ -3,11 +3,12 @@
 use std::fs;
 
 use lt_core::{book_setting::PageMode, notice::ShowMessageStyle, view_transform::TransformCenter};
+use lt_settings::native::LookSettings;
 use lt_settings::native::{
     LoadOutcome, NativeSettings, SettingIssue, SettingsFile,
     catalog::{self, Control, Page, Range, SettingValue, Unit},
 };
-use lt_theme::{BackgroundMode, ThemeType};
+use lt_theme::{BackgroundMode, BrushType, CustomBackground, Density, OptIn, ThemeType};
 use toml::{Table, Value};
 
 fn text(value: &str) -> SettingValue {
@@ -49,10 +50,23 @@ fn every_catalogued_value_round_trips_through_the_file() {
                     "{} default in range",
                     setting.path
                 );
-                vec![
-                    SettingValue::Number(range.min),
-                    SettingValue::Number(range.max),
-                ]
+                // Coupled loupe bounds enforce MinimumScale <= DefaultScale <= MaximumScale
+                // against NativeSettings::default() (1.0, 2.0, 10.0).
+                match setting.path {
+                    "Loupe.MinimumScale" => {
+                        vec![SettingValue::Number(range.min), SettingValue::Number(2.0)]
+                    }
+                    "Loupe.DefaultScale" => {
+                        vec![SettingValue::Number(1.0), SettingValue::Number(10.0)]
+                    }
+                    "Loupe.MaximumScale" => {
+                        vec![SettingValue::Number(2.0), SettingValue::Number(range.max)]
+                    }
+                    _ => vec![
+                        SettingValue::Number(range.min),
+                        SettingValue::Number(range.max),
+                    ],
+                }
             }
         };
         for value in values {
@@ -77,7 +91,7 @@ fn invalid_values_are_refused_and_leave_the_settings_unchanged() {
         ("Theme.ThemeType", text("HighContrast"), "unknown variant"),
         (
             "Background.BackgroundType",
-            text("Check"),
+            text("Checker"),
             "unknown variant",
         ),
         (
@@ -112,6 +126,44 @@ fn invalid_values_are_refused_and_leave_the_settings_unchanged() {
             "View.ScrollDuration",
             SettingValue::Number(-1.0),
             "ScrollDuration",
+        ),
+        (
+            "Loupe.DefaultScale",
+            SettingValue::Number(0.0),
+            "DefaultScale",
+        ),
+        (
+            "Loupe.DefaultScale",
+            SettingValue::Number(1e200),
+            "DefaultScale",
+        ),
+        (
+            "Loupe.MinimumScale",
+            SettingValue::Number(8.0),
+            "DefaultScale",
+        ),
+        (
+            "Loupe.MaximumScale",
+            SettingValue::Number(1.5),
+            "DefaultScale",
+        ),
+        ("Loupe.ScaleStep", SettingValue::Number(6.0), "ScaleStep"),
+        ("Loupe.Speed", SettingValue::Number(-0.5), "Speed"),
+        ("Loupe.Speed", SettingValue::Number(12.0), "Speed"),
+        (
+            "Mouse.LongButtonDownTime",
+            SettingValue::Number(0.0),
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse.LongButtonDownTime",
+            SettingValue::Number(3.0),
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse.LongButtonDownMode",
+            text("Repeat"),
+            "unknown variant",
         ),
     ] {
         let setting = catalog::find(path).unwrap();
@@ -199,8 +251,18 @@ fn search_finds_settings_by_leafturn_and_neeview_names() {
             "Background.AutoIntensity",
             "Background.BlackColor",
             "Background.WhiteColor",
+            "Background.CustomBackground.Type",
+            "Background.CustomBackground.Color",
         ]
     );
+    // A nested NeeView path finds its setting, and so do the look's words.
+    assert_eq!(
+        paths("Background.CustomBackground.Color"),
+        ["Background.CustomBackground.Color"]
+    );
+    assert_eq!(paths("checkerboard"), ["Background.BackgroundType"]);
+    assert_eq!(paths("44 px")[0], "Look.Density");
+    assert_eq!(paths("look pack"), ["Look.ApplyLayout", "Look.ApplyKeymap"]);
     // NeeView's Auto spelling and Leafturn's label find the canvas, and
     // Leafturn's own keys are found by their words and paths.
     assert_eq!(
@@ -273,6 +335,22 @@ fn number_ranges_step_on_their_grid_and_format_their_unit() {
         ..range
     };
     assert_eq!(ratio.format(1.5), "1.50");
+    let mag = Range {
+        unit: Unit::Magnification,
+        ..range
+    };
+    assert_eq!(mag.format(2.0), "×2.0");
+    // Loupe.ScaleStep formats as a plain number (no `×`), while scales keep `×`.
+    let Control::Number(step_range) = catalog::find("Loupe.ScaleStep").unwrap().control else {
+        panic!("Loupe.ScaleStep is a number");
+    };
+    assert_eq!(step_range.unit, Unit::Ratio);
+    assert_eq!(step_range.format(0.5), "0.50");
+    let Control::Number(scale_range) = catalog::find("Loupe.DefaultScale").unwrap().control else {
+        panic!("Loupe.DefaultScale is a number");
+    };
+    assert_eq!(scale_range.unit, Unit::Magnification);
+    assert_eq!(scale_range.format(2.0), "×2.0");
     // 0.29 × 100 is 28.999999999999996 in binary, still two places.
     let odd = Range {
         step: 0.29,
@@ -296,6 +374,9 @@ fn native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings() {
         (BackgroundMode::Black, Some("Black")),
         (BackgroundMode::White, Some("White")),
         (BackgroundMode::Auto, Some("Auto")),
+        (BackgroundMode::Check, Some("Check")),
+        (BackgroundMode::CheckDark, Some("CheckDark")),
+        (BackgroundMode::Custom, Some("Custom")),
         (BackgroundMode::Themed, None),
     ] {
         let settings = NativeSettings {
@@ -472,4 +553,181 @@ fn native_loading_placeholder_defaults_to_neeview_and_saves_sparsely() {
             ))
     );
     assert_eq!(settings.loading_style, ShowMessageStyle::TinyIconOnly);
+}
+
+#[test]
+fn the_custom_canvas_saves_sparsely_in_neeviews_nested_table() {
+    const VERSION: &str = "schema_version = 1\n";
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    let defaults = NativeSettings::default().canvas.custom;
+    assert_eq!(defaults, CustomBackground::default());
+
+    let mut settings = NativeSettings {
+        background: BackgroundMode::Custom,
+        ..NativeSettings::default()
+    };
+    settings.canvas.custom.color = [0x12, 0xAB, 0x9F, 255];
+    file.save(&settings).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let custom = document["Background"]["CustomBackground"]
+        .as_table()
+        .unwrap();
+    // Only what differs is written, inside the nested table.
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom["Color"].as_str(), Some("#12AB9F"));
+    assert_eq!(file.load().unwrap().settings(), &settings);
+
+    settings.canvas.custom = CustomBackground {
+        brush: BrushType::ImageUniformToFill,
+        color: lt_theme::LIGHT_GRAY,
+        image: Some("/pictures/paper.png".into()),
+    };
+    file.save(&settings).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let custom = document["Background"]["CustomBackground"]
+        .as_table()
+        .unwrap();
+    assert_eq!(custom["Type"].as_str(), Some("ImageUniformToFill"));
+    assert_eq!(
+        custom["ImageFileName"].as_str(),
+        Some("/pictures/paper.png")
+    );
+    assert!(custom.get("Color").is_none());
+    assert_eq!(file.load().unwrap().settings(), &settings);
+
+    // A default custom canvas writes no nested table at all.
+    file.save(&NativeSettings::default()).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert!(document["Background"].get("CustomBackground").is_none());
+
+    // The window edits the nested values by their NeeView paths.
+    let mut edited = NativeSettings::default();
+    let brush = catalog::find("Background.CustomBackground.Type").unwrap();
+    assert_eq!(brush.default_value(), text("SolidColor"));
+    brush.set(&mut edited, &text("ImageTile")).unwrap();
+    assert_eq!(edited.canvas.custom.brush, BrushType::ImageTile);
+    let color = catalog::find("Background.CustomBackground.Color").unwrap();
+    color.set(&mut edited, &text("#2b2b2b")).unwrap();
+    assert_eq!(color.value(&edited), text("#2B2B2B"));
+    assert!(color.set(&mut edited, &text("grey")).is_err());
+    assert!(brush.set(&mut edited, &text("Image")).is_err());
+
+    // Unknown nested keys are reported by their full path, and an
+    // unreadable image path or nested value fails validation.
+    for (body, expected) in [
+        (
+            "[Background.CustomBackground]\nFlavour = 'mint'\n",
+            "unknown setting Background.CustomBackground.Flavour",
+        ),
+        (
+            "[Background.CustomBackground]\nType = 'Gradient'\n",
+            "unknown variant",
+        ),
+        ("CustomBackground = 'grey'\n", "invalid type"),
+        (
+            "[Background.CustomBackground]\nImageFileName = \"a\\u0000b\"\n",
+            "must not contain NUL",
+        ),
+    ] {
+        let error = load_error(&format!(
+            "{VERSION}[Background]\ndefault_source = 'leafturn-1-background-config'\n{body}"
+        ));
+        assert!(error.contains(expected), "{body}: {error}");
+    }
+    // An empty file name is NeeView's null.
+    fs::write(
+        &path,
+        format!(
+            "{VERSION}[Background]\ndefault_source = 'leafturn-1-background-config'\n\
+             [Background.CustomBackground]\nImageFileName = ''\nType = 'ImageFill'\n"
+        ),
+    )
+    .unwrap();
+    let loaded = file.load().unwrap().settings().canvas.custom.clone();
+    assert_eq!(loaded.brush, BrushType::ImageFill);
+    assert_eq!(loaded.image, None);
+}
+
+#[test]
+fn the_look_table_holds_density_the_pack_and_both_opt_ins() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    let defaults = NativeSettings::default().look;
+    assert_eq!(defaults.density, Density::Comfortable);
+    assert_eq!(defaults.pack, None);
+    // Neither behaviour of a look pack is on until the user turns it on.
+    assert_eq!(defaults.opt_in, OptIn::default());
+    assert!(!defaults.opt_in.layout && !defaults.opt_in.keymap);
+
+    file.save(&NativeSettings::default()).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(
+        document["Look"].as_table().unwrap().len(),
+        1,
+        "only the source is written"
+    );
+    assert_eq!(
+        document["Look"]["default_source"].as_str(),
+        Some("leafturn-1-look-config")
+    );
+
+    let settings = NativeSettings {
+        look: LookSettings {
+            density: Density::Touch,
+            pack: Some("/looks/paper".into()),
+            opt_in: OptIn {
+                layout: false,
+                keymap: true,
+            },
+        },
+        ..NativeSettings::default()
+    };
+    file.save(&settings).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let look = document["Look"].as_table().unwrap();
+    assert_eq!(look["Density"].as_str(), Some("Touch"));
+    assert_eq!(look["Pack"].as_str(), Some("/looks/paper"));
+    assert_eq!(look["ApplyKeymap"].as_bool(), Some(true));
+    assert!(look.get("ApplyLayout").is_none());
+    assert_eq!(file.load().unwrap().settings(), &settings);
+
+    let mut edited = NativeSettings::default();
+    for (path, value) in [
+        ("Look.Density", text("Compact")),
+        ("Look.ApplyLayout", SettingValue::Bool(true)),
+    ] {
+        catalog::find(path)
+            .unwrap()
+            .set(&mut edited, &value)
+            .unwrap();
+    }
+    assert_eq!(edited.look.density, Density::Compact);
+    assert!(edited.look.opt_in.layout && !edited.look.opt_in.keymap);
+    assert!(
+        catalog::find("Look.Density")
+            .unwrap()
+            .set(&mut edited, &text("Roomy"))
+            .is_err()
+    );
+    assert!(
+        catalog::find("Look.Pack").is_none(),
+        "the window cannot edit a folder"
+    );
+    assert!(
+        load_error(
+            "schema_version = 1\n[Look]\ndefault_source = 'leafturn-1-look-config'\nTheme = 'x'\n"
+        )
+        .contains("unknown setting Look.Theme")
+    );
+}
+
+/// Why `text` does not load, from a file with no previous copy to recover.
+fn load_error(text: &str) -> String {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    fs::write(&path, text).unwrap();
+    SettingsFile::new(&path).load().unwrap_err().to_string()
 }

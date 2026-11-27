@@ -450,24 +450,6 @@ impl BookSettingPolicy {
         setting
     }
 
-    /// Resolves settings for opening a book, allowing resume-style opens (such
-    /// as reopening the last session or reloading) to bypass per-field policy
-    /// when a remembered setting exists.
-    #[must_use]
-    pub fn resolve_open(
-        &self,
-        default: &BookSetting,
-        current: &BookSetting,
-        restore: Option<&BookSetting>,
-        default_recursive: bool,
-        bypass_policy: bool,
-    ) -> BookSetting {
-        if bypass_policy && let Some(remembered) = restore {
-            return remembered.clone();
-        }
-        self.mix(default, current, restore, default_recursive)
-    }
-
     /// Index of the page to open on, given where the remembered page sits.
     ///
     /// `remembered` is the index of the remembered entry in the opened order,
@@ -864,13 +846,5 @@ mod tests {
 
         // Book A remembered on its last page restarts to page 0 under RestoreOrDefaultReset.
         assert_eq!(policy.start_index(Some(9), 10, &reopened_a), 0);
-        // Resume-style open bypasses per-field policy and keeps A's remembered state whole.
-        let resumed_a = policy.resolve_open(&default, &book_b, Some(&book_a), false, true);
-        assert_eq!(resumed_a, book_a);
-        // Without memory, bypass falls back to normal mix.
-        assert_eq!(
-            policy.resolve_open(&default, &book_b, None, false, true),
-            policy.mix(&default, &book_b, None, false)
-        );
     }
 }

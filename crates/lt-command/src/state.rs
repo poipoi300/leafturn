@@ -68,6 +68,8 @@ pub struct BookState {
     pub flipped_horizontal: bool,
     /// The page is flipped vertically.
     pub flipped_vertical: bool,
+    /// Magnifying glass (loupe) mode is active on the current view.
+    pub loupe_active: bool,
 }
 
 /// State that is meaningful only while a reader window exists.
@@ -81,14 +83,24 @@ pub struct WindowState {
     pub page_list_visible: bool,
     /// The page slider is shown.
     pub slider_visible: bool,
+    /// The page slider is configured to hide (`Slider.IsHidePageSlider`).
+    pub slider_hidden: bool,
     /// The recent-books view is shown.
     pub history_visible: bool,
+    /// The file info panel is shown.
+    pub file_info_visible: bool,
     /// The filmstrip is enabled in the layout.
     pub filmstrip_visible: bool,
     /// The filmstrip is configured to hide.
     pub filmstrip_hidden: bool,
     /// A canvas color selected by a background command.
     pub background: Option<Background>,
+    /// The effects of the current profile show (`ImageEffect.IsEnabled`).
+    pub effects_enabled: bool,
+    /// The Effects panel is shown.
+    pub effects_panel_visible: bool,
+    /// The live token inspector is open.
+    pub token_inspector: bool,
 }
 
 /// State needed to query command presentation, supplied by the reader.
@@ -103,6 +115,8 @@ pub struct ReaderState {
     /// The window has no book because its last open failed, though it still
     /// knows what it tried to open. NeeView's `ReLoad` retries that address.
     pub retryable: bool,
+    /// The ids of the effect profiles, in list order.
+    pub effect_profiles: Vec<i32>,
 }
 
 /// Why a registered action cannot run in the current state.
@@ -132,6 +146,16 @@ pub enum DisabledReason {
     AlreadyInFullscreenState,
     /// The window's filmstrip is not enabled.
     NoFilmstrip,
+    /// Magnifying glass (loupe) mode is not active.
+    LoupeInactive,
+    /// No effect profile has the requested id.
+    NoEffectProfile,
+    /// The window's page slider is not enabled.
+    NoSlider,
+    /// The command applies only in single-page mode.
+    RequiresSinglePage,
+    /// The command applies only in facing-page mode.
+    RequiresFacingPages,
 }
 
 /// Requirement for a registered command to run.
@@ -146,10 +170,20 @@ pub enum Availability {
     /// The window's filmstrip must be enabled, as NeeView's
     /// `ToggleHideFilmStrip` asks before it runs.
     Filmstrip,
+    /// The window's page slider must be enabled, as NeeView's
+    /// `ToggleHidePageSlider` asks before it runs.
+    Slider,
     /// A book must be open and ready.
     Book,
+    /// A book must be open and in this page mode, as NeeView's
+    /// `CanPageModeSubSetting` and `CanPageSizeSubSetting` ask for divide
+    /// and wide-page settings.
+    PageMode(PageMode),
     /// A book must be ready with pages.
     Pages,
+    /// A book must be ready with pages and loupe mode active, as NeeView's
+    /// `LoupeScaleUp` and `LoupeScaleDown` ask before they run.
+    LoupeActive,
     /// The requested page must be in the current order.
     Jump,
     /// A turn must be possible in this direction.
@@ -167,6 +201,9 @@ pub enum Availability {
     /// A book must be open or opening, so closing it has something to stop.
     /// NeeView's `CanUnload` is true while the loader is busy.
     Close,
+    /// A reader window, and an effect profile with the requested id, as
+    /// NeeView's `SetEffectProfile` asks before it runs.
+    EffectProfile,
 }
 
 impl Availability {
@@ -186,6 +223,16 @@ impl Availability {
                     .filmstrip_visible
                     .then_some(())
                     .ok_or(Reason::NoFilmstrip);
+            }
+            Self::EffectProfile => {
+                state.window.ok_or(Reason::NoWindow)?;
+                let known = matches!(argument, Some(Argument::EffectProfile(id))
+                    if state.effect_profiles.contains(&id));
+                return known.then_some(()).ok_or(Reason::NoEffectProfile);
+            }
+            Self::Slider => {
+                let window = state.window.ok_or(Reason::NoWindow)?;
+                return window.slider_visible.then_some(()).ok_or(Reason::NoSlider);
             }
             Self::Fullscreen => {
                 let window = state.window.ok_or(Reason::NoWindow)?;
@@ -224,6 +271,15 @@ impl Availability {
                 return Err(Reason::FolderGrantDenied);
             }
             Self::Book => return Ok(()),
+            Self::PageMode(required) => {
+                if book.settings.page_mode == required {
+                    return Ok(());
+                }
+                return Err(match required {
+                    PageMode::SinglePage => Reason::RequiresSinglePage,
+                    PageMode::WidePage => Reason::RequiresFacingPages,
+                });
+            }
             Self::Sibling(direction) => {
                 let exists = match direction {
                     BookDirection::Previous => book.has_previous_book,
@@ -256,6 +312,7 @@ impl Availability {
             Self::Jump if matches!(argument, Some(Argument::PageNumber(number)) if number == 0 || number > book.page_count) => {
                 Err(Reason::PageOutOfRange)
             }
+            Self::LoupeActive => book.loupe_active.then_some(()).ok_or(Reason::LoupeInactive),
             _ => Ok(()),
         }
     }
@@ -294,12 +351,24 @@ pub enum Checked {
     Slider,
     /// Recent-books view is visible.
     History,
+    /// File info panel is visible.
+    FileInfo,
     /// Filmstrip is enabled.
     Filmstrip,
     /// Filmstrip is configured to hide.
     HideFilmstrip,
+    /// Page slider is configured to hide.
+    HidePageSlider,
     /// Canvas color matches the argument supplied to the action.
     Background,
+    /// Magnifying glass (loupe) mode is active.
+    Loupe,
+    /// The current profile's effects show.
+    Effects,
+    /// The Effects panel is visible.
+    EffectsPanel,
+    /// The token inspector is open.
+    TokenInspector,
 }
 
 impl Checked {
@@ -330,14 +399,20 @@ impl Checked {
             Self::PageList => window?.page_list_visible,
             Self::Slider => window?.slider_visible,
             Self::History => window?.history_visible,
+            Self::FileInfo => window?.file_info_visible,
             Self::Filmstrip => window?.filmstrip_visible,
             Self::HideFilmstrip => window?.filmstrip_hidden,
+            Self::HidePageSlider => window?.slider_hidden,
             Self::Background => {
                 let Some(Argument::Background(color)) = argument else {
                     return None;
                 };
                 window?.background == Some(color)
             }
+            Self::Loupe => book?.loupe_active,
+            Self::Effects => window?.effects_enabled,
+            Self::EffectsPanel => window?.effects_panel_visible,
+            Self::TokenInspector => window?.token_inspector,
         })
     }
 }

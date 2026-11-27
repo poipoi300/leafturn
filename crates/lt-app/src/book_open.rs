@@ -16,7 +16,7 @@ use lt_command::InputSettings;
 use lt_command::{CommandId, DisabledReason, ToggleMode};
 use lt_format_host::{
     adjacent::{AdjacentBooks, AdjacentError, AdjacentLimits},
-    book::{FolderOptions, is_still},
+    book::{FolderOptions, is_page},
     still::StillPolicy,
 };
 use lt_input::{InputRouter, Overrides, ShortcutEditor};
@@ -42,8 +42,7 @@ pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
 use super::{
-    OpenOptions, ReaderBook, extension_is, open, reader_policy, remember, still_version, stills,
-    theme_source,
+    OpenOptions, ReaderBook, open, reader_policy, remember, still_version, stills, theme_source,
 };
 
 gpui_kit::actions!(
@@ -130,8 +129,9 @@ impl ReaderLaunch {
             Some(file) => load_keymap(file).map_err(LaunchError::Keymap)?,
             None => Overrides::default(),
         };
-        let book = OpenOptions::from_args(args);
+        let mut book = OpenOptions::from_args(args);
         let mut settings = settings;
+        book.zip.nested = settings.nested_archive.effective_limits();
         // `--hide-page-loading` is a session choice, like `--theme`: it is not
         // saved, and the settings window replaces it.
         if !book.reader.show_loading {
@@ -174,17 +174,18 @@ impl ReaderLaunch {
     }
 
     /// The library that remembers reading, if one was given.
+    #[cfg(test)]
     pub fn library(&self) -> Option<remember::Library> {
         self.library.clone()
     }
 
     pub fn supports(&self, path: &Path) -> bool {
-        path.is_dir() || self.is_archive(path) || is_still(&stills(self.still.clone()), path)
+        path.is_dir() || self.is_archive(path) || is_page(&stills(self.still.clone()), path)
     }
 
     /// Whether `path` opens as an archive book.
     fn is_archive(&self, path: &Path) -> bool {
-        self.book.zip.matches(path) || extension_is(path, "cbr")
+        self.book.zip.matches(path) || crate::archive::is_rar(path)
     }
 
     /// Binds the open shortcuts and shares the settings with every window,
@@ -331,7 +332,7 @@ impl ReaderLaunch {
             &FolderOptions::default().exclusions,
             AdjacentLimits::default(),
             |path| self.is_archive(path),
-            |path| is_still(&stills, path),
+            |path| is_page(&stills, path),
         )
     }
 
@@ -384,12 +385,14 @@ impl ReaderLaunch {
             book: self.settings.settings_for_open(remembered, false),
             transforms: self.settings.view_transforms,
             background: self.settings.background,
-            canvas: self.settings.canvas,
+            canvas: self.settings.canvas.clone(),
+            look: self.settings.look.clone(),
             page_end_action: self.settings.page_end_action,
             show_loading: self.settings.loading_page_visible,
             loading_style: self.settings.loading_style,
             film_strip: self.settings.film_strip,
             slider: self.settings.slider,
+            loupe: self.settings.loupe_config(),
             input: InputRouter::new(
                 InputSettings {
                     preset: self.keymap.base,

@@ -256,3 +256,31 @@ fn cli_reports_errors_with_exit_code_2_without_opening_gui() {
     );
     assert_eq!(bad_map.status.code(), Some(2));
 }
+
+#[test]
+fn cli_preview_is_available_while_a_reader_holds_the_profile_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let source = home.path().join("sample.nvzip");
+    write_sample_backup(&source);
+    let profile = home.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    let lock = fs::File::create(profile.join("neeview-import-session.lock")).unwrap();
+    lock.lock().unwrap();
+    let args = [
+        "import",
+        "neeview",
+        source.to_str().unwrap(),
+        "--profile",
+        profile.to_str().unwrap(),
+    ];
+    let preview = run(&[args.as_slice(), &["--dry-run"]].concat(), home.path());
+    assert!(preview.status.success());
+    let refused = run(&args, home.path());
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("Could not acquire the profile lock")
+    );
+    assert!(!profile.join("settings.toml").exists());
+    drop(lock);
+    assert!(run(&args, home.path()).status.success());
+}

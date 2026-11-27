@@ -1,0 +1,178 @@
+# The Linux release inventory: every artifact a release ships, what each one
+# holds, how it is signed and checksummed, and what the installed reader may
+# reach. `cargo run -p xtask -- linux-package` builds the tarball from it,
+# `linux-verify` checks a release against it, and
+# `test:xtask::linux_release_inventory_matches_signed_reader_artifacts` holds
+# the desktop entry, the AppStream metadata and the Flatpak manifest to it.
+# See docs/packaging/linux.md.
+
+app_id = "io.github.poipoi300.Leafturn"
+command = "lt-app"
+# What the MVP ships, in the order a user should prefer them.
+artifacts = ["flatpak", "tarball"]
+
+[not_offered]
+appimage = "No AppImage for the MVP: the Flatpak covers sandboxed installs and the signed tarball covers the rest, so a third format would add a signing and update path without a user it alone serves."
+
+[desktop]
+entry = "packaging/linux/io.github.poipoi300.Leafturn.desktop"
+metainfo = "packaging/linux/io.github.poipoi300.Leafturn.metainfo.xml"
+icon = "packaging/linux/io.github.poipoi300.Leafturn.svg"
+
+[tarball]
+name = "leafturn-{version}-x86_64-linux.tar.gz"
+# The tarball is a prefix: `tar -xzf <name> --strip-components=1 -C ~/.local`.
+root = "leafturn-{version}-x86_64-linux"
+checksums = "SHA256SUMS"
+# Every artifact and the checksum list carry a detached, ASCII-armoured
+# OpenPGP signature with this suffix.
+signature_suffix = ".asc"
+# The oldest system the tarball runs on. Its glibc floor is the build
+# host's, so a release must be built on the oldest supported base.
+compatibility = "x86_64 Linux with at least the build host's glibc (2.44 when built on Arch Linux in 2026-11), libxcb, libxkbcommon and libxkbcommon-x11, libarchive.so.13 for CBR, libvulkan.so.1 with a Vulkan driver, and libwayland-client.so.0 on Wayland; see docs/packaging/linux.md"
+
+[[tarball.files]]
+path = "bin/lt-app"
+from = "build:lt-app"
+mode = 0o755
+
+[[tarball.files]]
+path = "bin/lt-archive-worker"
+from = "build:lt-archive-worker"
+mode = 0o755
+
+[[tarball.files]]
+path = "share/applications/io.github.poipoi300.Leafturn.desktop"
+from = "packaging/linux/io.github.poipoi300.Leafturn.desktop"
+mode = 0o644
+
+[[tarball.files]]
+path = "share/metainfo/io.github.poipoi300.Leafturn.metainfo.xml"
+from = "packaging/linux/io.github.poipoi300.Leafturn.metainfo.xml"
+mode = 0o644
+
+[[tarball.files]]
+path = "share/icons/hicolor/scalable/apps/io.github.poipoi300.Leafturn.svg"
+from = "packaging/linux/io.github.poipoi300.Leafturn.svg"
+mode = 0o644
+
+[[tarball.files]]
+path = "share/licenses/io.github.poipoi300.Leafturn/NOTICE"
+from = "NOTICE"
+mode = 0o644
+notice = true
+
+[[tarball.files]]
+path = "share/licenses/io.github.poipoi300.Leafturn/LICENSE-MIT"
+from = "LICENSE-MIT"
+mode = 0o644
+notice = true
+
+[[tarball.files]]
+path = "share/licenses/io.github.poipoi300.Leafturn/LICENSE-APACHE"
+from = "LICENSE-APACHE"
+mode = 0o644
+notice = true
+
+[[tarball.files]]
+path = "share/licenses/io.github.poipoi300.Leafturn/THIRD-PARTY-NOTICES.txt"
+from = "generated:third-party-notices"
+mode = 0o644
+notice = true
+
+[flatpak]
+manifest = "packaging/linux/io.github.poipoi300.Leafturn.json"
+runtime = "org.freedesktop.Platform"
+# Generated from Cargo.lock by `cargo run -p xtask -- linux-flatpak-sources`,
+# so flatpak-builder builds offline from the locked crates.
+cargo_sources = "packaging/linux/cargo-sources.json"
+
+# The sandbox's whole reach. Files and folders arrive through the document
+# and file chooser portals, so the manifest grants no `--filesystem`.
+[[flatpak.permissions]]
+arg = "--share=ipc"
+reason = "X11 shared memory, which Xwayland and X11 sessions need for a usable frame rate"
+
+[[flatpak.permissions]]
+arg = "--socket=wayland"
+reason = "Native Wayland windows"
+
+[[flatpak.permissions]]
+arg = "--socket=fallback-x11"
+reason = "X11 windows only when no Wayland compositor is running"
+
+[[flatpak.permissions]]
+arg = "--device=dri"
+reason = "GPU rendering through Vulkan"
+
+[[flatpak.permissions]]
+arg = "--socket=pulseaudio"
+reason = "Sound for animated and media pages"
+
+# What the reader opens, which the desktop entry and the AppStream metadata
+# advertise. `still` extensions are the image providers' own lists, and `zip`
+# extensions are the ZIP book defaults, so a new format cannot be missed here.
+[[formats]]
+kind = "folder"
+extensions = []
+mime = ["inode/directory"]
+
+[[formats]]
+kind = "zip"
+extensions = ["zip"]
+mime = ["application/zip"]
+
+[[formats]]
+kind = "zip"
+extensions = ["cbz"]
+mime = ["application/vnd.comicbook+zip", "application/x-cbz"]
+
+[[formats]]
+kind = "archive-worker"
+extensions = ["cbr"]
+mime = ["application/vnd.comicbook-rar", "application/x-cbr"]
+
+[[formats]]
+kind = "still"
+extensions = ["png"]
+mime = ["image/png"]
+
+[[formats]]
+kind = "still"
+extensions = ["jpg", "jpeg"]
+mime = ["image/jpeg"]
+
+[[formats]]
+kind = "still"
+extensions = ["gif"]
+mime = ["image/gif"]
+
+[[formats]]
+kind = "still"
+extensions = ["bmp"]
+mime = ["image/bmp"]
+
+[[formats]]
+kind = "still"
+extensions = ["tif", "tiff"]
+mime = ["image/tiff"]
+
+[[formats]]
+kind = "still"
+extensions = ["webp"]
+mime = ["image/webp"]
+
+[[formats]]
+kind = "still"
+extensions = ["ico"]
+mime = ["image/vnd.microsoft.icon"]
+
+[[formats]]
+kind = "still"
+extensions = ["dds"]
+mime = ["image/vnd.ms-dds"]
+
+[[formats]]
+kind = "still"
+extensions = ["qoi"]
+mime = ["image/qoi"]

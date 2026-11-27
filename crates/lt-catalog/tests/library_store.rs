@@ -331,6 +331,41 @@ fn folder_and_loose_memory_retain_native_selectors() {
         catalog = Catalog::open(&database).unwrap();
         assert_eq!(catalog.book(id).unwrap().unwrap().memory, Some(saved));
     }
+
+    let nested = PageLocator {
+        root: root.clone(),
+        occurrence: OccurrenceLocator {
+            selector: PageSelector::Nested {
+                containers: Arc::from([
+                    lt_core::locator::ContainerStep::File(std::path::PathBuf::from(
+                        "vol 1/ch01.cbz",
+                    )),
+                    lt_core::locator::ContainerStep::Member {
+                        raw_name: Arc::from(b"inner.zip".as_slice()),
+                        duplicate: 1,
+                    },
+                ]),
+                raw_name: Arc::from(b"001.png".as_slice()),
+                duplicate: 2,
+            },
+            evidence: PageEvidence::NestedMember {
+                archive: Some(file),
+                size: Some(128),
+                digest: Some([0x5a; 32]),
+            },
+        },
+    };
+    let mut saved_nested = memory("vol 1/ch01.cbz/inner.zip/001.png");
+    saved_nested.occurrence = Some(SavedOccurrence::Exact(nested));
+    catalog
+        .write(|writer| writer.set_memory(id, &saved_nested, None))
+        .unwrap();
+    drop(catalog);
+    catalog = Catalog::open(&database).unwrap();
+    assert_eq!(
+        catalog.book(id).unwrap().unwrap().memory,
+        Some(saved_nested)
+    );
 }
 
 #[test]

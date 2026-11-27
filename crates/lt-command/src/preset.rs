@@ -8,7 +8,7 @@
 
 use lt_core::book_setting::ReadOrder;
 
-use crate::{Argument, CommandSpec, InputScheme, Invocation, ParameterSchema};
+use crate::{Argument, CommandSpec, InputScheme, Invocation, LegacyBinding, ParameterSchema};
 
 /// `Command.PresetPageReadOrder`: the reading direction the default shortcuts
 /// assume. NeeView's default is `RightToLeft`, the base the table is written
@@ -149,16 +149,21 @@ impl InputSettings {
     }
 }
 
-/// One default shortcut of a command, as a single trigger spelling.
+/// One default binding of a command, as a single spelling.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresetShortcut {
-    /// Which of the command's upstream names the shortcut belongs to; native
-    /// shortcuts belong to the first.
+    /// Which of the command's upstream names the binding belongs to; native
+    /// bindings belong to the first.
     pub variant: u8,
-    /// One trigger in NeeView's spelling, such as `LeftClick`.
+    /// One trigger in NeeView's spelling, such as `LeftClick`, or a key
+    /// sequence of Leafturn's, its chords separated by spaces (`Ctrl+K I`).
+    /// A mouse gesture is NeeView's stroke letters (`UD`) and a touch is its
+    /// tap zone (`TouchL1`).
     pub trigger: String,
-    /// The parameter the shortcut supplies. `None` is the command's default.
+    /// The parameter the binding supplies. `None` is the command's default.
     pub argument: Option<Argument>,
+    /// Leafturn adds the binding, rather than NeeView's preset.
+    pub native: bool,
 }
 
 fn swap_wheel(shortcut: &str) -> String {
@@ -175,8 +180,9 @@ impl CommandSpec {
     /// left-to-right preset a command in a pair takes its partner's, with the
     /// wheel directions exchanged. Leafturn then removes the tokens in
     /// [`crate::LegacyBinding::reader_drop`], which `page.left` and
-    /// `page.right` own, and adds its native shortcut. Native shortcuts name
-    /// a place, not a direction, so a reversible command's never reverses.
+    /// `page.right` own, and adds its native shortcuts, which come first and
+    /// may be key sequences. Native shortcuts name a place, not a direction,
+    /// so a reversible command's never reverses.
     pub fn preset_shortcuts(&self, preset: Preset) -> Vec<PresetShortcut> {
         let native_argument = match self.parameters {
             ParameterSchema::Optional(Argument::Reversible(_)) => Some(Argument::Reversible(false)),
@@ -190,14 +196,12 @@ impl CommandSpec {
                 variant: 0,
                 trigger: trigger.to_owned(),
                 argument: native_argument,
+                native: true,
             })
             .collect();
         let swapped = preset.order == PageReadOrder::LeftToRight;
         for (variant, binding) in self.legacy.iter().enumerate() {
-            let source = match self.pair {
-                Some(partner) if swapped => &partner.spec().legacy[0],
-                _ => binding,
-            };
+            let source = self.preset_source(binding, preset);
             let upstream = source.preset_shortcut(preset.scheme);
             let upstream = if swapped && self.pair.is_some() {
                 swap_wheel(upstream)
@@ -213,9 +217,66 @@ impl CommandSpec {
                         variant: u8::try_from(variant).expect("a command has few upstream names"),
                         trigger: trigger.to_owned(),
                         argument: binding.argument,
+                        native: false,
                     }),
             );
         }
         shortcuts
+    }
+
+    /// The mouse gestures the command has under `preset`, as NeeView's
+    /// stroke letters (`UD`). The input scheme leaves gestures alone; a
+    /// left-to-right preset gives a command in a pair its partner's, as
+    /// `CommandTable.CreateDefaultMemento` does.
+    pub fn preset_gestures(&self, preset: Preset) -> Vec<PresetShortcut> {
+        self.legacy
+            .iter()
+            .enumerate()
+            .filter_map(|(variant, binding)| {
+                let gesture = self.preset_source(binding, preset).mouse_gesture;
+                (!gesture.is_empty()).then(|| PresetShortcut {
+                    variant: u8::try_from(variant).expect("a command has few upstream names"),
+                    trigger: gesture.to_owned(),
+                    argument: binding.argument,
+                    native: false,
+                })
+            })
+            .collect()
+    }
+
+    /// The tap zones the command has in every preset (`TouchL1`). Touch stays
+    /// with its command whatever the reading order.
+    pub fn preset_touches(&self) -> Vec<PresetShortcut> {
+        self.legacy
+            .iter()
+            .enumerate()
+            .flat_map(|(variant, binding)| {
+                binding
+                    .touch
+                    .split(',')
+                    .filter(|zone| !zone.is_empty())
+                    .map(move |zone| PresetShortcut {
+                        variant: u8::try_from(variant).expect("a command has few upstream names"),
+                        trigger: zone.to_owned(),
+                        argument: binding.argument,
+                        native: false,
+                    })
+            })
+            .collect()
+    }
+
+    /// The upstream name whose defaults `binding` takes under `preset`: its
+    /// own, or under a left-to-right preset its partner's.
+    fn preset_source(
+        &self,
+        binding: &'static LegacyBinding,
+        preset: Preset,
+    ) -> &'static LegacyBinding {
+        match self.pair {
+            Some(partner) if preset.order == PageReadOrder::LeftToRight => {
+                &partner.spec().legacy[0]
+            }
+            _ => binding,
+        }
     }
 }

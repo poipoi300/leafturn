@@ -1620,19 +1620,19 @@
     { "from": "FocusNextAppCommand", "to": "FocusNextApp", "since": 38 }
   ],
   "drag_actions": [
-    { "name": "Angle", "default_key": "Shift+LeftButton" },
-    { "name": "AngleSlider", "default_key": "" },
-    { "name": "Scale", "default_key": "" },
-    { "name": "ScaleSlider", "default_key": "Ctrl+LeftButton" },
-    { "name": "BaseScale", "default_key": "" },
-    { "name": "BaseScaleSlider", "default_key": "" },
-    { "name": "FlipHorizontal", "default_key": "Alt+LeftButton" },
-    { "name": "FlipVertical", "default_key": "" },
-    { "name": "Move", "default_key": "LeftButton" },
-    { "name": "MoveScale", "default_key": "" },
-    { "name": "MarqueeZoom", "default_key": "" },
-    { "name": "WindowMove", "default_key": "RightButton+LeftButton" },
-    { "name": "Gesture", "default_key": "RightButton" }
+    { "name": "Angle", "default_key": "Shift+LeftButton", "parameter": null },
+    { "name": "AngleSlider", "default_key": "", "parameter": "SensitiveDragActionParameter" },
+    { "name": "Scale", "default_key": "", "parameter": null },
+    { "name": "ScaleSlider", "default_key": "Ctrl+LeftButton", "parameter": "SensitiveDragActionParameter" },
+    { "name": "BaseScale", "default_key": "", "parameter": null },
+    { "name": "BaseScaleSlider", "default_key": "", "parameter": "SensitiveDragActionParameter" },
+    { "name": "FlipHorizontal", "default_key": "Alt+LeftButton", "parameter": null },
+    { "name": "FlipVertical", "default_key": "", "parameter": null },
+    { "name": "Move", "default_key": "LeftButton", "parameter": "MoveDragActionParameter" },
+    { "name": "MoveScale", "default_key": "", "parameter": "MoveScaleDragActionParameter" },
+    { "name": "MarqueeZoom", "default_key": "", "parameter": null },
+    { "name": "WindowMove", "default_key": "RightButton+LeftButton", "parameter": null },
+    { "name": "Gesture", "default_key": "RightButton", "parameter": null }
   ],
   "drag_parameters": {
     "MoveScale": {

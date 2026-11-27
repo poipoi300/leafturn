@@ -170,6 +170,7 @@ impl FaultSession {
             page_count: 0,
             orientation: if self.mode == Mode::BadDescribe { 9 } else { 0 },
             icc_profile: None,
+            color: lt_format_api::ColorInfo::default(),
             modes: DecodeModes {
                 full: true,
                 scaled: false,

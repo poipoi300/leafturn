@@ -15,13 +15,13 @@ use lt_core::{
     reading::Turn,
     spread::{FrameAnchor, Half, PageFrame, TurnUnit},
 };
-use lt_sched::still::{Demand, Group, Horizon};
+use lt_sched::still::{Demand, Group, Horizon, Limits};
 
 use super::{
     Command, FAILED_PAGE_SIZE, LoadedFrame, Navigation, PageSeed, ReaderOptions,
     decode::{
-        Client, DecodeFailure, DecodeKey, DecodeUrgency, DetailHint, Fetch, PagePixels, Quality,
-        Ready, ScheduledBook, Shown, StartPage,
+        Client, DecodeCredit, DecodeFailure, DecodeKey, DecodeUrgency, DetailHint, Fetch,
+        PagePixels, Quality, Ready, ScheduledBook, Shown, StartPage,
     },
     jump_anchor,
 };
@@ -34,6 +34,8 @@ enum Navigated {
     Moved,
     /// Nothing changed. A turn names its direction.
     Stayed(Option<Turn>),
+    /// Only a book setting the reader already shows changed.
+    Kept,
 }
 
 struct PageDemand {
@@ -45,6 +47,22 @@ struct PageDemand {
 struct Forecast {
     indices: Vec<usize>,
     keys: Vec<DecodeKey>,
+}
+
+/// A page preview asked for ahead of need.
+#[derive(Clone, Copy)]
+pub(super) struct Predicted {
+    pub(super) index: usize,
+    /// Spreads from the frame on screen.
+    pub(super) distance: u8,
+}
+
+/// The detail of a page on screen, asked for when the frame began because
+/// the last frame had prefetched it. Its pixels wait here until the frame's
+/// previews are drawn and refinement takes them.
+struct Carried {
+    index: usize,
+    pixels: Option<PagePixels>,
 }
 
 struct ReadState {
@@ -59,10 +77,14 @@ struct ReadState {
     epoch: u64,
     horizon: Horizon,
     dimensions: HashMap<usize, (f64, f64)>,
-    predicted: HashMap<DecodeKey, usize>,
+    predicted: HashMap<DecodeKey, Predicted>,
     prefetched: HashMap<usize, Option<DetailHint>>,
+    /// The next spread's pages whose detail the frame asked for, with the
+    /// hint it asked under. A turn onto them carries that decode along.
+    prefetched_detail: HashMap<usize, DetailHint>,
     next: Option<Forecast>,
     current: Vec<PageDemand>,
+    carried: HashMap<DecodeKey, Carried>,
     detail: HashMap<DecodeKey, usize>,
     detail_error: Option<String>,
     preview_sent: bool,
@@ -106,8 +128,10 @@ impl ReadState {
             dimensions: HashMap::new(),
             predicted: HashMap::new(),
             prefetched: HashMap::new(),
+            prefetched_detail: HashMap::new(),
             next: None,
             current: Vec::new(),
+            carried: HashMap::new(),
             detail: HashMap::new(),
             detail_error: None,
             preview_sent: false,
@@ -140,7 +164,7 @@ impl ReadState {
     }
 
     fn can_navigate(&self, command: Command) -> bool {
-        if matches!(command, Command::Jump(..)) {
+        if matches!(command, Command::Jump(..) | Command::Profile(_)) {
             return true;
         }
         // If unknown dimensions can still change pairing or a divided half,
@@ -164,7 +188,7 @@ impl ReadState {
                 if let Some(anchor) = frame.step(direction, unit, self.count) {
                     let target = self.frame(anchor, true);
                     let predicted = (target.first()..=target.last())
-                        .all(|page| self.predicted.values().any(|index| *index == page));
+                        .all(|page| self.predicted.values().any(|other| other.index == page));
                     let ready = (target.first()..=target.last())
                         .all(|page| self.prefetched.contains_key(&page));
                     self.horizon.turn(now, predicted, ready);
@@ -194,6 +218,10 @@ impl ReadState {
                     return Navigated::Moved;
                 }
             }
+            Command::Profile(id) => {
+                self.options.book.effect_profile_id = id;
+                return Navigated::Kept;
+            }
             Command::Sort(command) => {
                 let current = self.options.book.sort_mode;
                 let mode = command.mode(current);
@@ -207,8 +235,7 @@ impl ReadState {
                     self.thumbnails = book.thumbnails();
                     // Geometry and forecasts refer to the previous ordinals.
                     self.dimensions.clear();
-                    self.predicted.clear();
-                    self.prefetched.clear();
+                    self.forget_prefetch();
                     self.horizon = Horizon::default();
                     return Navigated::Moved;
                 }
@@ -223,10 +250,14 @@ impl ReadState {
         self.edge = None;
         self.refined = false;
         self.current.clear();
+        self.carried.clear();
         self.detail.clear();
         self.detail_error = None;
         self.predicted.clear();
         self.prefetched.clear();
+        // The detail decodes the last frame started for the pages now on
+        // screen. This frame carries them instead of starting them again.
+        let hints = std::mem::take(&mut self.prefetched_detail);
         self.next = None;
         let frame = self.frame(self.anchor, true);
         let now = client.now();
@@ -255,6 +286,34 @@ impl ReadState {
             };
             self.current.push(PageDemand { index, key, result });
         }
+        // Each carried detail waits for every preview of the frame, as
+        // refinement would, so no page waits on another's detail to draw.
+        let previews: Vec<DecodeKey> = self
+            .current
+            .iter()
+            .filter_map(|page| page.key.clone())
+            .collect();
+        for page in &self.current {
+            if page.key.is_none() {
+                continue;
+            }
+            let Some(&hint) = hints.get(&page.index) else {
+                continue;
+            };
+            let Some(fetch) =
+                carried_detail(book, client.limits(), page.index, hint, &previews, now)
+            else {
+                continue;
+            };
+            self.carried.insert(
+                fetch.job.key.clone(),
+                Carried {
+                    index: page.index,
+                    pixels: None,
+                },
+            );
+            jobs.push(fetch);
+        }
         let (behind, ahead) = self.horizon.reach();
         let backward = match self.direction {
             Turn::Next => Turn::Previous,
@@ -271,7 +330,7 @@ impl ReadState {
                 let indices = (spread.first()..=spread.last())
                     .filter(|index| {
                         !self.current.iter().any(|page| page.index == *index)
-                            && !self.predicted.values().any(|other| *other == *index)
+                            && !self.predicted.values().any(|other| other.index == *index)
                     })
                     .collect::<Vec<_>>();
                 let prefetch = indices
@@ -298,7 +357,8 @@ impl ReadState {
                 let mut keys = Vec::new();
                 for (index, job) in indices.iter().copied().zip(prefetch) {
                     let key = job.key.clone();
-                    self.predicted.insert(key.clone(), index);
+                    self.predicted
+                        .insert(key.clone(), Predicted { index, distance });
                     keys.push(key);
                     jobs.push(Fetch {
                         job,
@@ -314,7 +374,7 @@ impl ReadState {
             // The neighbor may be omitted from the drawable frame precisely
             // because its known dimensions exclude it from a spread.
             self.anchor.index().abs_diff(*index) <= 1
-                || self.predicted.values().any(|other| *other == *index)
+                || self.predicted.values().any(|other| other.index == *index)
         });
         client.submit(self.epoch, true, jobs);
     }
@@ -323,7 +383,8 @@ impl ReadState {
         if ready.epoch != self.epoch {
             return false;
         }
-        if let Some(&index) = self.predicted.get(ready.key.as_ref()) {
+        if let Some(&predicted) = self.predicted.get(ready.key.as_ref()) {
+            let index = predicted.index;
             match ready.value {
                 Ok(value) => {
                     self.dimensions.insert(index, value.dimensions());
@@ -331,24 +392,24 @@ impl ReadState {
                     self.prefetch_detail(client, book);
                 }
                 Err(DecodeFailure::Credit { bytes, .. }) => {
-                    if let Ok(job) = book.job(
-                        index,
-                        Quality::Preview,
-                        None,
-                        DecodeUrgency::PrefetchRetry(bytes),
-                        client.limits(),
-                    ) {
-                        client.submit(
-                            self.epoch,
-                            false,
-                            vec![Fetch {
-                                job,
-                                demand: demand(Group::Imminent, client.now(), 1),
-                            }],
-                        );
+                    if let Some(fetch) =
+                        prefetch_retry(book, client.limits(), predicted, bytes, client.now())
+                    {
+                        client.submit(self.epoch, false, vec![fetch]);
                     }
                 }
                 Err(_) => {}
+            }
+            return false;
+        }
+        if let Some(carried) = self.carried.get_mut(ready.key.as_ref()) {
+            // Held until refinement, so its pixels stay resident. One that
+            // failed leaves refinement to ask for the detail itself.
+            match ready.value {
+                Ok(value) => carried.pixels = Some(value),
+                Err(_) => {
+                    self.carried.remove(ready.key.as_ref());
+                }
             }
             return false;
         }
@@ -439,47 +500,84 @@ impl ReadState {
                         client.limits(),
                     )
                     .ok()?;
-                let mut demand = demand(Group::Imminent, now, 2);
+                // The detail is the next spread's, as near the reader as its
+                // previews: farther previews must not displace it.
+                let mut demand = demand(Group::Imminent, now, 1);
                 demand.earliest = self.horizon.detail_after();
                 demand.after.clone_from(&next.keys);
+                self.prefetched_detail.insert(index, hint);
                 Some(Fetch { job, demand })
             })
             .collect();
         client.submit(self.epoch, false, jobs);
     }
 
-    fn refine(&mut self, client: &Client, book: &impl ScheduledBook, frame: PageFrame) {
+    /// Forgets what was asked for ahead of need, once the pages it names may
+    /// be other pages.
+    fn forget_prefetch(&mut self) {
+        self.predicted.clear();
+        self.prefetched.clear();
+        self.prefetched_detail.clear();
+    }
+
+    /// Asks for the detail of the drawn frame's pages. A carried detail is
+    /// not asked for again: one already here is shown, and one still on its
+    /// way is awaited. Says whether a page took detail pixels.
+    fn refine(&mut self, client: &Client, book: &impl ScheduledBook, frame: PageFrame) -> bool {
         let now = client.now();
-        let jobs = self
-            .current
-            .iter()
-            .filter_map(|page| {
-                if !(frame.first()..=frame.last()).contains(&page.index) {
-                    return None;
-                }
-                let hint = page.result.as_ref()?.as_ref().ok()?.detail()?;
-                let job = match book.job(
-                    page.index,
-                    Quality::Detail,
-                    Some(hint),
-                    DecodeUrgency::Visible,
-                    client.limits(),
-                ) {
-                    Ok(job) => job,
-                    Err(error) => {
-                        self.detail_error =
-                            Some(format!("Page {} detail — {error}", page.index + 1));
-                        return None;
-                    }
-                };
-                self.detail.insert(job.key.clone(), page.index);
-                Some(Fetch {
-                    job,
-                    demand: demand(Group::VisibleRefinement, now, 0),
-                })
-            })
+        let mut carried: HashMap<usize, (DecodeKey, Option<PagePixels>)> = self
+            .carried
+            .drain()
+            .map(|(key, carried)| (carried.index, (key, carried.pixels)))
             .collect();
-        client.submit(self.epoch, false, jobs);
+        let mut refined = false;
+        let mut jobs = Vec::new();
+        for page in &mut self.current {
+            if !(frame.first()..=frame.last()).contains(&page.index) {
+                continue;
+            }
+            let Some(Ok(preview)) = &page.result else {
+                continue;
+            };
+            let Some(hint) = preview.detail() else {
+                continue;
+            };
+            match carried.remove(&page.index) {
+                Some((_, Some(pixels))) => {
+                    page.result = Some(Ok(pixels));
+                    refined = true;
+                    continue;
+                }
+                Some((key, None)) => {
+                    self.detail.insert(key, page.index);
+                    continue;
+                }
+                None => {}
+            }
+            let job = match book.job(
+                page.index,
+                Quality::Detail,
+                Some(hint),
+                DecodeUrgency::Visible,
+                client.limits(),
+            ) {
+                Ok(job) => job,
+                Err(error) => {
+                    self.detail_error = Some(format!("Page {} detail — {error}", page.index + 1));
+                    continue;
+                }
+            };
+            self.detail.insert(job.key.clone(), page.index);
+            jobs.push(Fetch {
+                job,
+                demand: demand(Group::VisibleRefinement, now, 0),
+            });
+        }
+        self.refined |= refined;
+        if !jobs.is_empty() {
+            client.submit(self.epoch, false, jobs);
+        }
+        refined
     }
 
     /// Tells the book what settled on screen, once per change.
@@ -563,6 +661,58 @@ fn demand(group: Group, now: Duration, distance: u8) -> Demand<DecodeKey> {
     }
 }
 
+/// A predicted preview again, with the credit its decode measured, at the
+/// distance it was forecast from.
+pub(super) fn prefetch_retry(
+    book: &impl ScheduledBook,
+    limits: Limits,
+    predicted: Predicted,
+    credit: DecodeCredit,
+    now: Duration,
+) -> Option<Fetch> {
+    let job = book
+        .job(
+            predicted.index,
+            Quality::Preview,
+            None,
+            DecodeUrgency::PrefetchRetry(credit),
+            limits,
+        )
+        .ok()?;
+    Some(Fetch {
+        job,
+        demand: demand(Group::Imminent, now, predicted.distance),
+    })
+}
+
+/// The detail of a page the last frame prefetched, now on screen. It joins
+/// the replacement demand, so a prefetch decode still running is promoted
+/// to visible work rather than cancelled and started over, and one already
+/// resident stays wanted. It waits for the frame's previews as `refine`
+/// does, and `refine` takes its result after the preview frame.
+pub(super) fn carried_detail(
+    book: &impl ScheduledBook,
+    limits: Limits,
+    index: usize,
+    hint: DetailHint,
+    previews: &[DecodeKey],
+    now: Duration,
+) -> Option<Fetch> {
+    // The same lease the prefetch asked for, so the work matches it.
+    let job = book
+        .job(
+            index,
+            Quality::Detail,
+            Some(hint),
+            DecodeUrgency::Prefetch,
+            limits,
+        )
+        .ok()?;
+    let mut demand = demand(Group::VisibleRefinement, now, 0);
+    demand.after = previews.to_vec();
+    Some(Fetch { job, demand })
+}
+
 enum Event {
     Input(Result<Navigation, async_channel::RecvError>),
     Ready(Result<Ready, async_channel::RecvError>),
@@ -583,6 +733,7 @@ pub(super) async fn run(
     loop {
         let mut moved = false;
         let mut stayed = false;
+        let mut kept = false;
         let mut edge = None;
         while pending
             .front()
@@ -598,7 +749,13 @@ pub(super) async fn run(
                     stayed = true;
                     edge = turn.or(edge);
                 }
+                Navigated::Kept => kept = true,
             }
+        }
+        if kept && !moved && state.preview_sent {
+            // The book hears the frame it shows with the setting as it is
+            // now; a frame still to come tells it then.
+            state.remember(&mut book);
         }
         if stayed && !moved && state.preview_sent && state.drawable() {
             // A turn that moved nowhere keeps the demands and pixels of the
@@ -645,6 +802,8 @@ pub(super) async fn run(
                         state.listing = book.listing();
                         state.thumbnails = book.thumbnails();
                         state.dimensions.clear();
+                        // Ordinals moved: what was prefetched names other pages.
+                        state.forget_prefetch();
                         state.begin(&client, &book);
                         continue;
                     }
@@ -657,8 +816,8 @@ pub(super) async fn run(
                     }
                 }
             }
-            state.refine(&client, &book, frame);
-            if state.detail_error.is_some()
+            let refined = state.refine(&client, &book, frame);
+            if (refined || state.detail_error.is_some())
                 && completed
                     .send(Ok(state.loaded(&client, true)))
                     .await

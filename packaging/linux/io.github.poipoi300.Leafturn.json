@@ -1,0 +1,47 @@
+{
+  "id": "io.github.poipoi300.Leafturn",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "25.08",
+  "sdk": "org.freedesktop.Sdk",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
+  "command": "lt-app",
+  "finish-args": [
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--socket=pulseaudio"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin",
+    "env": {
+      "CARGO_HOME": "/run/build/leafturn/cargo",
+      "CARGO_NET_OFFLINE": "true",
+      "CONST_RANDOM_SEED": "io.github.poipoi300.Leafturn",
+      "RUSTC_WRAPPER": "",
+      "RUSTFLAGS": ""
+    }
+  },
+  "modules": [
+    {
+      "name": "leafturn",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cargo --offline build --release --locked --bin lt-app --bin lt-archive-worker",
+        "install -Dm755 target/release/lt-app /app/bin/lt-app",
+        "install -Dm755 target/release/lt-archive-worker /app/bin/lt-archive-worker",
+        "install -Dm644 packaging/linux/io.github.poipoi300.Leafturn.desktop /app/share/applications/io.github.poipoi300.Leafturn.desktop",
+        "install -Dm644 packaging/linux/io.github.poipoi300.Leafturn.metainfo.xml /app/share/metainfo/io.github.poipoi300.Leafturn.metainfo.xml",
+        "install -Dm644 packaging/linux/io.github.poipoi300.Leafturn.svg /app/share/icons/hicolor/scalable/apps/io.github.poipoi300.Leafturn.svg",
+        "install -Dm644 NOTICE /app/share/licenses/io.github.poipoi300.Leafturn/NOTICE",
+        "install -Dm644 LICENSE-MIT /app/share/licenses/io.github.poipoi300.Leafturn/LICENSE-MIT",
+        "install -Dm644 LICENSE-APACHE /app/share/licenses/io.github.poipoi300.Leafturn/LICENSE-APACHE",
+        "cargo --offline run --locked -p xtask -- linux-notices /app/share/licenses/io.github.poipoi300.Leafturn/THIRD-PARTY-NOTICES.txt"
+      ],
+      "sources": [
+        { "type": "dir", "path": "../..", "skip": ["target", "ref", ".git", ".flatpak-builder", "build-dir"] },
+        "cargo-sources.json"
+      ]
+    }
+  ]
+}

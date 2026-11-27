@@ -85,6 +85,10 @@ pub struct ValueType {
 pub struct ConfigProperty {
     /// Dotted JSON path below `Config`.
     pub path: String,
+    /// Upstream's C# type: the config class of an object (`ViewConfig`),
+    /// which names its properties' text keys.
+    #[serde(rename = "type")]
+    pub type_name: String,
     /// Type and default.
     #[serde(flatten)]
     pub value: ValueType,
@@ -148,6 +152,8 @@ pub struct CommandAlias {
 pub struct DragAction {
     /// Action name.
     pub name: String,
+    /// Source parameter class, if the action accepts parameters.
+    pub parameter: Option<String>,
 }
 
 /// An enumeration member.
@@ -186,8 +192,8 @@ pub struct Schema {
     pub input_schemes: BTreeMap<String, BTreeMap<String, String>>,
     /// Retired command names by old name.
     pub command_aliases: BTreeMap<String, Option<String>>,
-    /// Drag action names.
-    pub drag_actions: Vec<String>,
+    /// Parameter classes by drag action name.
+    pub drag_actions: BTreeMap<String, Option<String>>,
     /// Drag-action parameter types by discriminator.
     pub drag_parameters: BTreeMap<String, Parameter>,
 }
@@ -229,7 +235,7 @@ impl Schema {
             drag_actions: raw
                 .drag_actions
                 .into_iter()
-                .map(|action| action.name)
+                .map(|action| (action.name, action.parameter))
                 .collect(),
             drag_parameters: raw.drag_parameters,
         })
@@ -292,7 +298,7 @@ mod tests {
         );
         assert_eq!(schema.command_aliases["ToggleVisibleTitleBar"], None);
         assert_eq!(schema.input_schemes["TypeB"]["NextPage"], "Left,WheelDown");
-        assert!(schema.drag_actions.contains(&"Move".to_owned()));
+        assert!(schema.drag_actions.contains_key("Move"));
         assert_eq!(
             schema.drag_parameters["MoveScale"].class,
             "MoveScaleDragActionParameter"

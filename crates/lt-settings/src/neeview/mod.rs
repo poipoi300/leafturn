@@ -21,6 +21,7 @@ pub mod schema;
 pub mod settings;
 pub mod source;
 pub mod time;
+mod visual_settings;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,6 +89,8 @@ pub struct ImportPlan {
     pub themes: BTreeSet<String>,
     /// Counts, losses, conflicts and unresolved locations.
     pub report: Report,
+    unresolved_background_image: bool,
+    incompatible_shortcuts: BTreeSet<String>,
 }
 
 /// The tables of an [`ImportPlan`] that are the source's whole state, so that
@@ -295,6 +298,7 @@ impl ImportPlan {
 struct Reader<'a> {
     profile: &'a Profile,
     files: Vec<FileSummary>,
+    files_not_listed: usize,
 }
 
 impl Reader<'_> {
@@ -309,11 +313,15 @@ impl Reader<'_> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        self.files.push(FileSummary {
-            name: name.to_owned(),
-            format,
-            hand_edited: dialect == Dialect::Relaxed,
-        });
+        if self.files.len() < report::LISTED_UNMAPPED {
+            self.files.push(FileSummary {
+                name: report::clip(name),
+                format: report::clip(&format),
+                hand_edited: dialect == Dialect::Relaxed,
+            });
+        } else {
+            self.files_not_listed += 1;
+        }
         Ok(document)
     }
 
@@ -346,6 +354,7 @@ pub fn dry_run(
     let mut reader = Reader {
         profile,
         files: Vec::new(),
+        files_not_listed: 0,
     };
     let mut stage = Stage::new(map);
 
@@ -368,7 +377,7 @@ pub fn dry_run(
             report,
         )
     };
-    let (settings, keymap, whole) = match reader.root(USER_SETTING)? {
+    let (mut settings, keymap, whole) = match reader.root(USER_SETTING)? {
         Some(mut document) => {
             let format =
                 FormatVersion::of(&document, &["NeeView"]).map_err(format_error(USER_SETTING))?;
@@ -396,19 +405,12 @@ pub fn dry_run(
             };
             let keymap =
                 commands::read_keymap(root, &settings, &scripts, schema, &mut stage.report);
-            let mistyped = stage.report.unmapped.iter().any(|unmapped| {
-                unmapped.file == USER_SETTING && matches!(unmapped.why, Why::WrongType { .. })
-            });
-            if mistyped {
+            if stage.report.mistyped(USER_SETTING) {
                 // What was read is dropped, counts included; what the file
                 // got wrong stays in the report.
-                let mut read = std::mem::replace(&mut stage.report, before);
-                let reported = stage.report.unmapped.len();
-                stage
-                    .report
-                    .unmapped
-                    .extend(read.unmapped.drain(reported..));
-                stage.report.notes.push(format!(
+                let read = std::mem::replace(&mut stage.report, before);
+                stage.report.keep_unmapped_of(read);
+                stage.report.note(format!(
                     "{USER_SETTING} holds a value of the wrong type, and NeeView loads nothing from a file it cannot deserialise; nothing from it is staged"
                 ));
                 let keymap = headers_only(&mut stage.report);
@@ -427,6 +429,25 @@ pub fn dry_run(
             (StagedSettings::default(), keymap, Whole::default())
         }
     };
+    let mut unresolved_background_image = false;
+    if let Some(image) = settings.values.get_mut(visual_settings::BACKGROUND_IMAGE)
+        && let Some(raw) = image.as_str().filter(|path| !path.is_empty())
+    {
+        if let Some(location) = paths::Location::parse(raw)
+            && let Resolution::Mapped(native) = map.resolve(&location)
+        {
+            *image = Value::String(native);
+        } else {
+            stage.report.decline(
+                USER_SETTING,
+                format!("Config.{}", visual_settings::BACKGROUND_IMAGE),
+                DeclineCategory::UnsupportedFeature,
+                "Map the NeeView image location to a native absolute path to import it",
+            );
+            *image = Value::Null;
+            unresolved_background_image = true;
+        }
+    }
     for (setting, moved) in RELOCATIONS {
         if let Some(elsewhere) = settings
             .values
@@ -434,7 +455,7 @@ pub fn dry_run(
             .and_then(Value::as_str)
             .filter(|path| !path.is_empty())
         {
-            stage.report.notes.push(format!(
+            stage.report.note(format!(
                 "{setting} keeps {moved} at {elsewhere}; only what is inside the profile was read"
             ));
         }
@@ -492,13 +513,21 @@ pub fn dry_run(
         ..
     } = stage;
     for artifact in profile.skipped_artifacts() {
-        report.decline(
-            artifact,
-            artifact,
-            DeclineCategory::CacheOrBinary,
-            "disposable cache database or plugin binary is never read or imported",
-        );
+        let (category, reason) = if source::is_declined_artifact(artifact) {
+            (
+                DeclineCategory::CacheOrBinary,
+                "disposable cache database or plugin binary",
+            )
+        } else {
+            (
+                DeclineCategory::UnsupportedFeature,
+                "unrecognized profile artifact",
+            )
+        };
+        report.decline(artifact, artifact, category, reason);
     }
+    let incompatible_shortcuts =
+        apply::report_native_dispositions(&settings, &keymap, &themes, whole, &mut report);
     report.count("themes", themes.len());
     report.count("locations", records.locations.len());
     if let Some(probe) = probe {
@@ -506,11 +535,12 @@ pub fn dry_run(
             if let Resolution::Mapped(native) = &located.resolution
                 && paths::locate(probe, native, map.style()) == Found::Missing
             {
-                report.missing.push(format!("{} -> {native}", key.0));
+                report.missing_path(format!("{} -> {native}", key.0));
             }
         }
     }
     report.files = reader.files;
+    report.files_not_listed = reader.files_not_listed;
     Ok(ImportPlan {
         fingerprint: profile.fingerprint(),
         whole,
@@ -520,5 +550,7 @@ pub fn dry_run(
         search_histories,
         themes,
         report,
+        unresolved_background_image,
+        incompatible_shortcuts,
     })
 }

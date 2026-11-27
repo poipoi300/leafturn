@@ -1,21 +1,17 @@
-//! Single-transaction staged apply of a NeeView [`ImportPlan`] into a Leafturn
-//! profile (`settings.toml`, `keymap.toml`, `library.sqlite`, and
-//! `neeview-import-state.json`).
-//!
-//! Every target file is validated before anything is touched, every dirty
-//! output is staged and synced in temporary files beside its destination, and
-//! every commit step is protected by a rollback journal. A second apply of the
-//! same source and path map is a pure no-op that touches zero files and zero
-//! database rows.
+//! Applies a reviewed NeeView import to Leafturn's settings, keymap and
+//! library. Configuration files are staged under their save locks, with synced
+//! copies for rollback on errors. The catalog performs its own SQLite merge
+//! transaction and keeps the batch for catalog rollback.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use lt_catalog::library::{Resolution, Timestamp};
-use lt_catalog::store::{BookResolution, Catalog, ReadingMemory, StoreError};
+use lt_catalog::library::{RecordKind, Records, Timestamp};
+use lt_catalog::store::{Catalog, ImportError, ImportOutcome, StoreError};
 use lt_command::{
     InputScheme, LegacyName, LegacyResolution, PageReadOrder, Preset, resolve_neeview,
 };
@@ -30,13 +26,14 @@ use serde_json::Value;
 use tempfile::NamedTempFile;
 
 use crate::keymap::{KeymapFile, KeymapLoad, KeymapLoadError};
-use crate::native::{LoadError, LoadOutcome, NativeSettings, SettingsFile};
+use crate::native::{LoadError, LoadOutcome, NativeSettings, SettingsFile, store::sibling};
 
 use super::ImportPlan;
 use super::commands::{Origin, StagedKeymap};
-use super::report::{DeclineCategory, Declined};
+use super::report::{DeclineCategory, Declined, Report};
 use super::settings::StagedSettings;
 use super::source::USER_SETTING;
+use super::visual_settings;
 
 /// Current schema version of `neeview-import-state.json`.
 pub const IMPORT_STATE_SCHEMA_VERSION: u32 = 1;
@@ -96,6 +93,39 @@ impl ProfileTarget {
     pub fn import_state_path(&self) -> PathBuf {
         self.data_dir.join(IMPORT_STATE_FILE)
     }
+
+    /// Whether this profile has yet to use or dismiss the first-run wizard.
+    #[must_use]
+    pub fn needs_first_run_import(&self) -> bool {
+        [
+            self.settings_path(),
+            sibling(&self.settings_path(), ".previous"),
+            self.keymap_path(),
+            sibling(&self.keymap_path(), ".previous"),
+            self.library_path(),
+            self.import_state_path(),
+            self.skip_marker(),
+        ]
+        .iter()
+        .all(|path| matches!(path.try_exists(), Ok(false)))
+    }
+
+    /// Records the user's choice to start with a fresh profile.
+    pub fn dismiss_first_run_import(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.data_dir)?;
+        let marker = self.skip_marker();
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&marker)?
+            .sync_all()?;
+        sync_parent(&marker)
+    }
+
+    fn skip_marker(&self) -> PathBuf {
+        self.data_dir.join("neeview-import-skipped")
+    }
 }
 
 /// Which target file a commit step replaces.
@@ -146,9 +176,15 @@ pub enum ProfileApplyError {
     /// Computed keymap overrides failed validation/encoding before any commit.
     #[error("could not encode imported keymap: {0}")]
     KeymapEncode(#[from] keymap_file::EncodeError),
-    /// Catalog inspection or staging failed before any commit.
+    /// The current or staged catalog could not be opened.
     #[error("catalog error: {0}")]
     Catalog(#[from] StoreError),
+    /// The v3 catalog rejected the staged records.
+    #[error(transparent)]
+    CatalogImport(#[from] ImportError),
+    /// An import failed and some profile files could not be restored.
+    #[error("import failed and profile rollback was incomplete: {0}")]
+    RollbackIncomplete(Box<ProfileApplyError>),
     /// Staging a temporary file or directory creation failed before commit.
     #[error("staging failed at {path}: {source}")]
     StageIo {
@@ -184,19 +220,6 @@ pub struct KeymapApplySummary {
     pub unparsed_triggers: usize,
 }
 
-/// One persisted playlist item stored in `neeview-import-state.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PersistedPlaylistItem {
-    /// Canonical NeeView location key.
-    pub target: String,
-    /// Resolved native path, if mapped.
-    pub mapped_path: Option<String>,
-    /// Optional display name.
-    pub name: Option<String>,
-    /// Whether upstream marked the entry unlinked.
-    pub unlinked: bool,
-}
-
 /// Durable non-SQLite metadata persisted in `neeview-import-state.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedImportState {
@@ -206,18 +229,9 @@ pub struct PersistedImportState {
     pub sources: BTreeSet<String>,
     /// Merged search histories by NeeView list name.
     pub search_histories: BTreeMap<String, Vec<String>>,
-    /// Imported custom theme filenames.
-    pub themes: BTreeSet<String>,
-    /// Imported script filenames (kept disabled until reviewed).
-    pub scripts: BTreeSet<String>,
-    /// Imported playlists keyed by `.nvpls` filename.
-    pub playlists: BTreeMap<String, Vec<PersistedPlaylistItem>>,
-    /// Bookmark folder paths and their ordering positions.
-    pub bookmark_folders: BTreeMap<String, usize>,
-    /// Quick-access entries keyed by `folder::target::occurrence`.
-    pub quick_access: BTreeMap<String, Option<String>>,
-    /// Bookshelf folder states keyed by canonical NeeView location key.
-    pub folder_states: BTreeMap<String, Option<String>>,
+    /// Settings source whose custom background image still needs a path mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_background_image: Option<String>,
 }
 
 impl Default for PersistedImportState {
@@ -226,12 +240,7 @@ impl Default for PersistedImportState {
             schema_version: IMPORT_STATE_SCHEMA_VERSION,
             sources: BTreeSet::new(),
             search_histories: BTreeMap::new(),
-            themes: BTreeSet::new(),
-            scripts: BTreeSet::new(),
-            playlists: BTreeMap::new(),
-            bookmark_folders: BTreeMap::new(),
-            quick_access: BTreeMap::new(),
-            folder_states: BTreeMap::new(),
+            pending_background_image: None,
         }
     }
 }
@@ -249,19 +258,28 @@ pub struct ProfileApplyReport {
     pub catalog_written: bool,
     /// Whether `neeview-import-state.json` was written.
     pub import_state_written: bool,
-    /// Number of books inserted or updated in `library.sqlite`.
+    /// Number of book memories inserted or updated in `library.sqlite`.
     pub books_written: usize,
     /// Number of history rows inserted or updated in `library.sqlite`.
     pub history_written: usize,
-    /// Number of bookmark rows inserted in `library.sqlite`.
+    /// Number of bookmark leaves inserted or updated in `library.sqlite`.
     pub bookmarks_written: usize,
+    /// The catalog batch that can roll back the imported library records.
+    pub catalog_batch: Option<i64>,
+    /// Imported location records inserted or updated.
+    pub locations_written: usize,
+    /// Older library records kept out of the catalog.
+    pub catalog_stale: usize,
+    /// Incoming library records that conflicted with existing records.
+    pub catalog_conflicts: usize,
     /// Number of search history terms newly merged into `neeview-import-state.json`.
     pub search_histories_added: usize,
     /// How command shortcuts mapped onto native `keymap.toml`.
     pub keymap: KeymapApplySummary,
-    /// Additional settings declined during native conversion (e.g. unsupported
-    /// custom WPF theme or checkered canvas background).
+    /// Conversion declines specific to the target profile.
     pub declined: Vec<Declined>,
+    /// Conversion declines beyond the listing limit.
+    pub declined_not_listed: usize,
 }
 
 impl ProfileApplyReport {
@@ -321,13 +339,27 @@ impl fmt::Display for ProfileApplyReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Source fingerprint: {}", self.fingerprint)?;
         if self.is_noop() {
+            writeln!(f, "Apply result: no-op (the import made no changes)")?;
+        } else {
+            writeln!(f, "Apply result: committed")?;
+        }
+        if self.catalog_stale > 0 || self.catalog_conflicts > 0 {
             writeln!(
                 f,
-                "Apply result: no-op (profile already matches this source and path map)"
+                "  Library kept newer or conflicting records (older incoming: {}, conflicts: {})",
+                self.catalog_stale, self.catalog_conflicts
             )?;
+        }
+        if let Some(batch) = self.catalog_batch {
+            writeln!(
+                f,
+                "  Catalog import batch {batch} (locations: {})",
+                self.locations_written
+            )?;
+        }
+        if self.is_noop() {
             return Ok(());
         }
-        writeln!(f, "Apply result: committed")?;
         writeln!(f, "  settings.toml written: {}", self.settings_written)?;
         writeln!(
             f,
@@ -347,11 +379,11 @@ impl fmt::Display for ProfileApplyReport {
             "  {IMPORT_STATE_FILE} written: {} (search terms added: {})",
             self.import_state_written, self.search_histories_added
         )?;
-        if !self.declined.is_empty() {
+        if !self.declined.is_empty() || self.declined_not_listed > 0 {
             writeln!(
                 f,
                 "  Additional conversion declines: {}",
-                self.declined.len()
+                self.declined.len() + self.declined_not_listed
             )?;
             for item in &self.declined {
                 writeln!(
@@ -370,17 +402,27 @@ impl fmt::Display for ProfileApplyReport {
 /// When `whole` is `false` (no usable `UserSetting.json` was present), `base`
 /// is returned unchanged. When `whole` is `true`, every NeeView-mapped table is
 /// computed from `staged` (falling back to NeeView 46.3 defaults where absent)
-/// while preserving Leafturn-only canvas colour tuning from `base.canvas`.
+/// while preserving native preferences outside the import mapping.
 #[must_use]
 pub fn apply_settings_to_native(
     staged: &StagedSettings,
     whole: bool,
     base: &NativeSettings,
 ) -> (NativeSettings, Vec<Declined>) {
+    let mut report = Report::default();
+    let settings = map_settings(staged, whole, base, &mut report);
+    (settings, report.declined)
+}
+
+fn map_settings(
+    staged: &StagedSettings,
+    whole: bool,
+    base: &NativeSettings,
+    report: &mut Report,
+) -> NativeSettings {
     if !whole {
-        return (base.clone(), Vec::new());
+        return base.clone();
     }
-    let mut declined = Vec::new();
     let default = NativeSettings::default();
     let str_at = |path: &str| staged.values.get(path).and_then(Value::as_str);
     let bool_at = |path: &str, fallback: bool| {
@@ -392,14 +434,8 @@ pub fn apply_settings_to_native(
     };
     let f64_at = |path: &str| staged.values.get(path).and_then(Value::as_f64);
 
-    let mut current_book = staged.book_setting("BookSetting");
-    if !(current_book.base_scale.is_finite() && current_book.base_scale > 0.0) {
-        current_book.base_scale = default.current_book.base_scale;
-    }
-    let mut default_book = staged.book_setting("BookSettingDefault");
-    if !(default_book.base_scale.is_finite() && default_book.base_scale > 0.0) {
-        default_book.base_scale = default.default_book.base_scale;
-    }
+    let current_book = staged.book_setting("BookSetting");
+    let default_book = staged.book_setting("BookSettingDefault");
     let book_policy = staged.book_setting_policy();
 
     let page_end_action = match str_at("Book.PageEndAction") {
@@ -419,14 +455,12 @@ pub fn apply_settings_to_native(
         Some("Light") => ThemeType::Light,
         Some("Dark") => ThemeType::Dark,
         Some(other) => {
-            declined.push(Declined {
-                file: USER_SETTING.to_owned(),
-                at: "Config.Theme.ThemeType".to_owned(),
-                category: DeclineCategory::UnsupportedFeature,
-                reason: format!(
-                    "NeeView theme {other:?} has no built-in Leafturn equivalent; kept Dark"
-                ),
-            });
+            report.decline(
+                USER_SETTING,
+                "Config.Theme.ThemeType",
+                DeclineCategory::UnsupportedFeature,
+                format!("NeeView theme {other:?} has no built-in Leafturn equivalent; kept Dark"),
+            );
             default.theme
         }
     };
@@ -436,17 +470,10 @@ pub fn apply_settings_to_native(
         Some("Black") => BackgroundMode::Black,
         Some("White") => BackgroundMode::White,
         Some("Auto") => BackgroundMode::Auto,
-        Some(other) => {
-            declined.push(Declined {
-                file: USER_SETTING.to_owned(),
-                at: "Config.Background.BackgroundType".to_owned(),
-                category: DeclineCategory::UnsupportedFeature,
-                reason: format!(
-                    "NeeView background {other:?} has no native equivalent; kept Themed"
-                ),
-            });
-            default.background
-        }
+        Some("Check") => BackgroundMode::Check,
+        Some("CheckDark") => BackgroundMode::CheckDark,
+        Some("Custom") => BackgroundMode::Custom,
+        _ => default.background,
     };
 
     let loading_page_visible = bool_at(
@@ -472,7 +499,9 @@ pub fn apply_settings_to_native(
 
     let slider = staged.slider();
 
-    let next = NativeSettings {
+    let canvas = visual_settings::canvas(staged, &base.canvas, report);
+    let effect_profiles = visual_settings::profiles(staged, &base.effect_profiles, report);
+    NativeSettings {
         current_book,
         default_book,
         book_policy,
@@ -480,14 +509,17 @@ pub fn apply_settings_to_native(
         view_transforms,
         theme,
         background,
-        canvas: base.canvas,
+        canvas,
+        effect_profiles,
         loading_page_visible,
         loading_style,
         history,
         film_strip,
         slider,
-    };
-    (next, declined)
+        loupe: staged.loupe(),
+        mouse: staged.mouse(),
+        ..base.clone()
+    }
 }
 
 fn read_view_transforms(staged: &StagedSettings) -> TransformPreferences {
@@ -592,6 +624,180 @@ fn read_view_transforms(staged: &StagedSettings) -> TransformPreferences {
     }
 }
 
+pub(super) fn report_native_dispositions(
+    settings: &StagedSettings,
+    keymap: &StagedKeymap,
+    themes: &BTreeSet<String>,
+    whole: super::Whole,
+    report: &mut Report,
+) -> BTreeSet<String> {
+    let unsupported = DeclineCategory::UnsupportedFeature;
+    let _ = map_settings(settings, whole.settings, &NativeSettings::default(), report);
+    for (key, value) in &settings.values {
+        if !mapped_setting(key) {
+            report.decline(
+                USER_SETTING,
+                format!("Config.{key}"),
+                unsupported,
+                "No native import mapping for this setting",
+            );
+        } else if key == "Mouse.LongButtonDownMode"
+            && matches!(value.as_str(), Some("AutoScroll" | "Repeat"))
+        {
+            report.decline(
+                USER_SETTING,
+                format!("Config.{key}"),
+                unsupported,
+                "This long-press mode is unavailable in Leafturn",
+            );
+        }
+    }
+    let (_, _, incompatible) = map_keymap(
+        keymap,
+        settings,
+        whole.commands,
+        &Overrides::default(),
+        Some(report),
+    );
+    report_keymap_incompatibilities(incompatible.iter(), report);
+    for name in keymap.drag_actions.keys() {
+        report.decline(
+            USER_SETTING,
+            format!("DragActions.{name}"),
+            unsupported,
+            "NeeView drag action overrides have no native import mapping",
+        );
+    }
+    for theme in themes {
+        let file = format!("Themes/{theme}");
+        report.decline(
+            &file,
+            &file,
+            unsupported,
+            "NeeView theme files need conversion to the Leafturn theme format",
+        );
+    }
+    for script in &keymap.scripts {
+        let file = format!("Scripts/{}.nvjs", script.name);
+        report.decline(
+            &file,
+            &file,
+            unsupported,
+            "NeeView scripts use a different scripting API and are left in the source profile",
+        );
+    }
+    incompatible
+}
+
+fn report_keymap_incompatibilities<'a>(
+    names: impl IntoIterator<Item = &'a String>,
+    report: &mut Report,
+) {
+    for name in names {
+        report.decline(
+            USER_SETTING,
+            format!("Commands.{name}.ShortCutKey"),
+            DeclineCategory::UnsupportedFeature,
+            "These assignments are incompatible with the native keymap",
+        );
+    }
+}
+
+fn mapped_setting(path: &str) -> bool {
+    if path == "EffectProfiles" {
+        return true;
+    }
+    let Some((section, field)) = path.split_once('.') else {
+        return false;
+    };
+    match section {
+        "BookSetting" | "BookSettingDefault" | "BookSettingPolicy" => {
+            matches!(
+                field,
+                "PageMode"
+                    | "BookReadOrder"
+                    | "IsSupportedDividePage"
+                    | "IsSupportedSingleFirstPage"
+                    | "IsSupportedSingleLastPage"
+                    | "IsSupportedWidePage"
+                    | "IsRecursiveFolder"
+                    | "SortMode"
+                    | "AutoRotate"
+                    | "BaseScale"
+                    | "EffectProfileId"
+            ) || (section == "BookSettingPolicy" && field == "Page")
+        }
+        "Book" => field == "PageEndAction",
+        "View" => matches!(
+            field,
+            "RotateCenter"
+                | "FlipCenter"
+                | "IsKeepAngle"
+                | "IsKeepAngleBooks"
+                | "IsKeepFlip"
+                | "IsKeepFlipBooks"
+                | "AngleFrequency"
+                | "AllowFileContentAutoRotate"
+                | "IsRotateStretchEnabled"
+                | "AutoRotatePolicy"
+                | "ScaleCenter"
+                | "IsKeepScale"
+                | "IsKeepScaleBooks"
+                | "IsKeepPageTransform"
+                | "ViewHorizontalOrigin"
+                | "ViewVerticalOrigin"
+                | "ViewOriginCenterRatio"
+                | "MovementConstraint"
+                | "ScrollDuration"
+                | "PageMoveType"
+                | "PageMoveDuration"
+        ),
+        "Theme" => field == "ThemeType",
+        "Background" => matches!(
+            field,
+            "BackgroundType"
+                | "CustomBackground.Type"
+                | "CustomBackground.Color"
+                | "CustomBackground.ImageFileName"
+        ),
+        "Performance" => field == "IsLoadingPageVisible",
+        "Notice" => field == "NowLoadingShowMessageStyle",
+        "History" => field == "IsSaveHistory",
+        "FilmStrip" => field == "ImageWidth",
+        "Slider" => matches!(
+            field,
+            "IsEnabled"
+                | "Thickness"
+                | "SliderIndexLayout"
+                | "SliderDirection"
+                | "IsSyncPageMode"
+                | "MouseWheelAction"
+                | "IsSliderLinkedFilmStrip"
+                | "IsHidePageSlider"
+                | "IsHidePageSliderInAutoHideMode"
+                | "Opacity"
+        ),
+        "Loupe" => matches!(
+            field,
+            "MinimumScale"
+                | "MaximumScale"
+                | "DefaultScale"
+                | "ScaleStep"
+                | "Speed"
+                | "IsLoupeCenter"
+                | "IsResetByRestart"
+                | "IsResetByPageChanged"
+                | "IsWheelScalingEnabled"
+                | "IsEscapeKeyEnabled"
+                | "IsVisibleLoupeInfo"
+                | "IsBaseOnOriginal"
+        ),
+        "Mouse" => matches!(field, "LongButtonDownMode" | "LongButtonDownTime"),
+        "Command" => matches!(field, "PresetInputScheme" | "PresetPageReadOrder"),
+        _ => false,
+    }
+}
+
 /// Converts staged NeeView command shortcuts into native [`Overrides`].
 ///
 /// Built-in commands registered in Leafturn's command table have their shortcut
@@ -604,8 +810,20 @@ pub fn apply_keymap_to_overrides(
     whole: bool,
     base: &Overrides,
 ) -> (Overrides, KeymapApplySummary) {
+    let (overrides, summary, _) = map_keymap(staged, settings, whole, base, None);
+    (overrides, summary)
+}
+
+fn map_keymap(
+    staged: &StagedKeymap,
+    settings: &StagedSettings,
+    whole: bool,
+    base: &Overrides,
+    mut report: Option<&mut Report>,
+) -> (Overrides, KeymapApplySummary, BTreeSet<String>) {
+    let mut incompatible = BTreeSet::new();
     if !whole {
-        return (base.clone(), KeymapApplySummary::default());
+        return (base.clone(), KeymapApplySummary::default(), incompatible);
     }
     let preset = Preset {
         scheme: match settings
@@ -627,25 +845,66 @@ pub fn apply_keymap_to_overrides(
         },
     };
     let Ok(defaults) = Keymap::preset(preset) else {
-        return (base.clone(), KeymapApplySummary::default());
+        return (base.clone(), KeymapApplySummary::default(), incompatible);
     };
-    let mut overrides = Overrides::new(preset);
+    let mut overrides = base.clone().rebased(preset);
     let mut summary = KeymapApplySummary::default();
+    let mut decline = |at: String, reason: String| {
+        if let Some(report) = report.as_deref_mut() {
+            report.decline(
+                USER_SETTING,
+                at,
+                DeclineCategory::UnsupportedFeature,
+                reason,
+            );
+        }
+    };
 
     for (name, command) in &staged.commands {
-        if command.origin != Origin::BuiltIn {
-            summary.deferred_or_unregistered += 1;
-            continue;
-        }
+        let at = format!("Commands.{name}");
         let Ok(LegacyResolution::Command {
             base: LegacyName::Registered { id, binding },
             clone: None,
             ..
         }) = resolve_neeview(name)
         else {
+            decline(at, "No native binding slot for this command".into());
             summary.deferred_or_unregistered += 1;
             continue;
         };
+        if command.origin != Origin::BuiltIn {
+            decline(at, "Only built-in command shortcuts can be imported".into());
+            summary.deferred_or_unregistered += 1;
+            continue;
+        }
+        for (field, changed) in [
+            (
+                "TouchGesture",
+                command.binding.touch != command.default.touch,
+            ),
+            (
+                "MouseGesture",
+                command.binding.mouse_gesture != command.default.mouse_gesture,
+            ),
+            (
+                "IsShowMessage",
+                command.binding.show_message != command.default.show_message,
+            ),
+            (
+                "Parameter",
+                command.binding.parameter != command.default.parameter,
+            ),
+        ] {
+            if changed {
+                decline(
+                    format!("{at}.{field}"),
+                    "No native import mapping for this command field".into(),
+                );
+            }
+        }
+        if command.binding.shortcut == command.default.shortcut {
+            continue;
+        }
         let variant = id
             .spec()
             .legacy
@@ -687,8 +946,15 @@ pub fn apply_keymap_to_overrides(
                 }
                 Err(_) => {
                     summary.unparsed_triggers += 1;
+                    decline(
+                        format!("{at}.ShortCutKey"),
+                        format!("Unsupported shortcut {trimmed:?}"),
+                    );
                 }
             }
+        }
+        if assignments.is_empty() && !command.binding.shortcut.trim().is_empty() {
+            continue;
         }
         let mut candidate = overrides.clone();
         candidate.set(slot, assignments);
@@ -697,13 +963,14 @@ pub fn apply_keymap_to_overrides(
             summary.slots_mapped += 1;
         } else {
             summary.deferred_or_unregistered += 1;
+            incompatible.insert(name.clone());
         }
     }
 
-    (overrides.pruned(&defaults), summary)
+    (overrides.pruned(&defaults), summary, incompatible)
 }
 
-/// Applies `plan` into `target` in a single staged transaction with rollback.
+/// Applies `plan` into `target`, restoring configuration files if the apply fails.
 ///
 /// - Never mutates any source profile file.
 /// - Refuses to overwrite corrupt target files.
@@ -734,238 +1001,328 @@ where
     let library_path = target.library_path();
     let state_path = target.import_state_path();
 
-    // Phase 1: Validate & load existing target profile read-only.
+    ensure_dir(&target.config_dir)?;
+    ensure_dir(&target.data_dir)?;
+    let _settings_lock = profile_lock(&settings_path)?;
+    let _keymap_lock = profile_lock(&keymap_path)?;
+    let _state_lock = profile_lock(&state_path)?;
+
     let existing_settings = load_existing_settings(&settings_path)?;
     let existing_keymap = load_existing_keymap(&keymap_path)?;
     let existing_state = load_existing_import_state(&state_path)?;
-    let existing_catalog = if library_path.exists() {
-        Some(Catalog::open(&library_path)?)
-    } else {
-        None
-    };
-
-    // Phase 2: Compute desired next states in memory.
-    let (next_settings, declined) =
-        apply_settings_to_native(&plan.settings, plan.whole.settings, &existing_settings);
-    let (next_keymap, keymap_summary) = apply_keymap_to_overrides(
+    let source_seen = existing_state.sources.contains(&plan.fingerprint.0);
+    let (mut next_state, search_histories_added) = merge_import_state(plan, &existing_state);
+    let mut next_settings = existing_settings.clone();
+    let mut settings_dirty = false;
+    if plan.whole.settings && !source_seen {
+        next_settings = map_settings(
+            &plan.settings,
+            true,
+            &existing_settings,
+            &mut Report::default(),
+        );
+        settings_dirty = next_settings != existing_settings
+            || !settings_path
+                .try_exists()
+                .map_err(|source| stage_error(&settings_path, source))?;
+        next_state.pending_background_image = plan
+            .unresolved_background_image
+            .then(|| plan.fingerprint.0.clone());
+    } else if next_state.pending_background_image.as_ref() == Some(&plan.fingerprint.0)
+        && let Some(image) = plan
+            .settings
+            .values
+            .get(visual_settings::BACKGROUND_IMAGE)
+            .and_then(Value::as_str)
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+    {
+        // A repeat may supply the missing mapping. The native image, if one
+        // was chosen meanwhile, belongs to the reader.
+        if next_settings.canvas.custom.image.is_none() {
+            next_settings.canvas.custom.image = Some(image.to_path_buf());
+            settings_dirty = true;
+        }
+        next_state.pending_background_image = None;
+    }
+    let apply_commands = plan.whole.commands && !source_seen;
+    let (next_keymap, keymap, incompatible) = map_keymap(
         &plan.keymap,
         &plan.settings,
-        plan.whole.commands,
+        apply_commands,
         &existing_keymap,
+        None,
     );
-    let (next_state, search_histories_added) = merge_import_state(plan, &existing_state);
+    let mut dispositions = Report::default();
+    report_keymap_incompatibilities(
+        incompatible.difference(&plan.incompatible_shortcuts),
+        &mut dispositions,
+    );
+    let keymap_dirty = apply_commands
+        && (!keymap_path
+            .try_exists()
+            .map_err(|source| stage_error(&keymap_path, source))?
+            || next_keymap != existing_keymap);
+    let state_dirty = next_state != existing_state;
 
-    let settings_dirty =
-        plan.whole.settings && (!settings_path.exists() || next_settings != existing_settings);
-    let keymap_dirty =
-        plan.whole.commands && (!keymap_path.exists() || next_keymap != existing_keymap);
-    let state_dirty = !state_path.exists() || next_state != existing_state;
-
-    let catalog_plan = plan_catalog_delta(plan, existing_catalog.as_ref())?;
-    let catalog_dirty = catalog_plan.has_changes()
-        || (!library_path.exists()
-            && (!plan.records.books.is_empty() || !plan.records.bookmarks.is_empty()));
-
-    if !settings_dirty && !keymap_dirty && !catalog_dirty && !state_dirty {
-        return Ok(ProfileApplyReport {
-            fingerprint: plan.fingerprint.0.clone(),
-            keymap: keymap_summary,
-            declined,
-            ..ProfileApplyReport::default()
-        });
-    }
-
-    // Phase 3: Stage every dirty artifact into synced temp files inside target dirs.
-    ensure_dir(&target.config_dir)?;
-    ensure_dir(&target.data_dir)?;
-
-    let staged_settings = if settings_dirty {
+    let mut pending = Vec::new();
+    if settings_dirty {
         let encoded = crate::native::schema::encode(&next_settings)?;
-        Some(stage_bytes(&target.config_dir, encoded.as_bytes())?)
-    } else {
-        None
-    };
-
-    let staged_keymap = if keymap_dirty {
-        let encoded = keymap_file::encode(&next_keymap)?;
-        Some(stage_bytes(&target.config_dir, encoded.as_bytes())?)
-    } else {
-        None
-    };
-
-    let (staged_catalog, books_written, history_written, bookmarks_written) = if catalog_dirty {
-        let staged_file = NamedTempFile::new_in(&target.data_dir).map_err(|source| {
-            ProfileApplyError::StageIo {
-                path: target.data_dir.clone(),
-                source,
-            }
-        })?;
-        let staged_path = staged_file.into_temp_path();
-        if let Some(catalog) = existing_catalog.as_ref() {
-            catalog.snapshot_to(&staged_path)?;
-        }
-        // Release the read handle before opening and mutating the staged copy.
-        drop(existing_catalog);
-        let mut catalog = Catalog::open(&staged_path)?;
-        let counts = apply_records_to_catalog(&mut catalog, plan)?;
-        drop(catalog);
-        sync_file(&staged_path)?;
-        (
-            Some(staged_path),
-            counts.books_written,
-            counts.history_written,
-            counts.bookmarks_written,
-        )
-    } else {
-        drop(existing_catalog);
-        (None, 0, 0, 0)
-    };
-
-    let staged_state = if state_dirty {
-        let encoded = serde_json::to_string_pretty(&next_state).map_err(|error| {
-            ProfileApplyError::StageIo {
-                path: state_path.clone(),
-                source: io::Error::other(error),
-            }
-        })?;
-        Some(stage_bytes(&target.data_dir, encoded.as_bytes())?)
-    } else {
-        None
-    };
-
-    // Phase 4: Snapshot originals for rollback, then commit all dirty targets.
-    let mut backups: Vec<RollbackEntry> = Vec::new();
-    let mut pending: Vec<(CommitStep, PathBuf, StagedPayload)> = Vec::new();
-    if let Some(temp) = staged_settings {
-        backups.push(snapshot_for_rollback(&settings_path, &target.config_dir)?);
-        pending.push((
+        stage_change(
+            &mut pending,
             CommitStep::Settings,
-            settings_path,
-            StagedPayload::File(temp),
-        ));
+            &settings_path,
+            encoded.as_bytes(),
+            true,
+        )?;
     }
-    if let Some(temp) = staged_keymap {
-        backups.push(snapshot_for_rollback(&keymap_path, &target.config_dir)?);
-        pending.push((CommitStep::Keymap, keymap_path, StagedPayload::File(temp)));
+    if keymap_dirty {
+        let encoded = keymap_file::encode(&next_keymap)?;
+        stage_change(
+            &mut pending,
+            CommitStep::Keymap,
+            &keymap_path,
+            encoded.as_bytes(),
+            true,
+        )?;
     }
-    if let Some(temp_path) = staged_catalog {
-        backups.push(snapshot_for_rollback(&library_path, &target.data_dir)?);
-        pending.push((
-            CommitStep::Catalog,
-            library_path,
-            StagedPayload::TempPath(temp_path),
-        ));
-    }
-    if let Some(temp) = staged_state {
-        backups.push(snapshot_for_rollback(&state_path, &target.data_dir)?);
-        pending.push((
-            CommitStep::ImportState,
-            state_path,
-            StagedPayload::File(temp),
-        ));
-    }
-
-    let mut committed_count = 0usize;
-    for (step, destination, payload) in pending {
-        let commit_result = fault(step).and_then(|()| {
-            payload.persist(&destination)?;
-            sync_parent(&destination)?;
-            Ok(())
-        });
-        match commit_result {
-            Ok(()) => {
-                committed_count += 1;
-            }
-            Err(source) => {
-                let rolled_back = rollback(&backups[..committed_count]);
-                return Err(ProfileApplyError::CommitFailed {
-                    step,
-                    source,
-                    rolled_back,
-                });
-            }
+    if state_dirty {
+        let encoded = serde_json::to_vec_pretty(&next_state)
+            .map_err(|error| stage_error(&state_path, io::Error::other(error)))?;
+        if encoded.len() as u64 > STATE_BYTES {
+            return Err(ProfileApplyError::ImportStateLoad(
+                "import state exceeds the size limit".into(),
+            ));
         }
+        stage_change(
+            &mut pending,
+            CommitStep::ImportState,
+            &state_path,
+            &encoded,
+            false,
+        )?;
     }
 
+    // Existing databases stay on their original inode. SQLite coordinates with
+    // live reader connections and its own rollback journal or WAL. A new database
+    // is created privately and installed only after a successful import.
+    let mut committed = Vec::new();
+    let result = (|| {
+        let mut last_step = None;
+        for change in pending {
+            let step = change.step;
+            if last_step != Some(step) {
+                fault(step).map_err(|source| commit_error(step, source))?;
+                last_step = Some(step);
+            }
+            change
+                .next
+                .persist(&change.path)
+                .map_err(|error| commit_error(step, error.error))?;
+            committed.push((change.path, change.backup));
+            sync_parent(&committed.last().expect("just committed").0)
+                .map_err(|source| commit_error(step, source))?;
+        }
+        if plan.records == Records::default() {
+            return Ok(None);
+        }
+        fault(CommitStep::Catalog).map_err(|source| commit_error(CommitStep::Catalog, source))?;
+        import_catalog(&library_path, &plan.fingerprint, &plan.records).map(Some)
+    })();
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let rolled_back = rollback(committed);
+            return Err(match error {
+                ProfileApplyError::CommitFailed { step, source, .. } => {
+                    ProfileApplyError::CommitFailed {
+                        step,
+                        source,
+                        rolled_back,
+                    }
+                }
+                error if !rolled_back => ProfileApplyError::RollbackIncomplete(Box::new(error)),
+                error => error,
+            });
+        }
+    };
+    let written = |kind| {
+        outcome
+            .as_ref()
+            .and_then(|outcome| outcome.report.tallies.get(&kind))
+            .map_or(0, |tally| tally.inserted + tally.updated)
+    };
     Ok(ProfileApplyReport {
         fingerprint: plan.fingerprint.0.clone(),
         settings_written: settings_dirty,
         keymap_written: keymap_dirty,
-        catalog_written: catalog_dirty,
+        catalog_written: outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.batch.is_some()),
         import_state_written: state_dirty,
-        books_written,
-        history_written,
-        bookmarks_written,
+        books_written: written(RecordKind::Book),
+        history_written: outcome
+            .as_ref()
+            .map_or(0, |outcome| outcome.history_written),
+        bookmarks_written: written(RecordKind::Bookmark),
+        catalog_batch: outcome
+            .as_ref()
+            .and_then(|outcome| outcome.batch)
+            .map(|batch| batch.get()),
+        locations_written: written(RecordKind::Location),
+        catalog_stale: outcome.as_ref().map_or(0, |outcome| {
+            outcome
+                .report
+                .tallies
+                .values()
+                .map(|tally| tally.stale)
+                .sum()
+        }),
+        catalog_conflicts: outcome.as_ref().map_or(0, |outcome| {
+            outcome
+                .report
+                .tallies
+                .values()
+                .map(|tally| tally.conflicts)
+                .sum()
+        }),
         search_histories_added,
-        keymap: keymap_summary,
-        declined,
+        keymap,
+        declined: dispositions.declined,
+        declined_not_listed: dispositions.declined_not_listed,
     })
 }
 
-enum StagedPayload {
-    File(NamedTempFile),
-    TempPath(tempfile::TempPath),
-}
-
-impl StagedPayload {
-    fn persist(self, destination: &Path) -> io::Result<()> {
-        match self {
-            Self::File(file) => file.persist(destination).map(|_| ()).map_err(|e| e.error),
-            Self::TempPath(path) => path.persist(destination).map_err(|e| e.error),
+fn import_catalog(
+    path: &Path,
+    fingerprint: &lt_catalog::library::SourceFingerprint,
+    records: &Records,
+) -> Result<ImportOutcome, ProfileApplyError> {
+    let ticks = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() / 100);
+    let at = Timestamp(i64::try_from(ticks).unwrap_or(i64::MAX));
+    if path
+        .try_exists()
+        .map_err(|source| stage_error(path, source))?
+    {
+        return Ok(Catalog::open(path)?.import(fingerprint, records, at)?);
+    }
+    let parent = path.parent().expect("catalog path has a parent");
+    let staged = NamedTempFile::new_in(parent).map_err(|source| stage_error(parent, source))?;
+    let outcome = Catalog::open(staged.path())?.import(fingerprint, records, at)?;
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|source| stage_error(path, source))?;
+    match staged.persist_noclobber(path) {
+        Ok(_) => {
+            if let Err(source) = sync_parent(path) {
+                let rolled_back = rollback(vec![(path.to_owned(), None)]);
+                let error = commit_error(CommitStep::Catalog, source);
+                return Err(if rolled_back {
+                    error
+                } else {
+                    ProfileApplyError::RollbackIncomplete(Box::new(error))
+                });
+            }
+            Ok(outcome)
         }
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(Catalog::open(path)?.import(fingerprint, records, at)?)
+        }
+        Err(error) => Err(commit_error(CommitStep::Catalog, error.error)),
     }
 }
 
-enum RollbackEntry {
-    Restore {
-        target: PathBuf,
-        backup: NamedTempFile,
-    },
-    Remove {
-        target: PathBuf,
-    },
+fn profile_lock(path: &Path) -> Result<File, ProfileApplyError> {
+    let lock_path = sibling(path, ".lock");
+    let operation = || {
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    };
+    operation().map_err(|source| stage_error(&lock_path, source))
 }
 
-fn snapshot_for_rollback(target: &Path, dir: &Path) -> Result<RollbackEntry, ProfileApplyError> {
-    if !target.exists() {
-        return Ok(RollbackEntry::Remove {
-            target: target.to_path_buf(),
+fn commit_error(step: CommitStep, source: io::Error) -> ProfileApplyError {
+    ProfileApplyError::CommitFailed {
+        step,
+        source,
+        rolled_back: false,
+    }
+}
+
+fn stage_error(path: &Path, source: io::Error) -> ProfileApplyError {
+    ProfileApplyError::StageIo {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+struct FileChange {
+    step: CommitStep,
+    path: PathBuf,
+    next: NamedTempFile,
+    backup: Option<NamedTempFile>,
+}
+
+fn stage_change(
+    pending: &mut Vec<FileChange>,
+    step: CommitStep,
+    path: &Path,
+    bytes: &[u8],
+    rotate: bool,
+) -> Result<(), ProfileApplyError> {
+    let next = stage_bytes(path.parent().expect("profile file has a parent"), bytes)?;
+    if rotate && let Some(previous) = stage_copy(path)? {
+        let previous_path = sibling(path, ".previous");
+        pending.push(FileChange {
+            step,
+            backup: stage_copy(&previous_path)?,
+            path: previous_path,
+            next: previous,
         });
     }
-    let bytes = fs::read(target).map_err(|source| ProfileApplyError::StageIo {
-        path: target.to_path_buf(),
-        source,
-    })?;
-    let backup = stage_bytes(dir, &bytes)?;
-    Ok(RollbackEntry::Restore {
-        target: target.to_path_buf(),
-        backup,
-    })
+    pending.push(FileChange {
+        step,
+        path: path.to_owned(),
+        next,
+        backup: stage_copy(path)?,
+    });
+    Ok(())
 }
 
-fn rollback(entries: &[RollbackEntry]) -> bool {
-    let mut ok = true;
-    for entry in entries.iter().rev() {
-        let result = match entry {
-            RollbackEntry::Remove { target } => match fs::remove_file(target) {
-                Ok(()) => sync_parent(target),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            },
-            RollbackEntry::Restore { target, backup } => {
-                fs::read(backup.path()).and_then(|bytes| {
-                    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-                    let mut temp = NamedTempFile::new_in(parent)?;
-                    temp.write_all(&bytes)?;
-                    temp.as_file().sync_all()?;
-                    temp.persist(target).map_err(|e| e.error)?;
-                    sync_parent(target)
-                })
-            }
+fn stage_copy(path: &Path) -> Result<Option<NamedTempFile>, ProfileApplyError> {
+    let operation = || {
+        let mut original = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
         };
-        if result.is_err() {
-            ok = false;
-        }
+        let mut copy = NamedTempFile::new_in(path.parent().expect("profile file has a parent"))?;
+        io::copy(&mut original, &mut copy)?;
+        copy.as_file().sync_all()?;
+        Ok(Some(copy))
+    };
+    operation().map_err(|source| stage_error(path, source))
+}
+
+fn rollback(entries: Vec<(PathBuf, Option<NamedTempFile>)>) -> bool {
+    let mut ok = true;
+    for (path, backup) in entries.into_iter().rev() {
+        let result = match backup {
+            Some(backup) => backup
+                .persist(&path)
+                .map(|_| ())
+                .map_err(|error| error.error),
+            None => fs::remove_file(&path),
+        };
+        ok &= result.and_then(|()| sync_parent(&path)).is_ok();
     }
     ok
 }
@@ -998,14 +1355,25 @@ fn load_existing_keymap(path: &Path) -> Result<Overrides, ProfileApplyError> {
     }
 }
 
+const STATE_BYTES: u64 = 16 * 1024 * 1024;
+
 fn load_existing_import_state(path: &Path) -> Result<PersistedImportState, ProfileApplyError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(PersistedImportState::default());
         }
         Err(error) => return Err(ProfileApplyError::ImportStateLoad(error.to_string())),
     };
+    let mut bytes = Vec::new();
+    file.take(STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ProfileApplyError::ImportStateLoad(error.to_string()))?;
+    if bytes.len() as u64 > STATE_BYTES {
+        return Err(ProfileApplyError::ImportStateLoad(
+            "import state exceeds the size limit".into(),
+        ));
+    }
     let state: PersistedImportState = serde_json::from_slice(&bytes)
         .map_err(|error| ProfileApplyError::ImportStateLoad(error.to_string()))?;
     if state.schema_version != IMPORT_STATE_SCHEMA_VERSION {
@@ -1035,231 +1403,7 @@ fn merge_import_state(
             }
         }
     }
-    for theme in &plan.themes {
-        next.themes.insert(theme.clone());
-    }
-    for script in &plan.keymap.scripts {
-        next.scripts.insert(script.name.clone());
-    }
-    for (playlist_name, items) in &plan.records.playlists {
-        let mapped_items: Vec<PersistedPlaylistItem> = items
-            .iter()
-            .map(|item| {
-                let mapped_path =
-                    plan.records.locations.get(&item.target).and_then(|loc| {
-                        match &loc.resolution {
-                            Resolution::Mapped(path) => Some(path.clone()),
-                            _ => None,
-                        }
-                    });
-                PersistedPlaylistItem {
-                    target: item.target.0.clone(),
-                    mapped_path,
-                    name: item.name.clone(),
-                    unlinked: item.unlinked,
-                }
-            })
-            .collect();
-        next.playlists.insert(playlist_name.clone(), mapped_items);
-    }
-    for (folder_path, folder) in &plan.records.bookmark_folders {
-        next.bookmark_folders
-            .insert(folder_path.join("/"), folder.position);
-    }
-    for (leaf_id, entry) in &plan.records.quick_access {
-        let key = format!(
-            "{}::{}::{}",
-            leaf_id.folder.join("/"),
-            leaf_id.target.0,
-            leaf_id.occurrence
-        );
-        next.quick_access.insert(key, entry.name.clone());
-    }
-    for (key, folder) in &plan.records.folders {
-        next.folder_states
-            .insert(key.0.clone(), folder.order.clone());
-    }
     (next, search_histories_added)
-}
-
-#[derive(Default)]
-struct CatalogCounts {
-    books_written: usize,
-    history_written: usize,
-    bookmarks_written: usize,
-}
-
-impl CatalogCounts {
-    const fn has_changes(&self) -> bool {
-        self.books_written > 0 || self.history_written > 0 || self.bookmarks_written > 0
-    }
-}
-
-fn mapped_absolute_path(resolution: &Resolution) -> Option<&Path> {
-    match resolution {
-        Resolution::Mapped(native) => {
-            let path = Path::new(native);
-            path.is_absolute().then_some(path)
-        }
-        Resolution::Unresolved | Resolution::Virtual => None,
-    }
-}
-
-fn sanitized_memory(record: &lt_catalog::library::BookRecord) -> ReadingMemory {
-    let mut record = record.clone();
-    if !(record.setting.base_scale.is_finite() && record.setting.base_scale > 0.0) {
-        record.setting.base_scale = 1.0;
-    }
-    ReadingMemory::from_neeview(record)
-}
-
-fn plan_catalog_delta(
-    plan: &ImportPlan,
-    existing: Option<&Catalog>,
-) -> Result<CatalogCounts, StoreError> {
-    let mut counts = CatalogCounts::default();
-    let history_map: BTreeMap<_, _> = match existing {
-        Some(catalog) => catalog
-            .history()?
-            .into_iter()
-            .map(|entry| (entry.book, entry.last_access))
-            .collect(),
-        None => BTreeMap::new(),
-    };
-    let bookmarked_set: BTreeSet<_> = match existing {
-        Some(catalog) => catalog
-            .bookmarks()?
-            .into_iter()
-            .map(|entry| entry.book)
-            .collect(),
-        None => BTreeSet::new(),
-    };
-
-    for (key, record) in &plan.records.books {
-        let Some(located) = plan.records.locations.get(key) else {
-            continue;
-        };
-        let mapped = mapped_absolute_path(&located.resolution);
-        let desired_memory = sanitized_memory(record);
-        match existing
-            .map(|cat| cat.find_neeview(&located.original))
-            .transpose()?
-            .flatten()
-        {
-            None => {
-                counts.books_written += 1;
-                if record.last_access.is_some() {
-                    counts.history_written += 1;
-                }
-            }
-            Some(book_id) => {
-                let book = existing
-                    .expect("catalog present")
-                    .book(book_id)?
-                    .expect("found book exists");
-                let mapping_updates = mapped.is_some_and(|path| match &book.resolution {
-                    BookResolution::Unresolved => true,
-                    BookResolution::Mapped {
-                        path: current,
-                        confirmed: false,
-                    } => current != path,
-                    BookResolution::Mapped {
-                        confirmed: true, ..
-                    }
-                    | BookResolution::Virtual => false,
-                });
-                let memory_updates = book.memory.as_ref() != Some(&desired_memory)
-                    || book.remembered_at != record.last_access;
-                if mapping_updates || memory_updates {
-                    counts.books_written += 1;
-                }
-                if let Some(ts) = record.last_access
-                    && history_map.get(&book_id) != Some(&ts)
-                {
-                    counts.history_written += 1;
-                }
-            }
-        }
-    }
-
-    for (leaf_id, bookmark) in &plan.records.bookmarks {
-        if bookmark.unlinked {
-            continue;
-        }
-        let Some(located) = plan.records.locations.get(&leaf_id.target) else {
-            continue;
-        };
-        match existing
-            .map(|cat| cat.find_neeview(&located.original))
-            .transpose()?
-            .flatten()
-        {
-            None => {
-                counts.bookmarks_written += 1;
-            }
-            Some(book_id) => {
-                if !bookmarked_set.contains(&book_id) {
-                    counts.bookmarks_written += 1;
-                }
-            }
-        }
-    }
-
-    Ok(counts)
-}
-
-fn apply_records_to_catalog(
-    catalog: &mut Catalog,
-    plan: &ImportPlan,
-) -> Result<CatalogCounts, StoreError> {
-    let history_map: BTreeMap<_, _> = catalog
-        .history()?
-        .into_iter()
-        .map(|entry| (entry.book, entry.last_access))
-        .collect();
-    let mut counts = CatalogCounts::default();
-    catalog.write(|writer| {
-        for (key, record) in &plan.records.books {
-            let Some(located) = plan.records.locations.get(key) else {
-                continue;
-            };
-            let mapped = mapped_absolute_path(&located.resolution);
-            let book_id = writer.neeview_book(&located.original, mapped)?;
-            let desired_memory = sanitized_memory(record);
-            let existing = writer.book(book_id)?;
-            let memory_differs = existing.as_ref().is_none_or(|book| {
-                book.memory.as_ref() != Some(&desired_memory)
-                    || book.remembered_at != record.last_access
-            });
-            if memory_differs {
-                writer.set_memory(book_id, &desired_memory, record.last_access)?;
-                counts.books_written += 1;
-            }
-            if let Some(ts) = record.last_access
-                && history_map.get(&book_id) != Some(&ts)
-            {
-                writer.set_history(book_id, Some(ts))?;
-                counts.history_written += 1;
-            }
-        }
-        for (leaf_id, bookmark) in &plan.records.bookmarks {
-            if bookmark.unlinked {
-                continue;
-            }
-            let Some(located) = plan.records.locations.get(&leaf_id.target) else {
-                continue;
-            };
-            let mapped = mapped_absolute_path(&located.resolution);
-            let book_id = writer.neeview_book(&located.original, mapped)?;
-            if !writer.is_bookmarked(book_id)? {
-                let ts = bookmark.entry_time.unwrap_or(Timestamp(0));
-                writer.set_bookmark(book_id, Some(ts))?;
-                counts.bookmarks_written += 1;
-            }
-        }
-        Ok(())
-    })?;
-    Ok(counts)
 }
 
 fn ensure_dir(dir: &Path) -> Result<(), ProfileApplyError> {
@@ -1281,17 +1425,6 @@ fn stage_bytes(dir: &Path, bytes: &[u8]) -> Result<NamedTempFile, ProfileApplyEr
             source,
         })?;
     Ok(file)
-}
-
-fn sync_file(path: &Path) -> Result<(), ProfileApplyError> {
-    File::options()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|source| ProfileApplyError::StageIo {
-            path: path.to_path_buf(),
-            source,
-        })
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {

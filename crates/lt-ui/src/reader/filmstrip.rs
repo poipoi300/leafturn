@@ -24,6 +24,7 @@ use gpui_kit::{
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::page_order::PageRequest;
+use lt_layout::ChromePlacement;
 use lt_theme::{ColorToken, ReaderTheme};
 
 use super::{
@@ -344,8 +345,15 @@ impl ReaderView {
         true
     }
 
-    /// Whether the strip is on screen now.
+    /// Whether the strip is on screen now. While the page slider lies over
+    /// the page the strip lies there too, above it, and shows with it, as
+    /// NeeView's `MainWindow.UpdateFilmStripLayout` has it.
     pub(super) fn filmstrip_shown(&self, window: &Window) -> bool {
+        if self.slider_overlaid(window) {
+            return self.page_list.listing.is_some()
+                && self.filmstrip.visible
+                && self.page_slider.overlay.revealed();
+        }
         let in_use = self.page_slider.hovered
             || self.page_slider.dragging()
             || self.filmstrip.focus.is_focused(window)
@@ -524,20 +532,27 @@ impl ReaderView {
         });
         let reader = cx.entity().downgrade();
         Some(
+            // The strip takes the pointer and the wheel from the page under
+            // it, and is as opaque as the slider it lies over the page with.
             div()
                 .id("filmstrip-bar")
+                .occlude()
                 .absolute()
                 .left_0()
                 .right(px(right))
                 .bottom(px(bottom))
                 .h(px(strip.cells.bar_height()))
-                .bg(surface)
+                .bg(match self.slider_placement(window) {
+                    ChromePlacement::Overlay { opacity } => surface.opacity(opacity),
+                    ChromePlacement::Hidden | ChromePlacement::Docked => surface,
+                })
                 .border_t_1()
                 .border_color(ink.opacity(alpha::RULE))
-                .on_hover(move |hovered, _, cx: &mut App| {
+                .on_hover(move |hovered, window, cx: &mut App| {
                     let _ = reader.update(cx, |reader, cx| {
                         if reader.filmstrip.hovered != *hovered {
                             reader.filmstrip.hovered = *hovered;
+                            reader.slider_edge_hover_changed(window, cx);
                             cx.notify();
                         }
                     });
@@ -546,7 +561,7 @@ impl ReaderView {
                     div()
                         .id("filmstrip")
                         .role(Role::ListBox)
-                        .aria_label("Filmstrip")
+                        .aria_label(crate::i18n::FILMSTRIP.shared())
                         .aria_orientation(gpui_kit::Orientation::Horizontal)
                         .track_focus(&strip.focus)
                         .on_key_down(cx.listener(Self::filmstrip_key))

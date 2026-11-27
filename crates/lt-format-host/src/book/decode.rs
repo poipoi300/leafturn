@@ -18,7 +18,7 @@ pub const LOCAL_STILL_BYTES: u64 = 8 << 30;
 const FRAME_BYTES: u64 = 64 << 20;
 const WORKING_BYTES: u64 = 128 << 20;
 const PREVIEW_EDGE: u32 = 1024;
-const ARCHIVE_CHUNK: usize = 64 << 10;
+pub(super) const ARCHIVE_CHUNK: usize = 64 << 10;
 
 /// Output requested by the reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -106,12 +106,18 @@ enum Input {
         source: Arc<FileSource>,
         session: Arc<Mutex<Box<dyn Session>>>,
         token: u64,
+        zip_fallback: Arc<ZipFallbackIndex>,
+        raw_name: Arc<[u8]>,
     },
     Folder {
         snapshot: Arc<FolderSnapshot>,
         slot: usize,
     },
     Loose(Arc<FileSource>),
+    Nested {
+        book: Arc<nested::NestedBook>,
+        page_index: usize,
+    },
 }
 
 /// Immutable, revision-scoped read capability for one still page.
@@ -153,15 +159,21 @@ impl PageDecode {
                 session,
                 source,
                 provider,
+                zip_fallback,
             } => {
                 let PageEvidence::Member { size, .. } = page.locator.evidence else {
                     unreachable!("archive entry has member evidence");
+                };
+                let PageSelector::Member { ref raw_name, .. } = page.locator.selector else {
+                    unreachable!("archive entry has member selector");
                 };
                 (
                     Input::Archive {
                         source: Arc::clone(source),
                         session: Arc::clone(session),
                         token: page.member,
+                        zip_fallback: Arc::clone(zip_fallback),
+                        raw_name: Arc::clone(raw_name),
                     },
                     root.clone(),
                     Some(DecodeMember::Provider {
@@ -169,6 +181,20 @@ impl PageDecode {
                         occurrence: page.locator.selector.clone(),
                     }),
                     size.unwrap_or(u64::from(MEMBER_BYTES)),
+                )
+            }
+            Contents::Nested(book) => {
+                let page_index =
+                    usize::try_from(page.member).expect("nested page index fits usize");
+                let info = &book.pages[page_index];
+                (
+                    Input::Nested {
+                        book: Arc::clone(book),
+                        page_index,
+                    },
+                    info.decode_root.clone(),
+                    info.decode_member.clone(),
+                    info.size,
                 )
             }
             Contents::Zip(_) => unreachable!("ZIP supplies its own page capability"),
@@ -231,6 +257,18 @@ impl PageDecode {
             Input::Archive { .. } => true,
             Input::Zip { source, .. } => source.seek_class() == lt_source::SeekClass::Sequential,
             Input::Folder { .. } | Input::Loose(_) => false,
+            Input::Nested { book, page_index } => match &book.pages[*page_index].source {
+                nested::NestedPageSource::FolderFile { .. } => false,
+                nested::NestedPageSource::ProviderMember { .. } => true,
+                nested::NestedPageSource::ZipMember { container, .. } => {
+                    match &book.containers[*container] {
+                        nested::Container::Zip { source, .. } => {
+                            source.seek_class() == lt_source::SeekClass::Sequential
+                        }
+                        nested::Container::Provider { .. } => true,
+                    }
+                }
+            },
         }
     }
 
@@ -241,6 +279,7 @@ impl PageDecode {
     pub fn read_guard(&self) -> Option<Arc<dyn lt_core::read_guard::ReadGuard>> {
         match &self.input {
             Input::Zip { source, .. } => source.read_guard(),
+            Input::Nested { book, .. } => book.read_guard(),
             Input::Archive { .. } | Input::Folder { .. } | Input::Loose(_) => None,
         }
     }
@@ -260,6 +299,23 @@ impl PageDecode {
             Input::Zip { source, .. } | Input::Archive { source, .. } | Input::Loose(source) => {
                 zip::check_revision(source, &self.root)
             }
+            Input::Nested { book, page_index } => match &book.root_backing {
+                nested::RootBacking::File(source) => zip::check_revision(source, &book.book_root),
+                nested::RootBacking::Folder(snapshot) => match &book.pages[*page_index].source {
+                    nested::NestedPageSource::FolderFile { slot } => {
+                        snapshot.open(*slot).map_err(map_folder_open_error)?;
+                        Ok(())
+                    }
+                    nested::NestedPageSource::ZipMember { container, .. }
+                    | nested::NestedPageSource::ProviderMember { container, .. } => {
+                        let slot = book.containers[*container]
+                            .folder_slot()
+                            .expect("folder-rooted nested container records its folder slot");
+                        snapshot.open(slot).map_err(map_folder_open_error)?;
+                        Ok(())
+                    }
+                },
+            },
         }
     }
 
@@ -331,7 +387,17 @@ impl PageDecode {
         decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
     ) -> Result<T, BookError> {
         check_cancel(cancelled)?;
-        if self.size > u64::from(MEMBER_BYTES) && matches!(self.input, Input::Zip { .. }) {
+        if self.size > u64::from(MEMBER_BYTES)
+            && (matches!(self.input, Input::Zip { .. })
+                || matches!(
+                    &self.input,
+                    Input::Nested { book, page_index }
+                        if matches!(
+                            book.pages[*page_index].source,
+                            nested::NestedPageSource::ZipMember { .. }
+                        )
+                ))
+        {
             // The ZIP producer's declared expansion exceeds its output cap.
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
         }
@@ -390,15 +456,15 @@ impl PageDecode {
                 let bytes = if let Some(held) = held {
                     held
                 } else {
-                    let mut reader = index.open_member(&guarded, *slot)?;
-                    let len = usize::try_from(self.size).expect("member size is bounded");
-                    let mut bytes = vec![0; len];
                     // A chunk is one read, and cancellation is checked between chunks.
                     let chunk = if sequential {
                         source.remote_read()
                     } else {
                         ARCHIVE_CHUNK
                     };
+                    let mut reader = index.open_member_in_blocks(&guarded, *slot, chunk)?;
+                    let len = usize::try_from(self.size).expect("member size is bounded");
+                    let mut bytes = vec![0; len];
                     for chunk in bytes.chunks_mut(chunk) {
                         check_cancel(cancelled)?;
                         reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
@@ -419,15 +485,112 @@ impl PageDecode {
                 }
                 result
             }
-            Input::Archive { session, token, .. } => {
+            Input::Archive {
+                source,
+                session,
+                token,
+                zip_fallback,
+                raw_name,
+            } => {
                 self.validate()?;
                 let mut session = session.lock().unwrap();
                 check_cancel(cancelled)?;
                 let cap = u32::try_from(self.size).expect("member size is bounded");
-                let bytes = session.read_member(*token, cap)?;
-                drop(session);
+                let bytes = match session.read_member(*token, cap) {
+                    Ok(bytes) => {
+                        drop(session);
+                        bytes
+                    }
+                    Err(ProviderError::Unsupported) => {
+                        drop(session);
+                        read_zip_fallback(source, zip_fallback, raw_name, cap, cancelled, None)?
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
             }
+            Input::Nested { book, page_index } => match &book.pages[*page_index].source {
+                nested::NestedPageSource::FolderFile { slot } => {
+                    let nested::RootBacking::Folder(snapshot) = &book.root_backing else {
+                        unreachable!("folder file belongs to a folder-rooted nested book");
+                    };
+                    let file = Arc::new(FileSource::from_local(
+                        snapshot.open(*slot).map_err(map_folder_open_error)?,
+                    ));
+                    self.decode_source(
+                        stills,
+                        budget,
+                        cancelled,
+                        self.size,
+                        || Box::new(ArcFile::plain(Arc::clone(&file))),
+                        decode,
+                    )
+                }
+                nested::NestedPageSource::ZipMember { container, slot } => {
+                    self.validate()?;
+                    let bytes =
+                        nested::read_zip_member(book, *container, *slot, self.size, cancelled)?;
+                    self.decode_memory(stills, budget, cancelled, bytes, decode)
+                }
+                nested::NestedPageSource::ProviderMember {
+                    container,
+                    token,
+                    raw_name,
+                    declared_size,
+                } => {
+                    self.validate()?;
+                    let nested::Container::Provider {
+                        session,
+                        budget_hit,
+                        fallback,
+                        ..
+                    } = &book.containers[*container]
+                    else {
+                        unreachable!("provider member points to a provider container");
+                    };
+                    let rem_exp = book.budget.remaining_expanded_bytes();
+                    if let Some(declared) = *declared_size
+                        && declared > rem_exp
+                    {
+                        return Err(BookError::LimitExceeded(BudgetLimit::ExpandedBytes {
+                            bytes: book.budget.usage().expanded_bytes.saturating_add(declared),
+                            limit: book.budget.limits().max_expanded_bytes,
+                        }));
+                    }
+                    let cap_u64 = declared_size
+                        .unwrap_or(self.size)
+                        .min(u64::from(MEMBER_BYTES))
+                        .min(rem_exp);
+                    let cap = u32::try_from(cap_u64).expect("member size is bounded");
+                    let mut session = session.lock().unwrap();
+                    check_cancel(cancelled)?;
+                    let bytes = match session.read_member(*token, cap) {
+                        Ok(bytes) => bytes,
+                        Err(ProviderError::Unsupported) => fallback
+                            .as_ref()
+                            .ok_or(ProviderError::Unsupported)?
+                            .read(&book.budget, raw_name, cap, cancelled)?,
+                        Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+                            if declared_size.is_some_and(|declared| declared <= rem_exp) =>
+                        {
+                            return Err(ProviderError::OutputRejected(
+                                "archive member exceeded declared size".into(),
+                            )
+                            .into());
+                        }
+                        Err(error) => return Err(nested::recover_budget_hit(budget_hit, error)),
+                    };
+                    drop(session);
+                    if bytes.len() as u64 > cap_u64 {
+                        return Err(ProviderError::OutputRejected(
+                            "archive member exceeded declared size".into(),
+                        )
+                        .into());
+                    }
+                    book.budget.charge_expanded(bytes.len() as u64)?;
+                    self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
+                }
+            },
         })();
         check_cancel(cancelled)?;
         self.validate()?;
@@ -488,6 +651,14 @@ impl PageDecode {
             },
         )?;
         decode(&candidate, &mut *still)
+    }
+}
+
+pub(super) fn map_folder_open_error(error: std::io::Error) -> BookError {
+    if lt_source::is_folder_changed(&error) {
+        BookError::Changed
+    } else {
+        BookError::File(error)
     }
 }
 
@@ -590,12 +761,119 @@ fn decode_image(
         frame,
         pixel_aspect,
         orientation: description.orientation,
+        color: description.color,
+        icc_profile: description.icc_profile.map(Arc::from),
         detail_size,
         native_frame_bytes: native_bytes,
         display_size,
         scratch_bytes,
         regions,
     })
+}
+
+pub(super) fn read_zip_fallback(
+    source: &FileSource,
+    zip_fallback: &ZipFallbackIndex,
+    raw_name: &[u8],
+    cap: u32,
+    cancelled: &AtomicBool,
+    budget: Option<&Arc<lt_source::AncestryBudget>>,
+) -> Result<Vec<u8>, BookError> {
+    let target = std::str::from_utf8(raw_name).map_err(|_| ProviderError::Unsupported)?;
+    let Some(target) = normalize_member_path(target) else {
+        return Err(ProviderError::Unsupported.into());
+    };
+    let index = zip_fallback.get_or_init(|| {
+        let metered = budget
+            .map(|budget| lt_source::BudgetSource::new(source.local(), Arc::clone(budget), false));
+        let input: &dyn lt_source::ByteSource = metered
+            .as_ref()
+            .map_or_else(|| source.local(), |metered| metered);
+        match ZipIndex::open(input, lt_provider_zip::DEFAULT_INDEX_BUDGET) {
+            Ok(index) => Ok(Some(Arc::new(index))),
+            Err(error) => match nested::from_zip_error(error) {
+                BookError::LimitExceeded(limit) => Err(limit),
+                _ => Ok(None),
+            },
+        }
+    });
+    let Some(index) = index
+        .as_ref()
+        .map_err(|limit| BookError::LimitExceeded(*limit))?
+    else {
+        return Err(ProviderError::Unsupported.into());
+    };
+    let ordinal = (0..index.len())
+        .find(|&ordinal| {
+            let Some(view) = index.get(ordinal) else {
+                return false;
+            };
+            if view.entry.name.ends_with(b"/") || view.entry.name.ends_with(b"\\") {
+                return false;
+            }
+            std::str::from_utf8(view.entry.name)
+                .ok()
+                .and_then(normalize_member_path)
+                .is_some_and(|path| path == target)
+        })
+        .ok_or(ProviderError::Unsupported)?;
+    let entry = index
+        .get(ordinal)
+        .expect("ordinal is within the index")
+        .entry;
+    let size = entry.uncompressed_size;
+    if size > u64::from(cap) {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+    }
+    let metered = budget.map(|budget| {
+        lt_source::BudgetSource::new(source.local(), Arc::clone(budget), entry.method == 8)
+    });
+    let guarded = FlagSource {
+        inner: metered
+            .as_ref()
+            .map_or_else(|| source.local(), |metered| metered),
+        cancelled,
+    };
+    let mut reader = index
+        .open_member(&guarded, ordinal)
+        .map_err(nested::from_zip_error)?;
+    let len = usize::try_from(size).expect("member size is bounded");
+    let mut bytes = vec![0; len];
+    for chunk in bytes.chunks_mut(ARCHIVE_CHUNK) {
+        check_cancel(cancelled)?;
+        reader
+            .read_exact(chunk)
+            .map_err(ZipError::from_member_io)
+            .map_err(nested::from_zip_error)?;
+    }
+    reader
+        .read(&mut [0])
+        .map_err(ZipError::from_member_io)
+        .map_err(nested::from_zip_error)?;
+    Ok(bytes)
+}
+
+fn normalize_member_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let replaced = raw.replace('\\', "/");
+    if replaced.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for segment in replaced.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => return None,
+            part => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
 }
 
 fn check_cancel(cancelled: &AtomicBool) -> Result<(), ProviderError> {
@@ -838,6 +1116,7 @@ mod tests {
                 page_count: 0,
                 orientation: 6,
                 icc_profile: None,
+                color: lt_format_api::ColorInfo::default(),
                 modes: DecodeModes {
                     full: true,
                     scaled: true,
@@ -973,5 +1252,250 @@ mod tests {
             decode(),
             Err(BookError::Provider(ProviderError::Cancelled))
         ));
+    }
+
+    #[test]
+    fn zip_fallback_normalizes_paths_and_rejects_non_zip_or_invalid_paths() {
+        assert_eq!(
+            normalize_member_path("./OEBPS\\img/page.png").as_deref(),
+            Some("OEBPS/img/page.png")
+        );
+        assert_eq!(normalize_member_path("../escape.png"), None);
+        assert_eq!(normalize_member_path("/abs.png"), None);
+        assert_eq!(normalize_member_path("a\0b.png"), None);
+        assert_eq!(normalize_member_path("./"), None);
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"not a zip").unwrap();
+        let source = FileSource::open_through(file.path(), None).unwrap();
+        let cache = OnceLock::new();
+        let flag = AtomicBool::new(false);
+        assert!(matches!(
+            read_zip_fallback(&source, &cache, b"page.png", 1024, &flag, None),
+            Err(BookError::Provider(ProviderError::Unsupported))
+        ));
+        assert!(matches!(
+            read_zip_fallback(&source, &cache, b"../bad.png", 1024, &flag, None),
+            Err(BookError::Provider(ProviderError::Unsupported))
+        ));
+        assert!(matches!(
+            read_zip_fallback(&source, &cache, &[0xff, 0xfe], 1024, &flag, None),
+            Err(BookError::Provider(ProviderError::Unsupported))
+        ));
+
+        // Real ZIP fallback: skips directory entries with colliding normalized
+        // names and handles missing member, oversized cap, and valid member.
+        let zip_file = tempfile::NamedTempFile::new().unwrap();
+        let mut builder = lt_provider_zip::builder::ZipBuilder::new(zip_file.reopen().unwrap());
+        builder
+            .add(
+                lt_provider_zip::builder::MemberSpec::stored(b"OEBPS/img.png/"),
+                b"decoy",
+            )
+            .unwrap();
+        builder
+            .add(
+                lt_provider_zip::builder::MemberSpec::stored(b"OEBPS/img.png\\"),
+                b"decoy2",
+            )
+            .unwrap();
+        builder
+            .add(
+                lt_provider_zip::builder::MemberSpec::stored(b"OEBPS/img.png"),
+                b"0123456789",
+            )
+            .unwrap();
+        builder
+            .finish(b"", lt_provider_zip::builder::Zip64::Auto)
+            .unwrap();
+        let zip_source = FileSource::open_through(zip_file.path(), None).unwrap();
+        let zip_cache = OnceLock::new();
+        assert_eq!(
+            read_zip_fallback(&zip_source, &zip_cache, b"OEBPS/img.png", 64, &flag, None).unwrap(),
+            b"0123456789"
+        );
+        assert!(matches!(
+            read_zip_fallback(&zip_source, &zip_cache, b"OEBPS/img.png", 4, &flag, None),
+            Err(BookError::Provider(ProviderError::LimitExceeded(
+                Limit::OutputBytes
+            )))
+        ));
+        assert!(matches!(
+            read_zip_fallback(
+                &zip_source,
+                &zip_cache,
+                b"OEBPS/missing.png",
+                64,
+                &flag,
+                None
+            ),
+            Err(BookError::Provider(ProviderError::Unsupported))
+        ));
+
+        let budget = Arc::new(lt_source::AncestryBudget::new(NestedArchiveLimits::DEFAULT));
+        assert_eq!(
+            read_zip_fallback(
+                &zip_source,
+                &OnceLock::new(),
+                b"OEBPS/img.png",
+                64,
+                &flag,
+                Some(&budget),
+            )
+            .unwrap(),
+            b"0123456789"
+        );
+        assert!(budget.usage().read_bytes > 0);
+        assert_eq!(budget.usage().compressed_bytes, 0);
+
+        let budget = Arc::new(lt_source::AncestryBudget::new(NestedArchiveLimits {
+            max_read_bytes: 1,
+            ..NestedArchiveLimits::DEFAULT
+        }));
+        let cache = OnceLock::new();
+        for _ in 0..2 {
+            assert!(matches!(
+                read_zip_fallback(
+                    &zip_source,
+                    &cache,
+                    b"OEBPS/img.png",
+                    64,
+                    &flag,
+                    Some(&budget)
+                ),
+                Err(BookError::LimitExceeded(BudgetLimit::ReadBytes { .. }))
+            ));
+        }
+    }
+
+    struct LargeHintListing {
+        files: usize,
+        toc_hints: usize,
+        include_direction: bool,
+    }
+
+    impl Session for LargeHintListing {
+        fn describe(&mut self) -> Result<Description, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn decode(
+            &mut self,
+            _: &DecodeRequest,
+            _: &mut dyn FrameSink,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn list(&mut self, cursor: u64, limit: u32) -> Result<ListPage, ProviderError> {
+            let dir_count = usize::from(self.include_direction);
+            let total = self.files + dir_count + self.toc_hints;
+            let start = usize::try_from(cursor).unwrap_or(usize::MAX).min(total);
+            let end = start.saturating_add(limit as usize).min(total);
+            let entries = (start..end)
+                .map(|idx| {
+                    if idx < self.files {
+                        Entry {
+                            token: idx as u64,
+                            raw_name: b"p.png".to_vec(),
+                            encoding_hint: Some("utf-8".into()),
+                            kind: EntryKind::File,
+                            size: Some(1),
+                            packed_size: Some(1),
+                            access: AccessClass::Random,
+                        }
+                    } else if self.include_direction && idx == self.files {
+                        Entry {
+                            token: idx as u64,
+                            raw_name: b"rtl".to_vec(),
+                            encoding_hint: Some(EPUB_DIRECTION_HINT.into()),
+                            kind: EntryKind::Directory,
+                            size: None,
+                            packed_size: None,
+                            access: AccessClass::Random,
+                        }
+                    } else {
+                        let toc_idx = idx - self.files - dir_count;
+                        Entry {
+                            token: idx as u64,
+                            raw_name: b"ch".to_vec(),
+                            encoding_hint: Some(EPUB_TOC_HINT.into()),
+                            kind: EntryKind::Directory,
+                            size: Some((toc_idx % self.files.max(1)) as u64),
+                            packed_size: Some(0),
+                            access: AccessClass::Random,
+                        }
+                    }
+                })
+                .collect();
+            Ok(ListPage {
+                entries,
+                next: (end > start && end < total).then_some(end as u64),
+            })
+        }
+    }
+
+    #[test]
+    fn epub_hint_directories_have_separate_bounded_budget_from_page_entries() {
+        let mut stills = Registry::default();
+        stills
+            .register(Registration {
+                provider: Box::new(lt_png::PngProvider::default()),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+        let exclusions = FolderOptions::default().exclusions;
+
+        // Full `ENTRIES` page budget + 1 direction + 10,000 TOC hints succeeds.
+        let mut at_limit = LargeHintListing {
+            files: ENTRIES,
+            toc_hints: MAX_HINT_DIRECTORIES - 1,
+            include_direction: true,
+        };
+        let listed = list_pages(
+            &mut at_limit,
+            &stills,
+            &exclusions,
+            Names::Provider(&Registry::default()),
+        )
+        .unwrap();
+        assert_eq!(listed.pages.len(), ENTRIES);
+        assert_eq!(listed.direction, Some(ReadOrder::RightToLeft));
+        assert_eq!(listed.chapters.len(), MAX_HINT_DIRECTORIES - 1);
+
+        // One extra regular entry past `ENTRIES` still fails with `Limit::Entries`.
+        let mut too_many_files = LargeHintListing {
+            files: ENTRIES + 1,
+            toc_hints: 0,
+            include_direction: false,
+        };
+        assert_eq!(
+            list_pages(
+                &mut too_many_files,
+                &stills,
+                &exclusions,
+                Names::Provider(&Registry::default())
+            )
+            .err(),
+            Some(ProviderError::LimitExceeded(Limit::Entries))
+        );
+
+        // Exceeding `MAX_HINT_DIRECTORIES` fails with `Limit::Entries`.
+        let mut too_many_hints = LargeHintListing {
+            files: 1,
+            toc_hints: MAX_HINT_DIRECTORIES,
+            include_direction: true,
+        };
+        assert_eq!(
+            list_pages(
+                &mut too_many_hints,
+                &stills,
+                &exclusions,
+                Names::Provider(&Registry::default())
+            )
+            .err(),
+            Some(ProviderError::LimitExceeded(Limit::Entries))
+        );
     }
 }

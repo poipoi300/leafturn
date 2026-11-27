@@ -1,9 +1,10 @@
 //! Reader theme selection and publication.
 
 use std::{
+    borrow::Cow,
     fs,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use async_channel::{Receiver, Sender};
@@ -14,10 +15,17 @@ use gpui_kit::{
     WindowAppearance, div, px, rgba, svg,
 };
 use lt_command::{Argument, Background, CommandId, Invocation};
-use lt_theme::{BackgroundMode, CanvasColors, ColorToken, ReaderTheme, ThemeSet, ThemeType};
+use lt_theme::{
+    BackgroundMode, CanvasColors, ColorToken, Density, DensityMetrics, Icon, LookPack, Provenance,
+    ReaderTheme, ThemeSet, ThemeType,
+};
 use notify::{Event, EventKind, RecursiveMode, Watcher as _};
 
-use super::{ReaderView, canvas::AutoCanvas};
+use super::{
+    ReaderView,
+    canvas::AutoCanvas,
+    token_inspector::{Probes, Region},
+};
 
 /// Ink opacities for chrome painted on the surface. The `chrome_contrast` test
 /// holds every built-in theme's text and indicator pairs to WCAG with these.
@@ -96,25 +104,90 @@ impl Choice {
             Self::Safe => "Safe theme",
         }
     }
+
+    /// The choice's name in the interface language. [`Self::name`] stays the
+    /// element ID.
+    pub(super) fn label(self) -> Cow<'static, str> {
+        match self {
+            Self::Light => crate::i18n::LIGHT_THEME.get(),
+            Self::Dark => crate::i18n::DARK_THEME.get(),
+            _ => Cow::Borrowed(self.name()),
+        }
+    }
 }
 
-/// The toolbar's theme choices in `T` order. File appears with a theme file.
-const SEGMENTS: [(Choice, &[u8]); 4] = [
+/// The toolbar's theme choices in `T` order, with the icon a look pack may
+/// replace. File appears with a theme file.
+const SEGMENTS: [(Choice, Icon, &[u8]); 4] = [
     (
         Choice::System,
+        Icon::System,
         include_bytes!("../../data/icons/system.svg"),
     ),
-    (Choice::Light, include_bytes!("../../data/icons/light.svg")),
-    (Choice::Dark, include_bytes!("../../data/icons/dark.svg")),
-    (Choice::File, include_bytes!("../../data/icons/file.svg")),
+    (
+        Choice::Light,
+        Icon::Light,
+        include_bytes!("../../data/icons/light.svg"),
+    ),
+    (
+        Choice::Dark,
+        Icon::Dark,
+        include_bytes!("../../data/icons/dark.svg"),
+    ),
+    (
+        Choice::File,
+        Icon::File,
+        include_bytes!("../../data/icons/file.svg"),
+    ),
 ];
 
-static BUILT_INS: LazyLock<ThemeSet> = LazyLock::new(|| {
-    ThemeSet::load(include_bytes!("../../data/reader-themes.json"))
-        .expect("bundled reader themes are validated")
+/// How the token inspector names the bundled themes' file.
+pub(super) const BUILT_IN_FILE: &str = "reader-themes.json (built in)";
+
+static BUILT_INS: LazyLock<Arc<ThemeSet>> = LazyLock::new(|| {
+    Arc::new(
+        ThemeSet::load(include_bytes!("../../data/reader-themes.json"))
+            .expect("bundled reader themes are validated"),
+    )
 });
 
-fn built_in(choice: Choice, os_dark: bool) -> Option<ReaderTheme> {
+/// Where the reader's theme came from: the theme set, the variant in it and
+/// the file that holds it, for the token inspector.
+#[derive(Clone, Debug)]
+pub(super) struct ThemeOrigin {
+    pub set: Arc<ThemeSet>,
+    pub index: usize,
+    /// The file, as the inspector names it.
+    pub file: String,
+}
+
+impl ThemeOrigin {
+    /// The variant's resolved tokens.
+    pub fn theme(&self) -> &ReaderTheme {
+        &self.set.variants()[self.index]
+    }
+
+    /// Where each of the variant's tokens came from.
+    pub fn provenance(&self) -> &Provenance {
+        self.set.provenance(self.index)
+    }
+
+    /// The variant's name, if the file gives one.
+    pub fn name(&self) -> Option<&str> {
+        self.set.source()["themes"][self.index]["name"].as_str()
+    }
+
+    /// The first variant of a watched theme file.
+    fn of_file(set: ThemeSet, path: &Path) -> Self {
+        Self {
+            set: Arc::new(set),
+            index: 0,
+            file: path.display().to_string(),
+        }
+    }
+}
+
+pub(super) fn built_in_origin(choice: Choice, os_dark: bool) -> Option<ThemeOrigin> {
     let index = match choice {
         Choice::Light => 0,
         Choice::Dark => 1,
@@ -122,7 +195,21 @@ fn built_in(choice: Choice, os_dark: bool) -> Option<ReaderTheme> {
         Choice::Safe => 2,
         Choice::File => return None,
     };
-    Some(BUILT_INS.variants()[index].clone())
+    Some(ThemeOrigin {
+        set: Arc::clone(&BUILT_INS),
+        index,
+        file: BUILT_IN_FILE.to_owned(),
+    })
+}
+
+fn built_in(choice: Choice, os_dark: bool) -> Option<ReaderTheme> {
+    built_in_origin(choice, os_dark).map(|origin| origin.theme().clone())
+}
+
+/// A loaded look pack and its theme, shared with the inspector.
+struct Look {
+    pack: Arc<LookPack>,
+    theme: Arc<ThemeSet>,
 }
 
 /// The built-in theme a `Theme.ThemeType` paints under the OS appearance.
@@ -144,36 +231,127 @@ pub(super) fn is_dark(appearance: WindowAppearance) -> bool {
 
 pub(super) struct Appearance {
     pub theme: ReaderTheme,
+    /// Where `theme` came from.
+    pub origin: ThemeOrigin,
     pub background: BackgroundMode,
-    /// The colours of the Black and White canvases, and Auto's intensity.
+    /// The colours of the Black, White and Custom canvases, and Auto's
+    /// intensity.
     pub colors: CanvasColors,
     /// The page colour the Auto canvas follows.
     pub auto: AutoCanvas,
     pub diagnostic: Option<String>,
+    /// Why the custom canvas's image did not load, if it did not.
+    pub canvas_note: Option<String>,
+    /// The tile an image tile canvas paints.
+    pub tiles: super::canvas_bg::TileCache,
     pub choice: Choice,
+    /// `Look.Density`, which sizes the chrome.
+    pub density: Density,
     /// Whether the OS currently prefers a dark appearance.
     os_dark: bool,
     file: Option<PathBuf>,
     watch: Option<Task<()>>,
     theme_focus: [FocusHandle; 4],
+    /// The look pack whose theme, icons and fonts the reader uses.
+    look: Option<Look>,
 }
 
 impl Appearance {
     pub fn new(window: &Window, cx: &mut Context<ReaderView>) -> Self {
         let focus = || cx.focus_handle().tab_stop(true);
         let theme_focus = [focus(), focus(), focus(), focus()];
+        let origin = built_in_origin(Choice::Dark, false).expect("dark is bundled");
         Self {
-            theme: built_in(Choice::Dark, false).expect("dark is bundled"),
+            theme: origin.theme().clone(),
+            origin,
             background: BackgroundMode::Themed,
             colors: CanvasColors::default(),
             auto: AutoCanvas::default(),
             diagnostic: None,
+            canvas_note: None,
+            tiles: super::canvas_bg::TileCache::default(),
             choice: Choice::Dark,
+            density: Density::default(),
             os_dark: is_dark(window.appearance()),
             file: None,
             watch: None,
             theme_focus,
+            look: None,
         }
+    }
+
+    /// The sizes `density` gives the chrome.
+    pub fn metrics(&self) -> DensityMetrics {
+        self.density.metrics()
+    }
+
+    /// The look pack in use, if one loaded.
+    pub fn look_pack(&self) -> Option<&LookPack> {
+        self.look.as_ref().map(|look| &*look.pack)
+    }
+
+    /// Uses `pack`'s theme and icons, or the reader's own without one. The
+    /// current choice stays and repaints in the pack's variant of its mode.
+    pub fn adopt_look(
+        &mut self,
+        pack: Option<Arc<LookPack>>,
+        window: &mut Window,
+        cx: &mut Context<ReaderView>,
+    ) {
+        self.look = pack.map(|pack| Look {
+            theme: Arc::new(pack.theme().clone()),
+            pack,
+        });
+        if self.choice != Choice::File {
+            self.select(self.choice, window, cx);
+        }
+    }
+
+    /// The SVG to paint for `icon` and the token that tints it: the look
+    /// pack's, or the bundled icon in the status text colour.
+    pub fn icon<'a>(&'a self, icon: Icon, bundled: &'a [u8]) -> (&'a [u8], ColorToken) {
+        match &self.look {
+            Some(look) => (
+                look.pack.icons().svg(icon, bundled),
+                look.pack.icons().tint(icon),
+            ),
+            None => (bundled, icon.tint()),
+        }
+    }
+
+    /// The font family the theme names, if any.
+    pub fn font_family(&self) -> Option<SharedString> {
+        self.origin
+            .set
+            .font_family(self.origin.index)
+            .map(|family| SharedString::from(family.to_owned()))
+    }
+
+    /// The theme a choice other than File paints: the look pack's first
+    /// variant in the choice's mode, or the built-in. Safe mode is always the
+    /// built-in.
+    fn themed(&self, choice: Choice) -> Option<ThemeOrigin> {
+        let dark = match choice {
+            Choice::Light => false,
+            Choice::Dark => true,
+            Choice::System => self.os_dark,
+            Choice::Safe | Choice::File => return built_in_origin(choice, self.os_dark),
+        };
+        self.look
+            .as_ref()
+            .and_then(|look| {
+                Some(ThemeOrigin {
+                    index: look.theme.variant_for(dark)?,
+                    set: Arc::clone(&look.theme),
+                    file: look.pack.theme_path().display().to_string(),
+                })
+            })
+            .or_else(|| built_in_origin(choice, self.os_dark))
+    }
+
+    fn show(&mut self, origin: ThemeOrigin) {
+        self.theme = origin.theme().clone();
+        self.origin = origin;
     }
 
     pub fn set_source(
@@ -265,7 +443,8 @@ impl Appearance {
         }
         self.os_dark = !self.os_dark;
         if self.choice == Choice::System {
-            self.theme = built_in(Choice::System, self.os_dark).expect("system is bundled");
+            let origin = self.themed(Choice::System).expect("system is bundled");
+            self.show(origin);
         }
         // The System tooltip names the OS appearance under any choice.
         cx.notify();
@@ -275,8 +454,8 @@ impl Appearance {
         self.watch = None;
         self.choice = choice;
         self.diagnostic = None;
-        if let Some(theme) = built_in(choice, self.os_dark) {
-            self.theme = theme;
+        if let Some(origin) = self.themed(choice) {
+            self.show(origin);
             if choice == Choice::Safe {
                 self.background = BackgroundMode::Themed;
             }
@@ -300,23 +479,24 @@ impl Appearance {
         cx.notify();
     }
 
-    fn publish(&mut self, update: Result<ReaderTheme, String>) {
+    fn publish(&mut self, update: Result<ThemeOrigin, String>) {
         match update {
-            Ok(theme) => {
-                self.theme = theme;
+            Ok(origin) => {
+                self.show(origin);
                 self.diagnostic = None;
             }
             Err(error) => self.diagnostic = Some(error),
         }
     }
 
+    /// Runs `view.background.set` and `view.background.toggle`, which steps
+    /// through the canvases in NeeView's order.
     pub fn run_background_command(&mut self, command: Invocation) -> bool {
-        let (CommandId::SetBackground, Some(Argument::Background(color))) =
-            (command.id(), command.argument())
-        else {
-            return false;
+        self.background = match (command.id(), command.argument()) {
+            (CommandId::SetBackground, Some(Argument::Background(color))) => canvas_mode(color),
+            (CommandId::ToggleBackground, _) => self.background.next(),
+            _ => return false,
         };
-        self.background = canvas_mode(color);
         true
     }
 
@@ -324,13 +504,14 @@ impl Appearance {
         paint(self.theme.color(ColorToken::OsdForeground))
     }
 
-    /// The opaque canvas behind the pages.
+    /// The opaque canvas behind the pages: for a checkerboard the colour of
+    /// its even squares, and for the custom canvas the colour beneath its
+    /// image, or the light grey painted over it when the image failed.
     pub fn canvas(&self) -> [u8; 4] {
         match self.background {
-            BackgroundMode::Themed => self.theme.background(BackgroundMode::Themed),
-            BackgroundMode::Black => self.colors.black,
-            BackgroundMode::White => self.colors.white,
             BackgroundMode::Auto => self.auto.paint(&self.theme, self.colors.auto_intensity),
+            BackgroundMode::Custom if self.canvas_note.is_some() => lt_theme::LIGHT_GRAY,
+            mode => self.theme.canvas(mode, &self.colors),
         }
     }
 
@@ -343,6 +524,7 @@ impl Appearance {
         title: &str,
         progress: &str,
         width: Pixels,
+        probes: Option<&Probes>,
         cx: &Context<ReaderView>,
     ) -> Stateful<Div> {
         let ink = self.foreground();
@@ -354,20 +536,20 @@ impl Appearance {
         } else {
             group("theme-controls", "Theme", false)
         };
-        let mut track = div()
-            .flex()
+        let mut track = crate::i18n::mirror_row(div().relative().flex())
             .items_center()
             .p(px(1.0))
             .rounded_lg()
             .border_1()
-            .border_color(ink.opacity(alpha::RULE));
-        for (index, (choice, _)) in SEGMENTS.iter().enumerate() {
+            .border_color(ink.opacity(alpha::RULE))
+            .children(probes.map(|probes| probes.probe(Region::ThemeToggle)));
+        for (index, (choice, _, _)) in SEGMENTS.iter().enumerate() {
             if *choice != Choice::File || self.file.is_some() {
                 track = track.child(self.segment(index, cx));
             }
         }
         theme = theme.child(track);
-        let toolbar = div()
+        let toolbar = crate::i18n::mirror_row(div())
             .id("reader-toolbar")
             .role(Role::Toolbar)
             .aria_label("Toolbar")
@@ -375,7 +557,7 @@ impl Appearance {
             .top_0()
             .left_0()
             .right_0()
-            .h(px(super::TOOLBAR_HEIGHT))
+            .h(px(self.metrics().toolbar))
             .bg(self.surface())
             .border_b_1()
             .border_color(ink.opacity(alpha::RULE))
@@ -385,10 +567,7 @@ impl Appearance {
             .px_5()
             .text_size(px(13.0))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
+                crate::i18n::mirror_row(div().flex_1().min_w_0().flex())
                     .items_center()
                     .gap_3()
                     .child(
@@ -433,23 +612,25 @@ impl Appearance {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 format!("Theme file · {}", name.to_string_lossy())
             }
-            _ => choice.name().to_owned(),
+            _ => choice.label().into_owned(),
         }
     }
 
     /// One icon of the theme toggle. A checked choice is an ink tile with a
     /// surface icon; focus and hover draw a ring one pixel outside the tile.
     pub(super) fn segment(&self, index: usize, cx: &Context<ReaderView>) -> Stateful<Div> {
-        let (choice, icon) = SEGMENTS[index];
+        let (choice, icon, bundled) = SEGMENTS[index];
+        let (icon, tint) = self.icon(icon, bundled);
         let checked = self.choice == choice;
         let ink = self.foreground();
         let surface = self.surface();
         let tip = self.tip(choice);
+        let metrics = self.metrics();
         let segment = div()
             .id(choice.name())
             .track_focus(&self.theme_focus[index])
             .role(Role::Button)
-            .aria_label(choice.name())
+            .aria_label(choice.label().into_owned())
             .aria_toggled(if checked {
                 Toggled::True
             } else {
@@ -457,7 +638,7 @@ impl Appearance {
             })
             .tooltip(tooltip(tip))
             .cursor(CursorStyle::PointingHand)
-            .size(px(30.0))
+            .size(px(metrics.control))
             .p(px(1.0))
             .rounded(px(7.0))
             .border_2()
@@ -475,11 +656,16 @@ impl Appearance {
                     .justify_center()
                     .rounded(px(4.0))
                     .bg(ink.opacity(if checked { 1.0 } else { 0.0 }))
-                    .child(svg().data(icon).size(px(16.0)).text_color(if checked {
-                        surface
-                    } else {
-                        ink
-                    })),
+                    .child(
+                        svg()
+                            .data(icon)
+                            .size(px(metrics.icon))
+                            .text_color(if checked {
+                                surface
+                            } else {
+                                paint(self.theme.color(tint))
+                            }),
+                    ),
             );
         if choice == Choice::System {
             segment.aria_description("Follows the OS light or dark appearance")
@@ -540,6 +726,9 @@ fn canvas_mode(color: Background) -> BackgroundMode {
         Background::Black => BackgroundMode::Black,
         Background::White => BackgroundMode::White,
         Background::Auto => BackgroundMode::Auto,
+        Background::Check => BackgroundMode::Check,
+        Background::CheckDark => BackgroundMode::CheckDark,
+        Background::Custom => BackgroundMode::Custom,
     }
 }
 
@@ -577,13 +766,13 @@ impl Appearance {
     pub(super) fn theme_focus(&self, choice: Choice) -> &FocusHandle {
         let index = SEGMENTS
             .iter()
-            .position(|(segment, _)| *segment == choice)
+            .position(|(segment, _, _)| *segment == choice)
             .expect("a toolbar choice");
         &self.theme_focus[index]
     }
 }
 
-async fn watch_file(path: PathBuf, updates: Sender<Result<ReaderTheme, String>>) {
+async fn watch_file(path: PathBuf, updates: Sender<Result<ThemeOrigin, String>>) {
     let (events, changes) = async_channel::bounded(1);
     let watched = (|| {
         let name = path.file_name().ok_or("expected a theme file path")?;
@@ -632,14 +821,15 @@ async fn send_updates(
     absolute: &Path,
     display_path: &Path,
     changes: Receiver<notify::Result<()>>,
-    updates: Sender<Result<ReaderTheme, String>>,
+    updates: Sender<Result<ThemeOrigin, String>>,
 ) {
     let mut change: notify::Result<()> = Ok(());
     loop {
+        // A NeeView theme may be based on another file beside it.
         let result = change
             .map_err(|error| error.to_string())
-            .and_then(|()| fs::read(absolute).map_err(|error| error.to_string()))
-            .and_then(|bytes| ThemeSet::load(&bytes).map(|set| set.variants()[0].clone()))
+            .and_then(|()| ThemeSet::read(absolute))
+            .map(|set| ThemeOrigin::of_file(set, display_path))
             .map_err(|error| format!("Theme {}: {error}", display_path.display()));
         if updates.send(result).await.is_err() {
             return;
@@ -675,10 +865,15 @@ pub(crate) mod chrome_contrast {
         for (_, choice) in BUILT_INS {
             let theme = theme(choice);
             let ink = theme.color(ColorToken::OsdForeground);
+            // A checkerboard's chrome is composited over its even squares,
+            // and the custom canvas's over its colour.
             for mode in [
                 BackgroundMode::Themed,
                 BackgroundMode::Black,
                 BackgroundMode::White,
+                BackgroundMode::Check,
+                BackgroundMode::CheckDark,
+                BackgroundMode::Custom,
             ] {
                 let surface = over(theme.osd_background(mode), 1.0, [0.0; 3]);
                 let fills = [

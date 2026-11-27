@@ -71,11 +71,9 @@ pub fn reader_from_state(state: &DockAreaState) -> Result<Reader, BridgeError> {
             },
         );
     }
-    Ok(Reader {
-        center: tree_from_state(&state.center)?,
-        docks,
-        edges: BTreeMap::new(),
-    })
+    let mut reader = Reader::new(tree_from_state(&state.center)?);
+    reader.docks = docks;
+    Ok(reader)
 }
 
 fn tree_from_state(state: &PanelState) -> Result<DockTree, BridgeError> {
@@ -233,10 +231,10 @@ mod tests {
         let reader = reader_from_state(&area(center, vec![])).unwrap();
         assert_eq!(
             reader.center,
-            DockTree::Tabs {
+            Some(DockTree::Tabs {
                 panels: vec![id("viewer")],
                 active: 0
-            }
+            })
         );
     }
 
@@ -271,7 +269,7 @@ mod tests {
             KitAxis::Vertical,
         );
         let reader = reader_from_state(&area(center, vec![])).unwrap();
-        let DockTree::Split { axis, slots } = reader.center else {
+        let Some(DockTree::Split { axis, slots }) = reader.center else {
             panic!("expected a split")
         };
         assert_eq!(axis, Axis::Vertical);

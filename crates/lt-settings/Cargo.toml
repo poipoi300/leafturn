@@ -6,11 +6,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }
 lt-json = { version = "0.1.0", path = "../lt-json" }
 lt-catalog = { version = "0.1.0", path = "../lt-catalog" }
 lt-command = { version = "0.1.0", path = "../lt-command" }
 lt-core = { version = "0.1.0", path = "../lt-core" }
+lt-i18n = { version = "0.1.0", path = "../lt-i18n" }
 lt-input = { version = "0.1.0", path = "../lt-input" }
 lt-provider-zip.workspace = true
 lt-source.workspace = true
