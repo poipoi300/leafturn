@@ -120,6 +120,7 @@ pub struct Registry {
     probe_failures: Vec<(String, ProviderError)>,
     pub(crate) zip_names: Option<NamePolicy>,
     pub(crate) zip_medium: Option<crate::source::Medium>,
+    pub(crate) zip_indexing: Option<crate::book::ZipIndexing>,
 }
 
 impl Registry {
@@ -144,6 +145,10 @@ impl Registry {
         })?;
         self.zip_names = Some(options.names);
         self.zip_medium.clone_from(&options.medium);
+        self.zip_indexing = Some(crate::book::ZipIndexing {
+            budget: options.index_budget,
+            spill_dir: options.spill_dir.clone(),
+        });
         Ok(())
     }
 

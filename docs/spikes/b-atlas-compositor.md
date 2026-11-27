@@ -217,9 +217,14 @@ window and the unsplit reference in the other, on a headless sway output at 125%
 | 125%, 0.4 (L1), cracks and clip only | 610M | 0 | 0 | 0 | 589,155 |
 | 150%, 0.4 (L1), cracks and clip only | 610M | 0 | 0 | 0 | 589,155 |
 
-The live scenario draws the checkerboard, which is flat at level 1, so the two L1 rows
-show only that no tile left a crack and that both windows clip alike. Live level-1 seams
-with the scene pattern are a follow-up; the headless test above covers them.
+The live scenario drew the 1 px checkerboard, which is flat at level 1, so the two L1 rows
+show only that no tile left a crack and that both windows clip alike.
+
+#156 added `--pattern checker2px`, which is a 1 px checkerboard at level 1, and
+`run-suite.sh` now uses it at zoom 0.4. `seams-live` now also fails a capture whose seams
+cross less than 100 codes of contrast. The two L1 rows above fail that check, and
+level-1 seams pass at 125% and 150% on both GPUs, with differences of 0–1 codes and no
+cracks (see [atlas-budget](../atlas-budget/README.md#156-ram-duplication-filtering-live-level-1-seams-and-inactive-windows)).
 
 Under X11, sway scales Xwayland clients from 1×, so fractional seams are only a Wayland
 question.
@@ -478,7 +483,7 @@ integrated GPU (Ryzen 5 5600G class).
 Open work from this spike is tracked in GitHub issues:
 
 - Run the probe suite on macOS (M1) and Windows (4-core iGPU) reference machines: #104 (Linux steady-state 4K churn and cold 4K reveal landed in #33 and #103; see [atlas-budget](../atlas-budget/README.md)).
-- `RenderImage` CPU RAM duplication, gamma vs linear-light atlas filtering, live level-1 `seams-live` capture, inactive-window throttling and compositor-frame upload allowances: #156.
+- `RenderImage` CPU RAM duplication, gamma vs linear-light atlas filtering, live level-1 `seams-live` capture, inactive-window throttling and compositor-frame upload allowances: measured and decided in #156 ([atlas-budget](../atlas-budget/README.md#156-ram-duplication-filtering-live-level-1-seams-and-inactive-windows)).
 - Nightly GPUI Kit upgrade checks: #185.
 
 Repeat on a Kit upgrade:
@@ -499,6 +504,8 @@ target/release/rung3 rung3.jsonl 13c0
 spikes/b-atlas-compositor/scripts/run-suite.sh target/release runs/spike-b/suite 1500
 target/release/summarize runs/spike-b/suite/churn-* runs/spike-b/suite/open-* runs/spike-b/suite/pan-* runs/spike-b/suite/rotate-* > summary.jsonl
 target/release/seams-live runs/spike-b/suite/seams-* > seams-live.jsonl
+target/release/filtering > filtering.jsonl          # CPU model, #156
+target/release/gpu-filter 13c0 > gpu-filter.jsonl   # the same cases through a real sampler
 ```
 
 `run-suite.sh` expects sway, grim, swaymsg, Xwayland and taskset, and two render nodes;

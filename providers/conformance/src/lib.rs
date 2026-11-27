@@ -9,6 +9,10 @@ pub const PNG_GUEST: &[u8] =
 pub const FAULT_GUEST: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/lt_fault_guest.component.wasm"));
 
+/// The image-only EPUB provider as a component.
+pub const EPUB_GUEST: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/lt_epub_guest.component.wasm"));
+
 /// The SDK's starter plugin, built from `sdk/starter-wasm-plugin` as a
 /// third party would build it.
 pub const STARTER_GUEST: &[u8] = include_bytes!(concat!(

@@ -1,0 +1,9 @@
+# Settings every build shares. Nothing here may depend on a path or a machine:
+# the path remaps need absolute paths, so `cargo run -p xtask -- repro-env` builds them.
+
+[env]
+# ahash's `compile-time-rng` feature, enabled by zed-xim under GPUI, draws its
+# hash keys from const-random while rustc compiles. Left alone, every build
+# embeds different keys, so no two builds could match byte for byte.
+# const-random takes its seed from this variable instead.
+CONST_RANDOM_SEED = { value = "leafturn-reproducible-build", force = true }

@@ -27,6 +27,7 @@ use lt_raster::compose::{Composition, Filter, SpriteLevel, compose};
 use lt_raster::image::Bgra8Image;
 use lt_raster::source::{Pattern, SpriteSource, TestCard};
 
+use crate::pacing::{WindowRole, inactive_frame_interval};
 use crate::page::{
     AtlasState, Camera, FrameReport, PageElement, PageModel, PageSettings, logical_bounds,
     mask_bounds, render_image,
@@ -64,9 +65,10 @@ pub enum Scenario {
         /// Preview resolution as a fraction of the viewport.
         preview: f64,
     },
-    /// The live seam check: window 0 tiles a 1 px checkerboard page, window 1
-    /// draws the same level texels as one unsplit image with the same snapped
-    /// view and clip, for comparing captures at a real output scale.
+    /// The live seam check: window 0 tiles a checkerboard page (see
+    /// [`ProbeConfig::seam_pattern`]), window 1 draws the same level texels as
+    /// one unsplit image with the same snapped view and clip, for comparing
+    /// captures at a real output scale.
     Seams {
         /// Device pixels per page pixel.
         zoom: f64,
@@ -90,6 +92,9 @@ pub struct ProbeConfig {
     pub settings: PageSettings,
     /// Compositor threads for the rotate scenario.
     pub compose_threads: NonZeroUsize,
+    /// What the seams scenario draws. The 1 px checkerboard is flat at level
+    /// 1, so level-1 seams need the 2 px one.
+    pub seam_pattern: Pattern,
 }
 
 impl Default for ProbeConfig {
@@ -102,6 +107,7 @@ impl Default for ProbeConfig {
             sprite_work: Duration::ZERO,
             settings: PageSettings::default(),
             compose_threads: NonZeroUsize::new(4).expect("non-zero"),
+            seam_pattern: Pattern::Checker1px,
         }
     }
 }
@@ -114,6 +120,7 @@ impl ProbeConfig {
     /// Returns a message naming the first unknown flag or bad value.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut config = Self::default();
+        let mut pattern_given = false;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             if flag == "--no-snap" {
@@ -166,6 +173,14 @@ impl ProbeConfig {
                 "--upload-mib" => config.settings.upload_bytes_per_frame = mib(&value)?,
                 "--atlas-mib" => config.settings.atlas_bytes = mib(&value)?,
                 "--cache-mib" => config.settings.cpu_bytes = mib(&value)?,
+                "--pattern" => {
+                    pattern_given = true;
+                    config.seam_pattern = match value.as_str() {
+                        "checker1px" => Pattern::Checker1px,
+                        "checker2px" => Pattern::Checker2px,
+                        other => return Err(format!("unknown seam pattern {other}")),
+                    }
+                }
                 "--threads" => {
                     config.compose_threads = value
                         .parse()
@@ -177,8 +192,12 @@ impl ProbeConfig {
         if config.windows == 0 || config.seconds <= 0.0 {
             return Err("need at least one window and a positive duration".into());
         }
-        if matches!(config.scenario, Scenario::Seams { .. }) && config.windows != 2 {
+        let seams = matches!(config.scenario, Scenario::Seams { .. });
+        if seams && config.windows != 2 {
             return Err("the seams scenario compares exactly two windows".into());
+        }
+        if !seams && pattern_given {
+            return Err("--pattern applies to --scenario seams".into());
         }
         Ok(config)
     }
@@ -358,6 +377,8 @@ pub struct SeamScene {
     pub clip: Rect,
     /// Where the padded reference image goes.
     pub dest: Rect,
+    /// What the page shows.
+    pub pattern: Pattern,
 }
 
 impl SeamScene {
@@ -366,12 +387,13 @@ impl SeamScene {
         let page = seam_page();
         let dims = page.level(self.level);
         format!(
-            "{{\"a\":{},\"d\":{},\"e\":{},\"f\":{},\"level\":{},\"span\":{},\"cols\":{},\"rows\":{},\"clip\":[{},{},{},{}]}}",
+            "{{\"a\":{},\"d\":{},\"e\":{},\"f\":{},\"level\":{},\"pattern\":\"{}\",\"span\":{},\"cols\":{},\"rows\":{},\"clip\":[{},{},{},{}]}}",
             m.a,
             m.d,
             m.e,
             m.f,
             self.level,
+            pattern_name(self.pattern),
             f64::from(page.grid().interior()) * page.level_scale(self.level),
             dims.cols,
             dims.rows,
@@ -383,10 +405,19 @@ impl SeamScene {
     }
 }
 
+fn pattern_name(pattern: Pattern) -> &'static str {
+    match pattern {
+        Pattern::Checker1px => "checker1px",
+        Pattern::Checker2px => "checker2px",
+        Pattern::Columns1px => "columns1px",
+        Pattern::Scene => "scene",
+    }
+}
+
 /// The seam scene for a device viewport, chosen the way the page element
 /// chooses its first frame.
 #[must_use]
-pub fn seam_scene(viewport: Rect, zoom: f64, hysteresis: f64) -> SeamScene {
+pub fn seam_scene(viewport: Rect, zoom: f64, hysteresis: f64, pattern: Pattern) -> SeamScene {
     let page = seam_page();
     let unsnapped = seam_camera(zoom).view(viewport);
     let level = page.select_level(unsnapped.source_per_device(), None, hysteresis);
@@ -405,20 +436,21 @@ pub fn seam_scene(viewport: Rect, zoom: f64, hysteresis: f64) -> SeamScene {
             .round_edges()
             .intersect(&viewport),
         dest: view.source_to_device.map_rect_bounds(&padded),
+        pattern,
     }
 }
 
-/// The seam page's `level` texels padded to whole tiles by repeating the
-/// level edge, exactly as the sprites hold them.
+/// The seam page's `level` texels of `pattern` padded to whole tiles by
+/// repeating the level edge, exactly as the sprites hold them.
 #[must_use]
-pub fn seam_reference(level: u8) -> Bgra8Image {
+pub fn seam_reference(level: u8, pattern: Pattern) -> Bgra8Image {
     let page = seam_page();
-    let card = TestCard::new(page.clone(), Pattern::Checker1px, Duration::ZERO);
+    let card = TestCard::new(page.clone(), pattern, Duration::ZERO);
     let dims = page.level(level);
     let interior = page.grid().interior();
     Bgra8Image::from_fn(dims.cols * interior, dims.rows * interior, |x, y| {
         let (sx, sy) = card.source_pixel(level, x.min(dims.width - 1), y.min(dims.height - 1));
-        Pattern::Checker1px.sample(sx, sy, page.width(), page.height())
+        pattern.sample(sx, sy, page.width(), page.height())
     })
 }
 
@@ -515,7 +547,7 @@ impl ProbeView {
 
     fn pattern(&self) -> Pattern {
         match self.scenario {
-            Scenario::Seams { .. } => Pattern::Checker1px,
+            Scenario::Seams { .. } => self.config.seam_pattern,
             _ => Pattern::Scene,
         }
     }
@@ -752,12 +784,19 @@ impl Render for ProbeView {
             );
         }
         if let Scenario::Seams { zoom } = self.scenario {
-            let scene = seam_scene(viewport, zoom, self.config.settings.hysteresis);
+            let scene = seam_scene(
+                viewport,
+                zoom,
+                self.config.settings.hysteresis,
+                self.config.seam_pattern,
+            );
             self.log.borrow_mut().scene = Some(scene.json());
             if self.index == 1 {
                 let image = self
                     .reference
-                    .get_or_insert_with(|| Arc::new(render_image(seam_reference(scene.level))))
+                    .get_or_insert_with(|| {
+                        Arc::new(render_image(seam_reference(scene.level, scene.pattern)))
+                    })
                     .clone();
                 return div().size_full().bg(SEAM_BACKGROUND).child(
                     canvas(
@@ -835,7 +874,7 @@ impl Probe {
                     ..TitlebarOptions::default()
                 }),
                 // Both windows animate at the display rate: the worst case for the atlas.
-                inactive_frame_interval: None,
+                inactive_frame_interval: inactive_frame_interval(WindowRole::Probe),
                 ..WindowOptions::default()
             };
             let view_log = log.clone();
@@ -918,11 +957,11 @@ impl Probe {
             }) else {
                 continue;
             };
-            let (cached, in_flight, produce) =
-                page.as_ref().map_or((0, 0, Vec::new()), |(model, _)| {
+            let (cached, retained, in_flight, produce) =
+                page.as_ref().map_or((0, 0, 0, Vec::new()), |(model, _)| {
                     model.update(cx, |m, _| {
                         let produce = m.take_timings().iter().map(|t| millis(t.produce)).collect();
-                        (m.cached_bytes(), m.in_flight(), produce)
+                        (m.cached_bytes(), m.retained_bytes(), m.in_flight(), produce)
                     })
                 });
             let atlas_bytes = page
@@ -963,7 +1002,7 @@ impl Probe {
                     "{{\"t\":{},\"window\":{},\"page_frames\":{},\"paint_ms\":{},\"draw_ms\":{},\"present_ms\":{},",
                     "\"interval_ms\":{},\"refresh_ms\":{:.3},\"late_intervals\":{},\"uploads\":{},\"upload_mib\":{:.3},",
                     "\"max_upload_mib_per_frame\":{:.3},\"deferred\":{},\"evicted\":{},\"draws\":{},\"missing_frames\":{},",
-                    "\"uncovered_frames\":{},\"level\":{},\"atlas_mib\":{:.3},\"cache_mib\":{:.3},\"in_flight\":{},",
+                    "\"uncovered_frames\":{},\"level\":{},\"atlas_mib\":{:.3},\"cache_mib\":{:.3},\"retained_mib\":{:.3},\"in_flight\":{},",
                     "\"exposure_ms\":{},\"exposure_raw_ms\":[{}],\"sprite_ms\":{},\"opens\":[{}],\"compose_ms\":{},\"refine_ms\":{},\"upload_paint_ms\":{},\"seam_scene\":{}}}"
                 ),
                 self.second,
@@ -986,6 +1025,7 @@ impl Probe {
                 frames.last().map_or(0, |f| f.level),
                 mib(atlas_bytes),
                 mib(cached),
+                mib(retained),
                 in_flight,
                 Summary::of(exposures.clone()).json(),
                 exposures

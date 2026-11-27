@@ -1,0 +1,9 @@
+schema_version = 1
+
+[FilmStrip]
+default_source = "neeview-46.3-film-strip-config"
+ImageWidth = 511.99999999999994
+
+[Slider]
+default_source = "neeview-46.3-slider-config"
+Thickness = 15.000000000000002

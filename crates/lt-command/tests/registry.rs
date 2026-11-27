@@ -163,6 +163,8 @@ fn neeview_command_names_resolve_or_have_an_explicit_disposition() {
                     _ => panic!("unexpected script event {stem}"),
                 };
                 assert_eq!(script.event, Some(expected));
+                assert_eq!(expected.stem(), stem);
+                assert!(ScriptEvent::ALL.contains(&expected));
                 assert_eq!(script.clone, None);
                 assert_eq!(
                     resolve_neeview(&format!("{name}:1")),
@@ -355,6 +357,8 @@ fn reading_command_roster_uses_unique_typed_ids() {
         }),
         ..ReaderState::default()
     };
+    let mut available_facing = available.clone();
+    available_facing.book.as_mut().unwrap().settings.page_mode = PageMode::WidePage;
     let empty = ReaderState::default();
     let mut ids = BTreeSet::new();
     let mut aliases = BTreeSet::new();
@@ -379,7 +383,12 @@ fn reading_command_roster_uses_unique_typed_ids() {
             names
         );
 
-        assert_eq!(spec.enabled(&available), Ok(()), "{dotted}");
+        let state = if spec.availability == Availability::PageMode(PageMode::WidePage) {
+            &available_facing
+        } else {
+            &available
+        };
+        assert_eq!(spec.enabled(state), Ok(()), "{dotted}");
         assert_eq!(
             spec.enabled(&empty),
             match spec.availability {
@@ -393,7 +402,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
         );
         assert_eq!(spec.checked(&empty), None, "{dotted}");
         assert_eq!(
-            spec.checked(&available).is_some(),
+            spec.checked(state).is_some(),
             !matches!(
                 spec.checked_state,
                 Checked::None | Checked::Background | Checked::ReadOrder
@@ -986,4 +995,63 @@ fn view_and_transform_keys_bind_the_same_commands_in_all_six_presets() {
     ] {
         assert!(!id.repeats_when_held(), "{id}");
     }
+}
+
+#[test]
+fn wide_and_divide_page_commands_require_their_page_mode() {
+    let book_state = |page_mode, wide_page, divide_page| ReaderState {
+        book: Some(BookState {
+            settings: lt_core::book_setting::BookSetting {
+                page_mode,
+                wide_page,
+                divide_page,
+                ..lt_core::book_setting::BookSetting::default()
+            },
+            ..BookState::default()
+        }),
+        ..ReaderState::default()
+    };
+    let divide = CommandId::ToggleDividePages.spec();
+    let wide = CommandId::ToggleWidePages.spec();
+    assert_eq!(
+        divide.availability,
+        Availability::PageMode(PageMode::SinglePage)
+    );
+    assert_eq!(
+        wide.availability,
+        Availability::PageMode(PageMode::WidePage)
+    );
+
+    let single = book_state(PageMode::SinglePage, true, false);
+    assert_eq!(divide.enabled(&single), Ok(()));
+    assert_eq!(divide.checked(&single), Some(false));
+    assert_eq!(
+        wide.enabled(&single),
+        Err(DisabledReason::RequiresFacingPages)
+    );
+    assert_eq!(wide.checked(&single), Some(true));
+
+    let facing = book_state(PageMode::WidePage, false, true);
+    assert_eq!(wide.enabled(&facing), Ok(()));
+    assert_eq!(wide.checked(&facing), Some(false));
+    assert_eq!(
+        divide.enabled(&facing),
+        Err(DisabledReason::RequiresSinglePage)
+    );
+    assert_eq!(divide.checked(&facing), Some(true));
+
+    let loading = ReaderState {
+        loading: true,
+        ..single
+    };
+    assert_eq!(divide.enabled(&loading), Err(DisabledReason::Loading));
+    assert_eq!(wide.enabled(&loading), Err(DisabledReason::Loading));
+    assert_eq!(
+        divide.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoBook)
+    );
+    assert_eq!(
+        wide.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoBook)
+    );
 }

@@ -1,0 +1,4 @@
+schema_version = 1
+[Command]
+PresetInputScheme = "TypeC"
+PresetPageReadOrder = "LeftToRight"

@@ -6,6 +6,7 @@
 //! guest, a dead worker), so `info` is cached at load and `probe` returns a
 //! `Result`.
 
+use crate::document::{OutlinePage, PageGeometry, PageView};
 use crate::types::{
     DecodeRequest, DecodeTarget, Description, FrameShape, ListPage, ProbeResult, ProviderError,
     ProviderInfo, ReadError,
@@ -196,6 +197,46 @@ pub trait Session: Send {
         request: &DecodeRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<(), ProviderError>;
+
+    /// How page `index` of a document renders. Documents only: a native
+    /// extension (RFC 0160) the component interface does not carry.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] unless the session is a document, and a
+    /// typed failure for a page that does not exist or cannot be measured.
+    fn page_geometry(&mut self, index: u32) -> Result<PageGeometry, ProviderError> {
+        let _ = index;
+        Err(ProviderError::Unsupported)
+    }
+
+    /// Renders `view.window` of page `view.index` scaled so its longest edge
+    /// is `view.edge`. A native extension of region decode that follows zoom.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] unless the session is a document, and
+    /// typed failures for a bad view, a source error or output the sink refuses.
+    fn decode_view(
+        &mut self,
+        view: &PageView,
+        sink: &mut dyn FrameSink,
+    ) -> Result<(), ProviderError> {
+        let _ = (view, sink);
+        Err(ProviderError::Unsupported)
+    }
+
+    /// Lists up to `limit` outline entries starting at `cursor`, in document
+    /// order. Documents only; a document without an outline answers with an
+    /// empty page.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] unless the session is a document.
+    fn outline(&mut self, cursor: u64, limit: u32) -> Result<OutlinePage, ProviderError> {
+        let _ = (cursor, limit);
+        Err(ProviderError::Unsupported)
+    }
 
     /// Lists up to `limit` members starting at `cursor`; containers only.
     ///
