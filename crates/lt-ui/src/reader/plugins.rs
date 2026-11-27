@@ -45,10 +45,9 @@ const PAGE_ACTIONS: usize = 1;
 const PAGE_SETTINGS: usize = 3;
 
 /// What the page of every native plugin says.
-const NATIVE_NOTE: &str = "A native plugin is a program that runs with your permissions. \
-Leafturn starts only the approved copy and holds it to the memory you grant. The plugin must \
-lock itself down before it gets any work, but it sets its own limits, so Leafturn cannot \
-guarantee what it does. Enable native plugins only from publishers you trust.";
+const NATIVE_NOTE: &str = "Leafturn starts the approved copy of a native plugin and applies \
+system restrictions and your memory limit before it runs. Enable native plugins only \
+from publishers you trust.";
 
 /// The plugin manager the windows share.
 pub struct PluginsModel {
