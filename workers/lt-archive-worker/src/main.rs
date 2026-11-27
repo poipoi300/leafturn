@@ -1,7 +1,7 @@
 //! Standalone archive pack executable, launched by the native format host.
 //!
-//! Without arguments it serves RAR. `--zip-recovery` serves the opt-in ZIP
-//! recovery reader instead, which a host starts only to recover a damaged book.
+//! Without arguments it serves RAR. `--7z` serves 7z/CB7. `--zip-recovery`
+//! serves the opt-in ZIP recovery reader for damaged books.
 
 use std::process::ExitCode;
 
@@ -9,6 +9,8 @@ use std::process::ExitCode;
 mod libarchive;
 #[cfg(target_os = "linux")]
 mod rar;
+#[cfg(target_os = "linux")]
+mod sevenz;
 #[cfg(target_os = "linux")]
 mod stream;
 #[cfg(target_os = "linux")]
@@ -27,11 +29,12 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => lt_codec_worker::run(rar::RarProvider::default()),
+        [mode] if mode == "--7z" => lt_codec_worker::run(sevenz::SevenzProvider::default()),
         [mode] if mode == "--zip-recovery" => {
             lt_codec_worker::run(zip_recovery::ZipRecoveryProvider::default())
         }
         _ => {
-            eprintln!("usage: lt-archive-worker [--zip-recovery]");
+            eprintln!("usage: lt-archive-worker [--7z | --zip-recovery]");
             ExitCode::FAILURE
         }
     }
