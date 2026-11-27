@@ -19384,16 +19384,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Level` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::level_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 1
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19402,16 +19402,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Hsv` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::hsv_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 2
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19420,16 +19420,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.ColorSelect` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::color_select_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 3
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19438,16 +19438,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Colorize` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::colorize_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 4
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19456,16 +19456,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Blur` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::blur_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 5
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19474,16 +19474,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Bloom` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::bloom_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 6
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19492,16 +19492,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Monochrome` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::monochrome_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 7
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19510,16 +19510,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.ColorTone` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::color_tone_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 8
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19528,16 +19528,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Sharpen` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::sharpen_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 9
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19546,16 +19546,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Embossed` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::embossed_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 10
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19564,16 +19564,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Pixelate` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::pixelate_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 11
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19582,16 +19582,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Magnify` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::magnify_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 12
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19600,16 +19600,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Ripple` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::ripple_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 13
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -19618,16 +19618,16 @@ source = "NeeView/NeeView/Effects/EffectType.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`EffectType.Swirl` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178. RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+tests = ["test:lt-raster::swirl_effect_matches_golden"]
 
 [rows.defaults]
 enum = "EffectType"
 value = 14
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
