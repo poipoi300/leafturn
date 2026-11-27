@@ -293,6 +293,7 @@ fn describe(
             AlphaMode::Opaque
         },
         frames: Vec::new(),
+        plays: lt_format_api::PlayCount::ONCE,
         page_count: 0,
         orientation,
         icc_profile,
@@ -300,6 +301,7 @@ fn describe(
             full: true,
             ..DecodeModes::default()
         },
+        vector: false,
         peak_working_set,
     }
 }

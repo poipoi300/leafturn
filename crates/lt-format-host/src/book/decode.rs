@@ -835,6 +835,7 @@ mod tests {
                 format: PixelFormat::Rgba8,
                 alpha: AlphaMode::Straight,
                 frames: vec![],
+                plays: lt_format_api::PlayCount::ONCE,
                 page_count: 0,
                 orientation: 6,
                 icc_profile: None,
@@ -843,6 +844,7 @@ mod tests {
                     scaled: true,
                     region: false,
                 },
+                vector: false,
                 peak_working_set: self.scratch,
             })
         }

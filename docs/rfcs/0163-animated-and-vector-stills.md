@@ -1,0 +1,684 @@
+# RFC 163 · Animated stills and vector stills
+
+Issue [#163](https://github.com/poipoi300/leafturn/issues/163) · Amends the
+format contract `lt:format@1.0.0` (`wit/lt-format@1/format.wit`) and its Rust
+mirror `lt-format-api` under PLAN §§5.4 and 6.5, and adds the
+`Image.Standard` table to the config schema of
+[RFC 0001 · Native reader settings](0001-native-reader-settings.md).
+
+GIF, APNG and WebP files can hold animations, and NeeView plays them. SVG is
+a vector format that NeeView renders. Phase 1 showed the first frame of an
+animation and could not open SVG at all. This RFC adds both: providers that
+describe and composite animated frames, a host clock that plays them, and a
+bundled SVG renderer whose resource use is bounded before it runs.
+
+## Contract changes
+
+`lt:format@1.0.0` is amended in place: no provider outside this repository
+implements it yet. The worker wire format changes with it, so
+`PROTOCOL_VERSION` goes from 2 to 3 and a worker built against version 2 is
+refused at the handshake.
+
+- `frame-timing` gains `blend`, which is `source` (replace the canvas under
+  the frame) or `over` (composite with the frame's alpha). `disposal` keeps
+  `none`, `background` and `previous`. Both describe the source: `decode`
+  always returns the whole canvas after the frame drew, so the host never
+  composites. `delay-ms` is the delay the container declares.
+- `description` gains `plays`, a `play-count` that is `forever` or
+  `times(n)` with `n` at least 1. A still is `times(1)`. A GIF loop count of
+  `n` plays `n + 1` times, and 0 is `forever`. APNG `num_plays` and the WebP
+  loop count are already totals, with 0 for `forever`.
+- `description` gains `vector`. For a vector description, `scaled(edge)`
+  renders the whole image with its longest edge at exactly `edge`, above the
+  native size too, and the native size is the intrinsic display size. For
+  any other description, `scaled(edge)` keeps its meaning of at most `edge`.
+
+## Animated stills
+
+`lt_image::AnimatedProvider` decodes animated GIF, APNG and animated WebP. It
+probes at score 110, above the still providers that claim the same
+signatures. `describe` reports every frame's declared delay, disposal and
+blend, and the play count. `decode(index)` returns the canvas after frame
+`index` drew, as straight-alpha RGBA. One compositor applies all three
+containers' disposal and blend rules. A session keeps its canvas and decoder,
+so playing forward costs one frame per call, and asking for an earlier frame
+starts again from frame 0. A source with fewer than two frames, more than
+65,536 frames, a canvas over 24 MiB, or a session that would hold more than
+the host's 128 MiB working set answers `unsupported`, and the still
+providers show its first frame.
+
+A session holds the canvas, the area saved for restore-to-previous, the
+largest decoded frame and the codec's own memory. A GIF frame may be larger
+than its screen, so its largest frame counts, with the plane of palette
+indices it decodes through; the frame decodes straight into the session's
+buffer. The png crate expands each APNG frame into a buffer the size of the
+whole image. A WebP frame decodes from a staged copy, through image-webp's
+copies of its partitions and, for a lossy frame, YUV planes and an alpha
+plane decoded as lossless RGBA. image-webp sizes those planes from the
+keyframe's own header before comparing it with the frame, so a keyframe
+whose size differs from its frame's is refused first.
+
+image-webp's memory limit covers neither decoder's own buffers, and a short
+stream can make either hold far more than its pixels:
+
+- **Lossless.** The lossless decoder builds every prefix code a stream
+  names, up to 65,536 groups of five, so 672 KB of stream made it peak at
+  4,369 MiB. A pre-scan, `vp8l.rs`, reads each lossless bitstream as
+  image-webp 0.2.4 does, with its checks and bit-buffer refills, up to the
+  main image's pixels. It follows the decoder's allocations and frees to
+  their peak, in time linear in the stream. It also refuses a prefix code
+  that over-subscribes its code space, which image-webp's 16-bit check lets
+  through.
+- **Lossy.** The lossy decoder reads each partition whole. It reads the
+  last into a vector that doubles, then makes two copies besides, so padding
+  a partition makes a small frame hold nearly four times the padding. It
+  also allocates each partition at the size the stream declares, before
+  reading it. So a frame that declares a partition its payload cannot fill
+  holds up to 16 MiB more, from 118 bytes. `vp8.rs` reads the frame's
+  partition layout through its boolean-coded header, as image-webp does,
+  to price that buffer.
+
+Every path that decodes a WebP adds both:
+
+- an animated frame, priced again before it decodes;
+- the still provider, at open and again at decode;
+- an image embedded in SVG, which is dropped past its share.
+
+A counting allocator shows that the lossless estimate equals what
+image-webp allocates on 200 streams, and that the lossy one covers what
+each provider holds. A lossy still keeps its YUV planes while its alpha
+decodes as lossless RGBA, about 10.5 bytes a pixel in all. The still
+provider therefore refuses one with alpha above about 12.8 megapixels.
+
+The still provider also holds what it reads through. The decoder's 64 KiB
+source reader and image-webp's index of known chunks, at most 11 entries,
+stay for the whole decode. Before it, the frame check and the pre-scan read
+beside them through a reader of their own, and the pre-scan keeps at most
+five prefix codes of 3,136 symbols, 8 KiB. An opaque still is counted as it
+decodes, three bytes a pixel beside the RGBA it becomes, rather than as two
+RGBA buffers, so a 4,096-pixel square one still fits the 128 MiB a decode may
+hold. `tests/webp_still_memory.rs` measures each kind of WebP still through
+the provider, readers included.
+
+Metadata a codec keeps for the session is priced too, from the chunk and
+block headers the scan already walks, and measured with a counting
+allocator (`tests/animated_metadata_memory.rs`):
+
+- **APNG.** png 0.18 reads every `eXIf` chunk whole into one buffer that
+  starts at 128 bytes and doubles until the chunk fits, then copies the
+  first into `Info`. The buffer is never shrunk, and a second `eXIf` is
+  refused as a duplicate only after it has been buffered, so a session
+  holds the buffer and the copy until it closes. A 16 by 16 two-frame
+  APNG with a 20 MiB `eXIf` held 54,630,648 B while its first frame
+  decoded and 54,624,528 B with the session open, against 1,052,672 B
+  declared, 52 times too little. An 8 MiB one held 16,881,912 B and
+  16,875,792 B. `apng::Exif` follows the buffer over the
+  chunk lengths in stream order, up to where the last frame's image data
+  ends and the decoder stops reading. It prices each doubling with the old
+  and the new buffer together, and the copy beside the final buffer. It
+  now declares 55,578,624 B for the 20 MiB file and 17,829,888 B for the
+  8 MiB one, within 1 MiB of what each held. Text and `iCCP` chunks are
+  skipped, because the decoder is told to ignore them, and so is every
+  chunk it does not know, whatever its size. The bounded chunks it does
+  keep (a palette of 768 bytes, 256 of `tRNS`, and nothing else above 32)
+  are in the 1 MiB margin. The decoder also takes each frame's output line
+  from its byte limit and never gives it back, so a canvas 16,384 pixels
+  wide ran out of its 48 MiB after 768 frames and failed every decode
+  after. The decoder now runs without that limit, as the pricing bounds
+  the one buffer it left unbounded, and a file whose `eXIf` alone would
+  pass the 128 MiB working set opens as a still.
+- **GIF.** gif 0.14 gathers the `XMP Data` and ICC application extensions
+  that come before the first image into vectors that it keeps while the
+  decoder lives, one sub-block at a time. Each grows by doubling, up to
+  the 48 MiB limit on its length. A second extension of a kind replaces
+  the first, and extensions after the first image are skipped.
+  `gif::Extensions` walks the extension blocks as the decoder does and
+  follows both vectors' growth, so a replaced vector's peak counts too.
+  A 20 MiB XMP held 33,660,422 B open and 50,407,086 B while it opened,
+  against 1,051,904 B declared; it now declares 51,383,552 B. Comments and
+  other application extensions are never gathered.
+- **WebP.** image-webp 0.2.4 records where `ICCP`, `EXIF` and `XMP `
+  chunks lie and reads them on request. A frame decodes from a standalone
+  copy that holds none of them, and the scan reads an `EXIF` chunk only up
+  to 1 MiB and drops it. A session with 20 MiB of any one of them held no
+  more than one without.
+
+As for every container, a session whose declaration passes the 128 MiB
+working set answers `unsupported`.
+
+`lt_format_host::animation` owns time:
+
+- **Delays.** A frame that declares 10 ms or less shows for 100 ms
+  (`display_delay`). Chromium, Firefox and WebKit all do this for every
+  animated format: files from the GIF era declare 0 or 1 centisecond to mean
+  "as fast as possible", and taking that literally would flash.
+- **Clock.** `Timeline` maps an instant on a `Clock` to the frame due then
+  and to the next change. `SystemClock` is the monotonic clock, and
+  `ManualClock` moves only when a test advances it, so no test sleeps. A
+  finite animation rests on its last frame once its plays are over, and
+  nothing is due after that.
+- **Residency.** `FrameStore` keeps every frame of an animation with at most
+  64 frames and 64 MiB of them. Anything larger keeps a ring of three slots:
+  the frame on screen and the next ones due. Each frame the store evicts is
+  handed back, so its atlas copy can be released. `release` empties the store
+  when the page is left or the book closes.
+- **Settings.** `Image.Standard.IsAnimatedGifEnabled`,
+  `IsAnimatedPngEnabled` and `IsAnimatedWebpEnabled` choose
+  `Playback::Still` for their container, sniffed from the file's signature:
+  only frame 0 is requested and no change is ever due, so no timer is
+  scheduled.
+- **Reduced motion.** When the OS asks for reduced motion, a page starts
+  `Paused` on frame 0. An explicit play overrides it.
+
+The reader does not play animations yet. It still registers only the still
+providers, which show frame 0, and the settings window hides the three keys
+until playback reaches the canvas.
+
+### `Image.Standard`
+
+The table is the one nested table in `settings.toml`, written
+`[Image.Standard]` with source `neeview-46.3-image-standard-config`:
+
+| Key | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `IsAnimatedGifEnabled` | boolean | `true` | Whether an animated GIF plays |
+| `IsAnimatedPngEnabled` | boolean | `true` | Whether an APNG plays |
+| `IsAnimatedWebpEnabled` | boolean | `true` | Whether an animated WebP plays |
+
+Every other `Image` key is unknown to the native schema. The importer reads
+the three keys from NeeView's `Config.Image.Standard` as typed settings.
+
+## Vector stills
+
+`lt_image::SvgProvider` renders SVG through resvg and usvg, pinned at 0.46.0
+with tiny-skia 0.11.4, simplecss 0.2.2, svgtypes 0.16.2, kurbo 0.13.1 and
+ttf-parser 0.25.1. The document is parsed once at open. Each decode renders
+the vector tree again at the requested size, so a larger target is a sharper
+raster and never an upscaled one. The intrinsic size is the document's width
+and height in CSS pixels, rounded up, then scaled down to fit 16,384 pixels
+per edge and 64 MiB. Every render obeys the same bounds.
+
+### Nothing is fetched
+
+usvg runs without a resources directory, and its image resolver accepts only
+`data:` URLs. A data image must sniff as PNG, JPEG, GIF or WebP, and
+decoding it must fit the raster limits at the size its decoder takes: a GIF
+decodes its first frame at that frame's size, whatever its screen, and a
+WebP's first frame must agree with its header. A nested SVG image is
+dropped, and so is every reference that is not a data URL, so no path,
+`file:` URL or network URL is opened. A `use`, gradient, pattern, filter,
+clip path, mask or marker can name only an element of the same document.
+
+resvg draws an embedded raster's pixels and nothing else, but its decoders
+keep metadata whole while they decode: png 0.17 buffers every ancillary
+chunk and keeps text as strings, zune-jpeg 0.5 keeps every ICC profile chunk
+and the last EXIF, XMP and IPTC segment, and gif 0.14 keeps XMP and ICC
+application extensions. A 10 MiB text chunk in a 1-pixel PNG held 48 MB
+against the 32 KB priced. So a PNG keeps only its `IHDR`, `PLTE`, `tRNS`,
+`IDAT` and `IEND` chunks, and is dropped when one of the first three is
+longer than a valid one or when it holds a critical chunk png does not know.
+A JPEG loses its APP1, APP2 and APP13 segments wherever they stand, and a GIF
+the application extensions before its first image. usvg resolves an image
+again for every `use` that copies it, so each copy shares the first copy's
+bytes and verdict: the tree holds them once, and the plan reads each raster
+once. 360 hidden copies of a 2,150-pixel square lossless WebP took 1.2 s to
+plan before, and take 2 ms.
+
+### Fonts
+
+`SvgFonts::None`, the provider's default, has no fonts: text is not drawn,
+and every machine renders the same. The reader uses `SvgFonts::System`, the
+installed fonts loaded once per process. Faces that draw colour glyphs
+(`COLR`, `SVG `, `CBDT`, `sbix`) are left out, because they draw pictures and
+nested documents that cannot be priced, and so are faces that do not parse.
+A document's own fonts (`@font-face`, SVG fonts) are never loaded.
+
+A span takes the first family in its `font-family` list that has faces, and
+the serif family after that. Without a `font-family`, usvg asks for Times New
+Roman first. A character that family lacks comes from the first other face
+that has it. A character no face has draws as the family's `.notdef`. Text
+that matches no face is not drawn. The fallback depends only on the installed
+fonts, so it is deterministic for a given machine.
+
+### Opening is priced before usvg runs
+
+Opening a document of `n` bytes may hold `min(16 MiB + 8n, 128 MiB)`
+(`SvgProvider::input_credit`): its text, the XML tree and everything usvg
+builds. The reader charges this credit through `codec_input_credit` before
+the provider opens. Under the low-memory profile, with a 24 MiB input
+allowance, that admits documents up to about 1 MiB; under the default 64 MiB
+it admits documents up to about 6 MiB. A larger document is refused as over
+budget.
+
+Before roxmltree builds the XML tree, its size is bounded from the text: two
+nodes per `<`, an attribute per `=`, and each entity reference expanding to
+at most 256 times the internal DTD subset. The DOCTYPE is read as roxmltree
+reads it, quoted literals, comments and processing instructions included, so
+the subset measured holds every entity value. A document whose bound exceeds
+the credit is refused unparsed. After parsing, `survey` prices what usvg's conversion
+would hold, and refuses the document as soon as the count passes the credit:
+
+- **Copies.** A `use` copies what it names, and usvg parses the copy again.
+  A marker copies its content at every vertex of every shape that names it.
+  A gradient or pattern copies its content for each shape it paints, and a
+  clip path, mask or filter is converted again for each element it serves.
+  Text may copy a paint for each glyph.
+- **Styles.** The survey cascades presentation attributes, the document's CSS
+  in usvg's order and `style` attributes, and inherits fill, stroke, markers,
+  stroke width, joins and caps, dash lists, font size and family, spacing
+  and writing mode, through `use` too. It counts the style sheet as
+  simplecss builds it, before simplecss parses it, and every declaration
+  usvg copies onto an element.
+- **Dash lists.** usvg parses a stroke's `stroke-dasharray` again for every
+  stroke it resolves and keeps a copy in each: 8 bytes per value, an odd
+  list kept twice over, and nine copies for each span (its own, its laid-out
+  span's and its path's, and two for each of three decorations). The survey
+  counts the longest list an element or its ancestors declare, and 16 ns per
+  byte parsed for each stroke, four for each span (10.3 ns measured). 2,000
+  paths inheriting a list of 100,000 values held 800 MB after opening 238 KB
+  in 4.1 s; they are now refused in 5 ms.
+- **Geometry.** An arc becomes cubic curves through kurbo, more of them the
+  larger its radii. The survey counts them with kurbo's own formula before
+  anything converts them, and refuses an arc of more than 1,024 curves: a
+  circle of radius 10^30 would become 149,502 verbs, and svgtypes buffers a
+  path's arc quadratically in its curves.
+- **Strokes.** usvg strokes every stroked path to measure it, and strokes it
+  again in absolute coordinates when its transform rotates or skews. The
+  survey counts the outline by stroking the same geometry a segment at a time
+  (see below), and keeps the largest.
+- **Text.** Each character holds a cluster. Each glyph's outline is copied
+  into its span's path and cached once per face, and shaping holds a plan.
+  The survey looks the glyphs up in the same fonts and counts their outline
+  segments. Every span keeps its own parsed copy of its `font-family` list,
+  one for each chunk its text node runs into, at 32 bytes per name besides
+  the name's text: 24 measured, 293 MB held for 1,000 spans of 10,000 names.
+  A `tref` within text copies every text node of the first element
+  of the XML with its id. usvg parses that copy wherever the `tref` lies, even
+  in a resource no one names, and searches the XML from its start to find
+  it at every parse. The survey prices the copy, counts the search as cascade
+  work, and lays the copy out like the text it copies.
+- **References.** usvg breaks only reference cycles of one or two links, so a
+  longer cycle would recurse until the stack overflowed. The survey refuses
+  every cycle usvg would not break as `corrupt`.
+- **Templates.** usvg follows a gradient's, pattern's or filter's `href`
+  template chain while the chain stays within that kind. It stops only at a
+  link back to where it started or to the element itself, so a chain that
+  runs into a loop elsewhere spins forever. The survey refuses every
+  template loop as `corrupt`.
+- **What usvg keeps.** The survey reads the XML as usvg's tree keeps it:
+  - It keeps elements usvg knows, in no namespace or the SVG one, within
+    parents usvg reads. Within text, only spans count, and a `use` gets
+    copies instead of its children.
+  - It reads attributes in the namespaces usvg copies (none, SVG, XLink and
+    XML), and the first of a name stands.
+  - It resolves ids as each kind of link does. Paint, clip path, mask,
+    filter, marker, template, `textPath` and `feImage` links take the last
+    kept element with the id. A `use` or `tref` takes the first element of
+    the XML.
+
+  A decoy with the same id, or one usvg drops, therefore cannot stand in for
+  what conversion copies. A pattern or gradient takes its template's content
+  or stops when usvg keeps none of its own.
+
+### Laying text out takes time
+
+usvg splits a text element into chunks. A chunk starts at the first
+character, at every character an `x` or `y` places, and at the first
+character within and after a `textPath`. Every span shapes its chunk's whole
+text with its own face. When a glyph is missing, usvg searches every face for
+one that has it and shapes the whole chunk again. Merging the spans' glyphs
+and placing clusters then takes time that grows with the square of the chunk.
+
+Measured in usvg 0.46, a chunk of 100,000 Latin characters took 2 s in one
+span and 159 s in 10,000 spans. A chunk of 50 characters from sixteen scripts
+took 8 ms to lay out, since each fallback searched 826 faces.
+
+The survey collects chunks as usvg does and counts:
+
+- 16 µs per character shaped. Noto Nastaliq Urdu took 13 to 15 µs, Tibetan
+  2.7 to 4.4 µs and Latin 0.15 to 0.4 µs.
+- 1 ns per byte of a chunk per character of it.
+- 1 µs per face searched.
+- 128 ns per name of a span's `font-family` list, which each span parses,
+  copies and hashes: 116 ns measured with one span per text element, and
+  48 ns per span with ten spans to an element.
+- 2 ns per name per face that `fontdb`'s query compares the name with:
+  1.1 ns measured, 1.4 ns for names as long as the commonest family name
+  that differ from it only in their last byte. The query compares the names
+  up to the first that has faces, or every name and the serif family when
+  none has. Laying a text element out caches a list and style that finds a
+  face, so the query runs once for each element's spans, but runs again for
+  every span when its list finds none.
+- For each chunk along a `textPath`, the arc length of every segment of the
+  path, and for each glyph the inverse of its segment's arc length, which
+  kurbo finds to an accuracy of half a unit over the scale of the text's
+  absolute transform. kurbo halves a curve until an error estimate falls
+  below the accuracy, at most 20 levels deep, and inverts by root finding.
+  Both take longer the larger the curve against the accuracy. The survey
+  bounds the scale, doubles it for rounding, and counts each segment by the
+  octave of its control polygon against the accuracy: 32 ns per node of
+  kurbo's recursion (12 to 21.1 ns measured) at twice the most nodes an
+  adversarial search of 28 million curves found for the octave, from one up
+  to octave 7 to 103 at octave 31. A glyph is placed on the longest segment,
+  at up to 364 nodes and 64 ns per root-finding step (42.1 ns measured), two
+  steps more than the octave at most.
+- 1 ns per segment per glyph, since usvg checks every glyph not yet placed
+  against every segment (0.3 ns measured: 3.1 s for 10^6 segments by 10^4
+  glyphs).
+
+usvg computes the scale from its own absolute transforms, which apply a
+`use` element's transform twice and a nested `svg` element's three times.
+The survey's bound counts each at least once more, and starts again at the
+content of a clip path, mask or pattern as usvg does. A marker, a pattern
+and a mask sized to the masked element scale their content as the survey
+cannot bound, so glyphs along a path there are refused.
+
+Past 2^30 times the accuracy from the text's origin, rounding in kurbo's
+subsegments can keep it halving a curve to its last level (2^21 nodes
+measured for a cusp), and past about 2^54 the root finding never ends. The
+survey refuses glyphs along a path reaching that far. A percentage
+`startOffset` makes usvg measure the whole path at half a unit first, with
+or without fonts, at full depth for every segment past that reach.
+
+Each fallback uses a face not yet used that has a missing character. A span
+therefore shapes once, plus at most once per missing character, and at most
+once per face that has one. The time is counted again for every copy
+conversion makes, as bytes are: a `use`, a marker at each vertex, a pattern
+for each glyph it paints.
+
+The survey's own font reading counts too. Every face is read once for the
+document's characters, at 16 µs a face and 64 ns a character. A text
+element's glyphs are looked up once, however many spans it has. The survey
+looks the names of each distinct `font-family` value up once, in an index
+of the faces' family names, instead of scanning every face for each. It
+compares the family lists and ids elements inherit by where they lie in the
+document, keeping one spelling of each text, so a value inherited by many
+elements is read once: 20,000 empty spans under a 500 KB family took 1.29 s
+in the survey alone, and now take 22 ms.
+
+Before these were counted, a root `font-family` of 10,000 names no face
+has, over 1,000 one-character `text` elements, opened in 11 s against
+825 faces and held 293 MB after opening, against a 17 MB credit; it is now
+refused as taking too long in 33 ms. A path of 1.5 million segments
+followed by 15,000 glyphs opened in 7 s; it is now refused in 59 ms. A
+glyph 5 × 10^20 along a segment 1.5 × 10^21 long never finished laying out
+in a release build, and overflowed a shift in kurbo and failed in a debug
+one; it is now refused in 11 ms.
+
+Stroking takes time the same way. usvg strokes every stroked path, and every
+copy of one, to measure it, at up to 100 ns per verb of the outline for wide
+curves. The survey counts 128 ns per verb it counted, for every copy.
+
+Past 2^33 ns, about 8.6 s, the document is refused as taking too long.
+
+Conversion may nest 1,024 levels, each reference followed counting as one.
+The cascade may make 2^26 element tests and the survey may stroke 2^22
+segments; past either, the document is refused as taking too long. usvg and
+resvg recurse once per level, so they run on a thread with a 64 MiB stack.
+
+### Stroke outlines are counted by stroking them
+
+tiny-skia strokes a curve by splitting its offset into quadratic pieces until
+each lies within a quarter of a pixel. How many pieces that takes has no
+useful bound. It grows with the curve's size against the stroke's width,
+and once coordinates are too large for `f32` to resolve the tolerance, with
+rounding noise, so merely moving a curve changes it. Measured: a quadratic
+2^14 units across took 6 verbs at the origin, while fifty of them placed up
+to 2^21 away averaged 19,066 each. A cubic six units across took 157 verbs
+stroked 10^6 wide and 327,051 stroked 10^7 wide.
+
+So the outline is counted by stroking the same segments, one at a time, at
+the same resolution. Each segment is stroked with a cap that draws at least
+what the join it stands for draws: square, or round when the stroke has
+round joins or caps. A line's outline is the same wherever it lies, so lines
+are counted once. A test strokes hundreds of random paths with every join
+and cap and checks that the count never falls below tiny-skia's outline of
+the whole path.
+
+A curve whose outline would lie more than 2^20 stroker units from the
+origin, counting half the stroke's width, or a cubic wider than 2^15 units,
+is refused before anything strokes it.
+
+Where the exact geometry is not known, the count is bounded instead:
+
+- **Absolute strokes.** For usvg's second stroke under a rotating or skewing
+  transform, the survey bounds the transform: whether it can skew, how much
+  it scales a distance (its largest row sum, as distances are the larger of
+  two coordinates) and how far it moves the origin, through `use`, nested
+  viewports and `transform-origin`. Each curve is then bounded by the most
+  verbs any curve of its size took within that distance of the origin
+  (`ENVELOPE`).
+- **Text.** Glyph positions are not known before layout. The survey bounds
+  how far a glyph may lie: the largest `x` and `y`, every `dx`, `dy`,
+  baseline shift and text length, twice every advance, taken as two font
+  sizes plus the letter and word spacing (anchoring may undo an advance), and
+  a font size for baseline alignment. A glyph that is only moved costs its
+  outline at the origin times the most that moving a curve that far
+  multiplied its outline (`SHIFT`), but never more than `ENVELOPE`. A glyph
+  that may turn (`rotate`, a text path or vertical writing) is bounded by
+  `ENVELOPE`. Glyphs stretched by `lengthAdjust="spacingAndGlyphs"` change
+  size by a factor known only after layout, so stroked stretched text is
+  refused.
+- **Markers.** A marker that turns with its path (`orient` other than `0`)
+  or lies under a skewing transform is walked again with its placement
+  bounded, rounded up to powers of two so that few placements arise.
+
+`ENVELOPE` and `SHIFT` were measured by stroking hundreds of thousands of
+random and adversarial curves, at every width from 2^-12 to 2^14 units and
+with every cap and join. They are the maxima found, not proven bounds, so the
+survey allows four times `ENVELOPE` and twice `SHIFT`, and refuses a bounded
+curve farther out, or a pen wider, than any measured.
+
+### Rendering is planned before resvg draws
+
+`plan` follows resvg's recursion over the converted tree twice. The first
+walk prices the render's worst moment and the band height its layers need.
+Once the bands are known, the second prices the time of all of them.
+
+resvg fits each isolated group's layer to a window that runs from two bands
+above its parent's origin to three below, and from two targets left to three
+right. A layer therefore holds its own box, cut to five targets by five
+bands. A clip or mask holds a pixmap and a mask beside its layer. A filter
+keeps a buffer the size of its region per primitive, and an `feImage`
+renders into another. A pattern renders a tile at its device size. An
+embedded raster is decoded whole at the size its decoder takes, priced from
+its header as a counting allocator measured each decoder
+(`tests/svg_raster_memory.rs`):
+
+| Raster | Held while it decodes |
+| --- | --- |
+| PNG | three times its RGBA, two raw rows, 128 KiB of read and chunk buffers, and up to 256 KiB of inflated data in each of two buffers |
+| JPEG | its RGBA, twice its RGBA padded by 31 rows and columns, 1 KiB a padded column, and 16 KiB |
+| GIF | three times its first frame's RGBA, and 48 KiB |
+| WebP | five times its RGBA, its prefix codes and partition copies, and 4 KiB |
+
+Every path is filled and stroked whole, and the plan counts the stroke
+outline at the device's resolution by stroking it a segment at a time, once
+per path and resolution, with each dash priced as measured. Bands are as
+tall as the band and its layers allow
+within 32 MiB, beside 96 MiB for the render's tiles, filters, rasters and
+outlines. When the windows below need taller bands, a render takes the
+shortest bands that meet them, within the 32 MiB and what its other buffers
+leave of the 96 MiB.
+
+A window cuts any layer it does not hold. Cutting a plain layer drops only
+pixels outside the band, but three cuts change the image:
+
+- A filter runs over its region as the uncut layer places it, so on a cut
+  layer it reads and writes the wrong rows. resvg 0.46's diffuse and
+  specular lighting, displacement map and arithmetic composite assert that
+  their input is the region's size, and panic. A band therefore shows a
+  filtered layer only whole: bands are at least half as tall as its region,
+  the region lies in the window of every band that shows it, and no band's
+  window edge falls inside a layer holding one of those four primitives.
+- A layer two deep is fitted to a window that starts at its parent's cut
+  origin, not the band's. Cut twice, its content drifts out of the band and
+  is lost. A layer two or more deep must lie in its parent's window.
+- A pattern tile's windows start at the tile, and every layer in it must lie
+  in them.
+
+The last band renders as many rows as the others, past the target's bottom,
+so that every band fits its layers to the same windows. When no band height
+within memory meets these needs, the render is refused for memory rather
+than drawn wrong or left to panic.
+
+resvg renders the whole tree once per band and culls nothing. The second
+walk charges each piece of work once for every band that does it. A row of
+a node `d` layers deep is drawn by at most `5d` bands, and a layer is
+processed by the bands whose windows reach it. The plan counts these from
+the band height in closed form, so its own work grows with the tree and not
+with the bands. The costs are resvg 0.46's, built for release, measured as
+the best of three to five renders at 512, 1,024 and 2,048 pixels square
+while other work ran, and rounded up by about half again or more:
+
+| Work | Nanoseconds |
+| --- | --- |
+| A render set up; each band pixel allocated, cleared, demultiplied and copied | 65,536; 8 |
+| A node visited, in every band | 512 |
+| A path segment transformed and clipped, in every band; its edges built where drawn | 24; 128 |
+| An outline verb stroked; a dash cut and stroked | 64; 256 |
+| An edge walked across a row | 128 |
+| A step of the run search, per sub-pixel span and edge before it in its row | 2 |
+| A pair of edges crossing, one moved past the other | 8 |
+| A pixel step of a hairline | 64 |
+| A pixel painted solid, by a gradient, by a pattern | 2; 12 plus one per 12 stops; 48 |
+| A pattern tile's pixel allocated and cleared | 2 |
+| A layer set up; its pixel cleared, composited, clipped, masked | 2,048; 2, 8, 8, 16 |
+| A raster decoded, besides its pixels; a pixel drawn | 4,096; 40 |
+| A pixel decoded: PNG, GIF, WebP, JPEG, each further JPEG scan | 32, 16, 96, 32, 2 |
+| A byte a WebP decoder builds besides pixels: prefix codes, planes, partition copies | 0.5 |
+| A filter region's pixel set up; a fixed-work primitive's pixel | 16; 64 |
+| A Gaussian blur's pixel, as box blurs or as the IIR filter below a deviation of 2 | 128; 768 |
+| Per pixel: each merge input, turbulence octave, morphology cell, kernel cell | 32, 64, 9, 3 |
+
+tiny-skia's anti-aliasing walks each edge four times a row. A span
+narrower than a pixel does not advance the run search's start, so a row of
+such spans searches every edge before each one, at the square of their
+number. A fill may make such spans anywhere. A pen at most a pixel wide is
+drawn as a hairline, without edges. A wider pen's spans are narrower than a
+pixel only near its outline's corners, the tips of its joins and the ends
+of its dashes. A miter reaches at most 89 half pens, because tiny-skia
+bevels a turn within 1/4096 of reversing.
+
+Edges that cross are moved past one another in tiny-skia's sorted edge list,
+once per crossing pair. The plan gathers a path's edges on a grid of at
+most 2^16 cells over its device box, without keeping a list of them. The
+pairs sharing a cell bound the moves. When that bound passes about 16 ms,
+and the path has at most 2^18 runs, the plan counts the pairs instead, in up
+to 16 row strips. Straight edges spanning a strip cross where their order
+along its top and bottom changes, or ties. Every other edge pairs with each
+edge whose columns overlap its own, within a pixel. A walk counts 2^25 runs
+at most.
+
+A JPEG is charged for every start-of-scan marker in it, up to the 101 scans
+zune-jpeg decodes. A WebP decode also writes the prefix codes, planes and
+partition copies it holds besides its pixels; image-webp built a lossless
+stream's codes at 0.25 to 0.28 ns a byte, over 7 to 91 MB of them. A render may take 2^26 of the 350 ns resvg took to fill a
+small rectangle, about 23.5 s. Past that, it is refused as taking too long.
+A walk may visit 2^22 nodes, stroke 2^22 segments and trace 2^25.
+
+### Evidence
+
+The survey was checked against 1,797 SVG documents found on a desktop
+system, from icon themes, applications, games and documentation. A
+counting allocator measured what roxmltree and usvg actually held for each,
+with the same fonts. The survey priced none of them below what it held. The
+median price was 9 times the measured peak, and the largest 128 times. With
+the 16 MiB floor, every document opens; with a 4 MiB floor, 13 were refused,
+and with 12 MiB, none. One document could not be rendered at its intrinsic
+size, as before this change.
+
+The time model was checked against 1,798 documents from the same system,
+each priced and then rendered at its intrinsic size in the planned bands,
+the best of three renders while other work ran. 1,796 rendered. One is not
+UTF-8, and one is refused for memory: its blurred layers need bands taller
+than fit. Every render was priced above what it took. Among the 73 renders
+that took over 2 ms, the lowest ratio was 3.2, and the median across all
+was 3.3. The highest price was 11.2 s, for a Krita symbol sheet that
+rendered in 0.24 s. Rendered 2,048 pixels on the longer edge, 1,779 render
+and 18 are refused for memory.
+
+Each defect has a document that the plan accepted before this change and
+now refuses, and the tests replay it against the old plan:
+
+| Document | Before | Now |
+| --- | --- | --- |
+| 1,000 translucent groups, 2,048 pixels square | accepted; 16 s | priced at 86 s, refused |
+| 1,000 uses of a 1,024 pixel PNG under 40 translucent groups | accepted; hours | refused |
+| `feMerge` of 1,000 inputs, 1,024 pixels square | accepted; 22 s | priced at 48 s, refused |
+| Four 1,024 pixel squares of five small blurs, 4,096 rows | accepted, in 14 bands | 15 s in two bands; priced at 32 s, refused |
+| Lighting, displacement and arithmetic filters behind a large layer | panicked in a cut band | the same pixels as one pass |
+| Three nested translucent groups down 8,000 rows | lost content | the same pixels as one pass |
+| 100 uses of a 17 KB lossless WebP naming 1,300 groups of prefix codes, 4,096 pixels square | priced at 29 µs a decode; 7.9 s | priced at 46 ms a decode; 300 uses refused |
+
+Plots stay within the budget. A 20,000 point waveform two pixels wide
+rendered in 0.21 s and was priced at 4.8 s. A dashed grid of 400 lines
+rendered in 0.07 s and was priced at 15 s.
+
+### What remains
+
+- `ENVELOPE` and `SHIFT` are measurements. A curve that strokes into more
+  than four times the most found would be under-priced.
+- Shaping may replace a character's glyph with another of the same face. The
+  survey assumes the replacement is no more complex than the character's own
+  glyph.
+- Shaping is counted at the slowest font measured. A slower system font
+  could shape for longer than counted.
+- Because every character is counted at that font's rate, Latin text whose
+  chunks shape more than about 500,000 characters across their spans is
+  refused, although usvg would lay it out in about a second. Text that falls
+  back to another script is counted for up to as many fallback faces as
+  hold its characters, about 20 per script on the measured system.
+- kurbo's node counts are the most a search found, doubled. A curve that
+  takes more than twice as many would be under-priced.
+- Every curve along a path is counted as the worst found for its size, so
+  smooth curves at large scales are refused although kurbo measures them
+  quickly: 100 chunks along 100,000 smooth curves took 0.74 s at a scale of
+  10^6 and are refused.
+- usvg parses inherited values again for every element: a paint's
+  `url(#id)` (2,000 paths inheriting a 1 MB id took 0.8 s), lengths, and the
+  font size of every ancestor for each length in `em`. The survey counts
+  none of that time, which grows as elements times the value's length.
+- The survey prices usvg and resvg from outside. The hard bound is to run
+  SVG in a worker process with an address-space limit, as the archive and
+  media workers do. That is a follow-up.
+- The time constants were measured on one machine. A slower one may take
+  longer than priced, by less than the margin they were rounded up by.
+- The plan assumes two monotone curve pieces cross no more often than the
+  curves they stand for.
+- Dense synthetic drawings are priced well above their cost and some are
+  refused: 1,000 clip paths or masks over 2,048 pixels square, which took 9
+  to 11 s, and a grid of 234,000 round dots, which took 0.9 s.
+- tiny-skia 0.11 rounds a negative layer offset a row low, so a layer drawn
+  from above its canvas covers one more row at its bottom, repeating its
+  last row. resvg pads other layers with transparent rows but not a
+  filtered one. In the band that shows the bottom of a filter region
+  starting in an earlier band, the row below the region repeats the
+  region's last row unless that row is transparent. A single pass does the
+  same for a region starting above the target.
+- Bands change how edges are anti-aliased, not what is drawn. Rendered
+  2,048 pixels on the longer edge, 96 of the 247 documents drawn in bands
+  differ from one pass, 93 by more than two levels, in at most 0.21% of
+  their pixels and by up to 112 levels of alpha. At 4,096, 1,365 of 1,755
+  differ that much, by up to 155. Every such pixel at 2,048, and all but two
+  nearly transparent ones at 4,096, has a neighbour that differs from it in
+  one render or the other.
+
+## Ledger rows
+
+`ledger/` belongs to the parity ledger work in PR #193, which records these
+rows:
+
+| Row | Evidence |
+| --- | --- |
+| `mode.PageContent.AnimatedStill` | `lt-image` `animated::tests::*`; `lt-format-host` `tests/animation.rs` |
+| `cfg.Image.Standard.IsAnimatedGifEnabled`, `IsAnimatedPngEnabled`, `IsAnimatedWebpEnabled` | `lt-settings` `animation_switches_are_native_and_import_as_neeview_wrote_them`, `native_animation_switches_are_sparse_and_nest_under_image`; `lt-format-host` `tests/animation.rs` |
+| `cfg.Image.Svg.IsEnabled`, `cfg.Image.Svg.SupportFileTypes` | `lt-image` `svg::tests::*`; `lt-app` `an_svg_page_is_charged_its_open_credit_and_renders_at_its_size` |
+
+## Follow-ups
+
+- Play animations in the reader canvas, and show the three settings.
+- Re-render SVG pages when the reader zooms past the decoded size.
+- Run SVG in a worker process under an address-space limit.
+- Fix tiny-skia's rounding of negative offsets upstream, then drop the
+  repeated row from the tall filter test.

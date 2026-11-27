@@ -13,7 +13,7 @@ pub mod transport;
 mod types;
 pub mod wire;
 
-pub use frame::{ExpectedSize, Frame, FrameBuf, OutputContract};
+pub use frame::{ExpectedSize, Frame, FrameBuf, OutputContract, vector_size};
 pub use provider::{
     ByteSource, FormatProvider, FrameSink, MAX_PROBE_HEAD, MAX_READ_BYTES, RegionChunks,
     SampledRegionLimits, Session,

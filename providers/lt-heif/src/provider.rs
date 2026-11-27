@@ -150,6 +150,7 @@ impl FormatProvider for HeifProvider {
             format: PixelFormat::Rgba8,
             alpha,
             frames: Vec::new(),
+            plays: lt_format_api::PlayCount::ONCE,
             page_count: 0,
             orientation: 0,
             icc_profile: handle.color_profile_raw().map(|profile| profile.data),
@@ -158,6 +159,7 @@ impl FormatProvider for HeifProvider {
                 scaled: false,
                 region: true,
             },
+            vector: false,
             // The decoded RGBA image plus libheif's YCbCr planes.
             peak_working_set: u64::from(width) * u64::from(height) * 6,
         };

@@ -24,7 +24,7 @@ pub const WORKER_FD: i32 = 3;
 pub const WORKER_FD_ENV: &str = "LT_WORKER_FD";
 
 /// Bumped on any incompatible message change.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Bytes before the payload.
 pub const HEADER_BYTES: usize = 6;

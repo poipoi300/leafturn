@@ -76,6 +76,10 @@ impl OutputContract {
             DecodeTarget::Scaled(0) => {
                 return Err(ProviderError::OutputRejected("scaled edge of 0".into()));
             }
+            DecodeTarget::Scaled(edge) if description.vector => {
+                let (width, height) = vector_size(width, height, edge);
+                ExpectedSize::Exact { width, height }
+            }
             DecodeTarget::Scaled(max_edge) => ExpectedSize::Within {
                 max_edge,
                 width,
@@ -135,6 +139,22 @@ impl OutputContract {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
         }
         Ok(bytes)
+    }
+}
+
+/// The size a [`Description::vector`] source
+/// renders for `scaled(edge)`: the longest edge is exactly `edge`, and the
+/// other keeps the native aspect ratio, rounded to the nearest pixel and at
+/// least one.
+#[must_use]
+pub fn vector_size(width: u32, height: u32, edge: u32) -> (u32, u32) {
+    let (long, short) = (width.max(height).max(1), width.min(height));
+    let scaled = (u64::from(short) * u64::from(edge) + u64::from(long) / 2) / u64::from(long);
+    let scaled = u32::try_from(scaled.max(1)).expect("the short edge scales below the long one");
+    if width >= height {
+        (edge, scaled)
+    } else {
+        (scaled, edge)
     }
 }
 
@@ -414,7 +434,7 @@ fn sample(index: u32, source: u32, output: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::DecodeModes;
+    use crate::types::{DecodeModes, PlayCount};
 
     #[test]
     fn preview_samples_validated_rows_without_allocating_native_pixels() {
@@ -462,6 +482,7 @@ mod tests {
             format: PixelFormat::Rgba8,
             alpha: AlphaMode::Straight,
             frames: Vec::new(),
+            plays: PlayCount::ONCE,
             page_count: 0,
             orientation: 0,
             icc_profile: None,
@@ -470,6 +491,7 @@ mod tests {
                 scaled: true,
                 region: true,
             },
+            vector: false,
             peak_working_set: 0,
         }
     }
@@ -631,6 +653,34 @@ mod tests {
             )
             .contains("edge of 0")
         );
+    }
+
+    #[test]
+    fn vector_sources_render_exactly_the_requested_edge_above_native_too() {
+        let mut vector = description(100, 50);
+        vector.vector = true;
+        let reserve = |edge, width, height| {
+            let contract =
+                OutputContract::for_request(&vector, 0, DecodeTarget::Scaled(edge), 1 << 20)
+                    .unwrap();
+            FrameBuf::new(contract).reserve(shape(width, height))
+        };
+        assert!(reserve(400, 400, 200).is_ok(), "four times native");
+        assert!(reserve(40, 40, 20).is_ok());
+        assert!(reserve(400, 399, 200).is_err(), "never short of the edge");
+        assert!(reserve(40, 40, 19).is_err(), "never off the aspect ratio");
+        assert_eq!(
+            reserve(1000, 1000, 500),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+        assert_eq!(vector_size(50, 100, 400), (200, 400));
+        assert_eq!(vector_size(3, 1, 2), (2, 1), "rounds to the nearest pixel");
+        assert_eq!(
+            vector_size(1000, 1, 10),
+            (10, 1),
+            "keeps at least one pixel"
+        );
+        assert_eq!(vector_size(7, 7, u32::MAX), (u32::MAX, u32::MAX));
     }
 
     #[test]

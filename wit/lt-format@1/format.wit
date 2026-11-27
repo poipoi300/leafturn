@@ -63,16 +63,44 @@ interface types {
         alpha: alpha-mode,
     }
 
+    /// What happens to a frame's rectangle before the next frame draws.
     enum disposal {
+        /// Leave the frame in place.
         none,
+        /// Clear the rectangle to transparent black.
         background,
+        /// Restore the rectangle as it was before the frame drew.
         previous,
     }
 
-    /// One animated-raster frame. The host clock advances frames.
+    /// How a frame's pixels combine with the canvas below them.
+    enum blend {
+        /// Replace the canvas under the frame rectangle, alpha included.
+        source,
+        /// Composite over the canvas with the frame's alpha.
+        over,
+    }
+
+    /// One animated-raster frame as the provider composited it. `decode`
+    /// always returns the whole canvas after this frame drew, so disposal
+    /// and blend describe the source; the host never composites. The host
+    /// clock advances frames.
     record frame-timing {
+        /// The delay the container declares, in milliseconds. The host
+        /// applies the display norms (RFC 163).
         delay-ms: u32,
         disposal: disposal,
+        blend: blend,
+    }
+
+    /// How many times an animation plays before it rests on its last frame.
+    variant play-count {
+        /// Repeats until the host stops it.
+        forever,
+        /// Plays this many times in total, at least once. A GIF loop
+        /// count of n plays n + 1 times; APNG `num_plays` and the WebP
+        /// loop count are already totals.
+        times(u32),
     }
 
     flags decode-modes {
@@ -88,12 +116,18 @@ interface types {
         alpha: alpha-mode,
         /// Empty for a still; one entry per frame for animated raster.
         frames: list<frame-timing>,
+        /// `times(1)` for a still.
+        plays: play-count,
         /// Zero unless the media class is `document`.
         page-count: u32,
         /// EXIF orientation 1..=8, or 0 when absent.
         orientation: u8,
         icc-profile: option<list<u8>>,
         modes: decode-modes,
+        /// Resolution-independent: `scaled(edge)` renders the whole image
+        /// with its longest edge at exactly `edge`, above the native size
+        /// too. The native size is the intrinsic display size.
+        vector: bool,
         /// Peak bytes the provider needs beyond its output, for reservations.
         peak-working-set: u64,
     }
@@ -107,7 +141,8 @@ interface types {
 
     variant decode-target {
         full,
-        /// Longest output edge, at most this many pixels.
+        /// Longest output edge, at most this many pixels; exactly this many
+        /// for a `vector` description.
         scaled(u32),
         region(region),
     }
