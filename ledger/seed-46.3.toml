@@ -582,6 +582,45 @@ tier = "P2"
 owner = "lt-core"
 
 [[rules]]
+ids = ["cmd.ToggleIsLoupe", "cmd.LoupeOn", "cmd.LoupeOff", "cmd.LoupeScaleUp", "cmd.LoupeScaleDown"]
+tests = [
+    "test:lt-ui::toggle_commands_escape_page_change_and_wheel_preemption_work_end_to_end",
+    "test:lt-input::viewer_loupe_context_preempts_wheel_scaling_when_enabled",
+    "test:lt-ui::loupe_requests_high_res_tiles_at_magnified_scale",
+]
+input_accepted = true
+behaviour_matches = true
+note = "The reader commands enter and exit temporary loupe mode and step magnification within the configured bounds. The active viewer.loupe context handles enabled vertical wheel scaling, and the renderer requests detail at the magnified scale."
+
+[[rules]]
+ids = [
+    "cfg.Loupe.IsLoupeCenter", "cfg.Loupe.MinimumScale", "cfg.Loupe.MaximumScale",
+    "cfg.Loupe.DefaultScale", "cfg.Loupe.ScaleStep", "cfg.Loupe.IsResetByRestart",
+    "cfg.Loupe.IsResetByPageChanged", "cfg.Loupe.IsWheelScalingEnabled", "cfg.Loupe.Speed",
+    "cfg.Loupe.IsEscapeKeyEnabled", "cfg.Loupe.IsVisibleLoupeInfo", "cfg.Loupe.IsBaseOnOriginal",
+]
+tests = [
+    "test:lt-settings::native_loupe_and_mouse_settings_are_sparse_and_validate_bounds",
+    "test:lt-settings::loupe_and_mouse_long_press_settings_map_from_staged_neeview_config",
+    "test:lt-core::restart_page_change_escape_and_indicator_rules_follow_config",
+    "test:lt-ui::live_settings_edits_update_open_reader_loupe_and_indicator_visibility",
+    "test:lt-ui::loupe_indicator_badge_meets_wcag_contrast_and_accessibility_across_all_themes",
+]
+input_accepted = true
+note = "The native Loupe table round-trips sparsely, receives values from staged NeeView settings, and updates the reader live."
+
+[[rules]]
+ids = ["cfg.Mouse.LongButtonDownMode", "cfg.Mouse.LongButtonDownTime"]
+tests = [
+    "test:lt-settings::native_loupe_and_mouse_settings_are_sparse_and_validate_bounds",
+    "test:lt-settings::loupe_and_mouse_long_press_settings_map_from_staged_neeview_config",
+    "test:lt-ui::hold_to_zoom_enters_pans_scales_and_restores_underlying_transform_on_release",
+    "test:lt-ui::right_and_middle_hold_do_not_arm_loupe_and_right_click_turns_page",
+]
+input_accepted = true
+note = "The native Mouse table accepts the long-press mode and delay. In loupe mode the timer arms for the left mouse button and release restores the underlying view."
+
+[[rules]]
 prefix = "cfg.Book."
 tier = "P1"
 owner = "lt-core"
@@ -775,15 +814,25 @@ note = "Leafturn lets the user choose the colour each one paints, in the Leaftur
 ids = ["mode.BackgroundType.Auto"]
 tests = [
     "test:lt-settings::native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings",
+    "test:lt-ui::a_noisy_margin_wins_over_odd_corners",
+    "test:lt-ui::a_thin_scanner_edge_never_decides_the_colour",
+    "test:lt-ui::illustrated_and_graded_borders_give_their_densest_colour",
+    "test:lt-ui::transparent_border_pixels_count_for_nothing",
+    "test:lt-ui::a_spread_samples_its_outer_perimeter_only",
+    "test:lt-ui::the_canvas_keeps_a_frame_colour_until_another_frame",
     "test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity",
 ]
-note = "Like upstream, the colour is the top-left pixel of the first bitmap decoded for the frame's first page, kept through later decodes. Leafturn diverges in three ways: the Leafturn key `Background.AutoIntensity` (0 to 1, default 1) moves the canvas that fraction of the way from the theme's canvas towards that colour in OKLab; the result is pulled back towards the theme's canvas until the toolbar, page list and loading icon keep WCAG contrast; and the colour changes once the page has settled, after a slide or fade, where upstream paints black for a page without pixels and changes at once."
+input_accepted = true
+note = "Leafturn samples the outer perimeter of the displayed frame at the coarsest pyramid level available on the first decode. Transparent pixels have no weight, and facing spreads omit the interior spine. Sampling requires no additional decode and stays stable through quality refinement. The result settles after the page movement, blends in OKLab at the configured Background.AutoIntensity, and is clamped for chrome contrast."
 
 [[rules]]
 ids = ["cmd.SetBackgroundAuto"]
-tests = ["test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity"]
+tests = [
+    "test:lt-ui::every_neeview_canvas_command_selects_its_canvas_and_the_toggle_steps_through_them",
+    "test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity",
+]
 input_accepted = true
-note = "Resolves to `view.background.set` with the Auto canvas. The colour is clamped for contrast and follows the configured intensity, so it is not always the page's top-left pixel; see `mode.BackgroundType.Auto`."
+note = "Resolves to view.background.set with the Auto canvas and uses the outer perimeter sampler described in mode.BackgroundType.Auto."
 
 [[rules]]
 ids = ["cmd.SetBackgroundBlack", "cmd.SetBackgroundWhite"]
