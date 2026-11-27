@@ -65,8 +65,8 @@ impl Page {
                  filmstrip, shared by every book."
             }
             Self::Slider => {
-                "The page slider along the bottom of the reader: whether it shows, its size, \
-                 direction, page number and wheel."
+                "The page slider along the bottom of the reader: whether it shows or hides \
+                 itself, its size, opacity, direction, page number and wheel."
             }
         }
     }
@@ -1124,6 +1124,32 @@ static SETTINGS: &[Setting] = &[
         "Link the slider to the filmstrip",
         "While the filmstrip shows, dragging the slider moves only the strip, and the page changes when you let go.",
         Control::Toggle,
+    ),
+    setting(
+        Page::Slider,
+        "Slider.IsHidePageSlider",
+        "Hide the slider automatically",
+        "The slider lies over the page and shows when the pointer reaches the bottom edge. The slider auto-hide toggle changes and saves this setting.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Slider,
+        "Slider.IsHidePageSliderInAutoHideMode",
+        "Hide the slider in auto-hide mode",
+        "The slider hides the same way while the window is in auto-hide mode, as a fullscreen window is by default.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Slider,
+        "Slider.Opacity",
+        "Slider opacity",
+        "How opaque the slider's background is while it lies over the page.",
+        Control::Number(Range {
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            unit: Unit::Percent,
+        }),
     ),
 ];
 

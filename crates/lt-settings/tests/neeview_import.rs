@@ -1598,9 +1598,13 @@ fn the_slider_section_is_staged_and_read_as_native_slider_settings() {
             is_sync_page_mode: true,
             mouse_wheel_action: SliderMouseWheelAction::CommandDependent,
             is_linked_film_strip: false,
+            is_hide_page_slider: true,
+            is_hide_page_slider_in_auto_hide_mode: false,
+            opacity: 0.5,
         }
     );
-    // The keys with no native setting stay staged under NeeView's paths.
+    // Every key also stays staged under its NeeView path, including the one
+    // with no native setting.
     for (path, value) in [
         ("Slider.IsHidePageSlider", json!(true)),
         ("Slider.IsHidePageSliderInAutoHideMode", json!(false)),
@@ -1628,6 +1632,17 @@ fn the_slider_section_is_staged_and_read_as_native_slider_settings() {
     for (given, taken) in [("3", 15.0), ("90.5", 50.0), ("15", 15.0), ("50", 50.0)] {
         let plan = plan_for(&format!(r#"{{ "Thickness": {given} }}"#));
         assert_eq!(plan.settings.slider().thickness, taken, "{given}");
+    }
+    // `Opacity` is rounded as upstream's setter rounds it, and kept within the
+    // range its settings page offers.
+    for (given, taken) in [
+        ("0.123456789", 0.12346),
+        ("1.5", 1.0),
+        ("-2", 0.0),
+        ("1", 1.0),
+    ] {
+        let plan = plan_for(&format!(r#"{{ "Opacity": {given} }}"#));
+        assert_eq!(plan.settings.slider().opacity, taken, "{given}");
     }
 
     // A member outside an enumeration reads as its zero member, as upstream's

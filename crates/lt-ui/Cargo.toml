@@ -18,6 +18,7 @@ lt-command = { path = "../lt-command", version = "0.1.0" }
 lt-i18n = { path = "../lt-i18n", version = "0.1.0" }
 lt-core.workspace = true
 lt-input = { path = "../lt-input", version = "0.1.0" }
+lt-layout = { path = "../lt-layout", version = "0.1.0" }
 lt-platform = { path = "../lt-platform", version = "0.1.0" }
 lt-theme = { path = "../lt-theme", version = "0.1.0" }
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
@@ -27,6 +28,7 @@ lt-settings = { path = "../lt-settings", version = "0.1.0" }
 lt-raster.workspace = true
 notify = "8.2.2"
 serde_json.workspace = true
+thiserror = "2"
 
 # Media workers are Linux-only for now (spike D).
 [target.'cfg(target_os = "linux")'.dependencies]

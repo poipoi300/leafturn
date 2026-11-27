@@ -45,7 +45,7 @@ pub(super) fn page(index: usize) -> LoadedPage {
     picture(index, 400, 560)
 }
 
-pub(super) fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
+pub(crate) fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
     LoadedPage {
         pixel_aspect: 1.0,
         name: format!("page {index}"),

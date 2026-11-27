@@ -45,6 +45,17 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
 - `crates/lt-settings/src/neeview/` reimplements the save-file readers and version migrations
   (`NeeView/SaveData/`, `NeeView/Config/`, `NeeView/Book/BookMemento.cs`, `NeeView/Playlist/`,
   `NeeView/Command/`); each module names the upstream files it follows.
+- `crates/lt-layout/src/reveal.rs` ports the auto-hide timing, hit margins and focus lock of
+  `NeeView/NeeView/Windows/Controls/AutoHideBehavior.cs` and
+  `NeeView/NeeView/Windows/Data/DelayValue.cs`, the edge conflicts of
+  `NeeView/MainWindow/MenuAutoHideDescription.cs` and
+  `NeeView/MainWindow/StatusAutoHideDescription.cs`, the defaults of
+  `NeeView/Config/AutoHideConfig.cs`, and the page slider's placement rule of
+  `NeeView/MainWindow/MainWindowModel.cs` and `NeeView/MainWindow/MainWindow.xaml.cs`
+  (`UpdatePageSliderLayout`, `UpdateFilmStripLayout`).
+- `crates/lt-layout/src/workspace.rs` follows the default side panels and auto-hide modes of
+  `NeeView/SidePanels/CustomLayoutPanelManager.cs`, `NeeView/Config/WindowConfig.cs` and
+  `NeeView/Config/PanelsConfig.cs` for the *NeeView Classic* workspace.
 - `crates/lt-i18n/locales/` holds NeeView's interface text in its nine languages (English,
   Spanish, Italian, Japanese, Korean, Brazilian Portuguese, Russian, Simplified and Traditional
   Chinese), converted to Fluent by `cargo run -p xtask -- restext2ftl` from

@@ -2608,6 +2608,9 @@ fn slider_edits_apply_live_to_every_reader_and_save_sparsely() {
             is_sync_page_mode: true,
             mouse_wheel_action: SliderMouseWheelAction::CommandDependent,
             is_linked_film_strip: false,
+            is_hide_page_slider: false,
+            is_hide_page_slider_in_auto_hide_mode: true,
+            opacity: 1.0,
         }
     );
     // Only what differs is written, under NeeView's spellings.

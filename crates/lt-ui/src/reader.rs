@@ -824,6 +824,9 @@ pub struct ReaderView {
     /// The keyboard came to the page from elsewhere and has not read with it
     /// since, so the page shows its focus ring.
     page_ring: bool,
+    /// `F6` past the last open region, or `Shift+F6` past the first, leaves
+    /// the reader for the panels around it instead of wrapping.
+    hands_off_f6: bool,
     frame_revision: u64,
     /// The frame the loader last published, even when its pixels failed to
     /// load or were replaced by a fallback, and the book's page count.
@@ -1153,6 +1156,7 @@ impl ReaderView {
             viewport_name: None,
             announcer: accessibility::Announcer::default(),
             page_ring: false,
+            hands_off_f6: false,
             frame_revision: 0,
             frame: None,
             frame_drawable: true,
@@ -1330,6 +1334,7 @@ impl ReaderView {
             page_list_visible: self.page_list.open,
             history_visible: self.history.open,
             slider_visible: self.page_slider.visible,
+            slider_hidden: self.page_slider.config.is_hide_page_slider,
             filmstrip_visible: self.filmstrip.visible,
             filmstrip_hidden: self.filmstrip.auto_hide,
             token_inspector: self.inspector.is_open(),
@@ -1925,13 +1930,14 @@ impl ReaderView {
             return;
         }
         if key == "f6" {
-            if !event.is_held {
-                let direction = if modifiers.shift {
-                    lt_input::Direction::Backward
-                } else {
-                    lt_input::Direction::Forward
-                };
-                self.cycle_region(direction, window, cx);
+            let direction = if modifiers.shift {
+                lt_input::Direction::Backward
+            } else {
+                lt_input::Direction::Forward
+            };
+            // Past either end, a hosted reader lets the key go on to its host.
+            if !event.is_held && !self.cycle_region(direction, window, cx) {
+                return;
             }
             cx.stop_propagation();
             return;
@@ -2126,6 +2132,8 @@ impl gpui_kit::EventEmitter<PathsDropped> for ReaderView {}
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_maximize(window);
+        // Whether the overlaid slider is up decides what is drawn below.
+        self.sync_slider_overlay(window, cx);
         // An open palette ranks its rows by the interface language's names.
         self.relabel_palette(cx);
         // Reduced motion, or a move set to take no time, ends a move at once.
@@ -2168,8 +2176,15 @@ impl Render for ReaderView {
         let theme = &appearance.theme;
         let ink = appearance.foreground();
         let toolbar_height = appearance.metrics().toolbar;
-        let slider_height = self.page_slider.height();
-        let chrome_bottom = slider_height + self.filmstrip.docked_height();
+        let slider_placement = self.slider_placement(window);
+        let slider_height = self.slider_drawn_height(window);
+        // An overlaid slider takes the filmstrip over the page with it.
+        let chrome_bottom = self.slider_docked_height(window)
+            + if self.slider_overlaid(window) {
+                0.0
+            } else {
+                self.filmstrip.docked_height()
+            };
         let mut root = div()
             .id("reader")
             .relative()
@@ -2177,8 +2192,11 @@ impl Render for ReaderView {
             .overflow_hidden()
             .bg(rgba(u32::from_be_bytes(appearance.canvas())))
             .text_color(ink)
+            .capture_key_down(cx.listener(|reader, _: &KeyDownEvent, _, cx| {
+                reader.slider_edge_key_down(cx);
+            }))
             .on_key_down(cx.listener(Self::key_down))
-            .on_mouse_move(cx.listener(Self::slider_dragged))
+            .child(self.slider_pointer_tracker(cx))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::slider_released))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::slider_released))
             .on_drop(cx.listener(|_, dropped: &gpui_kit::ExternalPaths, _, cx| {
@@ -2188,7 +2206,7 @@ impl Render for ReaderView {
             root = root.font_family(family);
         }
         if self.inspector.is_open() {
-            root = root.on_mouse_move(cx.listener(Self::inspector_pointer));
+            root = root.child(self.inspector_pointer_tracker(cx));
         }
         let mut viewport_element = div()
             .id("reader-viewport")
@@ -2456,7 +2474,7 @@ impl Render for ReaderView {
                     ink,
                     appearance.surface(),
                     page_slider::SliderColors::new(&appearance.theme),
-                    panel_width,
+                    (slider_placement, panel_width),
                     cx,
                 )
                 .map(|bar| bar.children(probe(token_inspector::Region::PageSlider))),
@@ -2568,4 +2586,4 @@ mod input_tests;
 #[cfg(test)]
 mod prefetch_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

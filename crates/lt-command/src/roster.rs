@@ -169,7 +169,8 @@ const ZOOM_IN: &str = "=,Plus,Shift+=";
 const ZOOM_OUT: &str = "Minus,_,Shift+Minus";
 
 use Availability::{
-    Always, Book, Close, Filmstrip, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Turn, Window,
+    Always, Book, Close, Filmstrip, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Slider, Turn,
+    Window,
 };
 
 roster! {
@@ -404,6 +405,10 @@ roster! {
     ],
         parameters: TOGGLE,
         checked_state: Checked::Slider;
+    ToggleHidePageSlider => "panel.page-slider.hide-toggle", "Toggle page slider auto-hide", Slider, &[
+        nv!("ToggleHidePageSlider"),
+    ],
+        checked_state: Checked::HidePageSlider;
     ToggleHistory => "panel.history.toggle", "Toggle recent books", Window, &[
         nv!("ToggleVisibleHistoryList", shortcut: "H", parameter_type: Some("Toggle")),
     ],

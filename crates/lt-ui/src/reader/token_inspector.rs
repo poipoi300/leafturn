@@ -11,9 +11,9 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::{
-    AnyElement, Bounds, Context, ElementId, FocusHandle, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Role, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
+    AnyElement, Bounds, Context, DispatchPhase, ElementId, FocusHandle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels,
+    Point, Role, Stateful, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
 };
 use lt_command::{CommandId, Invocation};
 use lt_theme::{
@@ -541,6 +541,29 @@ impl ReaderView {
             .unwrap_or_else(|| self.focus.clone())
             .focus(window, cx);
         cx.notify();
+    }
+
+    /// Follows the pointer anywhere in the window while the inspector is open,
+    /// including over occluded chrome such as the page slider bar.
+    pub(super) fn inspector_pointer_tracker(&self, cx: &Context<Self>) -> impl IntoElement {
+        let reader = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                let reader = reader.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = reader.update(cx, |reader, cx| {
+                            if reader.inspector.is_open() && !reader.palette_open() {
+                                reader.inspector_pointer(event, window, cx);
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 
     /// The pointer moved: describe the part beneath it.

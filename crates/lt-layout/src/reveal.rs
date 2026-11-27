@@ -1,11 +1,17 @@
 //! Pinned, overlay and auto-hide edges.
 //!
 //! [`EdgeReveal`] ports the timing and hit-test rules of NeeView 46.3's
-//! `AutoHideBehavior` (`NeeView/Windows/Controls/AutoHideBehavior.cs`) and of
-//! `DelayValue<T>` (`Windows/Data/DelayValue.cs`), with the defaults of
-//! `Config/AutoHideConfig.cs`. It is a pure state machine: the caller feeds it
-//! pointer, focus and key events with a monotonic timestamp and asks it when it
-//! next needs to wake, so an idle window needs no timer.
+//! `AutoHideBehavior` (`NeeView/NeeView/Windows/Controls/AutoHideBehavior.cs`)
+//! and of `DelayValue<T>` (`NeeView/NeeView/Windows/Data/DelayValue.cs`), with
+//! the defaults of `NeeView/Config/AutoHideConfig.cs`. It is a pure state
+//! machine: the caller feeds it pointer, focus and key events with a monotonic
+//! timestamp and asks it when it next needs to wake, so an idle window needs
+//! no timer.
+//!
+//! [`SliderOverlay`] decides whether the page slider docks below the page or
+//! lies over it on the bottom edge's auto-hide layer, from the `Slider`
+//! settings and the window's auto-hide mode, as NeeView's `MainWindowModel`
+//! (`NeeView/MainWindow/MainWindowModel.cs`) does.
 
 use std::time::Duration;
 
@@ -164,6 +170,65 @@ impl RevealConfig {
     }
 }
 
+/// Where a piece of bottom chrome, such as the page slider, goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChromePlacement {
+    /// Not shown at all.
+    Hidden,
+    /// Below the content, which gives way to it, at full opacity.
+    Docked,
+    /// Over the content on the bottom edge's auto-hide layer, shown when the
+    /// pointer reaches the edge, its background at `opacity`.
+    Overlay {
+        /// How opaque the chrome's background is, from 0 to 1.
+        opacity: f32,
+    },
+}
+
+/// The `Slider` settings that decide whether the page slider lies over the
+/// page: NeeView 46.3's `SliderConfig`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderOverlay {
+    /// `Slider.IsEnabled`: whether the slider shows at all.
+    pub enabled: bool,
+    /// `Slider.IsHidePageSlider`: always auto-hide the slider.
+    pub hide: bool,
+    /// `Slider.IsHidePageSliderInAutoHideMode`: auto-hide the slider while the
+    /// window is in auto-hide mode.
+    pub hide_in_auto_hide_mode: bool,
+    /// `Slider.Opacity`: the overlaid slider's background opacity, 0 to 1.
+    pub opacity: f64,
+}
+
+impl SliderOverlay {
+    /// `MainWindowModel.IsHidePageSlider`: the settings ask the slider to
+    /// hide, always or in auto-hide mode, whether or not it is enabled.
+    pub fn hides(&self, auto_hide_mode: bool) -> bool {
+        self.hide || (self.hide_in_auto_hide_mode && auto_hide_mode)
+    }
+
+    /// `MainWindowModel.CanHidePageSlider` and
+    /// `MainWindow.UpdatePageSliderLayout`: an enabled slider that hides,
+    /// always or in auto-hide mode, moves to the overlay layer and takes
+    /// `Opacity` for its background (`IsBackgroundOpacityEnabled`); otherwise
+    /// it docks at full opacity.
+    pub fn placement(&self, auto_hide_mode: bool) -> ChromePlacement {
+        if !self.enabled {
+            return ChromePlacement::Hidden;
+        }
+        if self.hides(auto_hide_mode) {
+            // The setting is validated into [0, 1]; a stray value is clamped.
+            #[allow(clippy::cast_possible_truncation)]
+            let opacity = self.opacity.clamp(0.0, 1.0) as f32;
+            ChromePlacement::Overlay {
+                opacity: if opacity.is_nan() { 1.0 } else { opacity },
+            }
+        } else {
+            ChromePlacement::Docked
+        }
+    }
+}
+
 /// The pointer's position inside a revealed side panel, for conflict checks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SidePanelHover {
@@ -297,6 +362,16 @@ impl EdgeReveal {
         reveal
     }
 
+    /// Whether the edge auto-hides, rather than always showing.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The timing and hit-test parameters the edge follows.
+    pub fn config(&self) -> &RevealConfig {
+        &self.config
+    }
+
     /// Whether the edge is currently shown.
     pub fn is_visible(&self) -> bool {
         self.visibility.current
@@ -396,6 +471,10 @@ impl EdgeReveal {
     }
 
     /// `UpdateVisibility`: turn the three reasons to stay visible into a target.
+    ///
+    /// NeeView waits the show delay whenever the pointer is over the edge,
+    /// even when a lock or focus would show it at once; here a reason to show
+    /// now wins, so focus entering a hovered edge never waits for it.
     fn update(&mut self, now: Duration, immediately: bool, force: bool) {
         let overwrite = if force {
             Overwrite::Force
@@ -403,10 +482,10 @@ impl EdgeReveal {
             Overwrite::Shorten
         };
         if self.can_show() {
-            let delay = if self.can_show_after_delay() {
-                self.config.show_delay()
-            } else {
+            let delay = if self.can_show_now() {
                 Duration::ZERO
+            } else {
+                self.config.show_delay()
             };
             self.visibility.set(now, true, delay, overwrite);
         } else {
@@ -441,8 +520,9 @@ impl EdgeReveal {
         }
     }
 
-    /// `IsIgnoreMouseOverAppendix`: only top and bottom bars conflict with a
-    /// hovered side panel.
+    /// `IsIgnoreMouseOverAppendix` of `NeeView/MainWindow/MenuAutoHideDescription.cs`
+    /// and `StatusAutoHideDescription.cs`: only top and bottom bars conflict
+    /// with a hovered side panel.
     fn conflict_suppresses(&self, hover: Option<SidePanelHover>) -> bool {
         let Some(hover) = hover else {
             return false;
@@ -501,7 +581,11 @@ mod tests {
     #[test]
     fn auto_hide_edge_starts_hidden_and_pinned_edge_starts_visible() {
         assert!(!left().is_visible());
-        assert!(EdgeReveal::new(Edge::Left, RevealConfig::default(), false).is_visible());
+        assert!(left().is_enabled());
+        assert_eq!(left().config(), &RevealConfig::default());
+        let pinned = EdgeReveal::new(Edge::Left, RevealConfig::default(), false);
+        assert!(pinned.is_visible());
+        assert!(!pinned.is_enabled());
     }
 
     #[test]
@@ -530,6 +614,28 @@ mod tests {
         assert_eq!(edge.tick(ms(349)), None);
         assert_eq!(edge.tick(ms(350)), Some(true));
         assert_eq!(edge.next_wakeup(), None);
+    }
+
+    #[test]
+    fn a_lock_or_focus_shows_a_hovered_edge_without_the_show_delay() {
+        let config = RevealConfig {
+            show_delay_secs: 0.25,
+            ..RevealConfig::default()
+        };
+        let mut edge = EdgeReveal::new(Edge::Left, config, true);
+        edge.pointer(ms(100), &at(5.0, 5.0));
+        assert!(!edge.is_visible());
+        let focused = FocusObservation {
+            logical_within: true,
+            logical_text_input: true,
+            ..FocusObservation::default()
+        };
+        assert_eq!(edge.focus(ms(110), focused), Some(true));
+        assert_eq!(edge.next_wakeup(), None);
+
+        let mut edge = EdgeReveal::new(Edge::Left, config, true);
+        edge.pointer(ms(100), &at(5.0, 5.0));
+        assert_eq!(edge.set_locked(ms(120), true), Some(true));
     }
 
     #[test]
@@ -867,6 +973,63 @@ mod tests {
         let error = nan.validate().unwrap_err();
         assert_eq!(error.0, "hit_margin_vertical");
         assert!(error.to_string().contains("hit_margin_vertical"));
+    }
+
+    fn slider(hide: bool, in_auto_hide_mode: bool) -> SliderOverlay {
+        SliderOverlay {
+            enabled: true,
+            hide,
+            hide_in_auto_hide_mode: in_auto_hide_mode,
+            opacity: 0.5,
+        }
+    }
+
+    #[test]
+    fn the_slider_overlays_when_it_hides_always_or_in_auto_hide_mode() {
+        let overlay = ChromePlacement::Overlay { opacity: 0.5 };
+        assert_eq!(slider(true, false).placement(false), overlay);
+        assert_eq!(slider(true, false).placement(true), overlay);
+        assert_eq!(slider(false, true).placement(true), overlay);
+        assert_eq!(
+            slider(false, true).placement(false),
+            ChromePlacement::Docked
+        );
+        assert_eq!(
+            slider(false, false).placement(true),
+            ChromePlacement::Docked
+        );
+    }
+
+    #[test]
+    fn a_disabled_slider_is_hidden_whatever_else_is_set() {
+        let off = SliderOverlay {
+            enabled: false,
+            ..slider(true, true)
+        };
+        assert_eq!(off.placement(true), ChromePlacement::Hidden);
+        // The settings still ask it to hide, which decides what showing it
+        // does.
+        assert!(off.hides(false));
+        assert!(!slider(false, true).hides(false));
+        assert!(slider(false, true).hides(true));
+    }
+
+    #[test]
+    fn overlay_opacity_is_clamped_and_a_nan_draws_opaque() {
+        let opacity = |value| {
+            let overlay = SliderOverlay {
+                opacity: value,
+                ..slider(true, false)
+            };
+            match overlay.placement(false) {
+                ChromePlacement::Overlay { opacity } => opacity,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(opacity(1.5), 1.0);
+        assert_eq!(opacity(-1.0), 0.0);
+        assert_eq!(opacity(0.25), 0.25);
+        assert_eq!(opacity(f64::NAN), 1.0);
     }
 
     #[test]
