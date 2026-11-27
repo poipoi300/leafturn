@@ -89,6 +89,17 @@ impl Metrics {
             thumb: thickness * THUMB / DEFAULT_THICKNESS,
         }
     }
+
+    /// The same bar with a pointer target at least `target` tall, as the
+    /// touch density asks. The thumb keeps its size.
+    fn at_least(self, target: f32) -> Self {
+        let track = self.track.max(target);
+        Self {
+            bar: track + BAR_PAD,
+            track,
+            ..self
+        }
+    }
 }
 
 /// How a book's ordinals sit along the track.
@@ -214,6 +225,8 @@ pub(super) struct PageSlider {
     pub hovered: bool,
     /// The page under the pointer over the track.
     hover: Option<usize>,
+    /// The least height of the pointer target, from the density.
+    pub min_target: f32,
 }
 
 impl PageSlider {
@@ -229,6 +242,7 @@ impl PageSlider {
             pending: None,
             hovered: false,
             hover: None,
+            min_target: 0.0,
         }
     }
 
@@ -239,7 +253,7 @@ impl PageSlider {
 
     /// The bar's sizes under `Slider.Thickness`.
     fn metrics(&self) -> Metrics {
-        Metrics::new(self.config.thickness)
+        Metrics::new(self.config.thickness).at_least(self.min_target)
     }
 
     /// The bar's height when it is shown.
@@ -299,7 +313,12 @@ impl ReaderView {
 
     /// Shows or hides the bar, handing the keyboard back to the page when the
     /// track has it.
-    fn set_slider_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_slider_visible(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if visible == self.page_slider.visible {
             return;
         }
@@ -590,7 +609,7 @@ impl ReaderView {
         let right = f32::from(window.viewport_size().width) - panel - width - PREVIEW_PAD;
         let left = (along - width / 2.0).min(right).max(PREVIEW_PAD);
         let top = (f32::from(track.top()) - height - PREVIEW_PAD)
-            .max(super::TOOLBAR_HEIGHT + PREVIEW_PAD);
+            .max(self.appearance.metrics().toolbar + PREVIEW_PAD);
         Some(
             div()
                 .id("page-slider-preview")

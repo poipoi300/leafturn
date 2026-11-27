@@ -89,6 +89,8 @@ pub struct WindowState {
     pub filmstrip_hidden: bool,
     /// A canvas color selected by a background command.
     pub background: Option<Background>,
+    /// The live token inspector is open.
+    pub token_inspector: bool,
 }
 
 /// State needed to query command presentation, supplied by the reader.
@@ -317,6 +319,8 @@ pub enum Checked {
     HideFilmstrip,
     /// Canvas color matches the argument supplied to the action.
     Background,
+    /// The token inspector is open.
+    TokenInspector,
 }
 
 impl Checked {
@@ -355,6 +359,7 @@ impl Checked {
                 };
                 window?.background == Some(color)
             }
+            Self::TokenInspector => window?.token_inspector,
         })
     }
 }

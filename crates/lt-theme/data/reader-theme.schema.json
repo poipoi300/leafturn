@@ -36,6 +36,9 @@
               "dark"
             ]
           },
+          "font.family": {
+            "type": "string"
+          },
           "colors": {
             "type": "object",
             "properties": {
@@ -53,34 +56,53 @@
               }
             }
           },
+          "palette": {
+            "description": "Primitive colours the tokens refer to as $palette.<name>. An entry is a colour, or $palette.<name> with an optional / alpha.",
+            "type": "object",
+            "propertyNames": {
+              "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
+            },
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
           "leafturn": {
             "type": "object",
             "properties": {
               "viewer.background": {
+                "description": "Canvas behind the page.",
                 "type": "string"
               },
               "osd.background": {
+                "description": "Surface behind status text.",
                 "type": "string"
               },
               "osd.foreground": {
+                "description": "Status text.",
                 "type": "string"
               },
               "list.current.background": {
+                "description": "Fill of the list row for the current page.",
                 "type": "string"
               },
               "list.current.indicator": {
+                "description": "Solid mark beside the current page's row.",
                 "type": "string"
               },
               "list.focus.border": {
+                "description": "Outline of the list row under the keyboard cursor.",
                 "type": "string"
               },
               "list.hover.background": {
+                "description": "Fill of a list row under the pointer.",
                 "type": "string"
               },
               "list.pressed.background": {
+                "description": "Fill of a list row while the pointer presses it.",
                 "type": "string"
               },
               "viewer.gutter": {
+                "description": "Margin on each side of the fitted page.",
                 "anyOf": [
                   {
                     "type": "number",
@@ -94,6 +116,7 @@
                 ]
               },
               "motion.transition": {
+                "description": "Standard page transition.",
                 "anyOf": [
                   {
                     "type": "integer",
@@ -107,6 +130,7 @@
                 ]
               },
               "motion.reduced": {
+                "description": "Transition under the OS reduced-motion preference.",
                 "anyOf": [
                   {
                     "type": "integer",

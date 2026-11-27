@@ -65,6 +65,40 @@ pub(super) fn indices(view: &ReaderView) -> Vec<usize> {
         .collect()
 }
 
+/// A book of `count` pages that lists them, so the page list, the slider and
+/// the filmstrip have a book to show.
+pub(super) fn listed(count: u32) -> impl PageLoader {
+    struct Listed(PageOrder);
+
+    impl PageListing for Listed {
+        fn order(&self) -> &PageOrder {
+            &self.0
+        }
+
+        fn label(&self, _: PageHandle) -> Option<Cow<'_, str>> {
+            Some("page".into())
+        }
+    }
+
+    struct Book(Arc<Listed>);
+
+    impl PageLoader for Book {
+        fn decode(&mut self, index: usize) -> Result<LoadedPage, String> {
+            Ok(page(index))
+        }
+
+        fn listing(&self) -> Option<Arc<dyn PageListing>> {
+            Some(self.0.clone())
+        }
+    }
+
+    let generation = PageGeneration::fresh();
+    Book(Arc::new(Listed(PageOrder::new(
+        generation,
+        (0..count).collect(),
+    ))))
+}
+
 /// Hides the page slider, for pixel tests that measure the page against the
 /// whole height below the toolbar.
 fn without_slider(mut view: ReaderView) -> ReaderView {
@@ -371,6 +405,134 @@ fn theme_hot_reload_keeps_the_last_valid_theme_and_reader_position() {
     window.simulate_keystrokes("t t t t");
     await_theme(&mut window, |view| {
         view.appearance.choice == Choice::File && canvas(view) == [17, 28, 37, 255]
+    });
+}
+
+/// Issue #170: a watched NeeView theme may be based on a file beside it,
+/// which may itself be based on a bundled NeeView theme, and the inspector
+/// names the file and line each colour came from.
+#[test]
+fn a_watched_neeview_theme_reads_its_based_on_beside_it_and_names_its_lines() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("base.json"),
+        r##"{"Format": "NeeView.Theme/1.0.0", "BasedOn": "themes://DarkTheme.json",
+"Colors": {"Window.Background": "#FF101820"}}"##,
+    )
+    .unwrap();
+    let path = directory.path().join("custom.json");
+    fs::write(
+        &path,
+        r#"{"Format": "NeeView.Theme/1.0.0", "BasedOn": "base.json", "Colors": {}}"#,
+    )
+    .unwrap();
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((NonZeroUsize::MIN, |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.update(|view, window, cx| {
+        view.select_theme(ThemeSource::File(path.clone()), window, cx);
+    });
+    await_theme(&mut window, |view| {
+        view.appearance.origin.file.ends_with("custom.json")
+    });
+    window.read(|view, _| {
+        let appearance = &view.appearance;
+        assert_eq!(
+            appearance
+                .theme
+                .color(lt_theme::ColorToken::ViewerBackground),
+            [0x10, 0x18, 0x20, 255]
+        );
+        let traced =
+            token_inspector::source(lt_theme::ColorToken::ViewerBackground, &appearance.origin);
+        assert!(
+            traced.contains("Window.Background = #101820 (base.json:2)"),
+            "{traced}"
+        );
+        let panel =
+            token_inspector::source(lt_theme::ColorToken::OsdBackground, &appearance.origin);
+        assert!(panel.contains("themes://DarkTheme.json"), "{panel}");
+    });
+    // A BasedOn outside the theme's folder is refused, and the theme stays.
+    fs::write(
+        &path,
+        r#"{"Format": "NeeView.Theme/1.0.0", "BasedOn": "../base.json"}"#,
+    )
+    .unwrap();
+    await_theme(&mut window, |view| view.appearance.diagnostic.is_some());
+    window.read(|view, _| {
+        let diagnostic = view.appearance.diagnostic.as_deref().unwrap();
+        assert!(diagnostic.contains("custom.json"), "{diagnostic}");
+        assert_eq!(
+            view.appearance
+                .theme
+                .color(lt_theme::ColorToken::ViewerBackground),
+            [0x10, 0x18, 0x20, 255]
+        );
+    });
+}
+
+/// Issue #170: NeeView's three other canvases are commands of their own, the
+/// palette reports which one is on, and `ToggleBackground` steps through
+/// every canvas in NeeView's order.
+#[test]
+fn every_neeview_canvas_command_selects_its_canvas_and_the_toggle_steps_through_them() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((NonZeroUsize::MIN, |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.update(|view, window, cx| {
+        for (name, mode, color) in [
+            (
+                "SetBackgroundCheck",
+                BackgroundMode::Check,
+                Background::Check,
+            ),
+            (
+                "SetBackgroundCheckDark",
+                BackgroundMode::CheckDark,
+                Background::CheckDark,
+            ),
+            (
+                "SetBackgroundCustom",
+                BackgroundMode::Custom,
+                Background::Custom,
+            ),
+        ] {
+            assert!(view.dispatch_registered(background(name), window, cx));
+            assert_eq!(view.appearance.background, mode);
+            let state = view.command_state(window, cx);
+            assert_eq!(state.window.unwrap().background, Some(color));
+        }
+        let toggle = background("ToggleBackground");
+        let mut seen = Vec::new();
+        for _ in 0..BackgroundMode::ALL.len() {
+            assert!(view.dispatch_registered(toggle, window, cx));
+            seen.push(view.appearance.background);
+        }
+        assert_eq!(
+            seen,
+            [
+                BackgroundMode::Themed,
+                BackgroundMode::Black,
+                BackgroundMode::White,
+                BackgroundMode::Auto,
+                BackgroundMode::Check,
+                BackgroundMode::CheckDark,
+                BackgroundMode::Custom,
+            ]
+        );
     });
 }
 

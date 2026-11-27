@@ -326,6 +326,8 @@ impl ReaderView {
             page.atlas.borrow_mut().release(window);
         }
         self.thumbnails.follow(None, window);
+        // A repeated canvas tile belongs to this window's atlas.
+        self.appearance.tiles.release(window);
         (self.transforms.book.clone(), self.transforms.manual)
     }
 

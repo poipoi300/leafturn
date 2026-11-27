@@ -45,8 +45,18 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
 - `crates/lt-settings/src/neeview/` reimplements the save-file readers and version migrations
   (`NeeView/SaveData/`, `NeeView/Config/`, `NeeView/Book/BookMemento.cs`, `NeeView/Playlist/`,
   `NeeView/Command/`); each module names the upstream files it follows.
+- `crates/lt-theme/data/neeview/` holds NeeView's five built-in themes from
+  `NeeView/Libraries/Themes/`, unmodified apart from trailing whitespace and final newlines,
+  so that a theme based on `themes://` imports.
+  `crates/lt-theme/src/neeview.rs` reimplements their reading and fallbacks
+  (`NeeView/Styles/ThemeColor.cs`, `ThemeProfile.cs` and `ThemeManager.cs`) and the WPF colour
+  names.
+- `crates/lt-theme/src/canvas.rs` takes the checkerboard colours and square size from
+  `NeeView/Styles/CheckBrushes.xaml` and the custom canvas brushes from
+  `NeeView/ContentCanvas/BrushSource.cs` and `CanvasBackgroundSource.cs`.
 
-No NeeView source file, translation, theme, icon or binary is included in this repository.
+Apart from those five theme files, no NeeView source file, translation, theme, icon or binary
+is included in this repository.
 
 NeeView is distributed under the following licence:
 

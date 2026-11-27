@@ -50,8 +50,9 @@ fn open(
     let options = ReaderOptions {
         transforms: settings.view_transforms,
         background: settings.background,
-        canvas: settings.canvas,
+        canvas: settings.canvas.clone(),
         slider: settings.slider,
+        look: settings.look.clone(),
         ..ReaderOptions::default()
     };
     let theme = settings.theme;
@@ -227,8 +228,10 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
     window.simulate_keystroke("escape");
     window.read(|view, _| {
         assert_eq!(view.found(), None);
-        // The canvas shades show with their choices, not as rows.
-        assert_eq!(view.visible(Page::Appearance).len(), 3);
+        // The theme, canvas selector (its Black/White/Custom shades refine
+        // choices), page colour strength, custom brush, density, and look pack
+        // opt-ins.
+        assert_eq!(view.visible(Page::Appearance).len(), 7);
         assert_eq!(view.page(), Section::Settings(Page::Appearance));
     });
 
@@ -729,7 +732,7 @@ fn edits_are_written_in_order_and_a_failed_write_keeps_the_file() {
     // A refused value changes nothing and is never queued.
     let refused = app.update(|cx| {
         model.update(cx, |model, cx| {
-            model.edit(canvas, SettingValue::Text("Check".into()), cx)
+            model.edit(canvas, SettingValue::Text("Checker".into()), cx)
         })
     });
     assert!(refused.is_err());
@@ -867,9 +870,16 @@ fn searching_a_shade_highlights_the_canvas_that_offers_it() {
             .iter()
             .map(|row| row.path)
             .collect();
-        assert_eq!(rows, [CANVAS, "Background.AutoIntensity"]);
+        assert_eq!(
+            rows,
+            [
+                CANVAS,
+                "Background.AutoIntensity",
+                "Background.CustomBackground.Type",
+            ]
+        );
         let shortcuts = view.visible_shortcuts(cx).len();
-        assert_eq!(view.status(cx), format!("{} matches", 2 + shortcuts));
+        assert_eq!(view.status(cx), format!("{} matches", 3 + shortcuts));
     });
 }
 
@@ -1930,14 +1940,19 @@ fn shade_buttons_follow_the_canvas_choices_in_tab_order_and_name_their_state() {
     let mut app = TestApp::new();
     let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
     window.update(|_, window, _| window.activate_window());
-    // Tab runs Canvas, its Black and White shades, then Page colour strength.
+    // Tab runs Canvas, its Black, White and Custom shades, then Page colour strength.
     window.update(|view, window, cx| view.controls[index(setting(CANVAS))].focus(window, cx));
     window.draw();
-    for path in [BLACK, WHITE, "Background.AutoIntensity"] {
+    for path in [
+        BLACK,
+        WHITE,
+        "Background.CustomBackground.Color",
+        "Background.AutoIntensity",
+    ] {
         window.simulate_keystroke("tab");
         assert!(editing(&mut window, path), "{path}");
     }
-    window.simulate_keystrokes("shift-tab shift-tab shift-tab");
+    window.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab");
     assert!(editing(&mut window, CANVAS));
     // The arrows move the choice from the group, not from a shade button,
     // where Enter and Up open the menu.

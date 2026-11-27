@@ -24,6 +24,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 | `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
+| `Look` | Density and look pack | `leafturn-1-look-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -82,9 +83,9 @@ are session choices and are never written. A `--theme`, `--theme-file` or
 `BackgroundType` takes NeeView 46.3's `Black` and `White` and Leafturn's
 `Themed`, which paints the theme's viewer colour. `Themed` is the default
 where upstream's is `Black`, so the table names a Leafturn baseline.
-NeeView's `Check`, `CheckDark` and `Custom` have no Leafturn canvas yet and
-fail validation. `view.background.set` and the settings window write the
-table. Safe mode paints the themed canvas for its session without writing it.
+[#170](https://github.com/poipoi300/leafturn/issues/170) accepts NeeView's
+`Check`, `CheckDark` and `Custom` as well. `view.background.set` and the
+settings window write the table. Safe mode paints the themed canvas for its session without writing it.
 
 [#94](https://github.com/poipoi300/leafturn/issues/94) accepts NeeView's
 `Auto` and adds three Leafturn keys to the same table, all optional, so
@@ -134,8 +135,10 @@ for `BlackColor` and light ones for `WhiteColor`.
 
 `BlackColor` and `WhiteColor` are distinct from NeeView's
 `Background.CustomBackground.Color`, which colours its `Custom` canvas along
-with a brush type and an image file, and defaults to light grey. Leafturn has
-no `Custom` canvas yet, so `CustomBackground` remains an unknown key.
+with a brush type and an image file, and defaults to light grey.
+[RFC 170](0170-canvases-look-packs-and-token-inspector.md) reads it as the
+nested `Background.CustomBackground` table, and adds the optional `Look`
+table.
 
 [#89](https://github.com/poipoi300/leafturn/issues/89) adds the optional `Book`
 table, which also keeps version 1 files readable. `PageEndAction` takes NeeView

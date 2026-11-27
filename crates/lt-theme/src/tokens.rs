@@ -2,16 +2,35 @@
 
 use std::time::Duration;
 
-use crate::color::{BLACK, WHITE};
+use crate::{
+    canvas::{CHECK, CHECK_DARK, CustomBackground},
+    color::{BLACK, WHITE},
+};
 
 macro_rules! tokens {
-    ($(#[$doc:meta])* $id:ident { $($(#[$help:meta])* $variant:ident => $key:literal),+ }) => {
+    ($(#[$doc:meta])* $id:ident { $($(#[doc = $help:literal])+ $variant:ident => $key:literal),+ }) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[repr(u16)]
-        pub enum $id { $($(#[$help])* $variant),+ }
+        pub enum $id { $($(#[doc = $help])+ $variant),+ }
         impl $id {
             pub(crate) const KEYS: &[&str] = &[$($key),+];
+            /// Each token's documentation, which the published schema carries.
+            pub(crate) const HELP: &[&str] = &[$(concat!($($help),+)),+];
+            /// Every token, in key order.
+            pub const ALL: &[Self] = &[$(Self::$variant),+];
+
+            /// The dotted key a theme file sets the token with.
+            #[must_use]
+            pub const fn key(self) -> &'static str {
+                Self::KEYS[self as usize]
+            }
+
+            /// The token a dotted key names, if any.
+            #[must_use]
+            pub fn from_key(key: &str) -> Option<Self> {
+                Self::KEYS.iter().position(|&k| k == key).map(|i| Self::ALL[i])
+            }
         }
     };
 }
@@ -67,10 +86,18 @@ pub enum BackgroundMode {
     /// NeeView BackgroundType.Auto: a colour taken from the page on screen.
     /// The reader samples and clamps it; with no page the viewer colour shows.
     Auto,
+    /// NeeView BackgroundType.Check: a light checkerboard, which shows where
+    /// a page is transparent.
+    Check,
+    /// NeeView BackgroundType.CheckDark: the same checkerboard, dark.
+    CheckDark,
+    /// NeeView BackgroundType.Custom: [`CanvasColors::custom`], a colour and
+    /// optionally an image over it.
+    Custom,
 }
 
 /// The colours the configurable canvases paint.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CanvasColors {
     /// What the Black canvas paints. Opaque sRGB.
     pub black: [u8; 4],
@@ -79,15 +106,19 @@ pub struct CanvasColors {
     /// How far the Auto canvas moves from the viewer colour towards the
     /// page's colour, from 0 to 1, in OKLab.
     pub auto_intensity: f64,
+    /// What the Custom canvas paints.
+    pub custom: CustomBackground,
 }
 
 impl Default for CanvasColors {
-    /// Black and white as NeeView paints them, and Auto at the full page colour.
+    /// Black and white as NeeView paints them, Auto at the full page colour,
+    /// and the custom canvas as `BrushSource.Reset` leaves it.
     fn default() -> Self {
         Self {
             black: BLACK,
             white: WHITE,
             auto_intensity: 1.0,
+            custom: CustomBackground::default(),
         }
     }
 }
@@ -134,12 +165,24 @@ impl ReaderTheme {
     /// Opaque canvas for the selected background policy with the default
     /// [`CanvasColors`]. Auto, before it has a page, paints the viewer colour.
     pub fn background(&self, mode: BackgroundMode) -> [u8; 4] {
+        self.canvas(mode, &CanvasColors::default())
+    }
+
+    /// The opaque colour under the pages for `mode` with `colors`. Auto,
+    /// which follows a page the theme cannot know, paints the viewer colour.
+    /// A checkerboard's colour is that of its top-left square, which the
+    /// chrome is composited over; the custom canvas's is the one under its
+    /// image.
+    pub fn canvas(&self, mode: BackgroundMode, colors: &CanvasColors) -> [u8; 4] {
         match mode {
             BackgroundMode::Themed | BackgroundMode::Auto => {
                 self.color(ColorToken::ViewerBackground)
             }
-            BackgroundMode::Black => BLACK,
-            BackgroundMode::White => WHITE,
+            BackgroundMode::Black => colors.black,
+            BackgroundMode::White => colors.white,
+            BackgroundMode::Check => CHECK.even,
+            BackgroundMode::CheckDark => CHECK_DARK.even,
+            BackgroundMode::Custom => colors.custom.color,
         }
     }
 }

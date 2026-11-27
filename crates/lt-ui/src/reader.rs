@@ -26,18 +26,21 @@ use lt_core::{
 };
 use lt_input::{InputRouter, Overrides};
 use lt_raster::{compose::Filter, source::SpriteSource, viewport::Layer};
+use lt_settings::native::LookSettings;
 use lt_theme::LengthToken;
 
 use crate::page::{AtlasState, PageElement, PageModel, PageSettings, PageTag, SharedAtlas};
 
 mod accessibility;
 mod canvas;
+mod canvas_bg;
 mod composition;
 mod compositor;
 pub(crate) mod decode;
 mod filmstrip;
 mod history;
 mod input;
+mod look;
 mod page_list;
 mod page_slider;
 mod palette;
@@ -48,6 +51,7 @@ mod scheduled;
 pub mod settings;
 mod theme;
 mod thumbnails;
+mod token_inspector;
 mod transforms;
 mod transition;
 pub mod video;
@@ -112,6 +116,9 @@ pub struct ReaderOptions {
     pub film_strip: lt_settings::native::FilmStripSettings,
     /// Whether the page slider shows and how it behaves.
     pub slider: lt_settings::native::SliderSettings,
+    /// The density, and the look pack with what of its behaviour the user
+    /// opted in to.
+    pub look: LookSettings,
 }
 
 impl Default for ReaderOptions {
@@ -132,6 +139,7 @@ impl Default for ReaderOptions {
                 .expect("NeeView's default shortcuts are triggers"),
             film_strip: lt_settings::native::FilmStripSettings::default(),
             slider: lt_settings::native::SliderSettings::default(),
+            look: LookSettings::default(),
         }
     }
 }
@@ -479,7 +487,9 @@ impl<F: FnMut(usize) -> PageResult + Send + 'static> PageLoader for F {
 // NeeView's PageContent.DefaultSize is the initial fallback for a page
 // whose decoder supplies no dimensions.
 const FAILED_PAGE_SIZE: (u32, u32) = (480, 640);
-const TOOLBAR_HEIGHT: f32 = 48.0;
+/// The toolbar's height at the default density, as the tests lay it out.
+#[cfg(test)]
+const TOOLBAR_HEIGHT: f32 = lt_theme::Density::Comfortable.metrics().toolbar;
 /// How long a notice stays up, as NeeView's `InfoMessage` shows one by default.
 const NOTICE_TIME: Duration = Duration::from_secs(1);
 /// The gap between a notice and the bottom of the view, in logical pixels.
@@ -846,6 +856,10 @@ pub struct ReaderView {
     focus_return: window_commands::FocusReturn,
     /// `window.maximize` was run from fullscreen and waits for it to end.
     maximize_after_fullscreen: bool,
+    /// The live token inspector, closed until `app.token-inspector` opens it.
+    inspector: token_inspector::TokenInspector,
+    /// The `Look` settings and the look pack they name.
+    look: look::LookState,
 }
 
 impl ReaderView {
@@ -1155,7 +1169,12 @@ impl ReaderView {
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
+            inspector: token_inspector::TokenInspector::new(cx),
+            look: look::LookState::default(),
         };
+        // A look pack's keymap goes beneath the user's own changes.
+        view.look.user_shortcuts = look::user_overrides(options.input.keymap());
+        view.set_look(&options.look, window, cx);
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);
         }
@@ -1175,8 +1194,8 @@ impl ReaderView {
             model,
             window,
             |view, model, settings::KeymapEdited, window, cx| {
-                let overrides = model.read(cx).shortcuts().overrides().clone();
-                view.use_shortcuts(&overrides);
+                view.look.user_shortcuts = model.read(cx).shortcuts().overrides().clone();
+                view.apply_shortcuts();
                 // The palette lists the shortcuts as they are now.
                 view.restate_palette(window, cx);
                 cx.notify();
@@ -1195,9 +1214,13 @@ impl ReaderView {
                     }
                     "Background" => {
                         view.appearance.background = settings.background;
-                        view.appearance.colors = settings.canvas;
+                        view.appearance.colors = settings.canvas.clone();
                         view.follow_canvas_page(cx);
                         cx.notify();
+                    }
+                    "Look" => {
+                        let look = settings.look.clone();
+                        view.set_look(&look, window, cx);
                     }
                     "View" => {
                         let preferences = settings.view_transforms;
@@ -1309,6 +1332,7 @@ impl ReaderView {
             slider_visible: self.page_slider.visible,
             filmstrip_visible: self.filmstrip.visible,
             filmstrip_hidden: self.filmstrip.auto_hide,
+            token_inspector: self.inspector.is_open(),
             ..lt_command::WindowState::default()
         }
     }
@@ -1477,9 +1501,11 @@ impl ReaderView {
                 .cursor(CursorStyle::PointingHand)
                 .flex_shrink_0()
                 .px(theme::button_padding(compact))
-                .h_8()
+                .h(px(self.appearance.metrics().text_button))
+                .min_w(px(self.appearance.metrics().min_target))
                 .flex()
                 .items_center()
+                .justify_center()
                 .rounded_md()
                 .border_2()
                 .border_color(ink.opacity(theme::alpha::RULE))
@@ -1562,6 +1588,7 @@ impl ReaderView {
                 (old, new) => old.is_some() != new.is_some(),
             };
             self.page_list.follow(loaded.listing.clone(), loaded.anchor);
+            self.follow_pending_layout();
             self.filmstrip.follow(loaded.frame.first(), reordered);
             self.thumbnails.follow(loaded.thumbnails.clone(), window);
         }
@@ -2125,12 +2152,23 @@ impl Render for ReaderView {
             window,
         );
         self.thumbnails.sync(&wanted, window, cx);
+        self.inspector.start_frame();
+        // The checkerboard or the custom image goes over the canvas colour.
+        let (canvas_layer, canvas_note) = canvas_bg::layer(
+            self.appearance.background,
+            &self.appearance.colors,
+            &mut self.appearance.tiles,
+            window,
+            cx,
+        );
+        self.appearance.canvas_note = canvas_note;
         let appearance = &self.appearance;
         let theme = &appearance.theme;
         let ink = appearance.foreground();
+        let toolbar_height = appearance.metrics().toolbar;
         let slider_height = self.page_slider.height();
         let chrome_bottom = slider_height + self.filmstrip.docked_height();
-        let root = div()
+        let mut root = div()
             .id("reader")
             .relative()
             .size_full()
@@ -2144,6 +2182,12 @@ impl Render for ReaderView {
             .on_drop(cx.listener(|_, dropped: &gpui_kit::ExternalPaths, _, cx| {
                 cx.emit(PathsDropped(dropped.paths().to_vec()));
             }));
+        if let Some(family) = appearance.font_family() {
+            root = root.font_family(family);
+        }
+        if self.inspector.is_open() {
+            root = root.on_mouse_move(cx.listener(Self::inspector_pointer));
+        }
         let mut viewport_element = div()
             .id("reader-viewport")
             .relative()
@@ -2156,7 +2200,8 @@ impl Render for ReaderView {
                 self.viewport_name
                     .clone()
                     .unwrap_or_else(|| accessibility::NO_PAGE.into()),
-            );
+            )
+            .children(self.inspector.probe(token_inspector::Region::Canvas));
         for button in [
             MouseButton::Left,
             MouseButton::Right,
@@ -2173,7 +2218,7 @@ impl Render for ReaderView {
         let scale = f64::from(window.scale_factor());
         let viewport = Rect::new(
             0.0,
-            f64::from(TOOLBAR_HEIGHT) * scale,
+            f64::from(toolbar_height) * scale,
             f64::from(f32::from(size.width) - panel_width) * scale,
             f64::from(f32::from(size.height) - chrome_bottom) * scale,
         );
@@ -2324,7 +2369,7 @@ impl Render for ReaderView {
             viewport_element = viewport_element.child(
                 div()
                     .absolute()
-                    .top(px(TOOLBAR_HEIGHT))
+                    .top(px(toolbar_height))
                     .left_0()
                     .right_0()
                     .bottom_0()
@@ -2366,7 +2411,7 @@ impl Render for ReaderView {
             reader = reader.child(
                 div()
                     .absolute()
-                    .top(px(TOOLBAR_HEIGHT))
+                    .top(px(toolbar_height))
                     .left_0()
                     .right_0()
                     .bottom_0()
@@ -2385,46 +2430,72 @@ impl Render for ReaderView {
             reader = reader.child(notice_toast(notice.text, ink, appearance.surface()));
         }
         let compact = theme::compact(size.width);
-        root.child(reader)
+        let metrics = appearance.metrics();
+        let probe = |region| self.inspector.probe(region);
+        root.children(canvas_layer.map(canvas_bg::Layer::element))
+            .child(reader)
             .child(
                 appearance
-                    .toolbar(&self.title, &self.progress, size.width, cx)
+                    .toolbar(
+                        &self.title,
+                        &self.progress,
+                        size.width,
+                        self.inspector.probes(),
+                        cx,
+                    )
                     .on_key_down(cx.listener(Self::toolbar_key))
                     .children(self.sort_button(ink, compact, cx))
-                    .children(self.page_list.button(ink, compact, cx))
-                    .child(self.settings_button(cx)),
+                    .children(self.page_list.button(ink, compact, metrics, cx))
+                    .child(self.settings_button(cx))
+                    .children(probe(token_inspector::Region::Toolbar)),
             )
-            .children(self.page_slider_bar(
-                ink,
-                appearance.surface(),
-                page_slider::SliderColors::new(&appearance.theme),
-                panel_width,
-                cx,
-            ))
-            .children(self.filmstrip_bar(
-                ink,
-                appearance.surface(),
-                filmstrip::FilmstripColors::new(&appearance.theme),
-                (panel_width, slider_height),
-                window,
-                cx,
-            ))
+            .children(
+                self.page_slider_bar(
+                    ink,
+                    appearance.surface(),
+                    page_slider::SliderColors::new(&appearance.theme),
+                    panel_width,
+                    cx,
+                )
+                .map(|bar| bar.children(probe(token_inspector::Region::PageSlider))),
+            )
+            .children(
+                self.filmstrip_bar(
+                    ink,
+                    appearance.surface(),
+                    filmstrip::FilmstripColors::new(&appearance.theme),
+                    (panel_width, slider_height),
+                    window,
+                    cx,
+                )
+                .map(|bar| bar.children(probe(token_inspector::Region::Filmstrip))),
+            )
             .children(self.slider_preview_popover(ink, appearance.surface(), panel_width, window))
-            .children(self.page_list.render(
-                ink,
-                appearance.surface(),
-                page_list::RowColors::new(&appearance.theme),
-                window,
-                cx,
-            ))
-            .children(self.history.render(
-                ink,
-                appearance.surface(),
-                page_list::RowColors::new(&appearance.theme),
-                page_list_width,
-                window,
-                cx,
-            ))
+            .children(
+                self.page_list
+                    .render(
+                        ink,
+                        appearance.surface(),
+                        page_list::RowColors::new(&appearance.theme),
+                        metrics,
+                        window,
+                        cx,
+                    )
+                    .map(|list| list.children(probe(token_inspector::Region::PageList))),
+            )
+            .children(
+                self.history
+                    .render(
+                        ink,
+                        appearance.surface(),
+                        page_list::RowColors::new(&appearance.theme),
+                        (page_list_width, metrics),
+                        window,
+                        cx,
+                    )
+                    .map(|list| list.children(probe(token_inspector::Region::History))),
+            )
+            .children(self.token_inspector_panel(window, cx))
             .children(self.palette_overlay(window, cx))
             .child(accessibility::LiveRegion::new(self.announcer.spoken()))
     }
