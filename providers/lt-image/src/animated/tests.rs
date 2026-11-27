@@ -489,15 +489,20 @@ fn working_sets_count_frames_past_the_screen_and_each_codec_s_buffers() {
         apng.describe().unwrap().peak_working_set,
         2 * 32 + 32 + 32 + (1 << 20)
     );
-    // A WebP frame decodes from a staged copy, through partition copies
-    // and planes.
+    // A WebP frame decodes from a staged copy, through planes, and a
+    // lossless one through its prefix codes; lossy partitions are measured
+    // in `tests/webp_lossy_memory.rs`.
     let staged = |frame: &Frame| {
         let image = fixtures::lossless(frame);
         12 + 18 + u64::from(u32::from_le_bytes(image[4..8].try_into().unwrap())) + 9
     };
+    let codes = |frame: &Frame| {
+        crate::vp8l::lossless_peak(&fixtures::lossless(frame)[8..], (frame.width, frame.height))
+            .unwrap()
+    };
     let codec = frames
         .iter()
-        .map(|frame| 4 * staged(frame) + 2 * rgba(frame))
+        .map(|frame| staged(frame) + 2 * rgba(frame) + codes(frame))
         .max()
         .unwrap();
     let mut webp = open(fixtures::webp(4, 2, &frames, 0)).unwrap();
@@ -741,4 +746,176 @@ fn delays_round_to_the_nearest_millisecond() {
     assert_eq!(delay_ms(2, 3), 667);
     assert_eq!(delay_ms(5, 0), 5000, "a zero denominator never divides");
     assert_eq!(delay_ms(u32::MAX, 1), u32::MAX);
+}
+
+/// `file` with a chunk of `kind` holding `length` zeros inserted before the
+/// `nth` chunk of kind `before`. The scan reads headers, not checksums.
+fn png_with(file: &[u8], before: &[u8; 4], nth: usize, kind: &[u8; 4], length: usize) -> Vec<u8> {
+    let mut at = 8;
+    let mut seen = 0;
+    while &file[at + 4..at + 8] != before || seen < nth {
+        seen += usize::from(&file[at + 4..at + 8] == before);
+        let len = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        at += 12 + len;
+    }
+    let mut chunk = u32::try_from(length).unwrap().to_be_bytes().to_vec();
+    chunk.extend_from_slice(kind);
+    chunk.resize(chunk.len() + length + 4, 0);
+    [&file[..at], &chunk, &file[at..]].concat()
+}
+
+fn working_set(file: Vec<u8>) -> u64 {
+    open(file).unwrap().describe().unwrap().peak_working_set
+}
+
+#[test]
+fn the_png_decoders_exif_buffer_is_priced_as_it_grows() {
+    use super::apng::Exif;
+    let peak = |lengths: &[u32]| {
+        let mut exif = Exif::new();
+        for &length in lengths {
+            exif.chunk(length);
+        }
+        exif.peak()
+    };
+    assert_eq!(
+        peak(&[]),
+        0,
+        "the buffer it starts with is within the margin"
+    );
+    assert_eq!(peak(&[100]), 128 + 100, "a copy beside the buffer");
+    assert_eq!(
+        peak(&[128]),
+        256,
+        "a chunk that fills the buffer does not grow it"
+    );
+    // 129 bytes double the buffer to 256 while the first chunk's copy stays.
+    assert_eq!(peak(&[100, 129]), 100 + 128 + 256);
+    assert_eq!(peak(&[129]), 256 + 129, "the copy beside the grown buffer");
+    // A power of two fits exactly. The doubling holds the old buffer, then
+    // the copy is made beside the new.
+    assert_eq!(peak(&[1 << 20]), 2 << 20);
+    assert_eq!(peak(&[(1 << 20) + 1]), (2 << 20) + (1 << 20) + 1);
+    // A duplicate is refused only after it is buffered: it grows the
+    // buffer, holding the first chunk's copy, and gets no copy of its own.
+    assert_eq!(peak(&[1 << 20, 3 << 20]), (1 << 20) + (2 << 20) + (4 << 20));
+    assert_eq!(peak(&[3 << 20, 1 << 20]), (4 << 20) + (3 << 20));
+    assert_eq!(
+        peak(&[0]),
+        128,
+        "an empty chunk is a copy of nothing beside the buffer"
+    );
+    assert!(
+        peak(&[i32::MAX as u32]) > super::MAX_WORKING_SET,
+        "a chunk that cannot fit the host's working set"
+    );
+}
+
+#[test]
+fn an_apng_declares_the_exif_chunks_the_decoder_reads() {
+    let file = fixtures::apng(4, 2, &even_frames(), 0, None);
+    let plain = working_set(file.clone());
+    let with =
+        |before: &[u8; 4], nth, length| working_set(png_with(&file, before, nth, b"eXIf", length));
+    // Before the frames, and between them: the buffer and its copy.
+    assert_eq!(with(b"fcTL", 0, 1 << 20), plain + (2 << 20));
+    assert_eq!(with(b"fcTL", 1, 1 << 20), plain + (2 << 20));
+    // The decoder stops where the last frame's data ends.
+    assert_eq!(with(b"IEND", 0, 1 << 20), plain);
+    let first = png_with(&file, b"fcTL", 0, b"eXIf", 1 << 20);
+    let both = png_with(&first, b"fcTL", 1, b"eXIf", 3 << 20);
+    assert_eq!(working_set(both), plain + (1 << 20) + (2 << 20) + (4 << 20));
+    // Other chunks the decoder skips or bounds add nothing.
+    for kind in [b"tEXt", b"zTXt", b"iTXt", b"iCCP", b"sPLT", b"prVt"] {
+        assert_eq!(with_kind(&file, kind), plain, "{kind:?}");
+    }
+}
+
+fn with_kind(file: &[u8], kind: &[u8; 4]) -> u64 {
+    working_set(png_with(file, b"fcTL", 0, kind, 1 << 20))
+}
+
+/// An application extension of sub-blocks `name` then `blocks`.
+fn extension(label: u8, name: &[u8], blocks: &[usize]) -> Vec<u8> {
+    let mut out = vec![0x21, label];
+    for block in std::iter::once(name.to_vec()).chain(blocks.iter().map(|&len| vec![b'x'; len])) {
+        out.push(u8::try_from(block.len()).unwrap());
+        out.extend_from_slice(&block);
+    }
+    out.push(0);
+    out
+}
+
+/// The most the gif crate holds for the extensions in `stream`, after a
+/// header whose screen descriptor carries `flags`.
+fn gathered(flags: u8, stream: &[u8]) -> u64 {
+    let mut file = b"GIF89a\x04\0\x02\0".to_vec();
+    file.extend_from_slice(&[flags, 0, 0]);
+    file.extend_from_slice(stream);
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(file));
+    super::gif::Extensions::walk(&mut reader).peak()
+}
+
+const XMP_NAME: &[u8] = b"XMP DataXMP";
+const ICC_NAME: &[u8] = b"ICCRGBG1012";
+
+#[test]
+fn the_gif_decoders_xmp_and_icc_buffers_are_priced_as_they_grow() {
+    // XMP keeps a length byte with each sub-block: 256, 512 then 523 bytes,
+    // in buffers of 256, 512 and 1,024. The last growth holds the 512 it
+    // grew from beside the 1,024.
+    let xmp = extension(0xff, XMP_NAME, &[255, 255, 10]);
+    assert_eq!(gathered(0, &xmp), 512 + 1024);
+    // An ICC profile does not: 255, 510 then 520 bytes.
+    let icc = extension(0xff, ICC_NAME, &[255, 255, 10]);
+    assert_eq!(gathered(0, &icc), 510 + 1020);
+    // The other buffer stays while one grows.
+    let both = [xmp.clone(), icc.clone()].concat();
+    assert_eq!(gathered(0, &both), 1024 + 510 + 1020);
+    // A second XMP replaces the first, which was held until then.
+    let small = extension(0xff, XMP_NAME, &[10]);
+    assert_eq!(gathered(0, &[xmp.clone(), small].concat()), 512 + 1024);
+    // A global colour table, then extensions of other kinds, hold nothing.
+    let others = [
+        extension(0xff, b"NETSCAPE2.0", &[3]),
+        extension(0xfe, b"a comment", &[200]),
+        extension(0xff, b"XMP DataXM", &[255]),
+        extension(0xff, &[b'x'; 12], &[255]),
+    ]
+    .concat();
+    assert_eq!(gathered(0x81, &[vec![0; 12], others].concat()), 0);
+    assert_eq!(
+        gathered(0x81, &[vec![0; 12], xmp.clone()].concat()),
+        512 + 1024
+    );
+    // The extensions end where the first image begins, and the decoder
+    // reads no later extension.
+    let image = [vec![0x2c], vec![0; 9], xmp.clone()].concat();
+    assert_eq!(gathered(0, &image), 0);
+    // A stream cut short is priced as far as it goes.
+    assert_eq!(gathered(0, &xmp[..200]), 256);
+    assert_eq!(gathered(0, &xmp[..300]), 256 + 512);
+    assert_eq!(gathered(0, &[]), 0);
+    assert_eq!(gathered(0, &[0x21]), 0);
+    // A name that is not eleven bytes names nothing.
+    let short = [
+        vec![0x21, 0xff, 10],
+        XMP_NAME[..10].to_vec(),
+        vec![5, 1, 2, 3, 4, 5, 0],
+    ]
+    .concat();
+    assert_eq!(gathered(0, &short), 0);
+}
+
+#[test]
+fn a_gif_declares_the_extensions_the_decoder_gathers() {
+    let file = fixtures::gif(4, 2, &even_frames(), None);
+    assert_eq!(file[10], 0x80, "a global colour table of two colours");
+    let plain = working_set(file.clone());
+    let with = |extension: &[u8]| working_set([&file[..19], extension, &file[19..]].concat());
+    let xmp = extension(0xff, XMP_NAME, &[255, 255, 10]);
+    assert_eq!(with(&xmp), plain + 512 + 1024);
+    let icc = extension(0xff, ICC_NAME, &[255, 255, 10]);
+    assert_eq!(with(&icc), plain + 510 + 1020);
+    assert_eq!(with(&extension(0xfe, b"a comment", &[200])), plain);
 }

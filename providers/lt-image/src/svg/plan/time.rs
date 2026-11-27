@@ -81,6 +81,10 @@ pub(super) const IMAGE_DRAW_NANOS: u64 = 40;
 /// Decoding any embedded raster, besides its pixels: a 1 by 1 PNG took
 /// 1,946.
 pub(super) const IMAGE_NANOS: u64 = 4_096;
+/// Bytes a codec builds besides pixels in a nanosecond: image-webp built
+/// the prefix codes of lossless streams at 0.25 to 0.28 ns a byte, over 7
+/// to 91 MB of them.
+pub(super) const BUILT_BYTES_PER_NANO: u64 = 2;
 /// A layer set up in a band: 643 beside its content.
 pub(super) const LAYER_NANOS: u64 = 2_048;
 /// A pixel of a layer allocated, cleared and touched: 0.7 to 1.3.
@@ -335,8 +339,9 @@ fn blur_nanos(x: f32, y: f32, (sx, sy): (f32, f32)) -> u64 {
     }
 }
 
-/// What decoding a raster of `pixels` pixels takes, by format.
-pub(super) fn decode_nanos(kind: &ImageKind, pixels: u64) -> u64 {
+/// What decoding a raster of `pixels` pixels takes, by format, when its
+/// codec also builds `built` bytes besides them.
+pub(super) fn decode_nanos(kind: &ImageKind, pixels: u64, built: u64) -> u64 {
     let per_pixel = match kind {
         ImageKind::PNG(_) => PNG_NANOS,
         ImageKind::GIF(_) => GIF_NANOS,
@@ -344,7 +349,9 @@ pub(super) fn decode_nanos(kind: &ImageKind, pixels: u64) -> u64 {
         ImageKind::WEBP(_) => WEBP_NANOS,
         ImageKind::SVG(_) => 0,
     };
-    IMAGE_NANOS.saturating_add(pixels.saturating_mul(per_pixel))
+    IMAGE_NANOS
+        .saturating_add(pixels.saturating_mul(per_pixel))
+        .saturating_add(built / BUILT_BYTES_PER_NANO)
 }
 
 /// The scans a JPEG decoder may run: every start-of-scan marker in it,

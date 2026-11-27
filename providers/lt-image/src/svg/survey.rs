@@ -46,6 +46,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -57,7 +58,7 @@ use svgtypes::{FontShorthand, Length, LengthListParser, LengthUnit, Transform as
 use ttf_parser::GlyphId;
 
 use super::css;
-use super::fonts::{Glyph, Glyphs};
+use super::fonts::{Glyph, Glyphs, Listed};
 use super::stroke::{self, Pen, Place, STROKE_BYTES, VERB_BYTES};
 
 mod shapes;
@@ -65,7 +66,7 @@ mod text;
 mod tree;
 
 use shapes::Shape;
-use text::Laid;
+use text::{Accuracy, Course, Laid};
 use tree::Tree;
 
 /// Bytes a converted element holds with up to [`COVERED_ATTRIBUTES`]
@@ -102,6 +103,9 @@ const GLYPH_BYTES: u64 = 512;
 const SHAPING_BYTES: u64 = 2 << 20;
 /// Bytes a text element holds besides its characters; about 3 KiB measured.
 const TEXT_BYTES: u64 = 4096;
+/// Bytes each name of a span's parsed `font-family` list holds besides its
+/// text; 24 measured.
+const NAME_BYTES: u64 = 32;
 /// Bytes an `id` holds besides its text: usvg's link to it and its entry
 /// in the lookup usvg builds while parsing.
 const ID_BYTES: u64 = 128;
@@ -125,6 +129,19 @@ const MAX_NANOS: u64 = 1 << 33;
 /// Nanoseconds tiny-skia takes per verb of an outline it strokes: 100
 /// measured for wide curves, 8 to 19 for lines.
 const STROKE_NANOS: u64 = 128;
+/// Bytes usvg keeps of each value of a dash list in each copy of a stroke:
+/// an odd list twice over, an even one in a vector grown up to twice its
+/// length.
+const DASH_VALUE_BYTES: u64 = 8;
+/// Nanoseconds usvg takes per byte of a dash list to parse it for a
+/// stroke: 10.3 measured for `1 1 1 …`, 2,000 paths each parsing 200,000
+/// bytes in 4.13 s.
+const DASH_TEXT_NANOS: u64 = 16;
+/// Copies of a span's stroke usvg keeps: the span's, its laid-out span's
+/// and its path's, and two of each of three text decorations' strokes.
+const SPAN_STROKES: u64 = 9;
+/// Strokes usvg resolves for each span: its own and three decorations'.
+const SPAN_RESOLVES: u64 = 4;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -133,7 +150,7 @@ const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 /// eight whose `url(#id)` conversion follows come first, the first five of
 /// them inherited; all but the transform and the baseline shift after them
 /// are inherited too.
-const PROPERTIES: [&str; 18] = [
+const PROPERTIES: [&str; 19] = [
     "fill",
     "stroke",
     "marker-start",
@@ -152,6 +169,7 @@ const PROPERTIES: [&str; 18] = [
     "word-spacing",
     "writing-mode",
     "baseline-shift",
+    "stroke-dasharray",
 ];
 const FILL: usize = 0;
 const STROKE: usize = 1;
@@ -168,6 +186,7 @@ const LETTER_SPACING: usize = 14;
 const WORD_SPACING: usize = 15;
 const WRITING_MODE: usize = 16;
 const BASELINE_SHIFT: usize = 17;
+const STROKE_DASHARRAY: usize = 18;
 
 /// Elements whose fill and stroke conversion resolves.
 const PAINTED: [&str; 10] = [
@@ -196,13 +215,36 @@ struct Value<'a> {
 }
 
 /// The cascaded values of [`PROPERTIES`] on one element.
-type Declared<'a> = [Option<Value<'a>>; 18];
+type Declared<'a> = [Option<Value<'a>>; 19];
+
+/// Text of the document or its style sheets, compared and hashed by where
+/// it lies rather than by what it says. Every element inherits the same
+/// `font-family` value or id, which may be megabytes long, so keying by
+/// the text would read it again for every element. The survey keeps one
+/// spelling of each text ([`Survey::spelling`]), so equal texts are the
+/// same slice and compare equal.
+#[derive(Clone, Copy, Debug)]
+struct Spelled<'a>(&'a str);
+
+impl PartialEq for Spelled<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Spelled<'_> {}
+
+impl Hash for Spelled<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.0, state);
+    }
+}
 
 /// What an element inherits that conversion prices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Inherited<'a> {
     /// The ids its fill, stroke and markers name.
-    refs: [Option<&'a str>; 5],
+    refs: [Option<Spelled<'a>>; 5],
     /// Whether its stroke paints.
     stroked: bool,
     /// The bits of its stroke width and font size in user units, so the
@@ -215,9 +257,19 @@ struct Inherited<'a> {
     round_joins: bool,
     round_caps: bool,
     /// Its `font-family` value.
-    family: Option<&'a str>,
+    family: Option<Spelled<'a>>,
     /// Whether it lies in a clip path, where usvg strokes nothing.
     clipped: bool,
+    /// The values and bytes of the longest `stroke-dasharray` it or an
+    /// ancestor declares, which usvg parses again for every stroke and keeps
+    /// a copy of in each.
+    dashes: u32,
+    dash_text: u32,
+    /// Whether usvg may scale it beyond what `scale` bounds: in a marker,
+    /// placed by the marked shape's stroke and view box; in a mask whose
+    /// content is sized to the masked element; or in a pattern, fitted to
+    /// its view box.
+    unbounded: bool,
     /// Bounds on its absolute transform: whether it may rotate or skew,
     /// how much it may scale and how far it may move, as bits.
     skewed: bool,
@@ -252,6 +304,9 @@ impl Default for Inherited<'_> {
             round_caps: false,
             family: None,
             clipped: false,
+            dashes: 0,
+            dash_text: 0,
+            unbounded: false,
             skewed: false,
             scale: 1f32.to_bits(),
             shift: 0f32.to_bits(),
@@ -300,6 +355,18 @@ impl Bound {
             skewed: self.skewed || matrix.b != 0.0 || matrix.c != 0.0,
             scale: self.scale * narrow(norm),
             shift: self.shift + self.scale * narrow(matrix.e.abs().max(matrix.f.abs())),
+        }
+    }
+
+    /// This transform followed by `matrix` again, as usvg 0.46 applies a
+    /// `use` element's own transform once more, and a nested `svg`
+    /// element's twice more, when it computes absolute transforms, though
+    /// not on every path: so it is never counted as shrinking.
+    fn again(self, matrix: Matrix) -> Self {
+        let then = self.then(matrix);
+        Self {
+            scale: then.scale.max(self.scale),
+            ..then
         }
     }
 
@@ -528,11 +595,24 @@ struct Survey<'a, 'input> {
     shapes: HashMap<(NodeId, u32), Shape>,
     /// What usvg lays out of each `text` element, by element.
     laid: HashMap<NodeId, Arc<Laid<'a, 'input>>>,
-    /// Nanoseconds laying each `text` element out takes, by element and
-    /// the family it inherits.
-    layouts: HashMap<(NodeId, Option<&'a str>), u64>,
+    /// Nanoseconds laying each `text` element out takes, by element, the
+    /// family it inherits and how its text paths are measured.
+    layouts: HashMap<(NodeId, Option<Spelled<'a>>, Accuracy), u64>,
     /// Nodes within each element a `tref` copies, by element.
     subtrees: HashMap<NodeId, u64>,
+    /// Each path a `textPath` follows, as usvg measures it, by element.
+    courses: HashMap<NodeId, Course>,
+    /// The one spelling of each text kept, by every slice read so far, and
+    /// the spellings by their text, which each new slice is looked up in
+    /// once.
+    spellings: HashMap<Spelled<'a>, Spelled<'a>>,
+    spelled: HashSet<&'a str>,
+    /// What usvg makes of each `font-family` value, by spelling.
+    queries: HashMap<Option<Spelled<'a>>, (Arc<[ID]>, Listed)>,
+    /// The element each id links to, by the id's slice.
+    linked: HashMap<Spelled<'a>, Option<Node<'a, 'input>>>,
+    /// The values usvg parses of each dash list and its bytes, by slice.
+    dash_lists: HashMap<Spelled<'a>, (u32, u32)>,
     glyphs: Glyphs,
     /// Glyphs usvg's cache may hold, and what they hold.
     cached: HashSet<(ID, GlyphId)>,
@@ -583,6 +663,12 @@ impl<'a, 'input> Survey<'a, 'input> {
             laid: HashMap::new(),
             layouts: HashMap::new(),
             subtrees: HashMap::new(),
+            courses: HashMap::new(),
+            spellings: HashMap::new(),
+            spelled: HashSet::new(),
+            queries: HashMap::new(),
+            linked: HashMap::new(),
+            dash_lists: HashMap::new(),
             glyphs,
             cached: HashSet::new(),
             glyph_cache: 0,
@@ -630,7 +716,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         let cascade = self.cascade(node)?;
         self.work(cascade.work)?;
-        let inherited = inherit(parent, &cascade.declared, self.percent);
+        let inherited = self.hands(parent, &cascade.declared);
         let mut inherited = placed(inherited, node, &cascade.declared, self.percent);
         if name == "text" {
             self.layout(node, parent, &mut inherited)?;
@@ -645,11 +731,18 @@ impl<'a, 'input> Survey<'a, 'input> {
             .saturating_add(self.tref(node)?)
             .saturating_add(self.own(node, &cascade.declared, depth)?)
             .saturating_add(self.geometry(node, &inherited)?);
+        // usvg parses the dash list again for each stroke it resolves, and
+        // keeps a copy in each.
+        if PAINTED.contains(&name) && !TEXTUAL.contains(&name) && pen(&inherited).is_some() {
+            bytes =
+                bytes.saturating_add(u64::from(inherited.dashes).saturating_mul(DASH_VALUE_BYTES));
+            self.spend(u64::from(inherited.dash_text).saturating_mul(DASH_TEXT_NANOS))?;
+        }
         let (mut paints, mut painting) = (0u64, 0u64);
         if PAINTED.contains(&name) || textual {
             for (index, edge) in [(FILL, Edge::Fill), (STROKE, Edge::Stroke)] {
                 if let Some(id) = inherited.refs[index] {
-                    let paint = self.reference(id, node, edge, depth)?;
+                    let paint = self.reference(id.0, node, edge, depth)?;
                     paints = paints.saturating_add(paint.bytes);
                     painting = painting.saturating_add(paint.nanos);
                 }
@@ -847,11 +940,35 @@ impl<'a, 'input> Survey<'a, 'input> {
             .ancestors()
             .find(|ancestor| ancestor.tag_name().name() == "text")
             .map_or(0, |text| text.id().get());
-        let family = self.glyphs.family(inherited.family);
+        let (family, listed) = self.query(inherited.family);
         let drawn = self.glyphs.glyphs(&family, (key, &laid.chars), &characters);
         self.spend(0)?;
         self.shaped |= !family.is_empty();
-        let mut bytes = (characters.len() as u64).saturating_mul(CLUSTER_BYTES);
+        // Every span keeps its own copy of the element's family list.
+        let list = listed
+            .names
+            .saturating_mul(NAME_BYTES)
+            .saturating_add(listed.bytes);
+        let pieces = laid.pieces(node.id());
+        let mut bytes = (characters.len() as u64)
+            .saturating_mul(CLUSTER_BYTES)
+            .saturating_add(pieces.saturating_mul(list));
+        // Every span resolves its stroke and its decorations' again, and
+        // keeps a copy of the dash list in each copy of each.
+        if inherited.dashes > 0 {
+            let copies = pieces.saturating_mul(SPAN_STROKES);
+            bytes = bytes.saturating_add(
+                copies
+                    .saturating_mul(u64::from(inherited.dashes))
+                    .saturating_mul(DASH_VALUE_BYTES),
+            );
+            self.spend(
+                pieces
+                    .saturating_mul(SPAN_RESOLVES)
+                    .saturating_mul(u64::from(inherited.dash_text))
+                    .saturating_mul(DASH_TEXT_NANOS),
+            )?;
+        }
         for glyph in drawn.iter().flatten() {
             let outline = u64::from(glyph.segments).saturating_mul(OUTLINE_SEGMENT_BYTES);
             bytes = bytes.saturating_add(outline);
@@ -938,7 +1055,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         let mut stack = vec![(node, parent)];
         while let Some((element, parent)) = stack.pop() {
             let declared = self.cascade(element)?.declared;
-            let own = inherit(parent, &declared, percent);
+            let own = self.hands(parent, &declared);
             let font = f32::from_bits(own.font);
             largest = largest.max(font);
             let list = |name: &str| {
@@ -983,8 +1100,7 @@ impl<'a, 'input> Survey<'a, 'input> {
     /// How far from the origin the path a `textPath` follows reaches, its
     /// own transform applied as usvg applies it.
     fn path_reach(&mut self, text_path: Node<'a, 'input>) -> Result<f32, ProviderError> {
-        let Some(target) = tree::href(text_path).and_then(|id| self.tree.links.get(id).copied())
-        else {
+        let Some(target) = tree::href(text_path).and_then(|id| self.link(id)) else {
             return Ok(0.0);
         };
         let declared = self.cascade(target)?.declared;
@@ -1000,16 +1116,19 @@ impl<'a, 'input> Survey<'a, 'input> {
     }
 
     /// What converting the path a `textPath` follows holds, once more for
-    /// each `textPath`.
+    /// each `textPath`, counting the time a percentage `startOffset` takes
+    /// to measure the whole path, which usvg spends with or without fonts.
     fn followed(&mut self, text_path: Node<'a, 'input>) -> Result<u64, ProviderError> {
-        let Some(target) = tree::href(text_path).and_then(|id| self.tree.links.get(id).copied())
-        else {
+        let Some(shape) = self.path_of(text_path)? else {
             return Ok(0);
         };
-        let inherited = self.context(target)?;
-        let shape = self.shape(target, &inherited);
         if shape.runaway {
             return Err(too_big());
+        }
+        if tree::attribute(text_path, "startOffset").is_some_and(|offset| offset.contains('%'))
+            && let Some(course) = self.course(text_path)?
+        {
+            self.spend(course.lengthening())?;
         }
         Ok(shape.points.saturating_mul(POINT_BYTES))
     }
@@ -1047,7 +1166,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             let Some(id) = inherited.refs[index] else {
                 continue;
             };
-            let marker = self.reference(id, node, Edge::Marker, depth)?;
+            let marker = self.reference(id.0, node, Edge::Marker, depth)?;
             let each = marker
                 .bytes
                 .saturating_add(marker.context.saturating_mul(paints));
@@ -1055,7 +1174,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             // Converting the marker once is counted already.
             self.spend(marker.nanos.saturating_mul(copies - 1))?;
             if marker.bytes > 0
-                && let Some(&marker) = self.tree.links.get(id)
+                && let Some(marker) = self.link(id.0)
             {
                 self.placed_marker(marker, inherited, &shape, depth)?;
             }
@@ -1129,7 +1248,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         edge: Edge,
         depth: usize,
     ) -> Result<Resource, ProviderError> {
-        let Some(&node) = self.tree.links.get(id) else {
+        let Some(node) = self.link(id) else {
             return Ok(Resource::default());
         };
         if !edge.reaches(node.tag_name().name()) {
@@ -1236,6 +1355,12 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         let mut inherited = self.context(node)?;
         inherited.clipped = name == "clipPath";
+        inherited.unbounded = match name {
+            "marker" | "pattern" => true,
+            "mask" => tree::attribute(node, "maskContentUnits")
+                .is_some_and(|units| units.trim() == "objectBoundingBox"),
+            _ => false,
+        };
         for child in node.children().filter(Node::is_element) {
             bytes = bytes.saturating_add(self.element(child, inherited, depth + 1)?);
         }
@@ -1287,7 +1412,7 @@ impl<'a, 'input> Survey<'a, 'input> {
                 .get(id)
                 .map(|&(node, _)| node)
                 .filter(|&node| tree::known(node).is_some()),
-            _ => self.tree.links.get(id).copied(),
+            _ => self.link(id),
         };
         let Some(node) = target else {
             return Ok(0);
@@ -1340,7 +1465,8 @@ impl<'a, 'input> Survey<'a, 'input> {
             }
         }
         for ancestor in path.into_iter().rev() {
-            inherited = inherit(inherited, &self.cascade(ancestor)?.declared, self.percent);
+            let declared = self.cascade(ancestor)?.declared;
+            inherited = self.hands(inherited, &declared);
             self.contexts.insert(ancestor.id(), inherited);
         }
         Ok(inherited)
@@ -1356,7 +1482,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         if let Some(&cascade) = self.cascades.get(&node.id()) {
             return Ok(cascade);
         }
-        let mut declared = [None; 18];
+        let mut declared = [None; 19];
         // usvg reads the first attribute of a name, so later ones are
         // declared first and replaced.
         for attribute in node.attributes().rev() {
@@ -1409,6 +1535,80 @@ impl<'a, 'input> Survey<'a, 'input> {
         self.work(cascade.work)?;
         self.cascades.insert(node.id(), cascade);
         Ok(cascade)
+    }
+    /// What an element declaring `declared` hands its children: its
+    /// parent's inherited values with its own applied, the texts among them
+    /// in their one spelling.
+    fn hands(&mut self, parent: Inherited<'a>, declared: &Declared<'a>) -> Inherited<'a> {
+        let mut inherited = inherit(parent, declared, self.percent);
+        for slot in inherited
+            .refs
+            .iter_mut()
+            .chain(std::iter::once(&mut inherited.family))
+        {
+            if let Some(text) = *slot {
+                *slot = Some(self.spelling(text.0));
+            }
+        }
+        if let Some(value) = declared[STROKE_DASHARRAY] {
+            let (values, bytes) = self.dash_list(value.text);
+            inherited.dashes = inherited.dashes.max(values);
+            inherited.dash_text = inherited.dash_text.max(bytes);
+        }
+        inherited
+    }
+
+    /// The values usvg parses of the dash list `text`, as many as it reads
+    /// before an error, and its bytes; counted once per slice.
+    fn dash_list(&mut self, text: &'a str) -> (u32, u32) {
+        *self.dash_lists.entry(Spelled(text)).or_insert_with(|| {
+            let values = LengthListParser::from(text).flatten().count();
+            (
+                u32::try_from(values).unwrap_or(u32::MAX),
+                u32::try_from(text.len()).unwrap_or(u32::MAX),
+            )
+        })
+    }
+
+    /// The one spelling of `text`: the first slice read with its text. A
+    /// slice is looked up by its text only the first time it is read, so
+    /// texts are read once each, however many elements inherit them.
+    fn spelling(&mut self, text: &'a str) -> Spelled<'a> {
+        let slice = Spelled(text);
+        if let Some(&spelling) = self.spellings.get(&slice) {
+            return spelling;
+        }
+        let spelling = Spelled(if let Some(&first) = self.spelled.get(text) {
+            first
+        } else {
+            self.spelled.insert(text);
+            text
+        });
+        self.spellings.insert(slice, spelling);
+        spelling
+    }
+
+    /// The faces usvg draws a span declaring `font-family: family` with,
+    /// and what it makes of the list, looked up in the fonts once per
+    /// spelling.
+    fn query(&mut self, family: Option<Spelled<'a>>) -> (Arc<[ID]>, Listed) {
+        if let Some((faces, listed)) = self.queries.get(&family) {
+            return (Arc::clone(faces), *listed);
+        }
+        let (faces, listed) = self.glyphs.query(family.map(|family| family.0));
+        self.queries.insert(family, (Arc::clone(&faces), listed));
+        (faces, listed)
+    }
+
+    /// The element a paint, clip, mask, filter, marker, template,
+    /// `textPath` or `feImage` link to `id` takes, looked up once per slice.
+    fn link(&mut self, id: &'a str) -> Option<Node<'a, 'input>> {
+        if let Some(&node) = self.linked.get(&Spelled(id)) {
+            return node;
+        }
+        let node = self.tree.links.get(id).copied();
+        self.linked.insert(Spelled(id), node);
+        node
     }
 }
 
@@ -1502,7 +1702,7 @@ fn inherit<'a>(
     };
     for (index, slot) in inherited.refs.iter_mut().enumerate() {
         if let Some(text) = own(index) {
-            *slot = urls(text).next();
+            *slot = urls(text).next().map(Spelled);
         }
     }
     if let Some(text) = own(STROKE) {
@@ -1527,7 +1727,7 @@ fn inherit<'a>(
         inherited.round_caps = text == "round";
     }
     if let Some(text) = own(FONT_FAMILY) {
-        inherited.family = Some(text);
+        inherited.family = Some(Spelled(text));
     }
     if let Some(text) = own(LETTER_SPACING) {
         inherited.letter = spacing(text, font, percent).to_bits();
@@ -1571,9 +1771,12 @@ fn coarse(value: f32) -> f32 {
     }
 }
 
-/// What `node` hands its children of its absolute transform: its parent's
-/// followed by its own `transform`, and by a `use` element's position or an
-/// `svg` or `symbol` element's viewport.
+/// What `node` hands its children of its absolute transform as usvg 0.46
+/// computes it: its parent's followed by its own `transform`, and by a
+/// `use` element's position or an `svg` or `symbol` element's viewport.
+/// usvg applies a `use` element's transform again before its position, and
+/// a nested `svg` element's again before its position and after its view
+/// box, though not on every path; the root's goes within its view box's.
 fn placed<'a>(
     mut inherited: Inherited<'a>,
     node: Node,
@@ -1591,26 +1794,46 @@ fn placed<'a>(
     let declaration = declared[TRANSFORM]
         .map(|value| value.text)
         .filter(|text| Some(*text) != attribute);
-    for text in [attribute, declaration].into_iter().flatten() {
-        if let Ok(matrix) = Matrix::from_str(text) {
-            // An origin moves the transform there and back.
-            let origin = tree::attribute(node, "transform-origin")
-                .map_or(0.0, |value| origin(value, font, percent));
-            bound = bound.moved(origin).then(matrix).moved(origin);
+    let matrices: Vec<Matrix> = [attribute, declaration]
+        .into_iter()
+        .flatten()
+        .filter_map(|text| Matrix::from_str(text).ok())
+        .collect();
+    // An origin moves the transform there and back.
+    let origin =
+        tree::attribute(node, "transform-origin").map_or(0.0, |value| origin(value, font, percent));
+    let own = |mut bound: Bound, again: bool| {
+        for &matrix in &matrices {
+            bound = bound.moved(origin);
+            bound = if again {
+                bound.again(matrix)
+            } else {
+                bound.then(matrix)
+            };
+            bound = bound.moved(origin);
         }
+        bound
+    };
+    let name = node.tag_name().name();
+    let root = name == "svg" && node.parent_element().is_none();
+    // usvg puts the root's own transform within its view box's.
+    if !root {
+        bound = own(bound, false);
     }
     let position = length("x").unwrap_or(0.0) + length("y").unwrap_or(0.0);
-    match node.tag_name().name() {
+    match name {
         "use" => {
-            bound = bound.moved(position);
+            bound = own(bound, true).moved(position);
             inherited.size =
                 [length("width"), length("height")].map(|side| side.unwrap_or(0.0).to_bits());
         }
         "svg" | "symbol" => {
             // usvg places the root at the origin, its viewport the size of
             // its view box unless it says otherwise.
-            let root = node.parent_element().is_none();
             if !root {
+                if name == "svg" {
+                    bound = own(bound, true);
+                }
                 bound = bound.moved(position);
             }
             if let Some(view_box) =
@@ -1635,6 +1858,11 @@ fn placed<'a>(
                     .moved(width + height)
                     .scaled(viewport_scale(width, height, &view_box))
                     .moved(narrow(view_box.x.abs() + view_box.y.abs()));
+            }
+            if root {
+                bound = own(bound, false);
+            } else if name == "svg" {
+                bound = own(bound, true);
             }
         }
         _ => {}

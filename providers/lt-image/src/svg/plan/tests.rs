@@ -3,12 +3,17 @@ use std::io::Cursor;
 use resvg::usvg::{Options, Tree};
 
 use super::*;
+use crate::vp8l::tests::writer;
+
+/// A 100 by 100 document of `body`.
+fn document(body: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100">{body}</svg>"#
+    )
+}
 
 fn tree(body: &str) -> Tree {
-    let text = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100">{body}</svg>"#
-    );
-    Tree::from_str(&text, &Options::default()).unwrap()
+    Tree::from_str(&document(body), &Options::default()).unwrap()
 }
 
 /// The device side of the 100 by 100 document at `scale`.
@@ -485,7 +490,13 @@ fn filters_hold_a_region_per_primitive_and_images_decode_whole() {
     let data = super::super::tests::base64(&png);
     let raster =
         format!(r#"<image width="10" height="20" xlink:href="data:image/png;base64,{data}"/>"#);
-    assert_eq!(peak(&raster, 1.0), Ok(Peak::bytes(10 * 20 * 4 * 3)));
+    assert_eq!(
+        peak(&raster, 1.0),
+        Ok(Peak::bytes(
+            // Two raw rows of 41 bytes, and 20 of them inflated.
+            10 * 20 * 4 * 3 + 2 * 41 + PNG_DECODER_BYTES + 2 * 20 * 41
+        ))
+    );
     // Parsing drops nested SVG; were one here, the plan would refuse it.
     let nested = super::super::tests::base64(
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
@@ -649,13 +660,43 @@ fn rasters_decode_again_for_every_use_and_band() {
             r##"<use xlink:href="#i"/>"##.repeat(count)
         )
     };
-    let decode = time::decode_nanos(&ImageKind::PNG(std::sync::Arc::new(png.clone())), 64 * 64);
+    let decode = time::decode_nanos(
+        &ImageKind::PNG(std::sync::Arc::new(png.clone())),
+        64 * 64,
+        0,
+    );
     let one = priced(&uses(1), 1.0, 100).unwrap();
     let eleven = priced(&uses(11), 1.0, 100).unwrap();
     assert!(eleven - one >= 10 * decode, "{} {}", eleven - one, decode);
     // Each band reaching it decodes it again.
     let banded = priced(&uses(1), 1.0, 5).unwrap();
     assert!(banded - one >= decode);
+}
+
+#[test]
+fn lossless_webp_codes_are_built_again_for_every_decode() {
+    // A few kilobytes naming 300 groups of prefix codes, which image-webp
+    // builds into about 21 MB in every decode.
+    let webp = writer::still(&writer::adversarial(16, 16, 300, [10, 20, 30, 255]).write());
+    let built = raster(&ImageKind::WEBP(std::sync::Arc::new(webp.clone())))
+        .unwrap()
+        .built;
+    assert!(built > 20 << 20, "{built}");
+    let data = super::super::tests::base64(&webp);
+    let uses = |count: usize| {
+        format!(
+            r##"<defs><image id="i" width="16" height="16" xlink:href="data:image/webp;base64,{data}"/></defs>{}"##,
+            r##"<use xlink:href="#i"/>"##.repeat(count)
+        )
+    };
+    let one = priced(&uses(1), 1.0, 100).unwrap();
+    let eleven = priced(&uses(11), 1.0, 100).unwrap();
+    // Building took at least a quarter of a nanosecond a byte.
+    assert!(
+        eleven - one >= 10 * built / 4,
+        "{} for 10 decodes building {built} bytes",
+        eleven - one
+    );
 }
 
 #[test]
@@ -840,4 +881,32 @@ fn an_feimage_renders_its_content_layers_in_its_own_region() {
     // Its content's layers are priced with it.
     let plain = image.replace(r#"opacity=".5""#, "");
     assert!(priced(image, 1.0, 100).unwrap() > priced(&plain, 1.0, 100).unwrap());
+}
+
+#[test]
+fn every_copy_of_an_image_reads_its_raster_once() {
+    // A hundred copies, shown and hidden, of one embedded PNG; each walk
+    // reads its raster once.
+    let mut png = Vec::new();
+    image::RgbaImage::new(10, 20)
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let data = super::super::tests::base64(&png);
+    let body = format!(
+        r##"<defs><image id="i" width="10" height="20" xlink:href="data:image/png;base64,{data}"/></defs>{}{}"##,
+        r##"<use xlink:href="#i"/>"##.repeat(50),
+        r##"<use xlink:href="#i" visibility="hidden"/>"##.repeat(50),
+    );
+    // Parsed as the provider parses, which hands every copy the same data.
+    let drawing = super::super::parse(&document(&body), super::super::SvgFonts::None).unwrap();
+    let mut plan = plan(drawing.root(), Transform::identity(), 100).unwrap();
+    assert_eq!(plan.rasters.len(), 1);
+    let bands = Bands {
+        width: 100,
+        rows: 100,
+        count: 1,
+    };
+    plan.time(drawing.root(), Transform::identity(), bands, u64::MAX)
+        .unwrap();
+    assert_eq!(plan.rasters.len(), 1);
 }

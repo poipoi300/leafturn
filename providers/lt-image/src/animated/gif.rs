@@ -6,8 +6,12 @@
 //! GIF without one plays once. Delays are declared in centiseconds.
 //! Disposal "unspecified" and "keep" both leave the frame in place, and a
 //! transparent index is the only alpha, so frames always blend over.
+//!
+//! The gif crate gathers the XMP and ICC application extensions that
+//! precede the first image into buffers it keeps for the session, a
+//! sub-block at a time, so the scan prices them ([`Extensions`]).
 
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek};
 
 use gif::{
     ColorOutput, DecodeOptions, Decoder, DecodingError, DisposalMethod, MemoryLimit, Repeat,
@@ -15,6 +19,140 @@ use gif::{
 use lt_format_api::{Blend, Disposal, FrameTiming, MAX_FRAMES, PlayCount, ProviderError};
 
 use super::{Animation, FrameInfo, Frames, Layout, Shared, SharedReader};
+
+/// The application extension that carries XMP, as the gif crate names it.
+const XMP: &[u8; 11] = b"XMP DataXMP";
+
+/// The application extension that carries an ICC profile.
+const ICC: &[u8; 11] = b"ICCRGBG1012";
+
+/// The buffer an application extension's sub-blocks go to.
+#[derive(Clone, Copy)]
+enum Kind {
+    Xmp,
+    Icc,
+}
+
+/// A buffer the gif crate extends with each sub-block of an extension. It
+/// grows as `Vec::try_reserve` does, to at least twice its capacity.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Gathered {
+    len: u64,
+    capacity: u64,
+}
+
+impl Gathered {
+    /// Appends `additional` bytes. The old and new capacity, which a
+    /// growth holds together, when it grew.
+    pub(super) fn extend(&mut self, additional: u64) -> Option<(u64, u64)> {
+        self.len += additional;
+        if self.len <= self.capacity {
+            return None;
+        }
+        let old = self.capacity;
+        self.capacity = (old * 2).max(self.len).max(8);
+        Some((old, self.capacity))
+    }
+}
+
+/// What the gif crate holds for the application extensions ahead of the
+/// first image, where it reads them. A later one is skipped, and a second
+/// of a kind replaces the first, so the walk follows the same order.
+#[derive(Debug, Default)]
+pub(super) struct Extensions {
+    xmp: Gathered,
+    icc: Gathered,
+    peak: u64,
+}
+
+impl Extensions {
+    /// Walks the header and the extensions after it, as far as the stream
+    /// goes.
+    pub(super) fn walk(reader: &mut BufReader<impl Read + Seek>) -> Self {
+        let mut extensions = Self::default();
+        let _ = extensions.header(reader);
+        extensions
+    }
+
+    /// The most the decoder holds for them at once.
+    pub(super) const fn peak(&self) -> u64 {
+        self.peak
+    }
+
+    fn header(&mut self, reader: &mut BufReader<impl Read + Seek>) -> Option<()> {
+        let mut screen = [0; 13];
+        reader.read_exact(&mut screen).ok()?;
+        if screen[10] & 0x80 != 0 {
+            let colors = 2i64 << (screen[10] & 7);
+            reader.seek_relative(3 * colors).ok()?;
+        }
+        while byte(reader)? == 0x21 {
+            let label = byte(reader)?;
+            self.extension(reader, label == 0xff)?;
+        }
+        Some(())
+    }
+
+    /// One extension: its sub-blocks, up to the terminator. The first of
+    /// an application extension names it.
+    fn extension(
+        &mut self,
+        reader: &mut BufReader<impl Read + Seek>,
+        application: bool,
+    ) -> Option<()> {
+        let mut kind = None;
+        let mut named = !application;
+        loop {
+            let len = byte(reader)?;
+            if len == 0 {
+                return Some(());
+            }
+            if named {
+                if let Some(kind) = kind {
+                    self.gather(kind, u64::from(len));
+                }
+                reader.seek_relative(i64::from(len)).ok()?;
+                continue;
+            }
+            named = true;
+            let mut name = [0; 11];
+            if len == 11 {
+                reader.read_exact(&mut name).ok()?;
+            } else {
+                reader.seek_relative(i64::from(len)).ok()?;
+            }
+            kind = match &name {
+                XMP => {
+                    self.xmp = Gathered::default();
+                    Some(Kind::Xmp)
+                }
+                ICC => {
+                    self.icc = Gathered::default();
+                    Some(Kind::Icc)
+                }
+                _ => None,
+            };
+        }
+    }
+
+    /// Appends a sub-block of `len` bytes to the `kind` buffer. XMP keeps
+    /// each sub-block's length byte.
+    fn gather(&mut self, kind: Kind, len: u64) {
+        let (buffer, other, additional) = match kind {
+            Kind::Xmp => (&mut self.xmp, self.icc.capacity, len + 1),
+            Kind::Icc => (&mut self.icc, self.xmp.capacity, len),
+        };
+        if let Some((old, new)) = buffer.extend(additional) {
+            self.peak = self.peak.max(other + old + new);
+        }
+    }
+}
+
+fn byte(reader: &mut impl Read) -> Option<u8> {
+    let mut byte = [0];
+    reader.read_exact(&mut byte).ok()?;
+    Some(byte[0])
+}
 
 /// Reads the logical screen, frame metadata and loop count. `None` when a
 /// truncated or damaged stream leaves fewer than two whole frames: the
@@ -59,11 +197,12 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         }
     }
     // RGBA output decodes through a plane of palette indices, a byte a pixel.
-    let staging = frames
+    let plane = frames
         .iter()
         .map(|frame| u64::from(frame.width) * u64::from(frame.height))
         .max()
         .unwrap_or(0);
+    let staging = plane.saturating_add(Extensions::walk(&mut source.reader()).peak());
     Ok(Some(Animation {
         width,
         height,

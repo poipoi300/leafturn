@@ -1,5 +1,5 @@
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use lt_format_api::{
     AlphaMode, ByteSource, DecodeRequest, DecodeTarget, FormatProvider, Frame, FrameBuf, Limit,
@@ -594,8 +594,11 @@ fn only_bounded_embedded_rasters_load_and_nothing_is_fetched() {
 #[test]
 fn embedded_rasters_are_sized_as_their_decoders_take_them() {
     use crate::animated::fixtures::{self, Frame, LOSSY};
-    let kept = |bytes: Vec<u8>| embedded_image(Arc::new(bytes));
-    let raster = |kind: &ImageKind| super::plan::raster(kind).unwrap();
+    let kept = |bytes: Vec<u8>| embedded_image(Arc::new(bytes), &Mutex::default());
+    let raster = |kind: &ImageKind| {
+        let raster = super::plan::raster(kind).unwrap();
+        (raster.size, raster.bytes)
+    };
     // A GIF decodes its first frame at that frame's size, whatever its
     // screen's.
     let frames = [
@@ -605,7 +608,7 @@ fn embedded_rasters_are_sized_as_their_decoders_take_them() {
     let mut gif = fixtures::gif(1, 1, &frames, None);
     assert_eq!(
         raster(&kept(gif.clone()).unwrap()),
-        ((64, 64), 64 * 64 * 4 * 3)
+        ((64, 64), 64 * 64 * 4 * 3 + super::plan::GIF_DECODER_BYTES)
     );
     let descriptor = gif
         .windows(9)
@@ -613,7 +616,8 @@ fn embedded_rasters_are_sized_as_their_decoders_take_them() {
         .unwrap();
     gif[descriptor + 5..descriptor + 9].copy_from_slice(&[0x80, 0x3e, 0x80, 0x3e]);
     assert!(kept(gif).is_none(), "a 16,000 pixel square first frame");
-    // A lossy WebP decodes its keyframe at the keyframe's own size.
+    // A lossy WebP decodes its keyframe at the keyframe's own size, through
+    // planes and copies of its partitions.
     let still = |keyframe: &[u8]| {
         let mut body = b"WEBP".to_vec();
         body.extend(fixtures::chunk(b"VP8X", &[0x10, 0, 0, 0, 2, 0, 0, 1, 0, 0]));
@@ -621,9 +625,21 @@ fn embedded_rasters_are_sized_as_their_decoders_take_them() {
         body.extend_from_slice(keyframe);
         fixtures::chunk(b"RIFF", &body)
     };
+    let keyframe = crate::Keyframe {
+        size: (3, 2),
+        len: 24,
+        unbacked: 0,
+    };
     assert_eq!(
         raster(&kept(still(LOSSY)).unwrap()),
-        ((3, 2), 3 * 2 * 4 * 5)
+        (
+            (3, 2),
+            3 * 2 * 4 * 5 + keyframe.decoding_bytes() + super::plan::WEBP_DECODER_BYTES
+        )
+    );
+    assert_eq!(
+        super::plan::raster(&kept(still(LOSSY)).unwrap()).map(|raster| raster.built),
+        Some(keyframe.decoding_bytes())
     );
     let mut huge = LOSSY.to_vec();
     huge[14..18].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
@@ -631,6 +647,12 @@ fn embedded_rasters_are_sized_as_their_decoders_take_them() {
         kept(still(&huge)).is_none(),
         "a 16,383 pixel square keyframe"
     );
+    // One declaring a partition its payload cannot fill holds that
+    // partition's buffer while decoding.
+    let starved = crate::vp8::tests::writer::declaring(3, 2, &[0xff_ffff], 0);
+    let starved = kept(still(&fixtures::chunk(b"VP8 ", &starved))).unwrap();
+    let built = super::plan::raster(&starved).unwrap().built;
+    assert!(built > 16 << 20, "{built}");
     // A PNG loses the ICC profile png would inflate, and still draws.
     let mut red = png(4, 4, RED);
     let profile = [&9u32.to_be_bytes()[..], b"iCCP", b"profile\0\0", &[0; 4]].concat();
@@ -888,4 +910,46 @@ fn documents_whose_conversion_runs_away_are_refused_before_it_runs() {
         )),
         Some(ProviderError::LimitExceeded(Limit::Memory))
     );
+}
+
+#[test]
+fn text_usvg_could_never_finish_laying_out_is_refused_before_it_starts() {
+    // A glyph 5 * 10^20 along a segment 1.5 * 10^21 long: kurbo cannot narrow
+    // where it lies to the accuracy usvg 0.46 asks, and the conversion
+    // thread would never return.
+    let svg = |family: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" font-family="'{family}', serif"><defs><path id="p" d="M0 0 L1.5e21 0"/></defs><text font-size="10"><textPath href="#p" startOffset="5e20">a</textPath></text></svg>"##
+        )
+    };
+    let opened = |fonts: SvgFonts, family: &str| {
+        SvgProvider::new(fonts)
+            .open(Box::new(Bytes(svg(family).into_bytes())))
+            .map(drop)
+    };
+    // Without a face usvg places no glyph, so the document opens.
+    assert_eq!(opened(SvgFonts::None, "serif"), Ok(()));
+    // With a family of the system's that draws it, it is refused.
+    let system = SvgFonts::System.database();
+    let family = system
+        .faces()
+        .filter(|face| {
+            system
+                .with_face_data(face.id, |data, index| {
+                    ttf_parser::Face::parse(data, index)
+                        .is_ok_and(|face| face.glyph_index('a').is_some())
+                })
+                .unwrap_or(false)
+        })
+        .flat_map(|face| face.families.first())
+        .map(|(name, _)| name.clone())
+        .find(|name| !name.contains(['\'', '"', '&', '<']));
+    match family {
+        Some(family) => assert_eq!(
+            opened(SvgFonts::System, &family),
+            Err(ProviderError::LimitExceeded(Limit::Deadline)),
+            "{family}"
+        ),
+        None => assert_eq!(opened(SvgFonts::System, "serif"), Ok(())),
+    }
 }

@@ -153,20 +153,20 @@ fn rasters_decode_at_their_format_s_cost_and_each_jpeg_scan() {
     let data = |bytes: &[u8]| Arc::new(bytes.to_vec());
     let pixels = 1000;
     assert_eq!(
-        decode_nanos(&ImageKind::PNG(data(b"")), pixels),
+        decode_nanos(&ImageKind::PNG(data(b"")), pixels, 0),
         IMAGE_NANOS + pixels * PNG_NANOS
     );
     assert_eq!(
-        decode_nanos(&ImageKind::GIF(data(b"")), pixels),
+        decode_nanos(&ImageKind::GIF(data(b"")), pixels, 0),
         IMAGE_NANOS + pixels * GIF_NANOS
     );
     assert_eq!(
-        decode_nanos(&ImageKind::WEBP(data(b"")), pixels),
+        decode_nanos(&ImageKind::WEBP(data(b"")), pixels, 0),
         IMAGE_NANOS + pixels * WEBP_NANOS
     );
     // A sequential JPEG has one scan; a progressive one each marker's.
     assert_eq!(
-        decode_nanos(&ImageKind::JPEG(data(b"\xff\xd8\xff\xda")), pixels),
+        decode_nanos(&ImageKind::JPEG(data(b"\xff\xd8\xff\xda")), pixels, 0),
         IMAGE_NANOS + pixels * (JPEG_NANOS + SCAN_NANOS)
     );
     let progressive = b"\xff\xda".repeat(10);
@@ -178,7 +178,12 @@ fn rasters_decode_at_their_format_s_cost_and_each_jpeg_scan() {
         &Options::default(),
     )
     .unwrap();
-    assert_eq!(decode_nanos(&ImageKind::SVG(tree), pixels), IMAGE_NANOS);
+    assert_eq!(decode_nanos(&ImageKind::SVG(tree), pixels, 0), IMAGE_NANOS);
+    // What a codec builds besides pixels takes time to write.
+    assert_eq!(
+        decode_nanos(&ImageKind::WEBP(data(b"")), pixels, 3000),
+        IMAGE_NANOS + pixels * WEBP_NANOS + 3000 / BUILT_BYTES_PER_NANO
+    );
 }
 
 #[test]

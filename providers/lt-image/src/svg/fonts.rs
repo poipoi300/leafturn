@@ -20,6 +20,11 @@
 //! Looking glyphs up takes time too: every face is read once for the
 //! document's characters, and the time spent is kept for the survey to
 //! count.
+//!
+//! usvg's query compares each name of the list, in order, with the family
+//! names of every face, until a name has faces. The survey looks each name
+//! up once in an index of the faces' family names instead, and reports how
+//! many names the query compares and how many each span keeps.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -82,11 +87,28 @@ struct Drawn {
     everywhere: bool,
 }
 
+/// What usvg makes of a `font-family` value besides the family it picks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Listed {
+    /// Names the query compares with every face: those up to the first
+    /// with faces, or every one and the serif family when none has.
+    pub compared: u64,
+    /// Names each span keeps in its parsed list.
+    pub names: u64,
+    /// Bytes of those names' text.
+    pub bytes: u64,
+}
+
 /// Glyph lookups for one document.
 pub(super) struct Glyphs {
     database: Arc<Database>,
-    /// The family usvg picks for each `font-family` value, by its faces.
-    families: HashMap<Option<String>, Arc<[ID]>>,
+    /// The faces of each family name, in the database's order, indexed when
+    /// first needed.
+    named: Option<HashMap<String, Vec<ID>>>,
+    /// The family usvg picks for each `font-family` value, by its faces,
+    /// and what it makes of the value. An empty value stands for none, as
+    /// both take usvg's default family.
+    families: HashMap<String, (Arc<[ID]>, Listed)>,
     /// What each family draws, by its first face and the character.
     drawn: HashMap<(ID, char), Drawn>,
     /// The most complex glyph any face has for each character.
@@ -102,12 +124,16 @@ pub(super) struct Glyphs {
     expected: Vec<char>,
     /// Nanoseconds spent reading fonts and not yet taken.
     spent: u64,
+    /// `font-family` values looked up by their text.
+    #[cfg(test)]
+    pub(super) queried: u64,
 }
 
 impl Glyphs {
     pub(super) fn new(database: Arc<Database>) -> Self {
         Self {
             database,
+            named: None,
             families: HashMap::new(),
             drawn: HashMap::new(),
             anywhere: HashMap::new(),
@@ -115,6 +141,8 @@ impl Glyphs {
             covered: HashMap::new(),
             expected: Vec::new(),
             spent: 0,
+            #[cfg(test)]
+            queried: 0,
         }
     }
 
@@ -143,43 +171,54 @@ impl Glyphs {
     }
 
     /// The faces of the family usvg draws a span declaring `font-family:
-    /// value` with, none when no family has faces.
-    pub(super) fn family(&mut self, value: Option<&str>) -> Arc<[ID]> {
-        let key = value.map(str::to_owned);
-        if let Some(faces) = self.families.get(&key) {
-            return Arc::clone(faces);
+    /// value` with, none when no family has faces, and what usvg makes of
+    /// the value besides.
+    pub(super) fn query(&mut self, value: Option<&str>) -> (Arc<[ID]>, Listed) {
+        #[cfg(test)]
+        {
+            self.queried += 1;
         }
-        let mut names = value
-            .and_then(|value| svgtypes::parse_font_families(value).ok())
-            .unwrap_or_default();
+        let value = value.unwrap_or_default();
+        if let Some((faces, listed)) = self.families.get(value) {
+            return (Arc::clone(faces), *listed);
+        }
+        let mut names = svgtypes::parse_font_families(value).unwrap_or_default();
         if names.is_empty() {
             names.push(FontFamily::Named(DEFAULT_FAMILY.into()));
         }
+        let mut listed = Listed {
+            compared: 0,
+            names: names.len() as u64,
+            bytes: names
+                .iter()
+                .map(|name| match name {
+                    FontFamily::Named(name) => name.len() as u64,
+                    _ => 0,
+                })
+                .sum(),
+        };
         names.push(FontFamily::Serif);
         let database = &self.database;
-        let faces: Arc<[ID]> = names
-            .iter()
-            .map(|name| {
-                let family = match name {
-                    FontFamily::Serif => Family::Serif,
-                    FontFamily::SansSerif => Family::SansSerif,
-                    FontFamily::Cursive => Family::Cursive,
-                    FontFamily::Fantasy => Family::Fantasy,
-                    FontFamily::Monospace => Family::Monospace,
-                    FontFamily::Named(name) => Family::Name(name),
-                };
-                let name = database.family_name(&family);
-                database
-                    .faces()
-                    .filter(|face| face.families.iter().any(|(family, _)| family == name))
-                    .map(|face| face.id)
-                    .collect::<Vec<_>>()
-            })
-            .find(|faces| !faces.is_empty())
-            .unwrap_or_default()
-            .into();
-        self.families.insert(key, Arc::clone(&faces));
-        faces
+        let named = self.named.get_or_insert_with(|| index(database));
+        let mut faces: Arc<[ID]> = Arc::from([]);
+        for name in &names {
+            listed.compared += 1;
+            let family = match name {
+                FontFamily::Serif => Family::Serif,
+                FontFamily::SansSerif => Family::SansSerif,
+                FontFamily::Cursive => Family::Cursive,
+                FontFamily::Fantasy => Family::Fantasy,
+                FontFamily::Monospace => Family::Monospace,
+                FontFamily::Named(name) => Family::Name(name),
+            };
+            if let Some(found) = named.get(database.family_name(&family)) {
+                faces = found.as_slice().into();
+                break;
+            }
+        }
+        self.families
+            .insert(value.to_owned(), (Arc::clone(&faces), listed));
+        (faces, listed)
     }
 
     /// The glyph usvg may draw for each of `characters` in a span of
@@ -377,6 +416,20 @@ impl Glyphs {
             })
             .flatten()
     }
+}
+
+/// The faces of each family name in `database`, in its order.
+fn index(database: &Database) -> HashMap<String, Vec<ID>> {
+    let mut named: HashMap<String, Vec<ID>> = HashMap::new();
+    for face in database.faces() {
+        for (family, _) in &face.families {
+            let faces = named.entry(family.clone()).or_default();
+            if faces.last() != Some(&face.id) {
+                faces.push(face.id);
+            }
+        }
+    }
+    named
 }
 
 /// `face`'s glyph for `character` and its segments, when it has one.

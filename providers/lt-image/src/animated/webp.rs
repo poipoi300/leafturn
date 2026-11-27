@@ -8,13 +8,15 @@
 //! a reset, so every frame is wrapped as a standalone image and composited
 //! by the shared canvas instead.
 
-use std::io::{BufReader, Cursor, Read as _};
+use std::io::{BufRead, BufReader, Cursor, Read as _};
+use std::ops::Range;
 use std::sync::Arc;
 
 use image_webp::WebPDecoder;
 use lt_format_api::{Blend, Disposal, FrameTiming, MAX_FRAMES, PlayCount, ProviderError};
 
 use super::{Animation, FrameInfo, Frames, Layout, Shared, SharedReader, check_inside};
+use crate::{vp8, vp8l};
 
 /// Whether a head is a WebP whose `VP8X` chunk sets the animation flag.
 pub(super) fn is_animated(head: &[u8]) -> bool {
@@ -33,6 +35,12 @@ pub(super) struct Bitstream {
     len: u32,
     /// The `ALPH` chunk of a lossy frame.
     alpha: Option<(u64, u32)>,
+    /// What image-webp's lossless decoder holds for the `VP8L` chunk, or
+    /// for a lossless `ALPH` chunk.
+    lossless: u64,
+    /// The largest partition buffer a `VP8 ` chunk declares but cannot
+    /// fill.
+    unbacked: u64,
 }
 
 impl Bitstream {
@@ -57,12 +65,82 @@ impl Walk {
         Some(bytes)
     }
 
+    fn read_vec(&mut self, len: u64) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; usize::try_from(len).ok()?];
+        self.reader.read_exact(&mut bytes).ok()?;
+        self.position += len;
+        Some(bytes)
+    }
+
+    /// The largest partition buffer the `VP8 ` payload of `len` bytes here
+    /// declares but cannot fill, reading only its first bytes and its
+    /// partition sizes. A payload the source cuts short fails to stage
+    /// before image-webp reads it, so it is counted as filled.
+    fn unbacked(&mut self, len: u32) -> u64 {
+        let start = self.position;
+        let head = (vp8::HEAD_BYTES as u64).min(u64::from(len));
+        let Some(layout) = self.read_vec(head).and_then(|bytes| {
+            let layout = vp8::layout(&bytes)?;
+            Some((layout, bytes))
+        }) else {
+            return 0;
+        };
+        let (layout, bytes) = layout;
+        let range = layout.sizes();
+        let mut sizes = Vec::new();
+        if !range.is_empty() && range.end <= u64::from(len) {
+            let within = |at: u64| usize::try_from(at.min(head)).expect("within the head");
+            sizes.extend_from_slice(&bytes[within(range.start)..within(range.end)]);
+            let from = range.start.max(head);
+            if range.end > from {
+                match self
+                    .skip_to(start + from)
+                    .and_then(|()| self.read_vec(range.end - from))
+                {
+                    Some(rest) => sizes.extend(rest),
+                    None => return 0,
+                }
+            }
+        }
+        layout.unbacked(len, &sizes)
+    }
+
     /// Skips forward; a skip past the end shows when the next read fails.
     fn skip_to(&mut self, target: u64) -> Option<()> {
         let delta = i64::try_from(target.checked_sub(self.position)?).ok()?;
         self.reader.seek_relative(delta).ok()?;
         self.position = target;
         Some(())
+    }
+
+    /// Prices the `kind` payload of `len` bytes here in a frame of `size`,
+    /// reading as little of it as the pre-scan needs. A bitstream the
+    /// pre-scan refuses is refused again before its decode, so it is priced
+    /// at nothing.
+    fn price(&mut self, kind: [u8; 4], len: u32, size: (u32, u32)) -> u64 {
+        let mut payload = (&mut self.reader).take(u64::from(len));
+        let peak = lossless_peak(kind, &mut payload, size).unwrap_or(0);
+        self.position += u64::from(len) - payload.limit();
+        peak
+    }
+}
+
+/// What image-webp's lossless decoder holds for a frame's `VP8L` payload,
+/// or its `ALPH` payload, whose alpha decodes after a keyframe of the
+/// frame's size, at most 16,383 pixels a side.
+fn lossless_peak(
+    kind: [u8; 4],
+    payload: impl BufRead,
+    (width, height): (u32, u32),
+) -> Result<u64, ProviderError> {
+    if &kind == b"VP8L" {
+        return vp8l::lossless_peak(payload, (width, height));
+    }
+    match (u16::try_from(width), u16::try_from(height)) {
+        (Ok(width), Ok(height)) if width < 16_384 && height < 16_384 => {
+            vp8l::alpha_peak(payload, (width, height))
+        }
+        _ => Ok(0),
     }
 }
 
@@ -126,14 +204,15 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
                 let Some(fields) = walk.read::<16>() else {
                     break;
                 };
-                let Some(stream) = frame_bitstream(&mut walk, next)? else {
+                let (width, height) = (u24(&fields[6..]) + 1, u24(&fields[9..]) + 1);
+                let Some(stream) = frame_bitstream(&mut walk, next, (width, height))? else {
                     break;
                 };
                 frames.push(FrameInfo {
                     x: u24(&fields) * 2,
                     y: u24(&fields[3..]) * 2,
-                    width: u24(&fields[6..]) + 1,
-                    height: u24(&fields[9..]) + 1,
+                    width,
+                    height,
                     timing: FrameTiming {
                         delay_ms: u24(&fields[12..]),
                         disposal: if fields[15] & 0x01 == 0 {
@@ -174,15 +253,27 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         check_inside(frame, (width, height))?;
     }
     // A frame decodes from its staged copy. image-webp copies a lossy
-    // frame's partitions while reading them, at most three times their size
-    // as its buffers grow, and decodes through planes under two frames of
-    // RGBA: YUV, and an alpha plane decoded as lossless RGBA.
+    // frame's partitions while reading them, and decodes through planes
+    // under two frames of RGBA: YUV, and an alpha plane decoded as lossless
+    // RGBA. A lossless bitstream adds its prefix codes and transform images.
     let staging = streams
         .iter()
         .zip(&frames)
         .map(|(stream, frame)| {
-            stream.staged_bytes().saturating_mul(4)
+            let partitions = if &stream.kind == b"VP8 " {
+                crate::Keyframe {
+                    size: (frame.width, frame.height),
+                    len: stream.len,
+                    unbacked: stream.unbacked,
+                }
+                .partitions()
+            } else {
+                0
+            };
+            stream.staged_bytes()
+                + partitions
                 + super::rgba_bytes(frame.width, frame.height) * 2
+                + stream.lossless
         })
         .max()
         .unwrap_or(0);
@@ -197,35 +288,52 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     }))
 }
 
-/// Finds the image chunks inside one `ANMF` payload that ends at `end`.
-/// `None` when the stream breaks inside it.
-fn frame_bitstream(walk: &mut Walk, end: u64) -> Result<Option<Bitstream>, ProviderError> {
+/// Finds the image chunks inside one `ANMF` payload of a `size` frame
+/// that ends at `end`, and prices its lossless bitstream. `None` when the
+/// stream breaks inside it.
+fn frame_bitstream(
+    walk: &mut Walk,
+    end: u64,
+    size: (u32, u32),
+) -> Result<Option<Bitstream>, ProviderError> {
     let mut alpha = None;
+    let mut alpha_peak = 0;
     while walk.position + 8 <= end {
         let Some(header) = walk.read::<8>() else {
             return Ok(None);
         };
-        let size = u32le(&header[4..]);
+        let len = u32le(&header[4..]);
         let offset = walk.position;
-        let next = offset + u64::from(size) + u64::from(size & 1);
+        let next = offset + u64::from(len) + u64::from(len & 1);
         if next > end {
             return Err(ProviderError::Corrupt(
                 "WebP frame chunk overruns its frame".into(),
             ));
         }
         match &header[..4] {
-            b"ALPH" => alpha = Some((offset, size)),
+            b"ALPH" => {
+                alpha = Some((offset, len));
+                alpha_peak = walk.price(*b"ALPH", len, size);
+            }
             kind @ (b"VP8 " | b"VP8L") => {
                 if alpha.is_some() && kind == b"VP8L" {
                     return Err(ProviderError::Corrupt(
                         "WebP alpha before a lossless frame".into(),
                     ));
                 }
+                let kind: [u8; 4] = kind.try_into().expect("four bytes");
+                let (lossless, unbacked) = if &kind == b"VP8L" {
+                    (walk.price(kind, len, size), 0)
+                } else {
+                    (alpha_peak, walk.unbacked(len))
+                };
                 return Ok(Some(Bitstream {
-                    kind: kind.try_into().expect("four bytes"),
+                    kind,
                     offset,
-                    len: size,
+                    len,
                     alpha,
+                    lossless,
+                    unbacked,
                 }));
             }
             // Unknown chunks inside a frame are ignored, as the container
@@ -263,8 +371,9 @@ impl WebpFrames {
     /// canvas that header declares is the frame's, so the image chunk must
     /// match the frame: the lossless decoder checks its own header, and a
     /// lossy keyframe is checked here.
-    fn stage(&mut self, stream: &Bitstream, frame: &FrameInfo) -> Result<(), ProviderError> {
+    fn stage(&mut self, stream: &Bitstream, frame: &FrameInfo) -> Result<Payloads, ProviderError> {
         let staged = &mut self.staged;
+        let mut payloads = Payloads::default();
         staged.clear();
         staged.extend_from_slice(b"RIFF\0\0\0\0WEBP");
         if stream.alpha.is_some() || &stream.kind == b"VP8L" {
@@ -290,14 +399,27 @@ impl WebpFrames {
                     "WebP frame and keyframe sizes differ".into(),
                 ));
             }
+            if kind == *b"VP8 " {
+                payloads.lossy = Some(start..staged.len());
+            } else {
+                payloads.lossless = Some(start..staged.len());
+            }
             if len % 2 == 1 {
                 staged.push(0);
             }
         }
         let riff = u32::try_from(staged.len() - 8).map_err(|_| super::memory())?;
         staged[4..8].copy_from_slice(&riff.to_le_bytes());
-        Ok(())
+        Ok(payloads)
     }
+}
+
+/// Where a staged frame's payloads lie: its `VP8L` or `ALPH` payload, and
+/// its `VP8 ` one.
+#[derive(Default)]
+struct Payloads {
+    lossless: Option<Range<usize>>,
+    lossy: Option<Range<usize>>,
 }
 
 impl Frames for WebpFrames {
@@ -307,12 +429,38 @@ impl Frames for WebpFrames {
             .get(self.next)
             .ok_or(ProviderError::Truncated)?;
         self.next += 1;
-        self.stage(&stream, frame)?;
+        // Priced again, a bitstream image-webp would refuse fails here
+        // before reaching it, and one that changed since the scan stays
+        // within what the session declared.
+        let kind = if stream.alpha.is_some() {
+            *b"ALPH"
+        } else {
+            stream.kind
+        };
+        let Payloads { lossless, lossy } = self.stage(&stream, frame)?;
+        if let Some(payload) = lossless
+            && lossless_peak(kind, &self.staged[payload], (frame.width, frame.height))?
+                > stream.lossless
+        {
+            return Err(super::memory());
+        }
+        if let Some(payload) = lossy
+            && vp8::unbacked(&self.staged[payload]) > stream.unbacked
+        {
+            return Err(super::memory());
+        }
         let mut decoder = WebPDecoder::new(Cursor::new(self.staged.as_slice()))
             .map_err(super::super::webp_error)?;
         decoder.set_memory_limit(usize::try_from(super::codec_limit()).expect("fits usize"));
         let size = decoder.output_buffer_size().ok_or_else(super::memory)?;
+        let rgba = frame.width as usize * frame.height as usize * 4;
         out.clear();
+        if out.capacity() < rgba {
+            // Room for the RGBA an opaque frame becomes, so the buffer never
+            // grows by doubling; the old block goes first.
+            drop(std::mem::take(out));
+            out.reserve_exact(rgba);
+        }
         out.resize(size, 0);
         decoder.read_image(out).map_err(super::super::webp_error)?;
         if !decoder.has_alpha() {

@@ -64,6 +64,10 @@ fn elements(count: u64) -> u64 {
     count * ELEMENT_BYTES
 }
 
+/// What each span keeps of usvg's default family list, Times New Roman
+/// alone.
+const DEFAULT_LIST: u64 = NAME_BYTES + "Times New Roman".len() as u64;
+
 /// What usvg copies for a declaration of `value` onto one element.
 fn copy(value: &str) -> u64 {
     value.len() as u64 + DECLARATION_BYTES
@@ -202,7 +206,7 @@ fn paints_are_copied_per_shape_and_per_glyph_as_usvg_cascades_them() {
     // A text may copy the paint for every glyph, besides its layout.
     assert_eq!(
         painted(r#"<text fill="url(#p)">abcd</text>"#),
-        Ok(elements(1 + 4 * 3) + TEXT_BYTES + 4 * CLUSTER_BYTES)
+        Ok(elements(1 + 4 * 3) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_LIST)
     );
     // A gradient copies its stops, or its template's.
     let gradients = r##"<defs><linearGradient id="g"><stop/><stop/></linearGradient>
@@ -418,16 +422,17 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
     let drawn = TEXT_BYTES + cache + SHAPING_BYTES;
     assert_eq!(
         text("<text>abab</text>"),
-        Ok(elements(2) + 4 * CLUSTER_BYTES + 2 * (a + b) + drawn)
+        Ok(elements(2) + 4 * CLUSTER_BYTES + DEFAULT_LIST + 2 * (a + b) + drawn)
     );
-    // Each span draws its own characters; glyphs are cached once.
+    // Each span draws its own characters and keeps its own family list;
+    // glyphs are cached once.
     assert_eq!(
         text("<text>ab<tspan>ba</tspan></text>"),
-        Ok(elements(3) + 4 * CLUSTER_BYTES + 2 * (a + b) + drawn)
+        Ok(elements(3) + 4 * CLUSTER_BYTES + 2 * DEFAULT_LIST + 2 * (a + b) + drawn)
     );
     assert_eq!(
         text("<text><a>ab</a></text>"),
-        Ok(elements(3) + 2 * CLUSTER_BYTES + a + b + drawn)
+        Ok(elements(3) + 2 * CLUSTER_BYTES + DEFAULT_LIST + a + b + drawn)
     );
     // What no face has is drawn as the family's `.notdef`, a square.
     let notdef = 5 * OUTLINE_SEGMENT_BYTES;
@@ -436,15 +441,17 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
         Ok(elements(2)
             + TEXT_BYTES
             + CLUSTER_BYTES
+            + DEFAULT_LIST
             + notdef
             + GLYPH_BYTES
             + notdef
             + SHAPING_BYTES)
     );
-    // Without fonts nothing is drawn or shaped; outside `text`, nothing at all.
+    // Without fonts nothing is drawn or shaped, though the list is kept;
+    // outside `text`, nothing at all.
     assert_eq!(
         price_of("<text>abab</text>"),
-        Ok(elements(2) + TEXT_BYTES + 4 * CLUSTER_BYTES)
+        Ok(elements(2) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_LIST)
     );
     assert_eq!(text("<tspan>ab</tspan><a>ab</a>"), Ok(elements(3)));
     // A text path holds another copy of the path it follows.
@@ -453,7 +460,7 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
     );
     assert_eq!(
         along,
-        Ok(elements(4) + 2 * 3 * POINT_BYTES + 2 * CLUSTER_BYTES + a + b + drawn)
+        Ok(elements(4) + 2 * 3 * POINT_BYTES + 2 * CLUSTER_BYTES + DEFAULT_LIST + a + b + drawn)
     );
     let runaway = text(
         r##"<defs><clipPath><path id="p" d="M0 0 A1e30 1e30 0 1 1 1e30 0"/></clipPath></defs>
@@ -473,7 +480,7 @@ fn stroked_text_holds_its_glyphs_outlines_where_layout_may_put_them() {
         "Alpha",
     );
     let mut glyphs = Glyphs::new(Arc::clone(&fonts));
-    let family = glyphs.family(None);
+    let family = glyphs.query(None).0;
     let drawn = glyphs.glyphs(&family, (0, &['a', 'b']), &['a', 'b']);
     let stroking = |place: Place| {
         let verbs: u64 = drawn
@@ -641,7 +648,7 @@ fn bound_of(text: &str) -> Bound {
 }
 
 fn attributes<'a>(node: Node<'a, '_>) -> Declared<'a> {
-    let mut declared = [None; 18];
+    let mut declared = [None; 19];
     for attribute in node.attributes() {
         declare(&mut declared, attribute.name(), attribute.value(), false);
     }
@@ -1132,34 +1139,68 @@ fn laying_out(body: &str, fonts: &Arc<Database>) -> Result<u64, ProviderError> {
     Ok(survey.layouts.values().sum())
 }
 
+/// Nanoseconds kurbo may take measuring a segment whose control polygon
+/// lies in `octave` against usvg's accuracy, and placing a glyph on a path
+/// whose longest segment lies there.
+fn measuring(octave: usize) -> (u64, u64) {
+    let node = text::NODES_MARGIN * text::NODE_NANOS;
+    let steps = octave as u64 + 3;
+    (
+        u64::from(text::ARCLEN_NODES[octave]) * node,
+        u64::from(text::INVERSE_NODES[octave]) * node + steps * text::STEP_NANOS,
+    )
+}
+
+/// What measuring and placing a glyph on `M0 0 L9 0` take at scale 1. The
+/// survey allows usvg's accuracy down to a quarter unit, twice the scale
+/// for rounding, and a polygon's length in the path's units up to `sqrt(2)`
+/// times its larger coordinate's bound, so octave 3, 9 long, counts as
+/// octave 3 + ceil(log2(4 sqrt(2))) = 6.
+fn nine() -> (u64, u64) {
+    measuring(6)
+}
+
+/// The same for a segment 1 long, octave 0 counted as 3.
+fn one() -> (u64, u64) {
+    measuring(3)
+}
+
 #[test]
 fn every_span_shapes_its_whole_chunk() {
-    use text::{FACE_NANOS as FACE, QUAD_NANOS as QUAD, SHAPE_NANOS as SHAPE};
+    use text::{
+        ALONG_NANOS as ALONG, FACE_NANOS as FACE, FAMILY_NANOS as FAMILY, NAME_NANOS as NAME,
+        QUAD_NANOS as QUAD, SHAPE_NANOS as SHAPE,
+    };
     let fonts = alpha();
     let nanos = |body: &str| laying_out(body, &fonts).unwrap();
+    // Each span reads usvg's default list, Times New Roman, and each element
+    // queries it once, comparing that name and the serif one with the face.
+    let lists = |spans: u64, elements: u64| spans * NAME + elements * 2 * FAMILY;
     // One chunk of four characters in two spans, each shaping all four.
     assert_eq!(
         nanos("<text>ab<tspan>ab</tspan></text>"),
-        2 * 4 * SHAPE + 4 * 4 * QUAD
+        2 * 4 * SHAPE + 4 * 4 * QUAD + lists(2, 2)
     );
     // A position starts a chunk: two of two, each shaped by one span.
     assert_eq!(
         nanos(r#"<text>ab<tspan x="5">ab</tspan></text>"#),
-        2 * (2 * SHAPE + 2 * 2 * QUAD)
+        2 * (2 * SHAPE + 2 * 2 * QUAD) + lists(2, 2)
     );
     // A list places as many characters as it has values.
     assert_eq!(
         nanos(r#"<text x="1 2 3 4">abab</text>"#),
-        4 * (SHAPE + QUAD)
+        4 * (SHAPE + QUAD) + lists(4, 1)
     );
     assert_eq!(
         nanos(r#"<text y="1 2">abab</text>"#),
-        (SHAPE + QUAD) + 3 * (SHAPE + 3 * QUAD)
+        (SHAPE + QUAD) + 3 * (SHAPE + 3 * QUAD) + lists(2, 1)
     );
-    // A text path starts a chunk, and so does the character after it.
+    // A text path starts a chunk, and so does the character after it; the
+    // chunk along it measures its one segment and places its glyph on it.
+    let (measured, placed) = nine();
     assert_eq!(
         nanos(r##"<path id="p" d="M0 0 L9 0"/><text>a<textPath href="#p">b</textPath>a</text>"##),
-        3 * (SHAPE + QUAD)
+        3 * (SHAPE + QUAD) + lists(3, 2) + measured + placed + ALONG
     );
     // A character the family lacks makes a span search every face, and
     // shape again with one that has it.
@@ -1172,12 +1213,12 @@ fn every_span_shapes_its_whole_chunk() {
     );
     assert_eq!(
         laying_out("<text>ab</text>", &two),
-        Ok(2 * 2 * SHAPE + 2 * FACE + 2 * 2 * QUAD)
+        Ok(2 * 2 * SHAPE + 2 * FACE + 2 * 2 * QUAD + NAME + 2 * 2 * FAMILY)
     );
-    // Without fonts nothing is shaped.
+    // Without fonts nothing is shaped, though each span reads its list.
     assert_eq!(
         laying_out("<text>ab<tspan>ab</tspan></text>", &none()),
-        Ok(0)
+        Ok(2 * NAME)
     );
 }
 
@@ -1221,6 +1262,174 @@ fn laying_out_too_long_is_refused_for_every_copy_conversion_makes() {
     assert_eq!(glyphs(80), deadline);
 }
 
+/// `count` faces of the family Alpha, with `a` and `b`, the serif family
+/// `serif`.
+fn faces(count: usize, serif: &str) -> Arc<Database> {
+    let alpha = font(
+        "Alpha",
+        &[('a', Outline::Polygon(4)), ('b', Outline::Polygon(4))],
+        &[],
+    );
+    database(vec![alpha; count], serif)
+}
+
+/// A `font-family` list of `count` names no face has.
+fn unknown(count: usize) -> String {
+    (0..count)
+        .map(|index| format!("f{index}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn a_font_family_list_is_compared_with_every_face_for_each_text_element() {
+    use text::{FAMILY_NANOS as FAMILY, NAME_NANOS as NAME};
+    let fonts = faces(32, "Alpha");
+    let names = unknown(1000);
+    let nanos = |list: &str, texts: usize| {
+        laying_out(
+            &format!(
+                r#"<g font-family="{list}">{}</g>"#,
+                "<text>ab</text>".repeat(texts)
+            ),
+            &fonts,
+        )
+        .unwrap()
+    };
+    // Each text element queries the list once, comparing every name before
+    // Alpha with all 32 faces, at a nanosecond or more each.
+    let queried = nanos(&format!("{names},Alpha"), 10) - nanos("Alpha", 10);
+    assert!(queried >= 10 * 1000 * 32, "{queried}");
+    assert_eq!(queried, 10 * 1000 * (32 * FAMILY + NAME));
+    // Every span reads the list, but an element's spans share one query.
+    let placed = |list: &str| {
+        laying_out(
+            &format!(r#"<text font-family="{list}" x="1 2">ab</text>"#),
+            &fonts,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        placed(&format!("{names},Alpha")) - placed("Alpha"),
+        2 * 1000 * NAME + 1000 * 32 * FAMILY
+    );
+    // A list no name of which has faces is queried again for every span,
+    // here 2,048 of a text element placing each character.
+    let lost = faces(32, "Missing");
+    // Here every name, the serif family's too, is compared for each span.
+    assert_eq!(
+        laying_out(
+            &format!(r#"<text font-family="{names}" x="1 2">ab</text>"#),
+            &lost
+        ),
+        Ok(2 * (1000 * NAME + 1001 * 32 * FAMILY))
+    );
+    let placed: String = (0..2048).map(|x| format!("{x} ")).collect();
+    let spans = |names: usize| {
+        converting_with(
+            &document(&format!(
+                r#"<text font-family="{}" x="{placed}">{}</text>"#,
+                unknown(names),
+                "a".repeat(2048)
+            )),
+            &lost,
+        )
+        .map(|_| ())
+    };
+    assert_eq!(spans(100), Ok(()));
+    assert_eq!(
+        spans(100_000),
+        Err(ProviderError::LimitExceeded(Limit::Deadline))
+    );
+}
+
+#[test]
+fn every_span_keeps_its_own_copy_of_its_font_family_list() {
+    let names = unknown(1000);
+    let price = |list: &str, body: &str| {
+        price_of(&format!(r#"<g font-family="{list}">{body}</g>"#)).unwrap()
+    };
+    let kept = |body: &str| price(&names, body) - price("serif", body);
+    let each = 1000 * std::mem::size_of::<svgtypes::FontFamily>() as u64;
+    // Ten text elements, a span each, without fonts.
+    let texts = "<text>ab</text>".repeat(10);
+    assert!(kept(&texts) >= 10 * each, "{}", kept(&texts));
+    // A text node is a span in every chunk it runs into.
+    let placed = r#"<text x="1 2 3 4 5 6 7 8 9 10">abababababab</text>"#;
+    assert!(kept(placed) >= 10 * each, "{}", kept(placed));
+    // Each copy holds a name and its text; `serif` holds no text.
+    let text = (names.len() - 999) as u64;
+    assert_eq!(kept(&texts), 10 * (999 * NAME_BYTES + text));
+    assert_eq!(kept(placed), kept(&texts));
+    // The text a `tref` copies is one span, however many nodes it joins.
+    let copied = r##"<text id="t">a<tspan>b</tspan>a</text><text><tref href="#t"/></text>"##;
+    let joined = r#"<text id="t">a<tspan>b</tspan>a</text><text><tspan>aba</tspan></text>"#;
+    assert_eq!(kept(copied), kept(joined));
+}
+
+#[test]
+fn a_text_path_measures_every_segment_and_checks_every_glyph_against_each() {
+    let fonts = alpha();
+    let along = |segments: usize, characters: usize| {
+        laying_out(
+            &format!(
+                r##"<path id="p" d="M0 0{}"/><text><textPath href="#p">{}</textPath></text>"##,
+                " h1".repeat(segments),
+                "a".repeat(characters)
+            ),
+            &fonts,
+        )
+        .unwrap()
+    };
+    // A nanosecond or more per segment per glyph.
+    let checked = along(10_000, 100) - along(1, 100);
+    assert!(checked >= 9_999 * 100, "{checked}");
+    let (measured, placed) = one();
+    assert_eq!(checked, 9_999 * (measured + 100 * text::ALONG_NANOS));
+    // Placing a glyph costs by the longest segment, besides shaping it.
+    assert_eq!(
+        along(1, 101) - along(1, 100),
+        text::SHAPE_NANOS + (101 * 101 - 100 * 100) * text::QUAD_NANOS + placed + text::ALONG_NANOS
+    );
+    // Each chunk measures the path it follows; usvg follows only a text
+    // element's own text paths.
+    let paths = r#"<path id="p" d="M0 0 L9 0"/><path id="q" d="M0 0 L1 0 L2 0 L3 0"/>"#;
+    let followed = |inner: &str| {
+        let nanos = |to: &str, other: &str| {
+            let inner = inner.replace("#p", to).replace("#q", other);
+            laying_out(&format!("{paths}<text>{inner}</text>"), &fonts).unwrap()
+        };
+        nanos("#p", "#q") - nanos("#none", "#none")
+    };
+    let ((nine, on_nine), (one, on_one)) = (nine(), one());
+    assert_eq!(
+        followed(r##"<textPath href="#p">ab</textPath>a<textPath href="#q">aba</textPath>"##),
+        (nine + 2 * (on_nine + text::ALONG_NANOS))
+            + (3 * one + 3 * (on_one + 3 * text::ALONG_NANOS))
+    );
+    assert_eq!(
+        followed(r##"<tspan><textPath href="#q">aba</textPath></tspan>"##),
+        0
+    );
+    // Too many of both is refused.
+    let price = |segments: usize, characters: usize| {
+        converting_with(
+            &document(&format!(
+                r##"<path id="p" d="M0 0{}"/><text><textPath href="#p">{}</textPath></text>"##,
+                "h1".repeat(segments),
+                "a".repeat(characters)
+            )),
+            &fonts,
+        )
+        .map(|_| ())
+    };
+    assert_eq!(price(1000, 20_000), Ok(()));
+    assert_eq!(
+        price(500_000, 20_000),
+        Err(ProviderError::LimitExceeded(Limit::Deadline))
+    );
+}
+
 #[test]
 fn every_copy_of_a_stroke_is_stroked_again() {
     let wave: String = (0..100).map(|_| " c 1 3 4 -3 6 0").collect();
@@ -1245,5 +1454,512 @@ fn every_copy_of_a_stroke_is_stroked_again() {
     assert_eq!(
         spent(copies),
         Err(ProviderError::LimitExceeded(Limit::Deadline))
+    );
+}
+
+/// The scale of each text's absolute transform in `text` as usvg measures
+/// its paths at: `sqrt(sx * sy)`, at least 1, for every text usvg lays out,
+/// resources' included.
+fn usvg_scales(text: &str, fonts: &Arc<Database>) -> Vec<f32> {
+    use resvg::usvg;
+    fn walk(group: &usvg::Group, scales: &mut Vec<f32>) {
+        for node in group.children() {
+            match node {
+                usvg::Node::Group(group) => walk(group, scales),
+                usvg::Node::Text(text) => {
+                    let (sx, sy) = text.abs_transform().get_scale();
+                    scales.push((sx * sy).sqrt().max(1.0));
+                }
+                usvg::Node::Path(_) | usvg::Node::Image(_) => {}
+            }
+        }
+    }
+    let options = usvg::Options {
+        fontdb: Arc::clone(fonts),
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_str(text, &options).unwrap();
+    let mut scales = Vec::new();
+    walk(tree.root(), &mut scales);
+    for clip in tree.clip_paths() {
+        walk(clip.root(), &mut scales);
+    }
+    for mask in tree.masks() {
+        walk(mask.root(), &mut scales);
+    }
+    for pattern in tree.patterns() {
+        walk(pattern.root(), &mut scales);
+    }
+    for filter in tree.filters() {
+        for primitive in filter.primitives() {
+            if let usvg::filter::Kind::Image(image) = primitive.kind() {
+                walk(image.root(), &mut scales);
+            }
+        }
+    }
+    scales
+}
+
+/// The bounds the survey measures each text's paths at in `text`, `None`
+/// where it cannot bound one.
+fn survey_scales(text: &str, fonts: &Arc<Database>) -> Vec<Option<f32>> {
+    let document = parsed(text);
+    let mut survey = surveying_with(&document, fonts);
+    survey
+        .element(document.root_element(), Inherited::default(), 0)
+        .unwrap();
+    survey
+        .layouts
+        .keys()
+        .map(|&(_, _, accuracy)| accuracy.map(f32::from_bits))
+        .collect()
+}
+
+#[test]
+fn text_paths_are_measured_at_a_scale_no_finer_than_usvg_measures_them_at() {
+    let fonts = alpha();
+    let svg = |attributes: &str, body: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" font-family="Alpha" width="100" height="100" {attributes}>{body}</svg>"#
+        )
+    };
+    let cases = [
+        ("plain", svg("", "<text>ab</text>")),
+        (
+            "root view box",
+            svg(r#"viewBox="0 0 1 1""#, "<text>ab</text>"),
+        ),
+        (
+            "root transform",
+            svg(r#"transform="scale(3)""#, "<text>ab</text>"),
+        ),
+        (
+            "root both",
+            svg(
+                r#"viewBox="0 0 10 10" transform="scale(3)""#,
+                "<text>ab</text>",
+            ),
+        ),
+        (
+            "groups",
+            svg(
+                "",
+                r#"<g transform="scale(5)"><g transform="rotate(30) scale(2)"><text>ab</text></g></g>"#,
+            ),
+        ),
+        ("own", svg("", r#"<text transform="scale(9)">ab</text>"#)),
+        (
+            "use",
+            svg(
+                "",
+                r##"<defs><text id="t">ab</text></defs><use href="#t" x="3" transform="scale(4)"/>"##,
+            ),
+        ),
+        (
+            "use group",
+            svg(
+                "",
+                r##"<defs><g id="t" transform="scale(2)"><text>ab</text></g></defs><use href="#t" transform="scale(4)"/>"##,
+            ),
+        ),
+        (
+            "use use",
+            svg(
+                "",
+                r##"<defs><text id="t">ab</text><use id="u" href="#t" transform="scale(2)"/></defs><use href="#u" transform="scale(3)"/>"##,
+            ),
+        ),
+        (
+            "svg",
+            svg(
+                "",
+                r#"<svg transform="scale(2)" overflow="visible"><text>ab</text></svg>"#,
+            ),
+        ),
+        (
+            "svg clipped",
+            svg(
+                "",
+                r#"<svg transform="scale(2)" width="50" height="50"><text>ab</text></svg>"#,
+            ),
+        ),
+        (
+            "svg view box",
+            svg(
+                "",
+                r#"<svg width="100" height="100" viewBox="0 0 1 1"><text>ab</text></svg>"#,
+            ),
+        ),
+        (
+            "svg view box transform",
+            svg(
+                "",
+                r#"<svg width="100" height="100" viewBox="0 0 1 1" transform="scale(2)" overflow="visible"><text>ab</text></svg>"#,
+            ),
+        ),
+        (
+            "symbol",
+            svg(
+                "",
+                r##"<symbol id="s" viewBox="0 0 1 1"><text>ab</text></symbol><use href="#s" width="50" height="50"/>"##,
+            ),
+        ),
+        (
+            "symbol transform",
+            svg(
+                "",
+                r##"<symbol id="s" viewBox="0 0 1 1"><text>ab</text></symbol><use href="#s" width="50" height="50" transform="scale(2)"/>"##,
+            ),
+        ),
+        (
+            "use svg",
+            svg(
+                "",
+                r##"<defs><svg id="s" viewBox="0 0 1 1" transform="scale(2)"><text>ab</text></svg></defs><use href="#s" width="8" height="8" transform="scale(3)"/>"##,
+            ),
+        ),
+        (
+            "switch",
+            svg(
+                "",
+                r#"<switch><g transform="scale(2)"><text>ab</text></g></switch>"#,
+            ),
+        ),
+        (
+            "a",
+            svg("", r#"<a transform="scale(2)"><text>ab</text></a>"#),
+        ),
+        (
+            "clip",
+            svg(
+                "",
+                r##"<clipPath id="c" transform="scale(5)"><text transform="scale(7)">ab</text></clipPath><rect width="1000" height="1000" clip-path="url(#c)"/>"##,
+            ),
+        ),
+        (
+            "clip bbox",
+            svg(
+                "",
+                r##"<clipPath id="c" clipPathUnits="objectBoundingBox"><text transform="scale(7)">ab</text></clipPath><rect width="1000" height="1000" clip-path="url(#c)"/>"##,
+            ),
+        ),
+        (
+            "clip use",
+            svg(
+                "",
+                r##"<defs><text id="t">ab</text></defs><clipPath id="c"><use href="#t" transform="scale(3)"/></clipPath><rect width="1000" height="1000" clip-path="url(#c)"/>"##,
+            ),
+        ),
+        (
+            "clip scaled user",
+            svg(
+                "",
+                r##"<clipPath id="c"><text transform="scale(7)">ab</text></clipPath><g transform="scale(0.001)"><rect width="1000" height="1000" clip-path="url(#c)"/></g>"##,
+            ),
+        ),
+        (
+            "mask",
+            svg(
+                "",
+                r##"<mask id="m"><text transform="scale(6)">ab</text></mask><rect width="100" height="100" mask="url(#m)"/>"##,
+            ),
+        ),
+        (
+            "mask scaled user",
+            svg(
+                "",
+                r##"<mask id="m"><text transform="scale(6)">ab</text></mask><g transform="scale(0.001)"><rect width="100" height="100" mask="url(#m)"/></g>"##,
+            ),
+        ),
+        (
+            "mask bbox",
+            svg(
+                "",
+                r##"<mask id="m" maskContentUnits="objectBoundingBox"><text transform="scale(0.01)">ab</text></mask><rect width="100000" height="100000" mask="url(#m)"/>"##,
+            ),
+        ),
+        (
+            "pattern",
+            svg(
+                "",
+                r##"<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse" viewBox="0 0 0.01 0.01"><text>ab</text></pattern><rect width="100" height="100" fill="url(#p)"/>"##,
+            ),
+        ),
+        (
+            "pattern bbox",
+            svg(
+                "",
+                r##"<pattern id="p" width="1" height="1" patternContentUnits="objectBoundingBox"><text>ab</text></pattern><rect width="100" height="100" fill="url(#p)"/>"##,
+            ),
+        ),
+        (
+            "marker",
+            svg(
+                "",
+                r##"<marker id="k" markerWidth="100" markerHeight="100" viewBox="0 0 0.01 0.01"><text>ab</text></marker><path d="M0 0 L10 10" stroke="black" stroke-width="50" marker-start="url(#k)"/>"##,
+            ),
+        ),
+        (
+            "feImage",
+            svg(
+                "",
+                r##"<defs><text id="t" transform="scale(3)">ab</text></defs><filter id="f"><feImage href="#t"/></filter><g transform="scale(2)"><rect width="10" height="10" filter="url(#f)"/></g>"##,
+            ),
+        ),
+        (
+            "feImage scaled user",
+            svg(
+                "",
+                r##"<defs><g transform="scale(5)"><text id="t" transform="scale(3)">ab</text></g></defs><filter id="f"><feImage href="#t"/></filter><g transform="scale(0.01)"><rect width="10" height="10" filter="url(#f)"/></g>"##,
+            ),
+        ),
+    ];
+    // usvg sizes the content of a marker, a mask fitted to the masked
+    // element and a pattern to fit its box, which the survey cannot bound.
+    let unbounded = ["mask bbox", "pattern", "pattern bbox", "marker"];
+    for (name, text) in cases {
+        let usvg = usvg_scales(&text, &fonts);
+        assert_eq!(usvg.len(), 1, "{name}: one text laid out");
+        match survey_scales(&text, &fonts)
+            .into_iter()
+            .collect::<Option<Vec<f32>>>()
+        {
+            None => assert!(unbounded.contains(&name), "{name}: unbounded"),
+            // Each copy of the one text is charged, one at a bound at least
+            // twice usvg's scale, for rounding.
+            Some(bounds) => assert!(
+                !unbounded.contains(&name) && bounds.iter().any(|&bound| bound >= 2.0 * usvg[0]),
+                "{name}: usvg {usvg:?}, survey {bounds:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn an_inherited_value_is_read_once_however_many_elements_inherit_it() {
+    let fonts = alpha();
+    // A family list and an id 10,000 characters long, inherited by 2,000
+    // spans, each a chunk of its own, in two text elements and by 1,000
+    // shapes beside them.
+    let family = format!("{}, Alpha", "x".repeat(10_000));
+    let id = "i".repeat(10_000);
+    let spans = r#"<tspan x="0">a</tspan>"#.repeat(1_000);
+    let shapes = r#"<rect width="1" height="1"/>"#.repeat(1_000);
+    let text = document(&format!(
+        r##"<linearGradient id="{id}"/><g font-family="{family}" fill="url(#{id})"><text>{spans}</text><text>{spans}</text>{shapes}</g>"##
+    ));
+    let document = parsed(&text);
+    let mut survey = surveying_with(&document, &fonts);
+    let surveyed = survey.element(document.root_element(), Inherited::default(), 0);
+    assert!(surveyed.is_ok(), "{surveyed:?}");
+    // What fontdb makes of the list is looked up by its text once.
+    assert_eq!(survey.glyphs.queried, 1);
+    // Each text is read for its spelling once, and the id for its element.
+    assert_eq!(survey.spelled.len(), 2);
+    assert_eq!(survey.linked.len(), 1);
+}
+
+#[test]
+fn text_paths_are_measured_at_the_accuracy_their_scale_asks() {
+    let fonts = alpha();
+    let at = |path: &str, text: &str| {
+        laying_out(
+            &format!(
+                r##"<path id="p" d="M0 0 C30 40 60 40 90 0" transform="scale({path})"/><g transform="scale({text})"><text><textPath href="#p">ab</textPath></text></g>"##
+            ),
+            &fonts,
+        )
+        .unwrap()
+    };
+    // The curve's control polygon is 130 long, octave 7. At scale 1 the
+    // survey allows usvg's accuracy down to a quarter unit and the polygon
+    // up to sqrt(2) times as long, so it counts as octave
+    // 7 + ceil(log2(4 sqrt(2))) = 10. At 10^6, rounded up to 2^20 and
+    // doubled, it counts as 7 + ceil(log2(2^22 sqrt(2))) = 30, and so it
+    // does stretched by the path's own transform instead.
+    let ((plain, on_plain), (fine, on_fine)) = (measuring(10), measuring(30));
+    let finer = (fine - plain) + 2 * (on_fine - on_plain);
+    assert_eq!(at("1", "1000000") - at("1", "1"), finer);
+    assert_eq!(at("1000000", "1") - at("1", "1"), finer);
+}
+
+#[test]
+fn glyphs_kurbo_may_never_finish_placing_are_refused() {
+    let fonts = alpha();
+    let deadline = Err(ProviderError::LimitExceeded(Limit::Deadline));
+    let laid = |body: &str| laying_out(body, &fonts).map(drop);
+    let along = |d: &str, offset: &str| {
+        format!(
+            r##"<path id="p" d="{d}"/><text><textPath href="#p" startOffset="{offset}">a</textPath></text>"##
+        )
+    };
+    // Within 2^30 times the accuracy of the text's origin kurbo stops early;
+    // the survey counts a quarter unit, so a path reaching 10^6 is measured
+    // and one reaching 3 * 10^8 is refused.
+    assert_eq!(laid(&along("M0 0 L1000000 0", "0")), Ok(()));
+    assert_eq!(laid(&along("M0 0 L300000000 0", "0")), deadline);
+    // kurbo never finishes placing a glyph 5 * 10^20 along a segment
+    // 1.5 * 10^21 long, and usvg never finishes laying it out.
+    assert_eq!(laid(&along("M0 0 L1.5e21 0", "5e20")), deadline);
+    // A marker, a mask fitted to the masked element and a pattern scale
+    // their content as the survey cannot bound: glyphs along a path there
+    // are refused, other text is not, and masks and clip paths in user
+    // space keep the bound.
+    let path = r#"<path id="p" d="M0 0 L9 0"/>"#;
+    let text_path = r##"<text><textPath href="#p">a</textPath></text>"##;
+    let unbounded = [
+        (
+            r#"<marker id="r">"#,
+            r##"</marker><path d="M0 0 L10 10" stroke="red" marker-start="url(#r)"/>"##,
+        ),
+        (
+            r#"<pattern id="r" width="10" height="10">"#,
+            r##"</pattern><rect width="10" height="10" fill="url(#r)"/>"##,
+        ),
+        (
+            r#"<mask id="r" maskContentUnits="objectBoundingBox">"#,
+            r##"</mask><rect width="10" height="10" mask="url(#r)"/>"##,
+        ),
+    ];
+    for (open, close) in unbounded {
+        assert_eq!(laid(&format!("{path}{open}{text_path}{close}")), deadline);
+        assert_eq!(laid(&format!("{path}{open}<text>a</text>{close}")), Ok(()));
+    }
+    let bounded = [
+        (
+            r#"<mask id="r">"#,
+            r##"</mask><rect width="10" height="10" mask="url(#r)"/>"##,
+        ),
+        (
+            r#"<clipPath id="r">"#,
+            r##"</clipPath><rect width="10" height="10" clip-path="url(#r)"/>"##,
+        ),
+    ];
+    for (open, close) in bounded {
+        assert_eq!(laid(&format!("{path}{open}{text_path}{close}")), Ok(()));
+    }
+}
+
+#[test]
+fn a_percentage_offset_measures_the_whole_path_with_or_without_fonts() {
+    let spent = |d: &str, offset: &str| {
+        let text = document(&format!(
+            r##"<path id="p" d="{d}"/><text><textPath href="#p" startOffset="{offset}"/></text>"##
+        ));
+        let document = parsed(&text);
+        let mut survey = surveying(&document);
+        survey
+            .element(document.root_element(), Inherited::default(), 0)
+            .map(|_| survey.nanos)
+    };
+    let lengthening = |d: &str| spent(d, "50%").map(|nanos| nanos - spent(d, "5").unwrap());
+    // usvg measures every segment at half a unit: two 9 long, octave 3,
+    // count as octave 3 + ceil(log2(2 sqrt(2))) = 5.
+    let node = text::NODES_MARGIN * text::NODE_NANOS;
+    assert_eq!(
+        lengthening("M0 0 L9 0 L9 9"),
+        Ok(2 * u64::from(text::ARCLEN_NODES[5]) * node)
+    );
+    // Past the reach within which kurbo stops early, rounding may take
+    // every segment to its full depth.
+    assert_eq!(
+        lengthening("M0 0 L1000000000 0"),
+        Ok(text::MAX_ARCLEN_NODES * text::NODE_NANOS)
+    );
+    let far = "L1000000000 0 L0 0 ".repeat(100);
+    assert_eq!(
+        lengthening(&format!("M0 0 {far}")),
+        Err(ProviderError::LimitExceeded(Limit::Deadline))
+    );
+}
+
+#[test]
+fn control_polygons_are_measured_as_kurbo_measures_them() {
+    use text::{octave, polygons};
+    // Octaves count from 2^-160; zero, subnormal and lengths past those
+    // kept fall in the first and last.
+    assert_eq!(octave(0.0), 0);
+    assert_eq!(octave(f64::from_bits(1)), 0);
+    assert_eq!(octave(1.0), 160);
+    assert_eq!(octave(1.9), 160);
+    assert_eq!(octave(2.0), 161);
+    assert_eq!(octave(f64::INFINITY), 299);
+    let path = built(|path| {
+        path.move_to(1.0, 1.0);
+        path.line_to(4.0, 5.0);
+        // Raised to a cubic, its inner points a third of the way to the
+        // control point: 2, 2 and 2 long.
+        path.quad_to(4.0, 8.0, 4.0, 11.0);
+        path.cubic_to(4.0, 12.0, 6.0, 12.0, 6.0, 11.0);
+        path.close();
+    });
+    let lengths: Vec<f64> = polygons(&path).collect();
+    assert_eq!(lengths.len(), 4);
+    assert_eq!(lengths[0], 5.0);
+    assert!((lengths[1] - 6.0).abs() < 1e-9, "{}", lengths[1]);
+    assert_eq!(lengths[2], 4.0);
+    assert!(
+        (lengths[3] - 5.0f64.hypot(10.0)).abs() < 1e-9,
+        "{}",
+        lengths[3]
+    );
+}
+
+#[test]
+fn every_stroke_parses_and_keeps_its_dash_list() {
+    let fonts = alpha();
+    // What one more element costs, in bytes and nanoseconds, after one.
+    let each = |group: &str, element: &str| {
+        let cost = |count: usize| {
+            let text = document(&format!("<g {group}>{}</g>", element.repeat(count)));
+            let document = parsed(&text);
+            let mut survey = surveying_with(&document, &fonts);
+            let bytes = survey
+                .element(document.root_element(), Inherited::default(), 0)
+                .unwrap();
+            (bytes, survey.nanos)
+        };
+        let ((one, one_nanos), (two, two_nanos)) = (cost(1), cost(2));
+        (two - one, two_nanos - one_nanos)
+    };
+    let dashed = |group: &str, element: &str| {
+        let (bytes, nanos) = each(&format!(r#"{group} stroke-dasharray="1 2 3""#), element);
+        let (plain, plain_nanos) = each(group, element);
+        (bytes - plain, nanos - plain_nanos)
+    };
+    let shape = r#"<rect width="1" height="1"/>"#;
+    // Three values, an odd list kept twice over, in five bytes.
+    let stroke = (3 * DASH_VALUE_BYTES, 5 * DASH_TEXT_NANOS);
+    assert_eq!(dashed(r#"stroke="red""#, shape), stroke);
+    // A shape that strokes nothing parses no dash list.
+    assert_eq!(dashed(r#"stroke="none""#, shape), (0, 0));
+    assert_eq!(dashed(r#"stroke="red" stroke-width="0""#, shape), (0, 0));
+    // Every span keeps nine copies, and resolves four strokes.
+    let (bytes, nanos) = dashed(r#"stroke="red""#, "<text>a</text>");
+    assert_eq!(
+        (bytes, nanos),
+        (SPAN_STROKES * stroke.0, SPAN_RESOLVES * stroke.1)
+    );
+    // A shorter list declared below a longer one is counted at the longer:
+    // three values in five bytes, where it alone counts one in one.
+    let own = r#"<rect width="1" height="1" stroke-dasharray="1"/>"#;
+    assert_eq!(
+        dashed(r#"stroke="red""#, own),
+        (stroke.0 - DASH_VALUE_BYTES, stroke.1 - DASH_TEXT_NANOS)
+    );
+}
+
+#[test]
+fn shapes_inheriting_a_long_dash_list_are_refused() {
+    // 2,000 paths inherit 100,000 values: usvg held 800 MB of their copies
+    // after opening 238 KB, and took 4.1 s parsing them.
+    let text = document(&format!(
+        r#"<g stroke="red" stroke-dasharray="{}">{}</g>"#,
+        "1 ".repeat(100_000),
+        r#"<path d="M0 0 L1 1"/>"#.repeat(2_000)
+    ));
+    assert_eq!(
+        price(&parsed(&text), &none(), 64 << 20).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
     );
 }

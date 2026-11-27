@@ -6,6 +6,14 @@
 //! and a first frame that disposes to previous disposes to background, as
 //! the specification says. When the first `fcTL` follows the `IDAT`, the
 //! default image is not part of the animation and is skipped.
+//!
+//! The png crate buffers every `eXIf` chunk whole, keeps the first in its
+//! `Info` for the session, and never shrinks the buffer it read it
+//! through, so the scan prices them from the chunk headers ([`Exif`]), up
+//! to the end of the last frame's image data, where the decoder stops. It
+//! is told to skip text and `iCCP` chunks, and it skips every other
+//! chunk it does not know; the bounded chunks it keeps, at most 1.1 KiB
+//! together, fall within the session's margin.
 
 use std::io::{BufReader, Read as _};
 
@@ -15,6 +23,55 @@ use png::{ColorType, DecodingError, Limits, Reader, Transformations};
 use super::{Animation, FrameInfo, Frames, Layout, Shared, SharedReader, check_inside};
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// The bytes the png crate's chunk buffer starts with
+/// (`CHUNK_BUFFER_SIZE`).
+const CHUNK_BUFFER: u64 = 128;
+
+/// What the png crate holds for the `eXIf` chunks of a stream. It reads a
+/// chunk into one buffer that doubles from [`CHUNK_BUFFER`] until the
+/// chunk fits, keeps the largest size it reached for the whole session,
+/// and copies the first chunk into `Info` at its exact length. A later
+/// `eXIf` is refused as a duplicate, but only once it has been buffered.
+/// Growing the buffer holds the old one and the new one together.
+#[derive(Debug)]
+pub(super) struct Exif {
+    buffer: u64,
+    copy: Option<u64>,
+    peak: u64,
+}
+
+impl Exif {
+    pub(super) const fn new() -> Self {
+        Self {
+            buffer: CHUNK_BUFFER,
+            copy: None,
+            peak: 0,
+        }
+    }
+
+    /// Adds the next `eXIf` chunk of `length` bytes.
+    pub(super) fn chunk(&mut self, length: u32) {
+        let length = u64::from(length);
+        let buffer = length.max(CHUNK_BUFFER).next_power_of_two();
+        if buffer > self.buffer {
+            // The last doubling copies half the new size into it.
+            let held = self.copy.unwrap_or(0) + buffer / 2 + buffer;
+            self.peak = self.peak.max(held);
+            self.buffer = buffer;
+        }
+        if self.copy.is_none() {
+            self.copy = Some(length);
+            self.peak = self.peak.max(self.buffer + length);
+        }
+    }
+
+    /// The most the decoder holds for them at once, which its session
+    /// also holds when the last frame has decoded.
+    pub(super) const fn peak(&self) -> u64 {
+        self.peak
+    }
+}
 
 /// Whether a head may begin an APNG: a PNG whose `acTL` precedes the first
 /// `IDAT`, or whose head ends before either shows.
@@ -51,6 +108,9 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     let mut frames = Vec::new();
     let mut image_data = false;
     let mut complete = false;
+    let mut exif = Exif::new();
+    // The decoder reads no chunk once the last frame's data has ended.
+    let mut last_frame_ended = false;
     while frames.len() <= MAX_FRAMES {
         let mut header = [0; 8];
         if reader.read_exact(&mut header).is_err() {
@@ -71,8 +131,17 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
                 complete = true;
                 break;
             }
+            b"eXIf" => {
+                if !last_frame_ended {
+                    exif.chunk(length);
+                }
+                0
+            }
             kind => {
                 image_data |= kind == b"IDAT";
+                let data = kind == b"IDAT" || kind == b"fdAT";
+                last_frame_ended |=
+                    data && control.is_some_and(|(declared, _)| frames.len() >= declared as usize);
                 0
             }
         };
@@ -135,8 +204,8 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         },
         orientation: 0,
         // The png crate expands each frame into a buffer the size of the
-        // whole image.
-        staging: super::rgba_bytes(width, height),
+        // whole image, and buffers the `eXIf` chunks.
+        staging: super::rgba_bytes(width, height).saturating_add(exif.peak()),
         layout: Layout::Png,
     }))
 }
@@ -173,8 +242,11 @@ fn frame_control(payload: &[u8; 26]) -> Result<FrameInfo, ProviderError> {
 
 /// Decodes frames in stream order.
 pub(super) fn frames(source: &Shared) -> Result<Box<dyn Frames>, ProviderError> {
-    let bytes = usize::try_from(super::codec_limit()).expect("the codec limit fits usize");
-    let mut decoder = png::Decoder::new_with_limits(source.reader(), Limits { bytes });
+    // The png crate takes each frame's output line from its byte limit and
+    // never gives it back, so a long animation would exhaust any limit. The
+    // scan has priced the one buffer it leaves unbounded.
+    let limits = Limits { bytes: usize::MAX };
+    let mut decoder = png::Decoder::new_with_limits(source.reader(), limits);
     decoder.set_transformations(
         Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA,
     );

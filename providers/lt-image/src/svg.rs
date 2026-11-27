@@ -30,12 +30,14 @@
 //!   thread whose stack holds the deepest nesting the survey admits.
 
 mod css;
+mod embedded;
 mod fonts;
 mod plan;
 mod stroke;
 mod survey;
 
-use std::sync::{Arc, OnceLock, mpsc};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{Scope, ScopedJoinHandle};
 
 use lt_format_api::{
@@ -430,10 +432,11 @@ fn parse(text: &str, fonts: SvgFonts) -> Result<Tree, ProviderError> {
     let held = (text.len() as u64).saturating_add(survey::xml_bytes(&document));
     let fontdb = fonts.database();
     survey::price(&document, &fontdb, budget.saturating_sub(held))?;
+    let seen = Mutex::new(Seen::new());
     let options = usvg::Options {
         resources_dir: None,
         image_href_resolver: ImageHrefResolver {
-            resolve_data: Box::new(|_, data, _| embedded_image(data)),
+            resolve_data: Box::new(move |_, data, _| embedded_image(data, &seen)),
             resolve_string: Box::new(|_, _| None),
         },
         fontdb,
@@ -505,46 +508,36 @@ fn bounded(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
+/// The embedded images a document's parse has resolved, by the bytes kept
+/// of each.
+type Seen = HashMap<Arc<Vec<u8>>, Option<ImageKind>>;
+
+/// The kind usvg holds an image's kept bytes as.
+type Kind = fn(Arc<Vec<u8>>) -> ImageKind;
+
 /// A `data:` image kept only when it sniffs as a raster resvg decodes and
-/// decoding it fits the raster limits; everything else, nested SVG
-/// included, is dropped.
-fn embedded_image(data: Arc<Vec<u8>>) -> Option<ImageKind> {
-    let kind = match imagesize::image_type(&data).ok()? {
-        imagesize::ImageType::Png => ImageKind::PNG(without_icc(data)),
-        imagesize::ImageType::Jpeg => ImageKind::JPEG(data),
-        imagesize::ImageType::Gif => ImageKind::GIF(data),
-        imagesize::ImageType::Webp => ImageKind::WEBP(data),
+/// decoding it fits the raster limits, cut to what its decoder draws from;
+/// everything else, nested SVG included, is dropped. usvg resolves an
+/// image again for each `use` that copies it, so the same bytes already
+/// `seen` take their first verdict and share their first copy: the tree
+/// holds them once, and the plan reads their raster once.
+fn embedded_image(data: Arc<Vec<u8>>, seen: &Mutex<Seen>) -> Option<ImageKind> {
+    let (kind, data): (Kind, _) = match imagesize::image_type(&data).ok()? {
+        imagesize::ImageType::Png => (ImageKind::PNG, embedded::png(data)?),
+        imagesize::ImageType::Jpeg => (ImageKind::JPEG, embedded::jpeg(data)?),
+        imagesize::ImageType::Gif => (ImageKind::GIF, embedded::gif(data)?),
+        imagesize::ImageType::Webp => (ImageKind::WEBP, data),
         _ => return None,
     };
-    let ((width, height), bytes) = plan::raster(&kind)?;
-    (width.max(height) <= MAX_EDGE && bytes <= FIXED_BYTES).then_some(kind)
-}
-
-/// A PNG without its `iCCP` chunks. The png decoder resvg uses inflates a
-/// profile up to 64 MiB, and resvg draws without one.
-fn without_icc(data: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
-    let mut kept = Vec::new();
-    let mut copied = 0;
-    let mut at = 8;
-    while let Some(header) = data.get(at..at + 8) {
-        let length = u32::from_be_bytes(header[..4].try_into().expect("four bytes"));
-        let Some(end) = usize::try_from(length)
-            .ok()
-            .and_then(|length| at.checked_add(length)?.checked_add(12))
-        else {
-            break;
-        };
-        if &header[4..] == b"iCCP" {
-            kept.extend_from_slice(&data[copied..at]);
-            copied = end.min(data.len());
-        }
-        at = end;
-    }
-    if copied == 0 {
-        return data;
-    }
-    kept.extend_from_slice(&data[copied..]);
-    Arc::new(kept)
+    let mut seen = seen.lock().ok()?;
+    seen.entry(Arc::clone(&data))
+        .or_insert_with(|| {
+            let kind = kind(data);
+            let raster = plan::raster(&kind)?;
+            (raster.size.0.max(raster.size.1) <= MAX_EDGE && raster.bytes <= FIXED_BYTES)
+                .then_some(kind)
+        })
+        .clone()
 }
 
 /// Whether the first element after the prolog is an `svg` root, prefixed

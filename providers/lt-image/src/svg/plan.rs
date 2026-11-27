@@ -35,6 +35,7 @@ mod time;
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use lt_format_api::{Limit, ProviderError};
 use resvg::tiny_skia::{NonZeroRect, Path as PathData, PathSegment, Point, Rect, Transform};
@@ -207,10 +208,15 @@ pub(super) struct Plan {
     pub windows: Windows,
     /// Outline verbs counted, kept for the second walk.
     outlines: Outlines,
+    /// Rasters read, kept for the second walk.
+    rasters: Rasters,
 }
 
 /// Outline verbs counted, by path, resolution and pen.
 type Outlines = HashMap<(*const PathData, u32, u32, bool), u64>;
+
+/// Rasters read, by the image data every copy of an image shares.
+type Rasters = HashMap<*const Vec<u8>, Option<Raster>>;
 
 impl Plan {
     /// Prices the time of rendering `root`'s children under `transform` in
@@ -229,6 +235,7 @@ impl Plan {
     ) -> Result<u64, ProviderError> {
         let mut walk = Walk::new(bands.width, Some(bands), budget);
         walk.outlines = std::mem::take(&mut self.outlines);
+        walk.rasters = std::mem::take(&mut self.rasters);
         let pixels = u64::from(bands.width) * u64::from(bands.rows) * u64::from(bands.count);
         let timed = walk
             .charge(
@@ -236,6 +243,7 @@ impl Plan {
             )
             .and_then(|()| walk.nodes(root, Scope::band(transform, Pass::banded(bands))));
         self.outlines = std::mem::take(&mut walk.outlines);
+        self.rasters = std::mem::take(&mut walk.rasters);
         timed.map(|_| walk.nanos)
     }
 }
@@ -256,6 +264,7 @@ pub(super) fn plan(root: &Group, transform: Transform, width: u32) -> Result<Pla
         peak,
         windows: walk.windows,
         outlines: walk.outlines,
+        rasters: walk.rasters,
     })
 }
 
@@ -425,6 +434,8 @@ struct Walk {
     traced: u64,
     /// Outline verbs counted, by path, resolution and pen.
     outlines: Outlines,
+    /// Rasters read, by image data.
+    rasters: Rasters,
     /// The time of every band, in the second walk.
     nanos: u64,
     /// The most `nanos` may reach.
@@ -446,6 +457,7 @@ impl Walk {
             stroked: 0,
             traced: 0,
             outlines: HashMap::new(),
+            rasters: HashMap::new(),
             nanos: 0,
             budget,
             windows: Windows::default(),
@@ -873,13 +885,17 @@ impl Walk {
     /// `image::render`: the raster decoded whole in every render reaching
     /// it, then drawn.
     fn image(&mut self, image: &Image, scope: Scope) -> Result<Peak, ProviderError> {
-        let bytes = image_bytes(image.kind())?;
+        let Raster {
+            size: (width, height),
+            bytes,
+            built,
+        } = self.raster(image.kind())?;
         if let Some(bands) = self.bands
             && image.is_visible()
-            && let Some(((width, height), _)) = raster(image.kind())
         {
             let pass = scope.pass;
-            let decode = time::decode_nanos(image.kind(), u64::from(width) * u64::from(height));
+            let decode =
+                time::decode_nanos(image.kind(), u64::from(width) * u64::from(height), built);
             #[expect(clippy::cast_precision_loss, reason = "rasters stay below 2^24 a side")]
             let rect = Rect::from_xywh(0.0, 0.0, width as f32, height as f32)
                 .and_then(|rect| rect.transform(scope.transform));
@@ -895,6 +911,23 @@ impl Walk {
             )?;
         }
         Ok(Peak::bytes(bytes))
+    }
+
+    /// `kind` as resvg decodes it, read once for every copy of its data.
+    fn raster(&mut self, kind: &ImageKind) -> Result<Raster, ProviderError> {
+        let data = match kind {
+            // Parsing drops embedded SVG, so this is never reached.
+            ImageKind::SVG(_) => return Err(ProviderError::LimitExceeded(Limit::Memory)),
+            ImageKind::JPEG(data)
+            | ImageKind::PNG(data)
+            | ImageKind::GIF(data)
+            | ImageKind::WEBP(data) => data,
+        };
+        let raster = *self
+            .rasters
+            .entry(Arc::as_ptr(data))
+            .or_insert_with(|| raster(kind));
+        raster.ok_or_else(|| ProviderError::Corrupt("unreadable embedded image".into()))
     }
 
     /// `path::render_pattern_pixmap`: a tile at the pattern's device size,
@@ -1461,52 +1494,139 @@ fn whole(count: f32) -> u64 {
     count.ceil() as u64
 }
 
-/// `image::render`: the raster decoded whole.
-fn image_bytes(kind: &ImageKind) -> Result<u64, ProviderError> {
-    match kind {
-        // Parsing drops embedded SVG, so this is never reached.
-        ImageKind::SVG(_) => Err(ProviderError::LimitExceeded(Limit::Memory)),
-        _ => raster(kind)
-            .map(|(_, bytes)| bytes)
-            .ok_or_else(|| ProviderError::Corrupt("unreadable embedded image".into())),
-    }
+/// A raster as resvg decodes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Raster {
+    /// The size it decodes at.
+    pub size: (u32, u32),
+    /// What decoding it holds at once.
+    pub bytes: u64,
+    /// What the codec builds besides pixels, which decoding takes time to
+    /// write: a lossless WebP's prefix codes, a lossy one's planes and its
+    /// copies of the partitions.
+    pub built: u64,
 }
 
+/// What png 0.17 holds besides rows and inflated data, measured at 104,010
+/// bytes: a read buffer and a chunk buffer of 32 KiB each, and the
+/// inflater.
+pub(super) const PNG_DECODER_BYTES: u64 = 128 << 10;
+/// The most inflated data png 0.17 keeps in each of its two buffers: its
+/// output, which doubles to 256 KiB before it is compacted, and the rows
+/// waiting to be unfiltered, which take all of one call's output.
+pub(super) const PNG_INFLATED_BYTES: u64 = 256 << 10;
+/// What zune-jpeg 0.5 holds besides its buffers, measured at 4,626 bytes.
+pub(super) const JPEG_DECODER_BYTES: u64 = 16 << 10;
+/// What zune-jpeg 0.5 holds a column of whole blocks: each of up to four
+/// components keeps a row of blocks of coefficients and the rows it
+/// upsamples, about 240 bytes; 342 were measured.
+pub(super) const JPEG_COLUMN_BYTES: u64 = 1 << 10;
+/// The most rows and columns zune-jpeg pads an image by: a block row or
+/// column of the tallest and widest sampling, four blocks.
+pub(super) const JPEG_PADDING: u32 = 31;
+/// What gif 0.14 holds besides the frame, measured at 37,706 bytes.
+pub(super) const GIF_DECODER_BYTES: u64 = 48 << 10;
+/// What image-webp holds besides the buffers priced, measured at 561 bytes.
+pub(super) const WEBP_DECODER_BYTES: u64 = 4 << 10;
+
 /// The size resvg decodes a raster at, and what decoding it holds: the
-/// raster beside the pixmap it becomes and the codec's own buffers. A
-/// progressive JPEG keeps its coefficients, six bytes a pixel. A GIF
-/// decodes its first frame at that frame's size, whatever its screen. A
-/// WebP holds five times its RGBA: a lossy frame decodes through YUV and an
-/// alpha plane decoded as lossless RGBA, and an animation composites onto a
-/// canvas of its own. image-webp sizes a lossy frame from the frame's own
-/// header before comparing it with the image's, so the two must agree.
-/// `None` for a raster that does not read so.
-pub(super) fn raster(kind: &ImageKind) -> Option<((u32, u32), u64)> {
-    let (size, times) = match kind {
-        ImageKind::JPEG(data) | ImageKind::PNG(data) => {
+/// raster beside the pixmap it becomes and the codec's own buffers.
+/// `embedded::png`, `jpeg` and `gif` have cut it to what the codec draws
+/// from. png keeps two raw rows, and inflated data in two buffers.
+/// zune-jpeg pads the image to whole
+/// blocks, keeps a row of blocks a component, and when the scans are
+/// progressive or split, every component's coefficients, two bytes a
+/// sample. A GIF decodes its first frame at that frame's size, whatever its
+/// screen. A WebP holds five times its RGBA: a lossy frame decodes through
+/// YUV and an alpha plane decoded as lossless RGBA, and an animation
+/// composites onto a canvas of its own. Beside that, the lossless decoder
+/// holds its prefix codes, and the lossy one copies of its partitions, both
+/// of which a stream can make far larger than its pixels. image-webp sizes
+/// a lossy frame from the frame's own header before comparing it with the
+/// image's, so the two must agree. `None` for a raster that does not read
+/// so.
+pub(super) fn raster(kind: &ImageKind) -> Option<Raster> {
+    let side = |length: usize| u32::try_from(length).unwrap_or(u32::MAX);
+    let (size, bytes) = match kind {
+        ImageKind::PNG(data) => {
+            // `IHDR`, first and whole.
+            let header = data.get(16..29)?;
+            let number = |at: usize| {
+                u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+            };
+            let (width, height) = (number(0), number(4));
+            let channels: u64 = match header[9] {
+                0 | 3 => 1,
+                2 => 3,
+                4 => 2,
+                6 => 4,
+                _ => return None,
+            };
+            // A raw row, its filter byte included, as png sizes it; an
+            // interlaced image is sized at twice its rows.
+            let row = (u64::from(width) * channels * u64::from(header[8])).div_ceil(8) + 1;
+            let inflated = u64::from(height)
+                .saturating_mul(row)
+                .saturating_mul(if header[12] == 0 { 1 } else { 2 });
+            let bytes = rgba(width, height)
+                .saturating_mul(3)
+                .saturating_add(row.saturating_mul(2))
+                .saturating_add(PNG_DECODER_BYTES)
+                .saturating_add(inflated.min(PNG_INFLATED_BYTES).saturating_mul(2));
+            ((width, height), bytes)
+        }
+        ImageKind::JPEG(data) => {
             let size = imagesize::blob_size(data).ok()?;
-            let side = |length: usize| u32::try_from(length).unwrap_or(u32::MAX);
-            ((side(size.width), side(size.height)), 3)
+            let (width, height) = (side(size.width), side(size.height));
+            let padded = (
+                width.saturating_add(JPEG_PADDING),
+                height.saturating_add(JPEG_PADDING),
+            );
+            // The RGBA it decodes to, and four components' coefficients.
+            let bytes = rgba(width, height)
+                .saturating_add(rgba(padded.0, padded.1).saturating_mul(2))
+                .saturating_add(u64::from(padded.0) * JPEG_COLUMN_BYTES)
+                .saturating_add(JPEG_DECODER_BYTES);
+            ((width, height), bytes)
         }
         ImageKind::GIF(data) => {
             let mut options = gif::DecodeOptions::new();
             options.skip_frame_decoding(true);
             let mut decoder = options.read_info(data.as_slice()).ok()?;
             let frame = decoder.next_frame_info().ok()??;
-            ((u32::from(frame.width), u32::from(frame.height)), 3)
+            let size = (u32::from(frame.width), u32::from(frame.height));
+            let bytes = rgba(size.0, size.1)
+                .saturating_mul(3)
+                .saturating_add(GIF_DECODER_BYTES);
+            (size, bytes)
         }
         ImageKind::WEBP(data) => {
             let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data.as_slice())).ok()?;
             let size = decoder.dimensions();
-            if decoder.is_animated() || decoder.is_lossy() {
+            let lossy = if decoder.is_animated() || decoder.is_lossy() {
                 crate::check_webp_frame(Cursor::new(data.as_slice()), size, decoder.is_animated())
-                    .ok()?;
-            }
-            (size, 5)
+                    .ok()?
+            } else {
+                None
+            };
+            let codes = crate::vp8l::image_peak(Cursor::new(data.as_slice()), size).ok()?;
+            let built = codes.saturating_add(lossy.map_or(0, crate::Keyframe::decoding_bytes));
+            return Some(Raster {
+                size,
+                bytes: rgba(size.0, size.1)
+                    .saturating_mul(5)
+                    .saturating_add(built)
+                    .saturating_add(WEBP_DECODER_BYTES),
+                built,
+            });
         }
         ImageKind::SVG(_) => return None,
     };
-    Some((size, rgba(size.0, size.1).saturating_mul(times)))
+    Some(Raster {
+        size,
+        bytes,
+        built: 0,
+    })
 }
 
 /// Bytes of a premultiplied RGBA pixmap.

@@ -146,8 +146,9 @@ struct Animation {
     plays: PlayCount,
     orientation: u8,
     /// The codec's own memory beyond the decoded frame: GIF's plane of
-    /// palette indices, APNG's whole-image buffer, or a staged WebP frame
-    /// and its decoding planes.
+    /// palette indices and its XMP and ICC buffers, APNG's whole-image
+    /// buffer and its `eXIf` buffers, or a staged WebP frame and its
+    /// decoding planes.
     staging: u64,
     layout: Layout,
 }

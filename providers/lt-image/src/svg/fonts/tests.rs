@@ -267,18 +267,47 @@ fn a_span_takes_the_first_family_with_faces_then_the_serif_one() {
     );
     let ids = faces(&database);
     let mut glyphs = Glyphs::new(Arc::clone(&database));
-    assert_eq!(&*glyphs.family(Some("Alpha")), &ids[..2]);
-    assert_eq!(&*glyphs.family(Some("Missing, 'Beta', Alpha")), &ids[2..3]);
-    assert_eq!(&*glyphs.family(Some("Missing")), &ids[2..3]);
-    assert_eq!(&*glyphs.family(Some("serif")), &ids[2..3]);
+    assert_eq!(&*glyphs.query(Some("Alpha")).0, &ids[..2]);
+    assert_eq!(&*glyphs.query(Some("Missing, 'Beta', Alpha")).0, &ids[2..3]);
+    assert_eq!(&*glyphs.query(Some("Missing")).0, &ids[2..3]);
+    assert_eq!(&*glyphs.query(Some("serif")).0, &ids[2..3]);
     // usvg's default family comes first when the span names none.
-    assert_eq!(&*glyphs.family(None), &ids[3..]);
-    assert_eq!(&*glyphs.family(Some("")), &ids[3..]);
+    assert_eq!(&*glyphs.query(None).0, &ids[3..]);
+    assert_eq!(&*glyphs.query(Some("")).0, &ids[3..]);
     // Asked again, the answer is kept.
-    assert_eq!(&*glyphs.family(Some("Alpha")), &ids[..2]);
+    assert_eq!(&*glyphs.query(Some("Alpha")).0, &ids[..2]);
     let mut empty = Glyphs::new(Arc::new(Database::new()));
-    assert!(empty.family(Some("Alpha")).is_empty());
+    assert!(empty.query(Some("Alpha")).0.is_empty());
     assert_eq!(empty.glyphs(&[], (0, &['a']), &['a', 'b']), [None, None]);
+}
+
+#[test]
+fn the_query_compares_names_until_one_has_faces_and_spans_keep_the_list() {
+    let alpha = [('a', Shape::Polygon(3))];
+    let database = database(
+        vec![font("Alpha", &alpha, &[]), font("Beta", &alpha, &[])],
+        "Beta",
+    );
+    let mut glyphs = Glyphs::new(Arc::clone(&database));
+    let listed = |compared, names, bytes| Listed {
+        compared,
+        names,
+        bytes,
+    };
+    assert_eq!(glyphs.query(Some("Alpha")).1, listed(1, 1, 5));
+    // Up to the first name with faces; generic names hold no text.
+    assert_eq!(
+        glyphs.query(Some("Missing, 'Gone', Alpha, Beta")).1,
+        listed(3, 4, 7 + 4 + 5 + 4)
+    );
+    assert_eq!(glyphs.query(Some("sans-serif, serif")).1, listed(2, 2, 0));
+    // When no name has faces, the serif family is compared too.
+    assert_eq!(glyphs.query(Some("Missing")).1, listed(2, 1, 7));
+    // usvg's default family stands in for an empty list.
+    assert_eq!(glyphs.query(None).1, listed(2, 1, 15));
+    assert_eq!(glyphs.query(Some("")).1, listed(2, 1, 15));
+    let mut empty = Glyphs::new(Arc::new(Database::new()));
+    assert_eq!(empty.query(Some("Alpha, Beta")).1, listed(3, 2, 9));
 }
 
 #[test]
@@ -305,7 +334,7 @@ fn glyphs_come_from_the_family_while_it_has_every_character_and_from_anywhere_af
     );
     let ids = faces(&database);
     let mut glyphs = Glyphs::new(Arc::clone(&database));
-    let alpha = glyphs.family(Some("Alpha"));
+    let alpha = glyphs.query(Some("Alpha")).0;
     let segments = |found: &[Option<Glyph>]| -> Vec<Option<(ID, u32)>> {
         found
             .iter()
@@ -417,7 +446,7 @@ fn a_text_element_is_looked_up_once_however_many_spans_it_has() {
         "Alpha",
     );
     let mut glyphs = Glyphs::new(Arc::clone(&database));
-    let family = glyphs.family(None);
+    let family = glyphs.query(None).0;
     let text = ['a', 'b'].repeat(500);
     glyphs.glyphs(&family, (3, &text), &['a']);
     assert_eq!(
@@ -442,7 +471,7 @@ fn fallback_rounds_are_bounded_by_what_is_missing_and_the_faces_that_have_it() {
         "Alpha",
     );
     let mut glyphs = Glyphs::new(Arc::clone(&database));
-    let alpha = glyphs.family(Some("Alpha"));
+    let alpha = glyphs.query(Some("Alpha")).0;
     assert_eq!(glyphs.rounds(&alpha, &['a', 'a']), 1);
     // b and c are missing, and one face has them.
     assert_eq!(glyphs.rounds(&alpha, &['a', 'b', 'c']), 2);
