@@ -107,7 +107,7 @@ impl Scope {
         match context {
             Context::Composing => &[Self::Composition, Self::TextInput, Self::Viewer],
             Context::TextInput => &[Self::TextInput, Self::Viewer],
-            Context::Viewer => &[Self::Viewer],
+            Context::Viewer | Context::ViewerLoupe { .. } => &[Self::Viewer],
         }
     }
 

@@ -751,23 +751,21 @@ fn f6_visits_the_effects_panel_and_the_reader_command_closes_it() {
     assert_eq!(region(&mut app), Some(Region::Toolbar));
     app.keys(window, "shift-f6");
     assert_eq!(region(&mut app), Some(Region::Effects));
+    let expected = [
+        Region::Toolbar,
+        Region::Page,
+        Region::Slider,
+        Region::Filmstrip,
+        Region::PageList,
+        Region::History,
+        Region::Effects,
+    ];
     let mut visited = Vec::new();
-    for _ in 0..Region::ORDER.len() {
+    for _ in 0..expected.len() {
         app.keys(window, "f6");
         visited.push(region(&mut app).expect("the keyboard stays on a region"));
     }
-    assert_eq!(
-        visited,
-        [
-            Region::Toolbar,
-            Region::Page,
-            Region::Slider,
-            Region::Filmstrip,
-            Region::PageList,
-            Region::History,
-            Region::Effects,
-        ]
-    );
+    assert_eq!(visited, expected);
 
     // Only the controls the panel draws are on screen: with no effect on the
     // layer it has no fields, and with a Blur, one.

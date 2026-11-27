@@ -50,6 +50,7 @@ pub(super) enum Owner {
     QuickOpen,
     BindingInspector,
     Window,
+    Loupe,
     Inspector,
 }
 
@@ -59,15 +60,16 @@ impl Owner {
         use CommandId::{
             ActualSize, BindingInspector, CommandPalette, CycleStretch, FillWindow, FirstPage,
             FitToArea, FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical,
-            FocusReader, Fullscreen, JumpPage, LastPage, MaximizeWindow, NextEffectProfile,
-            NextOnePage, NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView,
-            PreviousEffectProfile, PreviousOnePage, PreviousPage, PreviousScrollPage, QuickOpen,
-            RefitView, ResetView, RotateLeft, RotateRight, SetBackground, SetEffectProfile,
-            SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName,
-            ToggleBackground, ToggleDividePages, ToggleEffects, ToggleEffectsPanel, ToggleFileInfo,
-            ToggleFilmstrip, ToggleHideFilmstrip, ToggleHidePageSlider, ToggleHistory,
-            TogglePageList, TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder,
-            ToggleWidePages, TokenInspector, ZoomIn, ZoomOut,
+            FocusReader, Fullscreen, JumpPage, LastPage, LoupeOff, LoupeOn, LoupeScaleDown,
+            LoupeScaleUp, MaximizeWindow, NextEffectProfile, NextOnePage, NextPage, NextScrollPage,
+            OpenSettings, PageLeft, PageRight, PanView, PreviousEffectProfile, PreviousOnePage,
+            PreviousPage, PreviousScrollPage, QuickOpen, RefitView, ResetView, RotateLeft,
+            RotateRight, SetBackground, SetEffectProfile, SetFacingPages, SetReadOrder,
+            SetSinglePage, SortPagesByEntry, SortPagesByName, ToggleBackground, ToggleDividePages,
+            ToggleEffects, ToggleEffectsPanel, ToggleFileInfo, ToggleFilmstrip,
+            ToggleHideFilmstrip, ToggleHidePageSlider, ToggleHistory, ToggleLoupe, TogglePageList,
+            TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages,
+            TokenInspector, ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -100,6 +102,7 @@ impl Owner {
             QuickOpen => Self::QuickOpen,
             BindingInspector => Self::BindingInspector,
             Fullscreen | MaximizeWindow | FocusReader => Self::Window,
+            ToggleLoupe | LoupeOn | LoupeOff | LoupeScaleUp | LoupeScaleDown => Self::Loupe,
             _ => return None,
         })
     }
@@ -223,6 +226,10 @@ impl ReaderView {
                 .any(|handle| handle.is_focused(window))
         {
             lt_input::Context::TextInput
+        } else if self.loupe.is_active() {
+            lt_input::Context::ViewerLoupe {
+                wheel_scaling: self.loupe.config().is_wheel_scaling_enabled,
+            }
         } else {
             lt_input::Context::Viewer
         };
@@ -319,6 +326,7 @@ impl ReaderView {
                 self.dispatch_inspector(command, window, cx)
             }
             Owner::Window => self.dispatch_window(command, window, cx),
+            Owner::Loupe => self.dispatch_loupe(command, window, cx),
             Owner::Inspector => self.dispatch_token_inspector(command, window, cx),
         }
     }
@@ -415,19 +423,25 @@ impl ReaderView {
             return;
         };
         let scene = self.scene(window, cx);
-        if scene.context == lt_input::Context::Viewer {
+        if scene.context.in_viewer() {
             // A click on the page puts the keyboard there, as NeeView does.
             self.focus.focus(window, cx);
         }
+        let logical = point(event.position);
+        let scale = f64::from(window.scale_factor());
+        let device = lt_core::geom::Point::new(logical.x * scale, logical.y * scale);
         let outcome = self.input.press(
             scene,
             button,
-            point(event.position),
+            logical,
             modifiers(event.modifiers),
             event.click_count,
         );
         if self.apply_input(outcome, window, cx) {
+            self.loupe.cancel_hold();
             cx.stop_propagation();
+        } else if scene.context == lt_input::Context::Viewer && button == Button::Left {
+            self.arm_hold_loupe(button, logical, device, window, cx);
         }
     }
 
@@ -440,10 +454,19 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
+        self.loupe.cancel_hold();
+        let was_hold = self.loupe.is_hold();
         let scene = self.scene(window, cx);
         let outcome = self
             .input
             .release(scene, button, modifiers(event.modifiers));
+        if was_hold {
+            if !self.input.held().contains(Button::Left) {
+                self.exit_loupe(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.apply_input(outcome, window, cx) {
             cx.stop_propagation();
         }
@@ -453,21 +476,31 @@ impl ReaderView {
     pub(super) fn button_released_away(
         &mut self,
         event: &MouseUpEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
+        self.loupe.cancel_hold();
         if let Some(button) = button(event.button) {
             self.input.release_elsewhere(button);
+        }
+        if self.loupe.is_hold() && !self.input.held().contains(Button::Left) {
+            self.exit_loupe(window, cx);
         }
     }
 
     pub(super) fn pointer_moved(
         &mut self,
         event: &MouseMoveEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        self.input.moved(point(event.position));
+        let logical = point(event.position);
+        self.input.moved(logical);
+        let scale = f64::from(window.scale_factor());
+        let device = lt_core::geom::Point::new(logical.x * scale, logical.y * scale);
+        if self.loupe.note_pointer(logical, device) {
+            cx.notify();
+        }
     }
 
     /// The wheel: each axis is a trigger of its own, and what is bound to it
@@ -493,6 +526,7 @@ impl ReaderView {
             }
         }
         if handled {
+            self.loupe.cancel_hold();
             cx.stop_propagation();
         }
     }

@@ -379,9 +379,11 @@ fn settings_window_is_keyboard_navigable_with_accessible_names() {
     });
     window.simulate_keystrokes("end up home");
     window.read(|view, _| assert_eq!(view.page(), Section::Settings(Page::Appearance)));
-    // Shortcuts is the last page, after Slider and View.
+    // Shortcuts is the last page, after Loupe, Slider and View.
     window.simulate_keystroke("end");
     window.read(|view, _| assert_eq!(view.page(), Section::Shortcuts));
+    window.simulate_keystrokes("up");
+    window.read(|view, _| assert_eq!(view.page(), Section::Settings(Page::Loupe)));
     window.simulate_keystrokes("up");
     window.read(|view, _| assert_eq!(view.page(), Section::Settings(Page::Slider)));
     window.simulate_keystrokes("up tab");

@@ -68,6 +68,8 @@ pub struct BookState {
     pub flipped_horizontal: bool,
     /// The page is flipped vertically.
     pub flipped_vertical: bool,
+    /// Magnifying glass (loupe) mode is active on the current view.
+    pub loupe_active: bool,
 }
 
 /// State that is meaningful only while a reader window exists.
@@ -144,6 +146,8 @@ pub enum DisabledReason {
     AlreadyInFullscreenState,
     /// The window's filmstrip is not enabled.
     NoFilmstrip,
+    /// Magnifying glass (loupe) mode is not active.
+    LoupeInactive,
     /// No effect profile has the requested id.
     NoEffectProfile,
     /// The window's page slider is not enabled.
@@ -177,6 +181,9 @@ pub enum Availability {
     PageMode(PageMode),
     /// A book must be ready with pages.
     Pages,
+    /// A book must be ready with pages and loupe mode active, as NeeView's
+    /// `LoupeScaleUp` and `LoupeScaleDown` ask before they run.
+    LoupeActive,
     /// The requested page must be in the current order.
     Jump,
     /// A turn must be possible in this direction.
@@ -305,6 +312,7 @@ impl Availability {
             Self::Jump if matches!(argument, Some(Argument::PageNumber(number)) if number == 0 || number > book.page_count) => {
                 Err(Reason::PageOutOfRange)
             }
+            Self::LoupeActive => book.loupe_active.then_some(()).ok_or(Reason::LoupeInactive),
             _ => Ok(()),
         }
     }
@@ -353,6 +361,8 @@ pub enum Checked {
     HidePageSlider,
     /// Canvas color matches the argument supplied to the action.
     Background,
+    /// Magnifying glass (loupe) mode is active.
+    Loupe,
     /// The current profile's effects show.
     Effects,
     /// The Effects panel is visible.
@@ -399,6 +409,7 @@ impl Checked {
                 };
                 window?.background == Some(color)
             }
+            Self::Loupe => book?.loupe_active,
             Self::Effects => window?.effects_enabled,
             Self::EffectsPanel => window?.effects_panel_visible,
             Self::TokenInspector => window?.token_inspector,

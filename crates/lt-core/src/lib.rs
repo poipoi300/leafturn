@@ -8,6 +8,7 @@ pub mod effect;
 pub mod frame;
 pub mod geom;
 pub mod locator;
+pub mod loupe;
 pub mod natural;
 pub mod notice;
 pub mod page_order;

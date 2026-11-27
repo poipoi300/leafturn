@@ -45,6 +45,7 @@ mod filmstrip;
 mod history;
 mod input;
 mod look;
+mod loupe;
 mod page_list;
 mod page_slider;
 mod palette;
@@ -129,6 +130,8 @@ pub struct ReaderOptions {
     pub film_strip: lt_settings::native::FilmStripSettings,
     /// Whether the page slider shows and how it behaves.
     pub slider: lt_settings::native::SliderSettings,
+    /// Magnifying glass (loupe) and hold-to-zoom long-press configuration.
+    pub loupe: lt_core::loupe::LoupeConfig,
     /// The density, and the look pack with what of its behaviour the user
     /// opted in to.
     pub look: LookSettings,
@@ -152,6 +155,7 @@ impl Default for ReaderOptions {
                 .expect("NeeView's default shortcuts are triggers"),
             film_strip: lt_settings::native::FilmStripSettings::default(),
             slider: lt_settings::native::SliderSettings::default(),
+            loupe: lt_core::loupe::LoupeConfig::default(),
             look: LookSettings::default(),
         }
     }
@@ -893,6 +897,8 @@ pub struct ReaderView {
     focus_return: window_commands::FocusReturn,
     /// `window.maximize` was run from fullscreen and waits for it to end.
     maximize_after_fullscreen: bool,
+    /// Magnifying glass (loupe) mode controller and hold-to-zoom timer.
+    loupe: loupe::LoupeController,
     /// The live token inspector, closed until `app.token-inspector` opens it.
     inspector: token_inspector::TokenInspector,
     /// The `Look` settings and the look pack they name.
@@ -1140,6 +1146,10 @@ impl ReaderView {
         cx.observe_window_activation(window, |view: &mut Self, window, cx| {
             if !window.is_window_active() {
                 view.input.reset();
+                view.loupe.cancel_hold();
+                if view.loupe.is_hold() {
+                    view.exit_loupe(window, cx);
+                }
                 view.forget_inspector_input();
                 view.sync_which_key(window, cx);
                 view.end_drag(window, cx);
@@ -1223,6 +1233,7 @@ impl ReaderView {
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
+            loupe: loupe::LoupeController::new(options.loupe),
             inspector: token_inspector::TokenInspector::new(cx),
             look: look::LookState::default(),
         };
@@ -1296,6 +1307,7 @@ impl ReaderView {
                         cx.notify();
                     }
                     "Slider" => view.apply_slider_settings(settings.slider, window, cx),
+                    "Loupe" | "Mouse" => view.set_loupe_config(settings.loupe_config(), cx),
                     _ => {}
                 }
             },
@@ -1736,6 +1748,7 @@ impl ReaderView {
         let mut moving = None;
         if !previous.is_empty() && !loaded.refinement && changed {
             self.frame_revision += 1;
+            self.loupe.on_page_changed();
             self.start_page_slide(window, cx);
             moving = self.begin_page_move(window, cx);
         }
@@ -1988,7 +2001,8 @@ impl ReaderView {
         if !typing
             && key == "escape"
             && !modifiers.modified()
-            && self.escape_fullscreen(event.is_held, window, cx)
+            && (self.escape_loupe(event.is_held, window, cx)
+                || self.escape_fullscreen(event.is_held, window, cx))
         {
             cx.stop_propagation();
             return;
@@ -2187,6 +2201,40 @@ impl ReaderView {
             });
         }));
         cx.notify();
+    }
+
+    /// Viewport area available to pages, excluding top toolbar, docked side
+    /// panels, page slider, and docked filmstrip, in device pixels.
+    pub(super) fn viewport_rect(&self, window: &Window) -> Rect {
+        let page_list_width = if self.page_list.open {
+            page_list::WIDTH
+        } else {
+            0.0
+        };
+        let size = window.viewport_size();
+        let viewport_width = f32::from(size.width);
+        let dock = dock::Dock::new(
+            viewport_width,
+            page_list_width,
+            self.history.width(),
+            self.effects.width(),
+            self.file_info.width(),
+        );
+        let (_, canvas_width) = clamped_panel_inset(viewport_width, dock.taken, 0.0);
+        let toolbar_height = self.appearance.metrics().toolbar;
+        let chrome_bottom = self.slider_docked_height(window)
+            + if self.slider_overlaid(window) {
+                0.0
+            } else {
+                self.filmstrip.docked_height()
+            };
+        let scale = f64::from(window.scale_factor());
+        Rect::new(
+            0.0,
+            f64::from(toolbar_height) * scale,
+            f64::from(canvas_width) * scale,
+            f64::from((f32::from(size.height) - chrome_bottom).max(toolbar_height)) * scale,
+        )
     }
 
     fn transition(&self, cx: &Context<Self>) -> std::time::Duration {
@@ -2418,13 +2466,27 @@ impl Render for ReaderView {
             let map = self
                 .transforms
                 .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
+            let main_page = match self.transforms.book.read_order {
+                ReadOrder::RightToLeft => right
+                    .zip(right_fit)
+                    .or_else(|| left.map(|geometry| (geometry, left_fit))),
+                ReadOrder::LeftToRight => left
+                    .map(|geometry| (geometry, left_fit))
+                    .or_else(|| right.zip(right_fit)),
+            };
+            let base_display_scale = main_page.map_or(left_fit.scale, |(geometry, fitted)| {
+                geometry.placed(fitted, false).source_to_device.mean_scale()
+            });
+            self.loupe.record_layout(canvas);
+            let loupe = self.loupe.transform(canvas, base_display_scale);
             // Without a rotation or flip a pan only moves the destinations,
             // and a zoom leaves no page at its native size.
             // Effects run over the composite of the whole view.
             let composited = !map.has_identity_linear_part()
                 || self.transforms.filter == Filter::Nearest
                 || !effects.is_empty();
-            let pixel_exact = pixel_exact && self.transforms.manual.scale() == 1.0;
+            let pixel_exact =
+                pixel_exact && self.transforms.manual.scale() == 1.0 && loupe.is_none();
             let mut content = div().absolute().inset_0();
             let mut layers = Vec::new();
             for (slot, geometry, fitted) in [(0, left, Some(left_fit)), (1, right, right_fit)] {
@@ -2434,10 +2496,16 @@ impl Render for ReaderView {
                     let pixel_exact = pixel_exact && page.detail_size.is_none();
                     if !composited {
                         fitted.destination = fitted.destination.translate(map.e, map.f);
+                        if let Some(loupe) = loupe {
+                            fitted = loupe.apply_to_fitted(fitted);
+                        }
                     }
                     let view = geometry.view(fitted, canvas, pixel_exact && !composited);
                     if composited {
                         let mut source_to_device = view.source_to_device.then(map);
+                        if let Some(loupe) = loupe {
+                            source_to_device = source_to_device.then(loupe.map);
+                        }
                         // At actual size a cardinal transform can still align
                         // every centre to the device grid. Snap after rotation.
                         if pixel_exact && (map.a == 0.0 || map.b == 0.0) {
@@ -2559,6 +2627,9 @@ impl Render for ReaderView {
         }
         if let Some(notice) = &self.notice {
             reader = reader.child(notice_toast(notice.text.clone(), ink, appearance.surface()));
+        }
+        if let Some(badge) = self.loupe_indicator(ink, appearance.surface(), toolbar_height) {
+            reader = reader.child(badge);
         }
         let compact = theme::compact(size.width);
         let metrics = appearance.metrics();

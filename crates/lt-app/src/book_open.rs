@@ -391,6 +391,7 @@ impl ReaderLaunch {
             loading_style: self.settings.loading_style,
             film_strip: self.settings.film_strip,
             slider: self.settings.slider,
+            loupe: self.settings.loupe_config(),
             input: InputRouter::new(
                 InputSettings {
                     preset: self.keymap.base,

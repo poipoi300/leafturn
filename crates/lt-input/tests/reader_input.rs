@@ -679,3 +679,133 @@ fn wheel_turns_respect_axis_reverse_limits_and_focused_text() {
     let mut open = router(Preset::default());
     assert_eq!(open.key(scene(RTL, 0), alt("x"), false), Outcome::Unbound);
 }
+
+#[test]
+fn viewer_loupe_context_preempts_wheel_scaling_when_enabled() {
+    let loupe = |book: ReadOrder, wheel_scaling: bool, at_ms: u64| Scene {
+        context: Context::ViewerLoupe { wheel_scaling },
+        book,
+        at: Duration::from_millis(at_ms),
+    };
+    assert_eq!(Context::Viewer.scope(), "viewer");
+    assert_eq!(
+        Context::ViewerLoupe {
+            wheel_scaling: true
+        }
+        .scope(),
+        "viewer.loupe"
+    );
+    assert!(
+        Context::ViewerLoupe {
+            wheel_scaling: true
+        }
+        .in_viewer()
+    );
+    assert!(
+        Context::ViewerLoupe {
+            wheel_scaling: false
+        }
+        .in_loupe()
+    );
+    assert!(!Context::Viewer.in_loupe());
+
+    // Across every preset (TypeA scroll, TypeB page-turn, TypeC pan), wheel up/down
+    // in `viewer.loupe` with wheel scaling enabled emits LoupeScaleUp / LoupeScaleDown.
+    for preset in Preset::ALL {
+        let mut input = router(preset);
+        let up = run(input.wheel(loupe(RTL, true, 10), none(), false, NOTCH));
+        let down = run(input.wheel(loupe(RTL, true, 20), none(), false, -2.0 * NOTCH));
+        assert_eq!((up.0, up.2), (CommandId::LoupeScaleUp, 1), "{preset:?}");
+        assert_eq!(
+            (down.0, down.2),
+            (CommandId::LoupeScaleDown, 2),
+            "{preset:?}"
+        );
+    }
+
+    // While holding a mouse button (hold-to-zoom), vertical wheel still scales the
+    // loupe instead of triggering RightButton+WheelUp (ZoomIn) or LeftButton+WheelDown
+    // (CycleStretch), and cancels any pending click.
+    let mut input = router(Preset::default());
+    assert_eq!(
+        input.press(loupe(RTL, true, 0), Button::Right, ORIGIN, none(), 1),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        run(input.wheel(loupe(RTL, true, 10), none(), false, NOTCH)),
+        (CommandId::LoupeScaleUp, None, 1)
+    );
+    assert_eq!(
+        input.release(loupe(RTL, true, 20), Button::Right, none()),
+        Outcome::Unbound,
+        "wheel scaling cancelled the click"
+    );
+    assert_eq!(
+        input.press(loupe(RTL, true, 30), Button::Left, ORIGIN, none(), 1),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        run(input.wheel(loupe(RTL, true, 40), none(), false, -NOTCH)),
+        (CommandId::LoupeScaleDown, None, 1)
+    );
+    assert_eq!(
+        input.release(loupe(RTL, true, 50), Button::Left, none()),
+        Outcome::Unbound
+    );
+
+    // Partial notches accumulate and are capped cleanly; zero / NaN are unbound.
+    assert_eq!(
+        run(input.wheel(loupe(RTL, true, 100), none(), false, 60.0)),
+        (CommandId::LoupeScaleUp, None, 0)
+    );
+    assert_eq!(
+        run(input.wheel(loupe(RTL, true, 120), none(), false, 60.0)),
+        (CommandId::LoupeScaleUp, None, 1)
+    );
+    assert_eq!(
+        run(input.wheel(loupe(RTL, true, 200), none(), false, 20.0 * NOTCH)).2,
+        8
+    );
+    assert_eq!(
+        input.wheel(loupe(RTL, true, 210), none(), false, 0.0),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        input.wheel(loupe(RTL, true, 220), none(), false, f64::NAN),
+        Outcome::Unbound
+    );
+
+    // With wheel scaling disabled, `viewer.loupe` falls back to normal wheel bindings.
+    let mut type_b = router(preset(InputScheme::TypeB, PageReadOrder::RightToLeft));
+    assert_eq!(
+        id(type_b.wheel(loupe(RTL, false, 10), none(), false, -NOTCH)),
+        CommandId::NextPage
+    );
+    assert_eq!(
+        id(type_b.wheel(loupe(RTL, false, 20), none(), false, NOTCH)),
+        CommandId::PreviousPage
+    );
+
+    // Horizontal tilt wheel continues to follow normal horizontal bindings.
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(slot(CommandId::NextPage), vec![bind("WheelRight", None)]);
+    let mut tilt = InputRouter::new(InputSettings::default(), &overrides).unwrap();
+    assert_eq!(
+        id(tilt.wheel(loupe(RTL, true, 10), none(), true, NOTCH)),
+        CommandId::NextPage
+    );
+
+    // Explicit click cancellation disarms release without losing held-button tracking.
+    let mut held = router(Preset::default());
+    assert_eq!(
+        held.press(scene(RTL, 0), Button::Left, ORIGIN, none(), 1),
+        Outcome::Unbound
+    );
+    held.cancel_click();
+    assert!(held.held().contains(Button::Left));
+    assert_eq!(
+        held.release(scene(RTL, 10), Button::Left, none()),
+        Outcome::Unbound
+    );
+    assert!(held.held().is_empty());
+}

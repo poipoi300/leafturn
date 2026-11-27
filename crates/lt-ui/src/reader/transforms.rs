@@ -315,6 +315,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> (BookSetting, ViewTransform) {
         let id = window.window_handle().window_id().as_u64();
+        self.loupe.exit();
         self.transforms.compositor.clear(window);
         self.fade = None;
         self.clear_outgoing(window, cx);

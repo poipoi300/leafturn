@@ -8,6 +8,10 @@ pub(crate) mod store;
 use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy},
     effect::EffectProfiles,
+    loupe::{
+        DEFAULT_LONG_BUTTON_DOWN_TIME_MS, DEFAULT_MAXIMUM_SCALE, DEFAULT_MINIMUM_SCALE,
+        DEFAULT_SCALE, DEFAULT_SCALE_STEP, DEFAULT_SPEED, LongButtonDownMode, LoupeConfig,
+    },
     notice::ShowMessageStyle,
     reading::PageEndAction,
     slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction},
@@ -52,6 +56,10 @@ pub struct NativeSettings {
     pub film_strip: FilmStripSettings,
     /// Whether the page slider is shown and how it behaves.
     pub slider: SliderSettings,
+    /// Magnifying glass (loupe) magnification, panning, indicator and reset rules.
+    pub loupe: LoupeSettings,
+    /// Long-press mouse button activation settings.
+    pub mouse: MouseSettings,
     /// `EffectProfiles`: every effect profile. The current book's
     /// `EffectProfileId` selects the one whose effects show, and the
     /// Effects panel edits that profile in place.
@@ -71,6 +79,74 @@ pub struct LookSettings {
     /// behaviour the reader may use. Both are off until the user turns them
     /// on.
     pub opt_in: OptIn,
+}
+
+/// NeeView's `Config.Loupe`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoupeSettings {
+    /// `Loupe.IsLoupeCenter`: centre the point under the pointer on entry.
+    pub is_loupe_center: bool,
+    /// `Loupe.MinimumScale`: lowest magnification allowed.
+    pub minimum_scale: f64,
+    /// `Loupe.MaximumScale`: highest magnification allowed.
+    pub maximum_scale: f64,
+    /// `Loupe.DefaultScale`: starting magnification when loupe activates.
+    pub default_scale: f64,
+    /// `Loupe.ScaleStep`: magnification step per wheel notch or scale command.
+    pub scale_step: f64,
+    /// `Loupe.IsResetByRestart`: reset scale to `DefaultScale` each time loupe starts.
+    pub is_reset_by_restart: bool,
+    /// `Loupe.IsResetByPageChanged`: exit loupe when the visible page changes.
+    pub is_reset_by_page_changed: bool,
+    /// `Loupe.IsWheelScalingEnabled`: let the wheel scale loupe magnification.
+    pub is_wheel_scaling_enabled: bool,
+    /// `Loupe.Speed`: pointer movement multiplier while panning in loupe mode.
+    pub speed: f64,
+    /// `Loupe.IsEscapeKeyEnabled`: let Escape exit loupe mode.
+    pub is_escape_key_enabled: bool,
+    /// `Loupe.IsVisibleLoupeInfo`: show the `×` magnification indicator badge.
+    pub is_visible_loupe_info: bool,
+    /// `Loupe.IsBaseOnOriginal`: interpret magnification relative to original pixels.
+    pub is_base_on_original: bool,
+}
+
+impl Default for LoupeSettings {
+    /// NeeView 46.3's `LoupeConfig` initialiser.
+    fn default() -> Self {
+        Self {
+            is_loupe_center: false,
+            minimum_scale: DEFAULT_MINIMUM_SCALE,
+            maximum_scale: DEFAULT_MAXIMUM_SCALE,
+            default_scale: DEFAULT_SCALE,
+            scale_step: DEFAULT_SCALE_STEP,
+            is_reset_by_restart: false,
+            is_reset_by_page_changed: true,
+            is_wheel_scaling_enabled: true,
+            speed: DEFAULT_SPEED,
+            is_escape_key_enabled: true,
+            is_visible_loupe_info: true,
+            is_base_on_original: false,
+        }
+    }
+}
+
+/// NeeView's `Config.Mouse`, narrowed to the long-press settings the reader honours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseSettings {
+    /// `Mouse.LongButtonDownMode`: what holding a mouse button activates.
+    pub long_button_down_mode: LongButtonDownMode,
+    /// `Mouse.LongButtonDownTime`: hold duration in seconds before activation.
+    pub long_button_down_time: f64,
+}
+
+impl Default for MouseSettings {
+    /// NeeView 46.3's `MouseConfig` initialiser for long-press settings.
+    fn default() -> Self {
+        Self {
+            long_button_down_mode: LongButtonDownMode::Loupe,
+            long_button_down_time: DEFAULT_LONG_BUTTON_DOWN_TIME_MS / 1_000.0,
+        }
+    }
 }
 
 /// NeeView's `Config.Slider`, narrowed to what the reader honours.
@@ -173,6 +249,8 @@ impl Default for NativeSettings {
             history: HistorySettings::default(),
             film_strip: FilmStripSettings::default(),
             slider: SliderSettings::default(),
+            loupe: LoupeSettings::default(),
+            mouse: MouseSettings::default(),
             effect_profiles: EffectProfiles::default(),
             look: LookSettings::default(),
         }
@@ -180,6 +258,28 @@ impl Default for NativeSettings {
 }
 
 impl NativeSettings {
+    /// Combines the `[Loupe]` and `[Mouse]` long-press settings into the pure
+    /// reader model's [`LoupeConfig`].
+    #[must_use]
+    pub fn loupe_config(&self) -> LoupeConfig {
+        LoupeConfig {
+            default_scale: self.loupe.default_scale,
+            minimum_scale: self.loupe.minimum_scale,
+            maximum_scale: self.loupe.maximum_scale,
+            scale_step: self.loupe.scale_step,
+            speed: self.loupe.speed,
+            is_loupe_center: self.loupe.is_loupe_center,
+            is_wheel_scaling_enabled: self.loupe.is_wheel_scaling_enabled,
+            is_visible_loupe_info: self.loupe.is_visible_loupe_info,
+            is_escape_key_enabled: self.loupe.is_escape_key_enabled,
+            is_reset_by_page_changed: self.loupe.is_reset_by_page_changed,
+            is_reset_by_restart: self.loupe.is_reset_by_restart,
+            is_base_on_original: self.loupe.is_base_on_original,
+            long_button_down_mode: self.mouse.long_button_down_mode,
+            long_button_down_time_ms: self.mouse.long_button_down_time * 1_000.0,
+        }
+    }
+
     /// Reads a `settings.toml` document the way [`SettingsFile::load`] reads
     /// each file it opens, without touching the file system.
     ///

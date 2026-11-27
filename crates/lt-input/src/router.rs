@@ -13,11 +13,12 @@
 
 use std::time::Duration;
 
-use lt_command::{InputSettings, Invocation, Source};
+use lt_command::{CommandId, InputSettings, Invocation, Source};
 use lt_core::book_setting::ReadOrder;
 
 use crate::{
     chord::{Chord, Key, Modifiers, NamedKey},
+    focus::VIEWER_LOUPE_SCOPE,
     gesture::{Gesture, TapZone},
     inspect::{
         Bound, Continuation, Explanation, Input, Scope, Shadowed, ShadowedBy, Verdict, reports,
@@ -34,6 +35,13 @@ use crate::{
 pub enum Context {
     /// The page, or chrome that is not a text field. The keymap applies.
     Viewer,
+    /// The page while magnifying glass (loupe) mode is active (`viewer.loupe`).
+    /// When `wheel_scaling` is true, vertical wheel turns scale the loupe
+    /// instead of firing normal wheel page-turn or scroll bindings.
+    ViewerLoupe {
+        /// Mirrors `Loupe.IsWheelScalingEnabled`.
+        wheel_scaling: bool,
+    },
     /// A focused text field, such as the settings search, a colour's hex code
     /// or a list filter. It owns typing and navigation, and viewer bindings
     /// never fire.
@@ -46,9 +54,30 @@ pub enum Context {
 }
 
 impl Context {
+    /// Canonical input scope name for this context.
+    #[must_use]
+    pub const fn scope(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::ViewerLoupe { .. } => VIEWER_LOUPE_SCOPE,
+            Self::TextInput => "text-input",
+            Self::Composing => "composing",
+        }
+    }
+
     /// Whether a text field, composing or not, owns the event.
     pub const fn in_text(self) -> bool {
         matches!(self, Self::TextInput | Self::Composing)
+    }
+
+    /// Whether input targets the reader viewport (normal or loupe mode).
+    pub const fn in_viewer(self) -> bool {
+        matches!(self, Self::Viewer | Self::ViewerLoupe { .. })
+    }
+
+    /// Whether magnifying glass (loupe) mode is active.
+    pub const fn in_loupe(self) -> bool {
+        matches!(self, Self::ViewerLoupe { .. })
     }
 }
 
@@ -347,6 +376,12 @@ impl InputRouter {
         self.spent = None;
     }
 
+    /// Disarms any pending click without forgetting held buttons, such as when
+    /// a long-press timer activates hold-to-zoom loupe mode.
+    pub const fn cancel_click(&mut self) {
+        self.mouse.cancel();
+    }
+
     /// The buttons that are down, for the reader's own chords.
     pub const fn held(&self) -> crate::Buttons {
         self.mouse.held()
@@ -367,15 +402,42 @@ impl InputRouter {
         if scene.context.in_text() {
             return Outcome::Captured;
         }
+        if units == 0.0 || units.is_nan() {
+            return Outcome::Unbound;
+        }
+        // In `viewer.loupe` with wheel scaling enabled, vertical wheel notches
+        // scale the loupe directly and preempt normal wheel page/scroll/chord
+        // bindings (including held-button wheel chords during hold-to-zoom).
+        if !horizontal
+            && matches!(
+                scene.context,
+                Context::ViewerLoupe {
+                    wheel_scaling: true
+                }
+            )
+        {
+            let command = if units > 0.0 {
+                CommandId::LoupeScaleUp
+            } else {
+                CommandId::LoupeScaleDown
+            };
+            let invocation = command
+                .spec()
+                .invocation(None)
+                .expect("loupe scale commands take no argument");
+            let notches = self.vertical.count(units, scene.at, false);
+            self.mouse.cancel();
+            return Outcome::Run {
+                invocation,
+                times: notches.unsigned_abs().min(MAX_NOTCHES),
+            };
+        }
         let direction = match (horizontal, units > 0.0) {
             (false, true) => Wheel::Up,
             (false, false) => Wheel::Down,
             (true, true) => Wheel::Right,
             (true, false) => Wheel::Left,
         };
-        if units == 0.0 || units.is_nan() {
-            return Outcome::Unbound;
-        }
         let trigger = MouseTrigger {
             modifiers,
             held: self.mouse.held(),
@@ -451,7 +513,7 @@ impl InputRouter {
                 Some(binding) if reaches_past_text(&binding, &chord) => KeyRoute::Binding(binding),
                 _ => KeyRoute::Captured(Scope::TextInput),
             },
-            Context::Viewer => match binding {
+            Context::Viewer | Context::ViewerLoupe { .. } => match binding {
                 Some(binding) => KeyRoute::Binding(binding),
                 None if self.keymap.is_prefix(&[chord]) => KeyRoute::Prefix,
                 None if !self.settings.access_key_enabled && is_access_key(&chord) => {
@@ -530,11 +592,58 @@ impl InputRouter {
         source: Source,
     ) -> Explanation {
         let mut shadowed = Vec::new();
-        let verdict = match (scene.context, binding) {
-            (Context::Composing, _) => Verdict::Captured(Scope::Composition),
-            (Context::TextInput, _) => Verdict::Captured(Scope::TextInput),
-            (Context::Viewer, Some(binding)) => self.runs(input, binding, source, scene),
-            (Context::Viewer, None) => Verdict::Unbound,
+        let loupe_wheel = match (scene.context, input) {
+            (
+                Context::ViewerLoupe {
+                    wheel_scaling: true,
+                },
+                Input::Trigger(Trigger::Mouse(MouseTrigger {
+                    action: MouseAction::Wheel(Wheel::Up),
+                    ..
+                })),
+            ) => Some(CommandId::LoupeScaleUp),
+            (
+                Context::ViewerLoupe {
+                    wheel_scaling: true,
+                },
+                Input::Trigger(Trigger::Mouse(MouseTrigger {
+                    action: MouseAction::Wheel(Wheel::Down),
+                    ..
+                })),
+            ) => Some(CommandId::LoupeScaleDown),
+            _ => None,
+        };
+        let verdict = if let Some(command) = loupe_wheel {
+            let invocation = command
+                .spec()
+                .invocation(None)
+                .expect("loupe scale commands take no argument");
+            if let Some(binding) = binding {
+                shadowed.push(Shadowed {
+                    bound: self.bound(input, binding.slot),
+                    by: ShadowedBy::Scope(Scope::Viewer),
+                });
+            }
+            Verdict::Runs {
+                invocation,
+                bound: Bound {
+                    input,
+                    slot: Slot {
+                        command,
+                        variant: 0,
+                    },
+                    origin: crate::inspect::Origin::Leafturn,
+                },
+            }
+        } else {
+            match (scene.context, binding) {
+                (Context::Composing, _) => Verdict::Captured(Scope::Composition),
+                (Context::TextInput, _) => Verdict::Captured(Scope::TextInput),
+                (Context::Viewer | Context::ViewerLoupe { .. }, Some(binding)) => {
+                    self.runs(input, binding, source, scene)
+                }
+                (Context::Viewer | Context::ViewerLoupe { .. }, None) => Verdict::Unbound,
+            }
         };
         if let (Verdict::Captured(scope), Some(binding)) = (&verdict, binding) {
             shadowed.push(Shadowed {
@@ -542,7 +651,9 @@ impl InputRouter {
                 by: ShadowedBy::Scope(*scope),
             });
         }
-        if let (Input::Trigger(trigger), Some(binding)) = (input, binding) {
+        if loupe_wheel.is_none()
+            && let (Input::Trigger(trigger), Some(binding)) = (input, binding)
+        {
             shadowed.extend(self.losers(input, trigger, binding.slot));
         }
         self.explanation(scene, input, verdict, 1, shadowed, |scope| {

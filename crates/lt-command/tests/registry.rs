@@ -335,7 +335,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 67);
+    assert_eq!(published.len(), 72);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -349,6 +349,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             has_next_book: true,
             has_parent: true,
             can_bookmark: true,
+            loupe_active: true,
             ..BookState::default()
         }),
         window: Some(WindowState {
@@ -494,7 +495,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 72);
+    assert_eq!(aliases.len(), 77);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -1099,6 +1100,60 @@ fn view_and_transform_keys_bind_the_same_commands_in_all_six_presets() {
     ] {
         assert!(!id.repeats_when_held(), "{id}");
     }
+}
+
+#[test]
+fn loupe_commands_resolve_and_check_active_state() {
+    use CommandId::{LoupeOff, LoupeOn, LoupeScaleDown, LoupeScaleUp, ToggleLoupe};
+
+    for (name, id) in [
+        ("ToggleIsLoupe", ToggleLoupe),
+        ("LoupeOn", LoupeOn),
+        ("LoupeOff", LoupeOff),
+        ("LoupeScaleUp", LoupeScaleUp),
+        ("LoupeScaleDown", LoupeScaleDown),
+    ] {
+        let invocation = resolve_neeview(name)
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(invocation.id(), id, "{name}");
+    }
+
+    assert!(LoupeScaleUp.repeats_when_held());
+    assert!(LoupeScaleDown.repeats_when_held());
+    assert!(!ToggleLoupe.repeats_when_held());
+    assert!(!LoupeOn.repeats_when_held());
+    assert!(!LoupeOff.repeats_when_held());
+
+    let mut state = ReaderState {
+        book: Some(BookState {
+            page_count: 3,
+            loupe_active: false,
+            ..BookState::default()
+        }),
+        window: Some(WindowState::default()),
+        ..ReaderState::default()
+    };
+    assert_eq!(ToggleLoupe.spec().enabled(&state), Ok(()));
+    assert_eq!(ToggleLoupe.spec().checked(&state), Some(false));
+    assert_eq!(LoupeOn.spec().enabled(&state), Ok(()));
+    assert_eq!(LoupeOff.spec().enabled(&state), Ok(()));
+    assert_eq!(
+        LoupeScaleUp.spec().enabled(&state),
+        Err(DisabledReason::LoupeInactive)
+    );
+    assert_eq!(
+        LoupeScaleDown.spec().enabled(&state),
+        Err(DisabledReason::LoupeInactive)
+    );
+
+    state.book.as_mut().unwrap().loupe_active = true;
+    assert_eq!(ToggleLoupe.spec().checked(&state), Some(true));
+    assert_eq!(LoupeOn.spec().checked(&state), Some(true));
+    assert_eq!(LoupeScaleUp.spec().enabled(&state), Ok(()));
+    assert_eq!(LoupeScaleDown.spec().enabled(&state), Ok(()));
 }
 
 #[test]

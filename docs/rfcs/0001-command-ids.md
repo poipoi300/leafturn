@@ -321,6 +321,20 @@ reporting `DisabledReason::RequiresSinglePage` when divide is queried outside
 single-page mode and `DisabledReason::RequiresFacingPages` when wide-page
 pairing is queried outside facing mode.
 
+[#150](https://github.com/poipoi300/leafturn/issues/150) adds magnifying glass
+(loupe) mode and its five commands: `view.loupe.toggle` (`ToggleIsLoupe`, with
+a toggle argument), `view.loupe.on` (`LoupeOn`), `view.loupe.off` (`LoupeOff`),
+`view.loupe.zoom.in` (`LoupeScaleUp`) and `view.loupe.zoom.out`
+(`LoupeScaleDown`). None has a preset shortcut in NeeView 46.3, and all five
+are bindable in the shortcut editor and executable from the command palette.
+`view.loupe.zoom.in` and `view.loupe.zoom.out` require an active loupe
+(`Availability::LoupeActive`, reporting `DisabledReason::LoupeInactive` when
+off) and repeat when their shortcut is held. While loupe mode is active the
+reader enters the `viewer.loupe` input context; when
+`Loupe.IsWheelScalingEnabled` is on, vertical wheel notches run
+`view.loupe.zoom.in` and `view.loupe.zoom.out` directly, preempting normal
+wheel page-turn, scroll or chord bindings. See [RFC 0150](0150-loupe-mode.md).
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -390,3 +404,8 @@ pairing is queried outside facing mode.
 | `panel.effects.toggle` | `ToggleVisibleEffectInfo` |
 | `app.quick-open` | Leafturn |
 | `app.binding-inspector` | Leafturn |
+| `view.loupe.toggle` | `ToggleIsLoupe` |
+| `view.loupe.on` | `LoupeOn` |
+| `view.loupe.off` | `LoupeOff` |
+| `view.loupe.zoom.in` | `LoupeScaleUp` |
+| `view.loupe.zoom.out` | `LoupeScaleDown` |

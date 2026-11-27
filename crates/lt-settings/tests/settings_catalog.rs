@@ -50,10 +50,23 @@ fn every_catalogued_value_round_trips_through_the_file() {
                     "{} default in range",
                     setting.path
                 );
-                vec![
-                    SettingValue::Number(range.min),
-                    SettingValue::Number(range.max),
-                ]
+                // Coupled loupe bounds enforce MinimumScale <= DefaultScale <= MaximumScale
+                // against NativeSettings::default() (1.0, 2.0, 10.0).
+                match setting.path {
+                    "Loupe.MinimumScale" => {
+                        vec![SettingValue::Number(range.min), SettingValue::Number(2.0)]
+                    }
+                    "Loupe.DefaultScale" => {
+                        vec![SettingValue::Number(1.0), SettingValue::Number(10.0)]
+                    }
+                    "Loupe.MaximumScale" => {
+                        vec![SettingValue::Number(2.0), SettingValue::Number(range.max)]
+                    }
+                    _ => vec![
+                        SettingValue::Number(range.min),
+                        SettingValue::Number(range.max),
+                    ],
+                }
             }
         };
         for value in values {
@@ -113,6 +126,44 @@ fn invalid_values_are_refused_and_leave_the_settings_unchanged() {
             "View.ScrollDuration",
             SettingValue::Number(-1.0),
             "ScrollDuration",
+        ),
+        (
+            "Loupe.DefaultScale",
+            SettingValue::Number(0.0),
+            "DefaultScale",
+        ),
+        (
+            "Loupe.DefaultScale",
+            SettingValue::Number(1e200),
+            "DefaultScale",
+        ),
+        (
+            "Loupe.MinimumScale",
+            SettingValue::Number(8.0),
+            "DefaultScale",
+        ),
+        (
+            "Loupe.MaximumScale",
+            SettingValue::Number(1.5),
+            "DefaultScale",
+        ),
+        ("Loupe.ScaleStep", SettingValue::Number(6.0), "ScaleStep"),
+        ("Loupe.Speed", SettingValue::Number(-0.5), "Speed"),
+        ("Loupe.Speed", SettingValue::Number(12.0), "Speed"),
+        (
+            "Mouse.LongButtonDownTime",
+            SettingValue::Number(0.0),
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse.LongButtonDownTime",
+            SettingValue::Number(3.0),
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse.LongButtonDownMode",
+            text("Repeat"),
+            "unknown variant",
         ),
     ] {
         let setting = catalog::find(path).unwrap();
@@ -284,6 +335,22 @@ fn number_ranges_step_on_their_grid_and_format_their_unit() {
         ..range
     };
     assert_eq!(ratio.format(1.5), "1.50");
+    let mag = Range {
+        unit: Unit::Magnification,
+        ..range
+    };
+    assert_eq!(mag.format(2.0), "×2.0");
+    // Loupe.ScaleStep formats as a plain number (no `×`), while scales keep `×`.
+    let Control::Number(step_range) = catalog::find("Loupe.ScaleStep").unwrap().control else {
+        panic!("Loupe.ScaleStep is a number");
+    };
+    assert_eq!(step_range.unit, Unit::Ratio);
+    assert_eq!(step_range.format(0.5), "0.50");
+    let Control::Number(scale_range) = catalog::find("Loupe.DefaultScale").unwrap().control else {
+        panic!("Loupe.DefaultScale is a number");
+    };
+    assert_eq!(scale_range.unit, Unit::Magnification);
+    assert_eq!(scale_range.format(2.0), "×2.0");
     // 0.29 × 100 is 28.999999999999996 in binary, still two places.
     let odd = Range {
         step: 0.29,

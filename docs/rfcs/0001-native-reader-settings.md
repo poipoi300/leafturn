@@ -24,6 +24,8 @@ matching NeeView config names and case-sensitive enum spellings.
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 | `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
+| `Loupe` | Magnifying glass magnification, pan, indicator and reset rules | `neeview-46.3-loupe-config` |
+| `Mouse` | Long-press mouse button activation mode and delay | `neeview-46.3-mouse-config` |
 | `EffectProfiles` | Effect profiles and their layers ([RFC 0178](0178-image-effects.md)) | `neeview-46.3-effect-profile-collection-config` |
 | `Look` | Density and look pack | `leafturn-1-look-config` |
 
@@ -407,3 +409,19 @@ written to the library, and memory already saved still resumes books. A change
 in the settings window applies at once and drops reports still waiting. The
 settings window offers it under opening books. The file still never holds the
 page a book was left on; that belongs to the library.
+
+[#150](https://github.com/poipoi300/leafturn/issues/150) adds the optional
+`Loupe` (`neeview-46.3-loupe-config`) and `Mouse` (`neeview-46.3-mouse-config`)
+tables, keeping version 1 files readable. `Loupe` stores NeeView 46.3's twelve
+`LoupeConfig` keys (`IsLoupeCenter`, `MinimumScale`, `MaximumScale`,
+`DefaultScale`, `ScaleStep`, `IsResetByRestart`, `IsResetByPageChanged`,
+`IsWheelScalingEnabled`, `Speed`, `IsEscapeKeyEnabled`, `IsVisibleLoupeInfo`,
+`IsBaseOnOriginal`), with `MinimumScale`, `MaximumScale` and `DefaultScale`
+validated within `1.0..=20.0` and ordered (`MinimumScale <= DefaultScale <=
+MaximumScale`), `ScaleStep` within `0.1..=5.0`, and `Speed` within `0.0..=10.0`.
+`Mouse` stores `LongButtonDownMode` (`None` or `Loupe`, default `Loupe`;
+upstream's `AutoScroll` and `Repeat` are rejected in `settings.toml` until
+implemented and staged as `None` on import) and `LongButtonDownTime` (finite
+seconds within `0.1..=2.0`, default `1.0`). Both tables write sparsely, appear
+on the settings window's Loupe page and apply live to every open reader. See
+[RFC 0150](0150-loupe-mode.md).

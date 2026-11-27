@@ -673,7 +673,7 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
             (CommandId::ZoomIn, "J"),
             (CommandId::ResetView, "Y"),
             (CommandId::RotateRight, "U"),
-            (CommandId::FlipVertical, "O"),
+            (CommandId::FlipVertical, "L"),
             (CommandId::ZoomOut, "K"),
         ],
     );
@@ -693,7 +693,7 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
         field.focus(window, cx);
         field
     });
-    for key in ["q", "w", "j", "y", "u", "o", "k"] {
+    for key in ["q", "w", "j", "y", "u", "l", "k"] {
         window.simulate_keystroke(key);
         assert_eq!(view_state(&window), untouched, "{key} types");
     }
@@ -711,9 +711,9 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
     window.simulate_keystroke("k");
     assert!(view_state(&window).1 < zoomed, "K zooms out");
     window.simulate_keystroke("u");
-    window.simulate_keystroke("o");
+    window.simulate_keystroke("l");
     let (angle, _, _, vertical) = view_state(&window);
-    assert!(vertical, "O flips vertically");
+    assert!(vertical, "L flips vertically");
     assert_ne!(angle, -45.0, "U rotates right");
     // Shift+R reset the view before the edit. It must not now.
     let before = view_state(&window);
@@ -834,7 +834,7 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
                 command: ToggleWidePages,
                 variant: 0,
             },
-            "O",
+            "L",
         ),
     ] {
         editor
@@ -856,7 +856,7 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
         field.focus(window, cx);
         field
     });
-    for key in ["q", "w", "t", "y", "u", "o"] {
+    for key in ["q", "w", "t", "y", "u", "l"] {
         window.simulate_keystroke(key);
         settle(&mut app, &mut window);
         assert_eq!(book(&window), initial, "{key} types into the text field");
@@ -865,9 +865,9 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
     drop(field);
 
     // Wide-page toggle is ignored while in single-page mode.
-    window.simulate_keystroke("o");
+    window.simulate_keystroke("l");
     settle(&mut app, &mut window);
-    assert!(book(&window).wide_page, "O is disabled in single-page mode");
+    assert!(book(&window).wide_page, "L is disabled in single-page mode");
 
     // Divide wide page 0, then verify ToggleBookReadOrder, SetBookReadOrderRight and
     // SetBookReadOrderLeft update both leading halves and physical arrow directions.
@@ -911,7 +911,7 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
     assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
 
     // Enter facing mode with Ctrl+2 (kept), confirm U (divide) is ignored in facing mode,
-    // toggle wide-as-two off and back on with O, flip back to RTL with Y, confirm retired
+    // toggle wide-as-two off and back on with L, flip back to RTL with Y, confirm retired
     // Ctrl+1 does nothing, and return to single-page mode with Q.
     window.simulate_keystroke("ctrl-2");
     settle(&mut app, &mut window);
@@ -925,7 +925,7 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
         "U is disabled in facing-page mode"
     );
 
-    window.simulate_keystroke("o");
+    window.simulate_keystroke("l");
     settle(&mut app, &mut window);
     assert!(!book(&window).wide_page);
     assert_eq!(
@@ -941,7 +941,7 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
         [(1, PagePortion::Whole), (0, PagePortion::Whole)]
     );
 
-    window.simulate_keystroke("o");
+    window.simulate_keystroke("l");
     settle(&mut app, &mut window);
     assert!(book(&window).wide_page);
     assert_eq!(placements(&window), [(0, PagePortion::Whole)]);

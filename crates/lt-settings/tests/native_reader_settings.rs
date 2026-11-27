@@ -76,6 +76,8 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         },
         film_strip: lt_settings::native::FilmStripSettings::default(),
         slider: lt_settings::native::SliderSettings::default(),
+        loupe: lt_settings::native::LoupeSettings::default(),
+        mouse: lt_settings::native::MouseSettings::default(),
         effect_profiles: lt_core::effect::EffectProfiles::default(),
         look: lt_settings::native::LookSettings::default(),
         current_book: BookSetting {
@@ -945,6 +947,225 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
             ..
         })) if matches!(&issues[..], [SettingIssue::RetiredKey(path)] if path == "Slider.IsHidePageSliderInFullscreen")
     ));
+}
+
+#[test]
+fn native_loupe_and_mouse_settings_are_sparse_and_validate_bounds() {
+    use lt_core::loupe::{LongButtonDownMode, LoupeConfig};
+    use lt_settings::native::{LoupeSettings, MouseSettings};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    fs::write(&path, VERSION).unwrap();
+
+    // Missing tables read as NeeView 46.3 defaults.
+    let loaded = file.load().unwrap();
+    assert_eq!(loaded.settings().loupe, LoupeSettings::default());
+    assert_eq!(loaded.settings().mouse, MouseSettings::default());
+    assert_eq!(loaded.settings().loupe_config(), LoupeConfig::default());
+
+    // Saving defaults writes only default_source in [Loupe] and [Mouse].
+    file.save(&NativeSettings::default()).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(
+        document["Loupe"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["default_source"]
+    );
+    assert_eq!(
+        document["Loupe"]["default_source"].as_str(),
+        Some("neeview-46.3-loupe-config")
+    );
+    assert_eq!(
+        document["Mouse"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["default_source"]
+    );
+    assert_eq!(
+        document["Mouse"]["default_source"].as_str(),
+        Some("neeview-46.3-mouse-config")
+    );
+
+    // Every changed key writes sparsely and round-trips cleanly.
+    let custom = NativeSettings {
+        loupe: LoupeSettings {
+            is_loupe_center: true,
+            minimum_scale: 1.5,
+            maximum_scale: 12.0,
+            default_scale: 3.0,
+            scale_step: 0.5,
+            is_reset_by_restart: true,
+            is_reset_by_page_changed: false,
+            is_wheel_scaling_enabled: false,
+            speed: 2.0,
+            is_escape_key_enabled: false,
+            is_visible_loupe_info: false,
+            is_base_on_original: true,
+        },
+        mouse: MouseSettings {
+            long_button_down_mode: LongButtonDownMode::None,
+            long_button_down_time: 0.4,
+        },
+        ..NativeSettings::default()
+    };
+    file.save(&custom).unwrap();
+    let round_tripped = file.load().unwrap().settings().clone();
+    assert_eq!(round_tripped, custom);
+    let config = round_tripped.loupe_config();
+    assert_eq!(config.default_scale, 3.0);
+    assert_eq!(config.long_button_down_mode, LongButtonDownMode::None);
+    assert_eq!(config.long_button_down_time_ms, 400.0);
+
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let loupe_table = document["Loupe"].as_table().unwrap();
+    assert_eq!(loupe_table["DefaultScale"].as_float(), Some(3.0));
+    assert_eq!(loupe_table["IsBaseOnOriginal"].as_bool(), Some(true));
+    let mouse_table = document["Mouse"].as_table().unwrap();
+    assert_eq!(mouse_table["LongButtonDownMode"].as_str(), Some("None"));
+    assert_eq!(mouse_table["LongButtonDownTime"].as_float(), Some(0.4));
+
+    // Invalid bounds are rejected on load and save.
+    fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    for (section, source, body, needle) in [
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "DefaultScale = 0.0\n",
+            "DefaultScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "DefaultScale = 1e200\nMaximumScale = 1e200\n",
+            "MaximumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = -1.0\n",
+            "MinimumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = 0.5\n",
+            "MinimumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = 8.0\nMaximumScale = 2.0\n",
+            "MinimumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = 4.0\nDefaultScale = 2.0\nMaximumScale = 8.0\n",
+            "DefaultScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "DefaultScale = 12.0\n",
+            "DefaultScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MaximumScale = 25.0\n",
+            "MaximumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MaximumScale = nan\n",
+            "MaximumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "ScaleStep = inf\n",
+            "ScaleStep",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "ScaleStep = 0.05\n",
+            "ScaleStep",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "ScaleStep = 6.0\n",
+            "ScaleStep",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "Speed = -0.1\n",
+            "Speed",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "Speed = 10.5\n",
+            "Speed",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = 0.0\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = 0.05\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = 2.5\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = nan\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownMode = 'AutoScroll'\n",
+            "AutoScroll",
+        ),
+    ] {
+        fs::write(
+            &path,
+            format!("{VERSION}[{section}]\ndefault_source = '{source}'\n{body}"),
+        )
+        .unwrap();
+        let Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) = file.load()
+        else {
+            panic!("{section} {body:?} loaded");
+        };
+        assert!(
+            matches!(&issues[..], [SettingIssue::InvalidValue { table, reason }] if *table == section && reason.contains(needle)),
+            "{section} {body:?}: {issues:?}"
+        );
+    }
 }
 
 #[test]
