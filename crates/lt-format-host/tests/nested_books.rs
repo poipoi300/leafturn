@@ -1053,6 +1053,50 @@ fn hostile_member_names_never_escape_spool_and_keep_distinct_identity() {
 }
 
 #[test]
+fn provider_archive_beyond_zip_preview_opens_after_listing_or_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("chapters.cbz");
+    let chapter = build_mock_archive(&[(b"bonus.png", PNG_B)]);
+    let names: Vec<_> = (0..105).map(|i| format!("p{i:03}.png")).collect();
+    let write_book = |with_chapter| {
+        let mut entries: Vec<_> = names
+            .iter()
+            .map(|name| (MemberSpec::stored(name.as_bytes()), PNG_A))
+            .collect();
+        if with_chapter {
+            entries.push((MemberSpec::stored(b"chapter.mar"), chapter.as_slice()));
+        }
+        fs::write(&path, build_zip(entries)).unwrap();
+    };
+    let open_book = || {
+        let mut archives = zip_archives(NestedArchiveLimits::DEFAULT);
+        archives
+            .register(Registration {
+                provider: Box::new(MockArchiveProvider::new()),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+        Book::open(&path, &mut archives, stills()).unwrap()
+    };
+
+    write_book(true);
+    let mut book = open_book();
+    assert_eq!(book.count(), 100);
+    assert!(book.finish_listing().unwrap());
+    assert_eq!(book.count(), 106);
+    assert_eq!(book.name(105).as_deref(), Some("chapter.mar/bonus.png"));
+    assert_eq!(book.decode(105).unwrap().frame.shape.width, 64);
+
+    write_book(false);
+    let mut book = open_book();
+    write_book(true);
+    book.refresh_zip().unwrap();
+    assert_eq!(book.count(), 106);
+    assert_eq!(book.name(105).as_deref(), Some("chapter.mar/bonus.png"));
+}
+
+#[test]
 fn zip_with_nested_archive_past_preview_prefix_promotes_on_finish_listing() {
     let tmp = tempfile::tempdir().unwrap();
     let spool_root = tmp.path().join("spools");

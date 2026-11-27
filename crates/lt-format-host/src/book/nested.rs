@@ -345,7 +345,7 @@ pub(super) fn open_archive_file(
     Ok((nested, expander.pages))
 }
 
-/// Expands an already-indexed outer ZIP that discovered nested ZIP entries after its prefix.
+/// Expands an already-indexed outer ZIP that discovered nested entries after its prefix.
 pub(super) fn open_zip_index(
     root: RootLocator,
     promoted: zip::PromotedZip,
@@ -354,24 +354,11 @@ pub(super) fn open_zip_index(
     let zip::PromotedZip {
         source,
         index,
-        indexing,
         policy,
-        zip_extensions,
+        mut archives,
         nested: limits,
         spool_root,
     } = promoted;
-    let mut archives = Registry::default();
-    archives
-        .register_zip(&super::ZipOptions {
-            enabled: true,
-            extensions: zip_extensions,
-            names: policy,
-            medium: None,
-            nested: limits,
-            index_budget: indexing.budget,
-            spill_dir: indexing.spill_dir,
-        })
-        .expect("fresh registry accepts ZIP");
     let budget = Arc::new(AncestryBudget::new(limits));
     budget.check_depth(0)?;
     let spool = Spool::new(spool_root);

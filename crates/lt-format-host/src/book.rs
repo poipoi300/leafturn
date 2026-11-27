@@ -418,17 +418,12 @@ impl Book {
             ));
         }
         let zip_names = archives.zip_names;
-        let zip_medium = archives.zip_medium.clone();
-        let zip_extensions = archives.zip_extensions();
-        let archive_extensions = archives.archive_extensions();
-        let zip_indexing = archives.zip_indexing.clone().unwrap_or_default();
         // Each provider attempt reads through its own `ArcFile`; the latest is
         // the attempt whose failure or measured physical reads are being judged.
         let latest = Mutex::new(Arc::new(BlockedAt::default()));
         let latest_meter = Mutex::new(Arc::new(AttemptMeter::default()));
         enum Opened {
-            Zip(Box<ZipBook>),
-            NeedsNested,
+            BuiltinZip(NamePolicy),
             Archive {
                 session: Box<dyn Session>,
                 source: Arc<FileSource>,
@@ -450,25 +445,7 @@ impl Book {
                     && candidate.id == ZipProvider::ID
                     && candidate.executor == Executor::Builtin
                 {
-                    let zip = ZipBook::open(
-                        &root,
-                        Arc::clone(&source),
-                        zip::ZipOpenConfig {
-                            policy,
-                            medium: zip_medium.clone(),
-                            indexing: zip_indexing.clone(),
-                            nested: options.nested,
-                            spool_root: options.spool_root.clone(),
-                            zip_extensions: zip_extensions.clone(),
-                            archive_extensions: &archive_extensions,
-                        },
-                        &stills,
-                    )
-                    .map_err(OpenAttempt::Terminal)?;
-                    return Ok(match zip {
-                        ZipOpen::Flat(zip) => Opened::Zip(zip),
-                        ZipOpen::HasNested => Opened::NeedsNested,
-                    });
+                    return Ok(Opened::BuiltinZip(policy));
                 }
                 let identity: Arc<str> =
                     format!("{}@{}", provider.info().id, provider.info().version).into();
@@ -506,18 +483,37 @@ impl Book {
             }
         })?;
         match opened {
-            Opened::Zip(zip) => Self::from_zip(root, stills, Contents::Zip(zip)),
-            Opened::NeedsNested => {
-                let (nested, pages) =
-                    nested::open_archive_file(root.clone(), source, archives, &stills, options)?;
-                Ok(Self::from_parts(
-                    root,
-                    Contents::Nested(nested),
-                    stills,
-                    pages,
-                    PageOrdering::Entry,
-                ))
-            }
+            Opened::BuiltinZip(policy) => match ZipBook::open(
+                &root,
+                Arc::clone(&source),
+                zip::ZipOpenConfig {
+                    policy,
+                    medium: archives.zip_medium.clone(),
+                    indexing: archives.zip_indexing.clone().unwrap_or_default(),
+                    nested: options.nested,
+                    spool_root: options.spool_root.clone(),
+                    archives: archives.archive_snapshot(),
+                },
+                &stills,
+            )? {
+                ZipOpen::Flat(zip) => Self::from_zip(root, stills, Contents::Zip(zip)),
+                ZipOpen::HasNested => {
+                    let (nested, pages) = nested::open_archive_file(
+                        root.clone(),
+                        source,
+                        archives,
+                        &stills,
+                        options,
+                    )?;
+                    Ok(Self::from_parts(
+                        root,
+                        Contents::Nested(nested),
+                        stills,
+                        pages,
+                        PageOrdering::Entry,
+                    ))
+                }
+            },
             Opened::Archive {
                 mut session,
                 source,
@@ -923,21 +919,18 @@ impl Book {
         };
         let policy = current.policy();
         let medium = current.medium().cloned();
-        let indexing = current.indexing();
         let nested_limits = current.nested();
         let spool_root = current.spool_root().map(Path::to_path_buf);
-        let zip_extensions = current.zip_extensions().to_vec();
         let opened = ZipBook::open(
             &root,
             Arc::clone(&source),
             zip::ZipOpenConfig {
                 policy,
                 medium,
-                indexing: indexing.clone(),
+                indexing: current.indexing(),
                 nested: nested_limits,
                 spool_root: spool_root.clone(),
-                zip_extensions: zip_extensions.clone(),
-                archive_extensions: &zip_extensions,
+                archives: current.archive_snapshot(),
             },
             &self.stills,
         )?;
@@ -964,18 +957,7 @@ impl Book {
                 }
             }
             ZipOpen::HasNested => {
-                let mut archives = Registry::default();
-                archives
-                    .register_zip(&ZipOptions {
-                        enabled: true,
-                        extensions: zip_extensions,
-                        names: policy,
-                        medium: None,
-                        nested: nested_limits,
-                        index_budget: indexing.budget,
-                        spill_dir: indexing.spill_dir,
-                    })
-                    .expect("fresh registry accepts ZIP");
+                let mut archives = current.archive_snapshot();
                 let options = BookOptions {
                     nested: nested_limits,
                     spool_root,

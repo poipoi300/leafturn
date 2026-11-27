@@ -100,7 +100,7 @@ pub(super) struct ZipBook {
     medium: Option<Medium>,
     nested: NestedArchiveLimits,
     spool_root: Option<PathBuf>,
-    zip_extensions: Vec<String>,
+    archives: Registry,
     /// Resident bytes for the index and the page order together.
     budget: usize,
     spill_dir: PathBuf,
@@ -114,22 +114,20 @@ pub(super) enum ZipOpen {
     HasNested,
 }
 
-pub(super) struct ZipOpenConfig<'a> {
+pub(super) struct ZipOpenConfig {
     pub(super) policy: NamePolicy,
     pub(super) medium: Option<Medium>,
     pub(super) indexing: ZipIndexing,
     pub(super) nested: NestedArchiveLimits,
     pub(super) spool_root: Option<PathBuf>,
-    pub(super) zip_extensions: Vec<String>,
-    pub(super) archive_extensions: &'a [String],
+    pub(super) archives: Registry,
 }
 
 pub(super) struct PromotedZip {
     pub(super) source: Arc<crate::source::FileSource>,
     pub(super) index: ZipIndex,
-    pub(super) indexing: ZipIndexing,
     pub(super) policy: NamePolicy,
-    pub(super) zip_extensions: Vec<String>,
+    pub(super) archives: Registry,
     pub(super) nested: NestedArchiveLimits,
     pub(super) spool_root: Option<PathBuf>,
 }
@@ -144,7 +142,7 @@ impl ZipBook {
     pub(super) fn open(
         root: &RootLocator,
         source: Arc<crate::source::FileSource>,
-        config: ZipOpenConfig<'_>,
+        config: ZipOpenConfig,
         stills: &Registry,
     ) -> Result<ZipOpen, BookError> {
         let ZipOpenConfig {
@@ -153,9 +151,9 @@ impl ZipBook {
             indexing,
             nested,
             spool_root,
-            zip_extensions,
-            archive_extensions,
+            archives,
         } = config;
+        let archive_extensions = archives.archive_extensions();
         let exclusions = &FolderOptions::default().exclusions;
         let mut encoding = policy.resolve([]);
         let mut pending_fallback = match policy {
@@ -176,7 +174,7 @@ impl ZipBook {
             if let Some(fallback) = pending_fallback {
                 has_legacy_page = has_legacy_page || is_page(stills, exclusions, entry, fallback);
                 has_legacy_archive = has_legacy_archive
-                    || is_nested_archive(archive_extensions, exclusions, entry, fallback);
+                    || is_nested_archive(&archive_extensions, exclusions, entry, fallback);
                 if policy.resolve([(entry.name_is_utf8(), entry.entry.name)]) == fallback {
                     encoding = fallback;
                     pending_fallback = None;
@@ -186,7 +184,7 @@ impl ZipBook {
             }
             has_page = has_page || is_page(stills, exclusions, entry, encoding);
             has_archive =
-                has_archive || is_nested_archive(archive_extensions, exclusions, entry, encoding);
+                has_archive || is_nested_archive(&archive_extensions, exclusions, entry, encoding);
             has_page || has_archive
         });
         check_revision(&source, root)?;
@@ -211,7 +209,7 @@ impl ZipBook {
         if complete {
             has_archive = index
                 .iter()
-                .any(|entry| is_nested_archive(archive_extensions, exclusions, entry, encoding));
+                .any(|entry| is_nested_archive(&archive_extensions, exclusions, entry, encoding));
         }
         if has_archive {
             return Ok(ZipOpen::HasNested);
@@ -231,7 +229,7 @@ impl ZipBook {
             medium,
             nested,
             spool_root,
-            zip_extensions,
+            archives,
             budget,
             spill_dir,
             cache,
@@ -283,16 +281,16 @@ impl ZipBook {
         let index = full?;
         let encoding = self.policy.resolve_index(&index);
         let exclusions = &FolderOptions::default().exclusions;
+        let archive_extensions = self.archives.archive_extensions();
         if index
             .iter()
-            .any(|entry| is_nested_archive(&self.zip_extensions, exclusions, entry, encoding))
+            .any(|entry| is_nested_archive(&archive_extensions, exclusions, entry, encoding))
         {
             return Ok(FinishOutcome::Promoted(Box::new(PromotedZip {
                 source: Arc::clone(&self.source),
                 index,
-                indexing: self.indexing(),
                 policy: self.policy,
-                zip_extensions: self.zip_extensions.clone(),
+                archives: self.archives.archive_snapshot(),
                 nested: self.nested,
                 spool_root: self.spool_root.clone(),
             })));
@@ -444,8 +442,8 @@ impl ZipBook {
         self.spool_root.as_deref()
     }
 
-    pub(super) fn zip_extensions(&self) -> &[String] {
-        &self.zip_extensions
+    pub(super) fn archive_snapshot(&self) -> Registry {
+        self.archives.archive_snapshot()
     }
 }
 
