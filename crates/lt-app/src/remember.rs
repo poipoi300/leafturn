@@ -66,6 +66,17 @@ impl Library {
         }
     }
 
+    /// The per-book shift persisted for the root used by the book's locators.
+    pub fn spread_shift(&self, root: &Path) -> Option<bool> {
+        match self.journal.handle().spread_shift(root.to_owned()) {
+            Ok(shifted) => shifted,
+            Err(error) => {
+                eprintln!("Could not read spread.shift — {error}");
+                None
+            }
+        }
+    }
+
     /// Whether the book rooted at `root` is bookmarked, for the command
     /// palette's checkmark. A library that cannot answer says no.
     pub fn is_bookmarked(&self, root: &Path) -> bool {

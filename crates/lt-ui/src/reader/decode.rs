@@ -241,6 +241,11 @@ pub struct Shown<'a> {
 
 /// Native still-image book access.
 pub trait ScheduledBook: Send + 'static {
+    /// Initial settings recovered by the book opener off the UI thread, if any.
+    fn initial_settings(&mut self) -> Option<BookSetting> {
+        None
+    }
+
     /// The page to reopen on, for a book remembered from an earlier session.
     /// `None` opens on the first page of the order the reader asks for.
     fn start(&self) -> Option<StartPage> {

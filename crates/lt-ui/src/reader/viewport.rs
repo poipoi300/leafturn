@@ -6,7 +6,7 @@ use gpui_kit::{Context, Window};
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
     geom::Point,
-    pan_zoom::{PageMoveType, ScrollOutcome, ScrollPageParams, ViewContext, Zoom},
+    pan_zoom::{PageMoveType, ScrollOutcome, ScrollPageParams, ScrollPattern, ViewContext, Zoom},
     reading::Turn,
     spread::TurnUnit,
 };
@@ -52,6 +52,10 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.pause_slideshow_on_interaction(window, cx);
+        if self.strip.enabled {
+            return self.dispatch_strip_view(command, window, cx);
+        }
         if !self.frame_drawable
             && let Some(handled) = self.turn_from_failed_frame(command, window, cx)
         {
@@ -72,7 +76,8 @@ impl ReaderView {
             geometry,
         };
         let now = self.transforms.now();
-        let transforms = &mut self.transforms;
+        let mut overlap_band = None;
+        let mut clear_cue = true;
         match (command.id(), command.argument()) {
             (
                 CommandId::PanView,
@@ -82,6 +87,7 @@ impl ReaderView {
                     allow_cross_scroll,
                 }),
             ) => {
+                let transforms = &mut self.transforms;
                 let before = transforms.manual.offset();
                 transforms.pan_zoom.pan(
                     context,
@@ -99,6 +105,7 @@ impl ReaderView {
                     snap_to_default,
                 }),
             ) => {
+                let transforms = &mut self.transforms;
                 // A zoom is drawn at once and ends any scroll in flight.
                 transforms.glide.cancel();
                 let pointer = Transforms::pointer(window);
@@ -114,6 +121,7 @@ impl ReaderView {
                 );
             }
             (CommandId::ResetView, _) => {
+                let transforms = &mut self.transforms;
                 transforms.glide.cancel();
                 transforms.discard_pending_snap();
                 transforms.memory.clear();
@@ -130,17 +138,27 @@ impl ReaderView {
                     Turn::Previous
                 };
                 let params = scroll_params(page, window);
-                let before = transforms.manual.offset();
-                let outcome = transforms.pan_zoom.scroll_page(
-                    context,
-                    &mut transforms.manual,
-                    turn,
-                    &params,
-                    now,
-                );
+                let (outcome, band) = {
+                    let transforms = &mut self.transforms;
+                    let before = transforms.manual.offset();
+                    let (outcome, band) = transforms.pan_zoom.scroll_page_with_overlap(
+                        context,
+                        &mut transforms.manual,
+                        turn,
+                        &params,
+                        now,
+                    );
+                    if outcome == ScrollOutcome::Scrolled {
+                        transforms.glided(before, preferences.scroll_time(reduced));
+                    }
+                    (outcome, band)
+                };
                 match outcome {
                     ScrollOutcome::Scrolled => {
-                        transforms.glided(before, preferences.scroll_time(reduced));
+                        if params.pattern == ScrollPattern::NType {
+                            overlap_band = band;
+                            clear_cue = band.is_none();
+                        }
                     }
                     ScrollOutcome::Turn => {
                         // At the end of the book the queue refuses the turn and
@@ -152,10 +170,17 @@ impl ReaderView {
                             self.transforms.geometry = None;
                         }
                     }
-                    ScrollOutcome::Held => {}
+                    ScrollOutcome::Held => {
+                        clear_cue = false;
+                    }
                 }
             }
             _ => return false,
+        }
+        if let Some(band) = overlap_band {
+            self.show_overlap_cue(band, cx);
+        } else if clear_cue {
+            self.clear_overlap_cue();
         }
         self.transforms.refresh_geometry();
         cx.notify();

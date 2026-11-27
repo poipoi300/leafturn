@@ -56,6 +56,9 @@ default_source = "neeview-46.3-notice-config"
 IsLoadingPageVisible = false
 default_source = "neeview-46.3-performance-config"
 
+[SlideShow]
+default_source = "neeview-46.3-slide-show-config"
+
 [Slider]
 IsEnabled = false
 Thickness = 40.0

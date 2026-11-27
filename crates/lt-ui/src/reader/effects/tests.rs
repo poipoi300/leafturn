@@ -933,10 +933,15 @@ mod reader {
     /// A book that records the effect profile each settled frame reports.
     struct RememberingBook {
         pages: ScheduledTestBook,
+        initial: Option<BookSetting>,
         shown: Arc<Mutex<Vec<(usize, i32)>>>,
     }
 
     impl ScheduledBook for RememberingBook {
+        fn initial_settings(&mut self) -> Option<BookSetting> {
+            self.initial.take()
+        }
+
         fn shown(&mut self, shown: Shown<'_>) {
             self.shown
                 .lock()
@@ -968,12 +973,85 @@ mod reader {
     }
 
     #[test]
+    fn opening_regression_uses_recalled_scale_and_profile() {
+        let select = |id| {
+            CommandId::SetEffectProfile
+                .spec()
+                .invocation(Some(Argument::EffectProfile(id)))
+                .unwrap()
+        };
+        let enable_effects = CommandId::ToggleEffects
+            .spec()
+            .invocation(toggle(ToggleMode::On))
+            .unwrap();
+        for (recalled, choice, enabled, expected_profile) in [
+            (1, None, true, 1),
+            (1, Some(select(0)), true, 0),
+            (1, Some(select(2)), true, 2),
+            (1, Some(enable_effects), true, 0),
+            (1, None, false, 1),
+            (8, None, true, 0),
+        ] {
+            let mut app = TestApp::new();
+            install(&mut app, None);
+            let shown = Arc::new(Mutex::new(Vec::new()));
+            let book = RememberingBook {
+                pages: ScheduledTestBook::default(),
+                initial: Some(BookSetting {
+                    base_scale: 1.5,
+                    effect_profile_id: recalled,
+                    ..BookSetting::default()
+                }),
+                shown: Arc::clone(&shown),
+            };
+            let mut window = app.open_window(move |window, cx| {
+                // The provisional profile is missing. Resolving it before
+                // recall must not replace the recalled profile in the loader.
+                let mut options = options(7);
+                options.stretch.base_scale_enabled = enabled;
+                options.stretch.policy.mode = lt_core::stretch::StretchMode::ActualSize;
+                let mut view = ReaderView::with_scheduled_loader(
+                    "Recalled settings".into(),
+                    options,
+                    lt_sched::still::Limits::default(),
+                    move || Ok((3.try_into().unwrap(), book)),
+                    window,
+                    cx,
+                );
+                assert!(view.frame.is_none());
+                if let Some(command) = choice {
+                    assert!(view.dispatch_registered(command, window, cx));
+                }
+                view
+            });
+            settle(&mut app, &mut window);
+            window.read(|view, _| {
+                assert!((view.book_setting().base_scale - 1.5).abs() < f64::EPSILON);
+                let expected = if enabled { 1.5 } else { 1.0 };
+                assert!(
+                    (view.sizing.base_scale(view.book_setting()) - expected).abs() < f64::EPSILON
+                );
+                if choice == Some(enable_effects) {
+                    assert!(view.effects.enabled());
+                }
+                if !view.effects.enabled() {
+                    let drawn = view.visible_page(0).unwrap().drawn.unwrap();
+                    assert!((drawn.view.source_to_device.mean_scale() - expected).abs() < 1e-6);
+                }
+            });
+            assert_eq!(profile(&window), (expected_profile, expected_profile));
+            assert_eq!(shown.lock().unwrap().last(), Some(&(0, expected_profile)));
+        }
+    }
+
+    #[test]
     fn the_book_remembers_its_profile_with_the_page_it_shows() {
         let mut app = TestApp::new();
         install(&mut app, None);
         let shown = Arc::new(Mutex::new(Vec::new()));
         let book = RememberingBook {
             pages: ScheduledTestBook::default(),
+            initial: None,
             shown: Arc::clone(&shown),
         };
         // The book asks for a profile that no longer exists, so it gets the
