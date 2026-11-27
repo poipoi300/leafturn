@@ -1,4 +1,4 @@
-//! Narrow, read-only libarchive bindings for RAR4, RAR5 and streamed ZIP.
+//! Narrow, read-only libarchive bindings for RAR, TAR, LHA and streamed ZIP.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::NonNull;
@@ -28,6 +28,8 @@ unsafe extern "C" {
     fn archive_read_free(archive: *mut Archive) -> c_int;
     fn archive_read_support_format_rar(archive: *mut Archive) -> c_int;
     fn archive_read_support_format_rar5(archive: *mut Archive) -> c_int;
+    fn archive_read_support_format_tar(archive: *mut Archive) -> c_int;
+    fn archive_read_support_format_lha(archive: *mut Archive) -> c_int;
     fn archive_read_support_format_zip_streamable(archive: *mut Archive) -> c_int;
     fn archive_read_set_seek_callback(archive: *mut Archive, seek: Seek) -> c_int;
     fn archive_read_open2(
@@ -41,8 +43,10 @@ unsafe extern "C" {
     fn archive_read_next_header(archive: *mut Archive, entry: *mut *mut ArchiveEntry) -> c_int;
     fn archive_read_data_skip(archive: *mut Archive) -> c_int;
     fn archive_read_data(archive: *mut Archive, buf: *mut c_void, len: usize) -> isize;
+    fn archive_errno(archive: *mut Archive) -> c_int;
     fn archive_error_string(archive: *mut Archive) -> *const c_char;
     fn archive_entry_filetype(entry: *mut ArchiveEntry) -> libc::mode_t;
+    fn archive_entry_hardlink(entry: *mut ArchiveEntry) -> *const c_char;
     fn archive_entry_pathname_utf8(entry: *mut ArchiveEntry) -> *const c_char;
     fn archive_entry_pathname(entry: *mut ArchiveEntry) -> *const c_char;
     fn archive_entry_size_is_set(entry: *mut ArchiveEntry) -> c_int;
@@ -121,6 +125,10 @@ unsafe extern "C" fn seek(_: *mut Archive, input: *mut c_void, offset: i64, when
 pub(crate) enum Format {
     /// RAR4 and RAR5.
     Rar,
+    /// Uncompressed TAR, including POSIX and GNU variants.
+    Tar,
+    /// LHA/LZH.
+    Lha,
     /// ZIP read from its local headers in sequence, without the central directory.
     ZipStream,
 }
@@ -180,6 +188,8 @@ impl Reader {
                     self.check(archive_read_support_format_rar(raw))?;
                     self.check(archive_read_support_format_rar5(raw))?;
                 }
+                Format::Tar => self.check(archive_read_support_format_tar(raw))?,
+                Format::Lha => self.check(archive_read_support_format_lha(raw))?,
                 Format::ZipStream => self.check(archive_read_support_format_zip_streamable(raw))?,
             }
             self.check(archive_read_set_seek_callback(raw, seek))?;
@@ -202,8 +212,8 @@ impl Reader {
         if status == EOF {
             return Ok(None);
         }
-        // A streamed ZIP warns when a legacy name has no UTF-8 form; that
-        // name is kept as stored below. RAR keeps treating it as an error.
+        // A streamed ZIP can warn when a legacy name has no UTF-8 form.
+        // Keep those names as stored.
         if !(status == WARN && self.format == Format::ZipStream) {
             self.check(status)?;
         }
@@ -213,17 +223,22 @@ impl Reader {
         // SAFETY: next_header owns the entry and keeps it alive until another
         // archive operation. Copy the name before returning.
         unsafe {
-            let kind = match archive_entry_filetype(raw) {
-                libc::S_IFREG => Some(EntryKind::File),
-                libc::S_IFDIR => Some(EntryKind::Directory),
-                _ => None,
+            let kind = if self.format == Format::Tar && !archive_entry_hardlink(raw).is_null() {
+                None
+            } else {
+                match archive_entry_filetype(raw) {
+                    libc::S_IFREG => Some(EntryKind::File),
+                    libc::S_IFDIR => Some(EntryKind::Directory),
+                    _ => None,
+                }
             };
-            // A ZIP name without the UTF-8 flag, in a legacy code page, has
-            // no UTF-8 form; its stored bytes are kept for the host to decode.
+            // Preserve stored names when libarchive offers no UTF-8 form
+            // for ZIP, TAR or LHA and let the host decode them.
             let utf8_name = NonNull::new(archive_entry_pathname_utf8(raw).cast_mut());
-            let stored_name = || match self.format {
-                Format::ZipStream => NonNull::new(archive_entry_pathname(raw).cast_mut()),
-                Format::Rar => None,
+            let stored_name = || {
+                (self.format != Format::Rar)
+                    .then(|| NonNull::new(archive_entry_pathname(raw).cast_mut()))
+                    .flatten()
             };
             let (name, utf8) = match (kind, utf8_name) {
                 (None, _) => (&[][..], true),
@@ -294,6 +309,10 @@ impl Reader {
         if let Some(error) = unsafe { self.input.as_mut() }.error.take() {
             return error.into();
         }
+        // SAFETY: the reader owns a live archive handle.
+        if unsafe { archive_errno(self.raw()) } == libc::ENOMEM {
+            return ProviderError::LimitExceeded(Limit::Memory);
+        }
         // SAFETY: the error is either null or a NUL-terminated string owned
         // by the open archive. Copy it before the handle is used again.
         let detail = unsafe { archive_error_string(self.raw()) };
@@ -305,7 +324,13 @@ impl Reader {
                     .into_owned()
             },
         );
-        ProviderError::Corrupt(message)
+        // libarchive reports unavailable LHA codecs as a file-format warning.
+        if self.format == Format::Lha && message.starts_with("Unsupported lzh compression method -")
+        {
+            ProviderError::Unsupported
+        } else {
+            ProviderError::Corrupt(message)
+        }
     }
 
     fn close(&mut self) {

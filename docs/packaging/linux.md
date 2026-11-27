@@ -85,7 +85,7 @@ The tarball's top directory `leafturn-<version>-x86_64-linux/` is an install pre
 
 ```text
 bin/lt-app                                           0755
-bin/lt-archive-worker                                0755  (beside lt-app for RAR/CBR and 7z/CB7)
+bin/lt-archive-worker                                0755  (beside lt-app for RAR/CBR, 7z/CB7, TAR/CBT, and LHA/LZH)
 share/applications/io.github.poipoi300.Leafturn.desktop
 share/metainfo/io.github.poipoi300.Leafturn.metainfo.xml
 share/icons/hicolor/scalable/apps/io.github.poipoi300.Leafturn.svg

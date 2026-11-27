@@ -143,6 +143,21 @@ extensions = ["cb7"]
 mime = ["application/x-cb7"]
 
 [[formats]]
+kind = "archive-worker"
+extensions = ["tar"]
+mime = ["application/x-tar"]
+
+[[formats]]
+kind = "archive-worker"
+extensions = ["cbt"]
+mime = ["application/x-cbt"]
+
+[[formats]]
+kind = "archive-worker"
+extensions = ["lha", "lzh"]
+mime = ["application/x-lha", "application/x-lzh-compressed"]
+
+[[formats]]
 kind = "still"
 extensions = ["png"]
 mime = ["image/png"]
