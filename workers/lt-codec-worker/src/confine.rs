@@ -17,7 +17,7 @@ use seccompiler::{
 
 /// The newest Landlock ABI this worker asks for; older kernels enforce what
 /// they support.
-const LANDLOCK_ABI: ABI = ABI::V9;
+pub(crate) const LANDLOCK_ABI: ABI = ABI::V9;
 
 /// What serving needs: IO on descriptors already held, memory, threads and
 /// clocks. Nothing here creates a socket, a process or a mapping of a new
@@ -92,15 +92,7 @@ fn allow_list(
     landlock: bool,
     allowances: Allowances,
 ) -> Result<BpfProgram, seccompiler::Error> {
-    let thread_only = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Qword,
-        SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
-        libc::CLONE_THREAD as u64,
-    )?;
-    let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
-        ALLOWED.iter().map(|&call| (call, Vec::new())).collect();
-    rules.insert(libc::SYS_clone, vec![SeccompRule::new(vec![thread_only])?]);
+    let mut rules = serving_rules()?;
     let own_process =
         SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, u64::from(pid))?;
     rules.insert(libc::SYS_tgkill, vec![SeccompRule::new(vec![own_process])?]);
@@ -123,9 +115,27 @@ fn allow_list(
         )?;
         rules.insert(libc::SYS_fcntl, vec![SeccompRule::new(vec![duplicate])?]);
     }
-    // clone3 passes its flags in memory, out of seccomp's reach; it is allowed
-    // here and answered ENOSYS by `no_clone3`, so libc falls back to clone.
+    compile_allow_list(rules)
+}
+
+pub(crate) fn serving_rules() -> Result<BTreeMap<i64, Vec<SeccompRule>>, seccompiler::Error> {
+    let thread_only = SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Qword,
+        SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
+        libc::CLONE_THREAD as u64,
+    )?;
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
+        ALLOWED.iter().map(|&call| (call, Vec::new())).collect();
+    rules.insert(libc::SYS_clone, vec![SeccompRule::new(vec![thread_only])?]);
+    // The earlier filter answers clone3 with ENOSYS so libc falls back to clone.
     rules.insert(libc::SYS_clone3, Vec::new());
+    Ok(rules)
+}
+
+pub(crate) fn compile_allow_list(
+    rules: BTreeMap<i64, Vec<SeccompRule>>,
+) -> Result<BpfProgram, seccompiler::Error> {
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Errno(libc::EPERM as u32),
@@ -138,7 +148,7 @@ fn allow_list(
 /// Answers `clone3` with ENOSYS. It is installed before [`allow_list`],
 /// which does not permit `seccomp(2)` itself; the allow-list allows
 /// `clone3`, so this filter's errno is the only one either filter returns.
-fn no_clone3() -> Result<BpfProgram, seccompiler::Error> {
+pub(crate) fn no_clone3() -> Result<BpfProgram, seccompiler::Error> {
     let rules = BTreeMap::from([(libc::SYS_clone3, Vec::new())]);
     let filter = SeccompFilter::new(
         rules,

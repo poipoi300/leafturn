@@ -355,9 +355,8 @@ pub struct ManagerConfig {
 
 impl ManagerConfig {
     /// A configuration with no state file, keys or built-ins, running Wasm
-    /// plugins where this build can. Native workers stay off: they confine
-    /// themselves, and the host cannot yet confine them before they run, so
-    /// an application opts in with [`Self::with_native`].
+    /// plugins where this build can. An application opts in to native
+    /// workers with [`Self::with_native`].
     #[must_use]
     pub fn new(roots: Roots, store: Store) -> Self {
         Self {
@@ -373,9 +372,7 @@ impl ManagerConfig {
         }
     }
 
-    /// Also runs native workers, where this build can. Such a worker is
-    /// held to its grant only by the confinement it applies to itself, so
-    /// an application calls this only for users who accept that.
+    /// Also runs native workers where this build supports host-side confinement.
     #[must_use]
     pub fn with_native(mut self) -> Self {
         self.runnable = Loader::runnable_kinds();
