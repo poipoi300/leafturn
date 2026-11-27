@@ -305,7 +305,7 @@ mod tests {
         let report = upgrade_library(&library, &book).unwrap();
         assert!(report.preserved, "{report:?}");
         assert_eq!(report.schema_before, 1);
-        assert_eq!(report.schema_after, 2);
+        assert_eq!(report.schema_after, lt_catalog::store::SCHEMA_VERSION);
         assert_eq!(
             report.history_after,
             [Member {
@@ -333,7 +333,7 @@ mod tests {
         upgrade_library(&library, &book).unwrap();
         let again = upgrade_library(&library, &book).unwrap();
         assert!(again.preserved, "{again:?}");
-        assert_eq!(again.schema_before, 2);
+        assert_eq!(again.schema_before, lt_catalog::store::SCHEMA_VERSION);
         assert_eq!(again.bookmarks_before, again.bookmarks_after);
         assert_eq!(again.bookmarks_after[0].at, BOOKMARK_AT);
         assert!(dir.path().join("current.sqlite.v1.previous").is_file());
