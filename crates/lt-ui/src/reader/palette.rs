@@ -130,10 +130,11 @@ pub struct PaletteRow {
 }
 
 impl PaletteRow {
-    /// The title, with an ellipsis when the command asks for a value.
+    /// The title in the interface language, with an ellipsis when the
+    /// command asks for a value.
     #[must_use]
     pub fn title(&self) -> String {
-        let title = self.id.spec().title;
+        let title = crate::i18n::command_title(self.id.spec());
         if self.asks {
             format!("{title}…")
         } else {
@@ -189,6 +190,9 @@ struct Session {
     refusal: Option<String>,
     prompt: Option<Prompt>,
     state: ReaderState,
+    /// [`lt_i18n::generation`] when the rows were ranked, so a language
+    /// switch ranks them again by the new names.
+    generation: u64,
 }
 
 /// The palette's field, its subscription and the open session, if any.
@@ -327,6 +331,18 @@ impl ReaderView {
         ))
     }
 
+    /// The open palette's heading in the interface language: the title of
+    /// the command being given a value, else the palette's own.
+    #[must_use]
+    pub fn palette_heading(&self) -> Option<&'static str> {
+        let session = self.palette.session.as_ref()?;
+        let id = session
+            .prompt
+            .as_ref()
+            .map_or(CommandId::CommandPalette, |prompt| prompt.id);
+        Some(crate::i18n::command_title(id.spec()))
+    }
+
     /// Why the last command chosen from the list did not run.
     #[must_use]
     pub fn palette_refusal(&self) -> Option<&str> {
@@ -442,6 +458,7 @@ impl ReaderView {
             refusal: None,
             prompt: None,
             state,
+            generation: lt_i18n::generation(),
         });
         self.refresh_rows(cx);
         cx.notify();
@@ -533,6 +550,19 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// Ranks an open palette's rows again when the interface language or
+    /// direction changed since they were ranked, since the names did.
+    pub(super) fn relabel_palette(&mut self, cx: &App) {
+        if self
+            .palette
+            .session
+            .as_ref()
+            .is_some_and(|session| session.generation != lt_i18n::generation())
+        {
+            self.refresh_rows(cx);
+        }
+    }
+
     /// Ranks the commands for the session's query and states each one.
     fn refresh_rows(&mut self, cx: &App) {
         let keymap = self.input.keymap();
@@ -563,6 +593,7 @@ impl ReaderView {
             })
             .collect();
         let session = self.palette.session.as_mut().expect("checked above");
+        session.generation = lt_i18n::generation();
         session.rows = rows;
         session.cursor = 0;
         session.refusal = None;
@@ -690,7 +721,8 @@ impl ReaderView {
         };
         let spec = row.id.spec();
         if let Err(reason) = row.availability {
-            session.refusal = Some(format!("{} — {}", spec.title, reason.text()));
+            let title = crate::i18n::command_title(spec);
+            session.refusal = Some(format!("{title} — {}", reason.text()));
             cx.notify();
             return;
         }
@@ -708,7 +740,8 @@ impl ReaderView {
             .as_ref()
             .map_or(0, |book| book.page_count);
         let Some(ask) = Ask::new(kind, count) else {
-            session.refusal = Some(format!("{} — {}", spec.title, Unavailable::NotHere.text()));
+            let title = crate::i18n::command_title(spec);
+            session.refusal = Some(format!("{title} — {}", Unavailable::NotHere.text()));
             cx.notify();
             return;
         };
@@ -907,9 +940,9 @@ impl ReaderView {
         let field = self.palette.field();
         let focused = field.read(cx).focus_handle(cx).is_focused(window);
         let reader = cx.entity().downgrade();
-        let (heading, list, detail, alert) = match &session.prompt {
+        let heading = self.palette_heading()?;
+        let (list, detail, alert) = match &session.prompt {
             Some(prompt) => (
-                prompt.id.spec().title,
                 choice_list(prompt, &session.state, reader, ink, (colors, row)).into_any_element(),
                 prompt
                     .error
@@ -918,7 +951,6 @@ impl ReaderView {
                 prompt.error.is_some(),
             ),
             None => (
-                "Command palette",
                 command_list(session, &self.palette.scroll, reader, ink, (colors, row))
                     .into_any_element(),
                 session
@@ -1092,7 +1124,7 @@ fn choice_list(
     div()
         .id("command-palette-choices")
         .role(Role::ListBox)
-        .aria_label(spec.title)
+        .aria_label(crate::i18n::command_title(spec))
         .flex()
         .flex_col()
         .children(choices.iter().enumerate().map(|(index, choice)| {
@@ -1205,7 +1237,9 @@ fn row_frame(
     selected: bool,
     (colors, height): (RowColors, f32),
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let row = div()
+    // The checkmark leads and the shortcuts trail, mirrored for a
+    // right-to-left interface.
+    let row = crate::i18n::mirror_row(div())
         .id(id)
         .role(Role::ListBoxOption)
         .cursor(CursorStyle::PointingHand)
@@ -1269,7 +1303,7 @@ fn command_row(
     if !row.bindings.is_empty() {
         frame = frame.aria_keyshortcuts(row.shortcuts());
     }
-    let mut title = div().flex_1().min_w_0().flex().gap_2().child(
+    let mut title = crate::i18n::mirror_row(div().flex_1().min_w_0().flex().gap_2()).child(
         div()
             .min_w_0()
             .truncate()

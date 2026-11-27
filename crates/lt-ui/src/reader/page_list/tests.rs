@@ -486,3 +486,45 @@ fn page_list_row_states_resolve_from_theme_tokens() {
         assert_eq!(fill(pressed_current), Some(colors.pressed), "{name}");
     }
 }
+
+// The direction is process-wide: this relies on nextest running each test in
+// its own process.
+#[test]
+fn a_right_to_left_interface_puts_the_current_page_mark_on_the_right() {
+    use lt_i18n::UiDirection;
+
+    let mut app = TestApp::new();
+    let (mut window, _, _) = open(&mut app, 20, 900.0);
+    window.simulate_keystrokes("p");
+    let mark = |window: &mut TestAppWindow<ReaderView>| {
+        window.draw();
+        let indicator = window.read(|view, _| RowColors::new(&view.appearance.theme).indicator);
+        let (center, scale) = window.update(|view, window, _| {
+            let bounds = view.page_list.scroll.0.borrow().base_handle.bounds();
+            (bounds.center().x, window.scale_factor())
+        });
+        let quads = window.update(|_, window, _| window.painted_quads());
+        let bar = quads
+            .iter()
+            .find(|quad| {
+                quad.background.as_solid() == Some(indicator)
+                    && quad.bounds.size.width == px(3.0).scale(scale)
+            })
+            .expect("the current row paints its indicator");
+        bar.bounds.origin.x > center.scale(scale)
+    };
+    assert!(
+        !mark(&mut window),
+        "left to right, the mark leads on the left"
+    );
+    window.update(|_, _, cx| {
+        assert!(crate::i18n::set_ui_direction(
+            Some(UiDirection::RightToLeft),
+            cx
+        ));
+    });
+    assert!(
+        mark(&mut window),
+        "right to left, the mark leads on the right"
+    );
+}

@@ -187,7 +187,8 @@ fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
         top("ViewScaleStretch"),
         (RefitView, Alias("ViewScaleStretch"))
     );
-    assert_eq!(top("JumpPage"), (JumpPage, Alias("JumpPage")));
+    // NeeView's English display name, "Jump page", is a title.
+    assert_eq!(top("JumpPage"), (JumpPage, Title));
     assert_eq!(top("page.mode.facing"), (SetFacingPages, Id));
     assert_eq!(top("Facing pages"), (SetFacingPages, Title));
     assert_eq!(
@@ -1488,6 +1489,104 @@ fn text_the_platform_delivers_as_a_keystroke_commits_the_preedit_once() {
         assert_eq!(field(&mut window), shown);
         assert_eq!((marked(&mut window), query(&window)), (None, shown.into()));
     }
+}
+
+// The language is process-wide: this relies on nextest running each test in
+// its own process.
+#[test]
+fn neeview_english_names_find_commands_in_every_language() {
+    let cases = [
+        ("Exit application", "app.close"),
+        ("Toggle full screen", "window.fullscreen"),
+        ("Left rotate", "view.rotate.left"),
+        ("Two pages", "page.mode.facing"),
+    ];
+    for language in lt_i18n::Language::ALL {
+        lt_i18n::set_ui_language(language);
+        for (query, dotted) in cases {
+            let (id, field) = top(query);
+            assert_eq!(id.as_str(), dotted, "{language:?} {query}");
+            assert_eq!(field, Field::Title, "{language:?} {query}");
+        }
+    }
+    lt_i18n::set_ui_language(lt_i18n::Language::English);
+    // A command NeeView has no counterpart for is still found by its own title.
+    assert_eq!(top("Command palette").0, CommandId::CommandPalette);
+}
+
+// The language is process-wide: this relies on nextest running each test in
+// its own process.
+#[test]
+fn neeview_names_of_fixed_argument_commands_find_their_action() {
+    use Field::Alias;
+    let english = [
+        (
+            "Image colored background",
+            "view.background.set",
+            "SetBackgroundAuto",
+        ),
+        ("Full screen OFF", "window.fullscreen", "CancelFullScreen"),
+        ("Left to right", "reading.order.set", "SetBookReadOrderLeft"),
+    ];
+    let japanese = [
+        (
+            "背景を黒色にする",
+            "view.background.set",
+            "SetBackgroundBlack",
+        ),
+        (
+            "フルスクリーン解除",
+            "window.fullscreen",
+            "CancelFullScreen",
+        ),
+    ];
+    let check = |cases: &[(&str, &str, &'static str)]| {
+        for &(query, dotted, alias) in cases {
+            let (id, field) = top(query);
+            assert_eq!((id.as_str(), field), (dotted, Alias(alias)), "{query}");
+        }
+    };
+    check(&english);
+    // Another language's names wait until it is the interface language.
+    for (query, ..) in japanese {
+        assert!(
+            search::search(query, CommandId::all()).is_empty(),
+            "{query}"
+        );
+    }
+    lt_i18n::set_ui_language(lt_i18n::Language::Japanese);
+    check(&english);
+    check(&japanese);
+    lt_i18n::set_ui_language(lt_i18n::Language::English);
+}
+
+// The direction is process-wide: this relies on nextest running each test in
+// its own process.
+#[test]
+fn a_right_to_left_interface_mirrors_palette_rows() {
+    use gpui_kit::FlexDirection;
+    use lt_i18n::UiDirection;
+
+    let row = PaletteRow {
+        id: CommandId::NextPage,
+        alias: None,
+        availability: Ok(()),
+        checked: None,
+        bindings: Vec::new(),
+        asks: false,
+    };
+    let theme = theme(BUILT_INS[0].1);
+    let colors = RowColors::new(&theme);
+    let ink = paint(theme.color(ColorToken::OsdForeground));
+    let direction = |row: &PaletteRow| {
+        command_row(row, (0, 1), false, ink, (colors, 36.0))
+            .style()
+            .flex_direction
+    };
+    assert_eq!(direction(&row), None);
+    lt_i18n::set_ui_direction(Some(UiDirection::RightToLeft));
+    assert_eq!(direction(&row), Some(FlexDirection::RowReverse));
+    lt_i18n::set_ui_direction(None);
 }
 
 #[test]

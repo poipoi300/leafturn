@@ -10,6 +10,8 @@ use toml::Value;
 
 use super::{NativeSettings, SettingIssue, schema};
 
+mod localized;
+
 /// A page of the settings window, in navigation order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -286,7 +288,10 @@ impl Setting {
 
     /// Whether every whitespace-separated term of `query` occurs, ignoring
     /// case, in the Leafturn name, the description, the page, a choice, the
-    /// `settings.toml` or NeeView path, or the words of the NeeView key.
+    /// `settings.toml` or NeeView path, or the words of the NeeView key. The
+    /// label and choices count in the interface language as well as English,
+    /// and NeeView's own label for the setting in both, so either reader's
+    /// name finds it.
     #[must_use]
     pub fn matches(&self, query: &str) -> bool {
         let mut text = format!(
@@ -308,6 +313,10 @@ impl Setting {
                 text.push('\n');
                 text.push_str(choice.value);
             }
+        }
+        for name in self.other_names(lt_i18n::ui()) {
+            text.push('\n');
+            text.push_str(&name);
         }
         let text = text.to_lowercase();
         let mut terms = query.split_whitespace().peekable();
@@ -350,14 +359,26 @@ impl Setting {
         self.matches(query) || self.refinements().any(|setting| setting.matches(query))
     }
 
-    /// Whether `query` names this setting exactly, by label or either path.
+    /// Whether `query` names this setting exactly, ignoring case: by its
+    /// English or interface-language label, NeeView's label in English or
+    /// the interface language, or either path.
     #[must_use]
     pub fn named_by(&self, query: &str) -> bool {
-        let query = query.trim();
-        [Some(self.label), Some(self.path), self.neeview]
+        let query = query.trim().to_lowercase();
+        let neeview_labels = self.upstream_label_key().map_or_else(Vec::new, |key| {
+            [
+                lt_i18n::Localizer::shared(lt_i18n::Language::English),
+                lt_i18n::ui(),
+            ]
             .into_iter()
-            .flatten()
-            .any(|name| name.eq_ignore_ascii_case(query))
+            .filter_map(|localizer| localizer.neeview(&key, &[]))
+            .collect()
+        });
+        [self.label, self.localized_label(), self.path]
+            .into_iter()
+            .chain(self.neeview)
+            .chain(neeview_labels.iter().map(String::as_str))
+            .any(|name| name.to_lowercase() == query)
     }
 }
 
@@ -374,6 +395,10 @@ fn split_words(key: &str) -> String {
 }
 
 /// Every catalogued setting, in page and display order.
+///
+/// The slice is the same whatever the interface language, so a setting found
+/// before a language switch is still one of these after it. Ask a setting for
+/// its name in the interface language with [`Setting::localized_label`].
 #[must_use]
 pub fn all() -> &'static [Setting] {
     SETTINGS

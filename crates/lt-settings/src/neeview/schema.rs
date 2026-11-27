@@ -85,6 +85,10 @@ pub struct ValueType {
 pub struct ConfigProperty {
     /// Dotted JSON path below `Config`.
     pub path: String,
+    /// Upstream's C# type: the config class of an object (`ViewConfig`),
+    /// which names its properties' text keys.
+    #[serde(rename = "type")]
+    pub type_name: String,
     /// Type and default.
     #[serde(flatten)]
     pub value: ValueType,

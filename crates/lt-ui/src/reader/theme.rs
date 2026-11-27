@@ -1,6 +1,7 @@
 //! Reader theme selection and publication.
 
 use std::{
+    borrow::Cow,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -101,6 +102,16 @@ impl Choice {
             Self::Dark => "Dark theme",
             Self::File => "Theme file",
             Self::Safe => "Safe theme",
+        }
+    }
+
+    /// The choice's name in the interface language. [`Self::name`] stays the
+    /// element ID.
+    pub(super) fn label(self) -> Cow<'static, str> {
+        match self {
+            Self::Light => crate::i18n::LIGHT_THEME.get(),
+            Self::Dark => crate::i18n::DARK_THEME.get(),
+            _ => Cow::Borrowed(self.name()),
         }
     }
 }
@@ -525,9 +536,7 @@ impl Appearance {
         } else {
             group("theme-controls", "Theme", false)
         };
-        let mut track = div()
-            .relative()
-            .flex()
+        let mut track = crate::i18n::mirror_row(div().relative().flex())
             .items_center()
             .p(px(1.0))
             .rounded_lg()
@@ -540,7 +549,7 @@ impl Appearance {
             }
         }
         theme = theme.child(track);
-        let toolbar = div()
+        let toolbar = crate::i18n::mirror_row(div())
             .id("reader-toolbar")
             .role(Role::Toolbar)
             .aria_label("Toolbar")
@@ -558,10 +567,7 @@ impl Appearance {
             .px_5()
             .text_size(px(13.0))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
+                crate::i18n::mirror_row(div().flex_1().min_w_0().flex())
                     .items_center()
                     .gap_3()
                     .child(
@@ -606,7 +612,7 @@ impl Appearance {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 format!("Theme file · {}", name.to_string_lossy())
             }
-            _ => choice.name().to_owned(),
+            _ => choice.label().into_owned(),
         }
     }
 
@@ -624,7 +630,7 @@ impl Appearance {
             .id(choice.name())
             .track_focus(&self.theme_focus[index])
             .role(Role::Button)
-            .aria_label(choice.name())
+            .aria_label(choice.label().into_owned())
             .aria_toggled(if checked {
                 Toggled::True
             } else {

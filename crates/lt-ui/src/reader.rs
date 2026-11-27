@@ -2126,6 +2126,8 @@ impl gpui_kit::EventEmitter<PathsDropped> for ReaderView {}
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_maximize(window);
+        // An open palette ranks its rows by the interface language's names.
+        self.relabel_palette(cx);
         // Reduced motion, or a move set to take no time, ends a move at once.
         let reduced = self.transition(cx).is_zero();
         if self.transforms.preferences.page_move(reduced).1.is_zero() {
@@ -2559,6 +2561,8 @@ fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
         .child(message)
 }
 
+#[cfg(test)]
+mod i18n_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]

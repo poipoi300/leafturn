@@ -150,78 +150,86 @@ impl PageList {
                             });
                         }
                     };
-                    let mut row = div()
-                        .id(ElementId::NamedInteger(
-                            "page-row".into(),
-                            request.handle().key(),
-                        ))
-                        .role(Role::ListBoxOption)
-                        .aria_label(format!("{name}, page {} of {count}", index + 1))
-                        .aria_position_in_set(index + 1)
-                        .aria_size_of_set(count)
-                        .aria_selected(selected)
-                        .cursor(CursorStyle::PointingHand)
-                        .relative()
-                        .h(px(row_height))
-                        .w_full()
-                        .px_3()
-                        .gap_3()
-                        .flex()
-                        .items_center()
-                        .rounded_md()
-                        .border(px(ROW_BORDER))
-                        .border_color(if focused {
-                            colors.focus
-                        } else {
-                            transparent_black()
-                        })
-                        .bg(if selected {
-                            colors.current
-                        } else {
-                            transparent_black()
-                        })
-                        .active(move |style| style.bg(colors.pressed))
-                        .on_click({
-                            let activate = activate.clone();
-                            move |_: &ClickEvent, window, cx| activate(window, cx)
-                        })
-                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                            activate(window, cx);
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(if selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(ink.opacity(alpha::MUTED_TEXT))
-                                .child((index + 1).to_string()),
-                        );
+                    // The page number trails the name, on the left in a
+                    // right-to-left interface.
+                    let mut row = crate::i18n::mirror_row(
+                        div()
+                            .id(ElementId::NamedInteger(
+                                "page-row".into(),
+                                request.handle().key(),
+                            ))
+                            .role(Role::ListBoxOption)
+                            .aria_label(format!("{name}, page {} of {count}", index + 1))
+                            .aria_position_in_set(index + 1)
+                            .aria_size_of_set(count)
+                            .aria_selected(selected)
+                            .cursor(CursorStyle::PointingHand)
+                            .relative()
+                            .h(px(row_height))
+                            .w_full()
+                            .px_3()
+                            .gap_3()
+                            .flex()
+                            .items_center()
+                            .rounded_md()
+                            .border(px(ROW_BORDER))
+                            .border_color(if focused {
+                                colors.focus
+                            } else {
+                                transparent_black()
+                            })
+                            .bg(if selected {
+                                colors.current
+                            } else {
+                                transparent_black()
+                            })
+                            .active(move |style| style.bg(colors.pressed))
+                            .on_click({
+                                let activate = activate.clone();
+                                move |_: &ClickEvent, window, cx| activate(window, cx)
+                            })
+                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                                activate(window, cx);
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(if selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(ink.opacity(alpha::MUTED_TEXT))
+                                    .child((index + 1).to_string()),
+                            ),
+                    );
                     if focused {
                         row = row.aria_active_descendant();
                     }
                     if selected {
                         // The fill alone is too faint to mark the current page.
                         // Offsets start inside the reserved focus outline.
-                        row = row.child(
-                            div()
-                                .absolute()
-                                .left(px(4.0 - ROW_BORDER))
-                                .top(px(row_height / 4.0 - ROW_BORDER))
-                                .bottom(px(row_height / 4.0 - ROW_BORDER))
-                                .w(px(3.0))
-                                .rounded_full()
-                                .bg(colors.indicator),
-                        );
+                        // It sits on the leading edge.
+                        let indicator = div()
+                            .absolute()
+                            .top(px(row_height / 4.0 - ROW_BORDER))
+                            .bottom(px(row_height / 4.0 - ROW_BORDER))
+                            .w(px(3.0))
+                            .rounded_full()
+                            .bg(colors.indicator);
+                        let inset = px(4.0 - ROW_BORDER);
+                        row = row.child(if crate::i18n::ui_direction().is_rtl() {
+                            indicator.right(inset)
+                        } else {
+                            indicator.left(inset)
+                        });
                     } else {
                         // Hover would hide the current page's fill.
                         row = row.hover(move |style| style.bg(colors.hover));
@@ -238,7 +246,7 @@ impl PageList {
             div()
                 .id("page-list")
                 .role(Role::ListBox)
-                .aria_label("Page list")
+                .aria_label(crate::i18n::PAGE_LIST.shared())
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(ReaderView::page_list_key))
                 .absolute()
@@ -257,7 +265,7 @@ impl PageList {
                         .px_4()
                         .py_3()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Page list"),
+                        .child(crate::i18n::PAGE_LIST.shared()),
                 )
                 .child(
                     div()
@@ -286,7 +294,7 @@ impl PageList {
                 .id("toggle-page-list")
                 .track_focus(&self.button_focus)
                 .role(Role::Button)
-                .aria_label("Page list")
+                .aria_label(crate::i18n::PAGE_LIST.shared())
                 .aria_expanded(open)
                 .aria_keyshortcuts("P")
                 .cursor(CursorStyle::PointingHand)
@@ -311,7 +319,7 @@ impl PageList {
                     div()
                         .border_b_1()
                         .border_color(ink.opacity(if open { 1.0 } else { 0.0 }))
-                        .child("Pages"),
+                        .child(crate::i18n::PAGES.shared()),
                 ),
         )
     }

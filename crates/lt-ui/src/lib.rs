@@ -2,6 +2,7 @@
 //! May use GPUI Kit and headless Leafturn model and service crates.
 
 pub mod export;
+pub mod i18n;
 #[cfg(target_os = "linux")]
 pub mod media_probe;
 pub mod pacing;
