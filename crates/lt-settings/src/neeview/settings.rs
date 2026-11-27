@@ -11,7 +11,7 @@ use lt_core::book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, Sele
 use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
 use serde_json::{Map, Value};
 
-use crate::native::SliderSettings;
+use crate::native::{ImageStandardSettings, SliderSettings};
 
 use super::props;
 use super::report::{Report, Why};
@@ -195,6 +195,23 @@ impl StagedSettings {
             },
             is_linked_film_strip: self
                 .flag(&at("IsSliderLinkedFilmStrip"), default.is_linked_film_strip),
+        }
+    }
+
+    /// The `Image.Standard` animation switches as native settings. A missing
+    /// key holds NeeView's default, on. The section's other keys have no
+    /// native setting and stay staged under their NeeView paths.
+    #[must_use]
+    pub fn image_standard(&self) -> ImageStandardSettings {
+        let default = ImageStandardSettings::default();
+        let flag = |name: &str, default| self.flag(&format!("Image.Standard.{name}"), default);
+        ImageStandardSettings {
+            is_animated_gif_enabled: flag("IsAnimatedGifEnabled", default.is_animated_gif_enabled),
+            is_animated_png_enabled: flag("IsAnimatedPngEnabled", default.is_animated_png_enabled),
+            is_animated_webp_enabled: flag(
+                "IsAnimatedWebpEnabled",
+                default.is_animated_webp_enabled,
+            ),
         }
     }
 

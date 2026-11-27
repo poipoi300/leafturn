@@ -78,7 +78,8 @@ impl Page {
 /// One setting: where it lives, what it is called and how it is edited.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Setting {
-    /// `Table.Key` in `settings.toml`.
+    /// `Table.Key` in `settings.toml`. The table may be dotted, as
+    /// `Image.Standard` is.
     pub path: &'static str,
     /// The page that shows it.
     pub page: Page,
@@ -210,13 +211,13 @@ impl Setting {
     /// The `settings.toml` table.
     #[must_use]
     pub fn table(&self) -> &'static str {
-        self.path.split_once('.').expect("paths are Table.Key").0
+        self.path.rsplit_once('.').expect("paths are Table.Key").0
     }
 
     /// The key within its table.
     #[must_use]
     pub fn key(&self) -> &'static str {
-        self.path.split_once('.').expect("paths are Table.Key").1
+        self.path.rsplit_once('.').expect("paths are Table.Key").1
     }
 
     /// The current value.
@@ -353,6 +354,10 @@ pub const HIDDEN: &[(&str, &str)] = &[
     (
         "BookSettingPolicy.EffectProfileId",
         "Leafturn has no effect profiles yet.",
+    ),
+    (
+        "Image.Standard.*",
+        "The reader shows the first frame of every animation until it plays them.",
     ),
 ];
 
@@ -1084,7 +1089,12 @@ mod tests {
     #[test]
     fn assigning_outside_the_schema_is_an_unknown_key() {
         let mut settings = NativeSettings::default();
-        for (table, key) in [("Window", "State"), ("View", "Stretch")] {
+        for (table, key) in [
+            ("Window", "State"),
+            ("View", "Stretch"),
+            ("Image", "Standard"),
+            ("Image.Standard", "IsAllFileSupported"),
+        ] {
             let issue = schema::assign(&mut settings, table, key, Value::Boolean(true));
             assert!(
                 matches!(&issue, Err(SettingIssue::UnknownKey(path)) if *path == format!("{table}.{key}")),

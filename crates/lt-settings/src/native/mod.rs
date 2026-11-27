@@ -48,6 +48,33 @@ pub struct NativeSettings {
     pub film_strip: FilmStripSettings,
     /// Whether the page slider is shown and how it behaves.
     pub slider: SliderSettings,
+    /// Which animated image containers play.
+    pub image_standard: ImageStandardSettings,
+}
+
+/// NeeView's `Config.Image.Standard`, narrowed to what the reader honours.
+///
+/// A switched-off container shows its first frame and schedules no frame
+/// timer, which is `lt_format_host::animation::Playback::Still`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageStandardSettings {
+    /// `Image.Standard.IsAnimatedGifEnabled`: whether an animated GIF plays.
+    pub is_animated_gif_enabled: bool,
+    /// `Image.Standard.IsAnimatedPngEnabled`: whether an APNG plays.
+    pub is_animated_png_enabled: bool,
+    /// `Image.Standard.IsAnimatedWebpEnabled`: whether an animated WebP plays.
+    pub is_animated_webp_enabled: bool,
+}
+
+impl Default for ImageStandardSettings {
+    /// NeeView 46.3's `ImageStandardConfig` initialiser.
+    fn default() -> Self {
+        Self {
+            is_animated_gif_enabled: true,
+            is_animated_png_enabled: true,
+            is_animated_webp_enabled: true,
+        }
+    }
 }
 
 /// NeeView's `Config.Slider`, narrowed to what the reader honours.
@@ -136,6 +163,7 @@ impl Default for NativeSettings {
             history: HistorySettings::default(),
             film_strip: FilmStripSettings::default(),
             slider: SliderSettings::default(),
+            image_standard: ImageStandardSettings::default(),
         }
     }
 }

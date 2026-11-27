@@ -11,7 +11,9 @@ use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
-use super::{FilmStripSettings, HistorySettings, NativeSettings, SliderSettings};
+use super::{
+    FilmStripSettings, HistorySettings, ImageStandardSettings, NativeSettings, SliderSettings,
+};
 use crate::neeview::schema::Schema;
 
 const VERSION: i64 = 1;
@@ -41,8 +43,13 @@ const THUMBNAIL_SIZE: &str = "ThumbnailSize";
 const IMAGE_WIDTH: &str = "ImageWidth";
 const SLIDER: &str = "Slider";
 const SLIDER_SOURCE: &str = "neeview-46.3-slider-config";
+/// `[Image.Standard]`, the one table nested in another.
+const IMAGE_STANDARD: &str = "Image.Standard";
+const IMAGE: &str = "Image";
+const STANDARD: &str = "Standard";
+const IMAGE_STANDARD_SOURCE: &str = "neeview-46.3-image-standard-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 12] = [
+pub(super) const TABLES: [&str; 13] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -55,6 +62,7 @@ pub(super) const TABLES: [&str; 12] = [
     HISTORY,
     FILM_STRIP,
     SLIDER,
+    IMAGE_STANDARD,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
@@ -157,6 +165,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     );
     let slider: SliderValues =
         read_table(document.remove(SLIDER), SLIDER, SLIDER_SOURCE, &mut issues);
+    let image_standard: ImageStandardValues = read_table(
+        take_image_standard(&mut document),
+        IMAGE_STANDARD,
+        IMAGE_STANDARD_SOURCE,
+        &mut issues,
+    );
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -198,6 +212,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
             image_width: film_strip.image_width,
         },
         slider: slider.settings(),
+        image_standard: image_standard.0,
     })
 }
 
@@ -300,6 +315,16 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             SLIDER.into(),
             Value::Table(write_table(slider, SLIDER_SOURCE)?),
         ),
+        (
+            IMAGE.into(),
+            Value::Table(Table::from_iter([(
+                STANDARD.into(),
+                Value::Table(write_table(
+                    ImageStandardValues(settings.image_standard),
+                    IMAGE_STANDARD_SOURCE,
+                )?),
+            )])),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -332,6 +357,7 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
             image_width: settings.film_strip.image_width,
         }),
         SLIDER => Table::try_from(SliderValues::of(settings)),
+        IMAGE_STANDARD => Table::try_from(ImageStandardValues(settings.image_standard)),
         _ => return None,
     };
     Some(full.expect("native settings serialize to a TOML table"))
@@ -406,6 +432,10 @@ pub(super) fn assign(
             let slider: SliderValues = full.try_into().map_err(invalid)?;
             validate_slider(&slider)?;
             settings.slider = slider.settings();
+        }
+        IMAGE_STANDARD => {
+            let ImageStandardValues(image_standard) = full.try_into().map_err(invalid)?;
+            settings.image_standard = image_standard;
         }
         _ => {
             let history: HistoryValues = full.try_into().map_err(invalid)?;
@@ -493,6 +523,22 @@ fn image_width_alias(table: Option<Value>) -> Option<Value> {
         table.insert(IMAGE_WIDTH.into(), width);
     }
     Some(Value::Table(table))
+}
+
+/// Takes `[Image.Standard]` out of the document. Other `Image` keys stay for
+/// the unknown-key report. An `Image` that is not a table is read in its
+/// place, so the issue names the table it should hold.
+fn take_image_standard(document: &mut Table) -> Option<Value> {
+    match document.remove(IMAGE)? {
+        Value::Table(mut image) => {
+            let standard = image.remove(STANDARD);
+            if !image.is_empty() {
+                document.insert(IMAGE.into(), Value::Table(image));
+            }
+            standard
+        }
+        other => Some(other),
+    }
 }
 
 fn report_unknown(path: String, value: Value, issues: &mut Vec<SettingIssue>) {
@@ -1021,6 +1067,22 @@ enum SliderDirectionDef {
 enum SliderMouseWheelActionDef {
     MovePage,
     CommandDependent,
+}
+
+/// The `ImageStandardConfig` values the reader acts on.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct ImageStandardValues(#[serde(with = "ImageStandardDef")] ImageStandardSettings);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ImageStandardSettings")]
+struct ImageStandardDef {
+    #[serde(rename = "IsAnimatedGifEnabled")]
+    is_animated_gif_enabled: bool,
+    #[serde(rename = "IsAnimatedPngEnabled")]
+    is_animated_png_enabled: bool,
+    #[serde(rename = "IsAnimatedWebpEnabled")]
+    is_animated_webp_enabled: bool,
 }
 
 /// The `PerformanceConfig` values the reader acts on.

@@ -24,6 +24,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 | `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
+| `Image.Standard` | Which animated image containers play | `neeview-46.3-image-standard-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -342,17 +343,28 @@ and never written back:
 
 | NeeView setting | Schema (46.3) | `settings.toml` | Import dry run |
 | --- | --- | --- | --- |
-| `Archive.Zip.IsFileWriteAccessEnabled`, `Image.Standard.IsAnimated{Gif,Png,Webp}Enabled` | read and written | unknown key | staged, not applied |
+| `Archive.Zip.IsFileWriteAccessEnabled` | read and written | unknown key | staged, not applied |
 | `View.IsLimitMove`, `View.IsMoveLockStart` | read only, retired in 46 | retired key | reported as legacy, which is upstream's outcome: its setters discard the value |
 | `View.AutoRotate`, `View.BaseScale`, `Performance.IsPreExtractToMemory` | not serialised, retired | retired key | reported as ignored by upstream |
 
-ZIP write access therefore stays `false` in Phase 1, and animated GIF and WebP
-pages show their first frame because the reader builds every page without
-animation. Animation, solid archives and the importer's converters for the
-remaining retired keys are Phase 2 and are tracked on their ledger rows
+ZIP write access therefore stays `false` in Phase 1. Solid archives and the
+importer's converters for the remaining retired keys are Phase 2 and are
+tracked on their ledger rows
 (converters in [#6](https://github.com/poipoi300/leafturn/issues/6)). A script
 `Config` map is not part of this file's contract; the runtime that would offer
 one is [#9](https://github.com/poipoi300/leafturn/issues/9).
+
+[#163](https://github.com/poipoi300/leafturn/issues/163) adds the optional
+`Image.Standard` table, NeeView's `Config.Image.Standard` narrowed to
+`IsAnimatedGifEnabled`, `IsAnimatedPngEnabled` and `IsAnimatedWebpEnabled`,
+booleans that default to `true` as upstream's do. It is the one nested table:
+the file writes it as `[Image.Standard]`, and every other `Image` key is
+unknown. A switched-off container shows its first frame and schedules no
+frame timer; [RFC 163](0163-animated-and-vector-stills.md) describes the
+playback. The importer reads the three values as typed settings. The
+reader shows the first frame of every animation until playback reaches the
+canvas, so the settings window does not list the keys yet, and the
+catalogue test names them as hidden with that reason.
 
 [#37](https://github.com/poipoi300/leafturn/issues/37) adds the optional `History`
 table with NeeView's `IsSaveHistory`, default `true`. It controls the
