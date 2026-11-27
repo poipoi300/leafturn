@@ -20,6 +20,13 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbr")
 }
 
+fn rar_fixture(name: &str) -> FileSource {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    FileSource::open(&path).unwrap()
+}
+
 fn worker() -> WorkerProvider {
     let mut spec = WorkerSpec::new(env!("CARGO_BIN_EXE_lt-archive-worker").into());
     spec.arena_bytes = u64::from(MEMBER_BYTES);
@@ -164,4 +171,53 @@ fn worker_reads_only_the_requested_member_and_applies_both_output_caps() {
             .starts_with(b"\x89PNG")
     );
     assert_eq!(session.describe(), Err(ProviderError::Unsupported));
+}
+
+#[test]
+fn confined_rar4_with_encrypted_headers_requires_a_password() {
+    let mut worker = worker();
+    let source = rar_fixture("rar4-encrypted-headers.rar");
+    let mut head = [0; 8];
+    source.read_at(0, &mut head).unwrap();
+    assert_eq!(worker.probe(&head, Some("book.cbr")).unwrap().score, 100);
+    assert_eq!(
+        worker.open(Box::new(source)).err(),
+        Some(ProviderError::PasswordRequired)
+    );
+}
+
+#[test]
+fn confined_rar4_lists_encrypted_members_and_reads_clear_neighbors() {
+    let source = rar_fixture("rar4-encrypted-members.rar");
+    let mut session = worker().open(Box::new(source)).unwrap();
+    let page = session.list(0, 10).unwrap();
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|entry| (entry.token, entry.raw_name.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (0, b"a.txt".as_slice()),
+            (1, b"b.txt".as_slice()),
+            (2, b"c.txt".as_slice()),
+            (3, b"d.txt".as_slice()),
+        ]
+    );
+    assert_eq!(page.next, None);
+    assert_eq!(
+        session.read_member(1, MEMBER_BYTES),
+        Err(ProviderError::PasswordRequired)
+    );
+    assert_eq!(
+        session.read_member(2, MEMBER_BYTES).unwrap(),
+        b"This is from c.txt"
+    );
+    assert_eq!(
+        session.read_member(3, MEMBER_BYTES),
+        Err(ProviderError::PasswordRequired)
+    );
+    assert_eq!(
+        session.read_member(0, MEMBER_BYTES).unwrap(),
+        b"This is from a.txt"
+    );
 }
