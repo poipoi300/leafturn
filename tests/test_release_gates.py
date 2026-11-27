@@ -1619,11 +1619,6 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
 def test_python_and_xtask_seeds_both_upgrade_through_the_catalog(tmp_path: Path):
     """Unmocked: a Python seed and `xtask gates seed` both survive `gates upgrade`."""
 
-    os.environ["CARGO_TARGET_DIR"] = "/dev/shm/lt-target-185"
-    os.environ["CARGO_INCREMENTAL"] = "0"
-    os.environ["CARGO_BUILD_JOBS"] = "4"
-    os.environ["RUSTC_WRAPPER"] = "sccache"
-    os.environ["RUSTUP_TOOLCHAIN"] = "1.100.0"
     book = tmp_path / "book.cbz"
     book.write_bytes(b"cbz")
 

@@ -404,6 +404,11 @@ The runs were ordered as follows:
 
 The profiles alternated which went first each round (ABBA).
 
+The measurements above used an 84 MiB decoded pool in the low-memory
+profile. The pool now allows 96 MiB of decoded pixels within the same 156 MiB
+combined decode cap. In the #196 follow-up, a low-memory run on the original
+200-page fixture reached full viewport resolution on all 114 spread turns.
+
 ## Reproduce
 
 ```sh

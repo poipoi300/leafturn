@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "linux"))]
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -48,8 +49,7 @@ impl FrameArena {
     /// `InvalidInput` when the descriptor holds fewer bytes than the layout
     /// needs, and `mmap` failures.
     pub fn map(fd: &OwnedFd, layout: FrameLayout) -> io::Result<Self> {
-        let file = File::from(fd.try_clone()?);
-        if file.metadata()?.len() < layout.total_bytes() {
+        if descriptor_len(fd)? < layout.total_bytes() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "frame arena is smaller than its layout",
@@ -57,7 +57,7 @@ impl FrameArena {
         }
         let len = usize::try_from(layout.total_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "arena too large"))?;
-        let map = MmapOptions::new().len(len).map_raw(&file)?;
+        let map = MmapOptions::new().len(len).map_raw(fd)?;
         Ok(Self { map, layout })
     }
 
@@ -105,6 +105,17 @@ impl FrameArena {
         };
         Some(write(bytes))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_len(fd: &OwnedFd) -> io::Result<u64> {
+    let stat = rustix::fs::fstat(fd)?;
+    Ok(u64::try_from(stat.st_size).unwrap_or(0))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn descriptor_len(fd: &OwnedFd) -> io::Result<u64> {
+    Ok(File::from(fd.try_clone()?).metadata()?.len())
 }
 
 #[cfg(all(test, target_os = "linux"))]

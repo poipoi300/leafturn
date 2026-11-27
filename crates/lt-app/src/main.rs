@@ -1802,7 +1802,7 @@ mod tests {
                 "--decode-workers",
                 "2",
                 "--decode-cache-mib",
-                "96",
+                "108",
                 "--prefetch-mib",
                 "0",
                 "--hide-page-loading",
@@ -1813,7 +1813,7 @@ mod tests {
             options.decode,
             Limits {
                 bytes: 168 * MIB,
-                decoded: 96 * MIB,
+                decoded: 108 * MIB,
                 prefetch: 0,
                 workers: 2,
                 ..Limits::low_memory()

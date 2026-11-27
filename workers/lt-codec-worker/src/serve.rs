@@ -164,8 +164,14 @@ pub fn handshake(
     Ok(arena)
 }
 
-fn single_threaded() -> std::io::Result<bool> {
-    Ok(std::fs::read_dir("/proc/self/task")?.count() == 1)
+/// Checks whether confinement can cover every thread in this process.
+///
+/// # Errors
+///
+/// IO errors when the process's task directory cannot be read.
+pub fn single_threaded() -> std::io::Result<bool> {
+    let mut tasks = std::fs::read_dir("/proc/self/task")?;
+    Ok(tasks.next().transpose()?.is_some() && tasks.next().transpose()?.is_none())
 }
 
 /// Serves calls until the host closes the connection.
@@ -280,6 +286,9 @@ pub fn serve(
             HostMessage::Close { session } => {
                 sessions.remove(&session);
                 continue;
+            }
+            HostMessage::Grant { .. } => {
+                return Err(WireError::Protocol("grant outside a buffer request"));
             }
             other @ (HostMessage::Hello { .. } | HostMessage::SinkReply(_)) => {
                 return Err(WireError::Protocol(unexpected(&other)));
