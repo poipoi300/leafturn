@@ -152,7 +152,12 @@ impl Store {
     ///
     /// [`StoreError::Missing`] or [`StoreError::Changed`], or the failure to
     /// make the sealed copy.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn sealed(&self, hash: PayloadHash) -> Result<std::os::fd::OwnedFd, StoreError> {
         use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
         use sha2::Digest as _;
@@ -240,13 +245,23 @@ impl Store {
 }
 
 /// Hashes the bytes it writes on to `inner`.
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 struct Hashing<W> {
     inner: W,
     digest: sha2::Sha256,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 impl<W: Write> Write for Hashing<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         use sha2::Digest as _;
@@ -309,7 +324,12 @@ mod tests {
         assert_eq!(store.verified_path(hash), Err(changed));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn a_sealed_copy_runs_the_checked_bytes_and_nothing_changes_it() {
         use std::os::fd::AsRawFd as _;

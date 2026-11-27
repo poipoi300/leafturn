@@ -218,16 +218,17 @@ Any later change to the manifest or the payload needs a new signature.
 `kind = "native"` plugins are worker executables that serve `lt:format`
 over Leafturn's worker protocol; see `workers/lt-codec-worker` and
 `providers/conformance/src/bin/example-worker.rs`. **Native plugins are off
-by default.** Leafturn cannot yet confine a worker before it runs, so a host
-runs them only when it opts in with `ManagerConfig::with_native`; until then
-a native plugin is listed as blocked and cannot be enabled, and
-`xtask plugin validate` still checks the package itself. Native plugins
-must request `fd` and stay off until the user approves their exact hash. The payload must be a
-binary the kernel runs directly, not a `#!` script. Leafturn starts it from
-a sealed copy of the approved binary, under the granted memory ceiling, and
-refuses one that has not confined itself with Landlock and seccomp before
-taking work; `lt-codec-worker` does that for you. Because a worker sets its
-own limits, users are told to enable native plugins only from publishers
-they trust. A system with `vm.memfd_noexec = 2` forbids running programs
-from memory, so native plugins fail to start there with "Permission
-denied". They run on Linux for now; macOS and Windows follow with #175.
+by default.** Applications opt in with `ManagerConfig::with_native`.
+`xtask plugin validate` can check packages before opt-in. Native plugins
+must request `fd` and require the user's approval of their exact hash.
+
+Supply a little-endian x86-64 or AArch64 ELF64 executable for the Linux host.
+Leafturn applies Landlock, seccomp, no-new-privileges and the granted memory
+ceiling before executing the sealed payload. The environment contains only
+the worker descriptor setting. Startup requires Landlock ABI V1 or later,
+seccomp and a configuration that permits execution from sealed memory.
+
+Static payloads receive no filesystem access grants. Dynamic GNU SDK
+payloads can use the system ELF interpreter and the standard libc, libgcc,
+libm, libdl, libpthread and librt runtime files. Link other dependencies
+statically. macOS and Windows support is tracked in #175.

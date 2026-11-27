@@ -52,7 +52,13 @@ impl Env {
     }
 
     /// The manager as an application opts in to native workers.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn manager(&self) -> PluginManager {
         PluginManager::open(self.config().with_native()).unwrap()
     }
@@ -182,7 +188,13 @@ fn decode_first(session: &mut dyn lt_format_api::Session) -> Result<Frame, Strin
 }
 
 /// Kills the process `pid` outright, as a crash would end it.
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn kill(pid: u32) {
     let killed = std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
@@ -193,7 +205,13 @@ fn kill(pid: u32) {
 
 /// Calls `attempt` until it succeeds, through the worker's restart
 /// backoff, checking on the way that the swapped store file never ran.
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn until_back<T>(marker: &Path, mut attempt: impl FnMut() -> Result<T, String>) -> T {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -209,8 +227,14 @@ fn until_back<T>(marker: &Path, mut attempt: impl FnMut() -> Result<T, String>) 
 }
 
 /// The live children of this process started from a sealed copy, which
-/// run as `/proc/self/fd/<n>`.
-#[cfg(target_os = "linux")]
+/// run with `leafturn-plugin` as argv[0].
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn sealed_workers() -> Vec<u32> {
     let parent = format!("PPid:\t{}", std::process::id());
     let mut found = Vec::new();
@@ -225,8 +249,8 @@ fn sealed_workers() -> Vec<u32> {
         let ours = fs::read_to_string(path.join("status"))
             .is_ok_and(|status| status.lines().any(|line| line == parent));
         // A reaped or zombie child has no command line left.
-        let sealed = fs::read(path.join("cmdline"))
-            .is_ok_and(|cmdline| cmdline.starts_with(b"/proc/self/fd/"));
+        let sealed =
+            fs::read(path.join("cmdline")).is_ok_and(|cmdline| cmdline == b"leafturn-plugin\0");
         if ours && sealed {
             found.push(pid);
         }
@@ -424,7 +448,13 @@ fn the_sdk_starter_passes_the_validator_and_conformance_and_decodes_book_pages()
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn an_unsigned_native_worker_runs_only_its_exact_approved_binary() {
     use conformance::ExamplePng;

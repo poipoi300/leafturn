@@ -34,6 +34,14 @@ use rustix::fs::{MemfdFlags, SealFlags};
 
 use crate::deadline::CallDeadlines;
 
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod sealed;
+
 /// Bytes of worker stderr kept for diagnostics (PLAN §6.3).
 const STDERR_TAIL: usize = 4 << 10;
 
@@ -157,7 +165,7 @@ pub struct WorkerStats {
     pub last_deadline_kill: Option<DeadlineKill>,
     /// Whether the worker is disabled for the session.
     pub disabled: bool,
-    /// What the last worker reported about its confinement.
+    /// The last worker's host-applied or self-reported confinement.
     pub confinement: Confinement,
     /// The last [`STDERR_TAIL`] bytes of stderr from the last failed worker.
     pub stderr_tail: String,
@@ -179,6 +187,48 @@ struct Process {
 
 /// How long a worker may take to exit after its connection closes.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+#[derive(Clone)]
+enum WorkerLaunch {
+    Bundled,
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    Sealed(Arc<sealed::SealedLaunch>),
+}
+
+impl WorkerLaunch {
+    fn report(&self) -> Option<Confinement> {
+        match self {
+            Self::Bundled => None,
+            #[cfg(all(
+                target_os = "linux",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Self::Sealed(launch) => Some(launch.report()),
+        }
+    }
+
+    /// Runs with stdio, IPC and resource limits installed in the child.
+    unsafe fn exec(&self) -> std::io::Result<()> {
+        match self {
+            Self::Bundled => Ok(()),
+            #[cfg(all(
+                target_os = "linux",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            // SAFETY: the caller runs in the prepared single-threaded child.
+            Self::Sealed(launch) => unsafe { launch.exec() },
+        }
+    }
+}
 
 impl ChildProcess {
     /// Starts `program` with `connection` on [`WORKER_FD`], no core dumps, a
@@ -203,12 +253,45 @@ impl ChildProcess {
         cpus: &[usize],
         env: &[(std::ffi::OsString, std::ffi::OsString)],
     ) -> std::io::Result<Self> {
-        let child_fd = connection.as_raw_fd();
+        Self::spawn_command(
+            program,
+            args,
+            connection,
+            memory,
+            cpus,
+            env,
+            WorkerLaunch::Bundled,
+        )
+    }
+
+    fn spawn_command(
+        program: &std::path::Path,
+        args: &[std::ffi::OsString],
+        connection: &UnixStream,
+        memory: Option<u64>,
+        cpus: &[usize],
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
+        launch: WorkerLaunch,
+    ) -> std::io::Result<Self> {
+        // If a standard descriptor was closed in the host, Command's stdio
+        // setup may overwrite it before our pre_exec hook runs.
+        let sealed = launch.report().is_some();
+        let reserved = (connection.as_raw_fd() < WORKER_FD)
+            .then(|| rustix::io::fcntl_dupfd_cloexec(connection, WORKER_FD + 1))
+            .transpose()?;
+        let child_fd = reserved
+            .as_ref()
+            .map_or_else(|| connection.as_raw_fd(), AsRawFd::as_raw_fd);
         let mut command = Command::new(program);
-        command.envs(env.iter().map(|(name, value)| (name, value)));
+        if sealed {
+            command.env_clear();
+        } else {
+            command
+                .args(args)
+                .envs(env.iter().map(|(name, value)| (name, value)))
+                .env(WORKER_FD_ENV, WORKER_FD.to_string());
+        }
         command
-            .args(args)
-            .env(WORKER_FD_ENV, WORKER_FD.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -224,8 +307,7 @@ impl ChildProcess {
         let pinned = !cpus.is_empty();
         // SAFETY: the closure runs between fork and exec and calls only
         // async-signal-safe functions (dup2, fcntl, prctl, setrlimit,
-        // sched_setaffinity). A worker gets no core dumps: they would delay
-        // crash detection and could hold decoded user content.
+        // sched_setaffinity) and the sealed launch's prebuilt syscall setup.
         unsafe {
             command.pre_exec(move || {
                 if child_fd == WORKER_FD {
@@ -238,6 +320,7 @@ impl ChildProcess {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // Core dumps delay crash detection and may hold decoded content.
                 let no_core = libc::rlimit {
                     rlim_cur: 0,
                     rlim_max: 0,
@@ -263,7 +346,7 @@ impl ChildProcess {
                 {
                     return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
+                launch.exec()
             });
         }
         let mut child = spawn_child(command)?;
@@ -344,6 +427,7 @@ impl Process {
 
 struct Supervisor {
     spec: WorkerSpec,
+    launch: WorkerLaunch,
     process: Option<Process>,
     info: Option<ProviderInfo>,
     generation: u64,
@@ -423,13 +507,14 @@ impl Supervisor {
     fn spawn(&mut self) -> Result<(), StartError> {
         let (arena_file, arena_map) = arena(self.spec.arena_bytes)?;
         let (ours, theirs) = UnixStream::pair()?;
-        let child = ChildProcess::spawn_with(
+        let child = ChildProcess::spawn_command(
             &self.spec.program,
             &self.spec.args,
             &theirs,
             self.spec.memory_bytes,
             &[],
             &self.spec.env,
+            self.launch.clone(),
         )?;
         drop(theirs);
         let process = Process {
@@ -438,10 +523,11 @@ impl Supervisor {
             arena: arena_map,
         };
         self.stats.spawns += 1;
+        let host_confinement = self.launch.report();
         let hello = HostMessage::Hello {
             protocol: PROTOCOL_VERSION,
             arena_bytes: self.spec.arena_bytes,
-            confine: self.spec.confine,
+            confine: host_confinement.is_none() && self.spec.confine,
         };
         let deadline = Instant::now() + self.spec.deadlines.start;
         let ack = process
@@ -477,7 +563,10 @@ impl Supervisor {
             process.stop();
             return Err(StartError::Identity(info.id, known.id.clone()));
         }
-        if self.spec.confine
+        let confinement = host_confinement.unwrap_or(confinement);
+        // The unreaped child retains its PID for this check. For sealed launches,
+        // Landlock is attested by the successful pre-exec setup syscall.
+        if (self.spec.confine || host_confinement.is_some())
             && !confinement_holds(&confinement, kernel_confined(&process.process.child))
         {
             process.stop();
@@ -715,8 +804,36 @@ impl WorkerProvider {
     ///
     /// [`StartError`] when the first worker does not come up.
     pub fn start(spec: WorkerSpec) -> Result<Self, StartError> {
+        Self::start_with_launch(spec, WorkerLaunch::Bundled)
+    }
+
+    /// Starts an installed plugin with a sealed executable and a mandatory memory cap.
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn start_sealed(
+        payload: OwnedFd,
+        memory_bytes: u64,
+        deadlines: CallDeadlines,
+    ) -> Result<Self, StartError> {
+        let sealed = Arc::new(sealed::SealedLaunch::prepare(payload)?);
+        let spec = WorkerSpec {
+            memory_bytes: Some(memory_bytes),
+            deadlines,
+            // Command needs an executable path. The pre-exec hook enters the sealed
+            // payload or returns an error, and this directory cannot be executed.
+            ..WorkerSpec::new(PathBuf::from("/"))
+        };
+        Self::start_with_launch(spec, WorkerLaunch::Sealed(sealed))
+    }
+
+    fn start_with_launch(spec: WorkerSpec, launch: WorkerLaunch) -> Result<Self, StartError> {
         let mut supervisor = Supervisor {
             spec,
+            launch,
             process: None,
             info: None,
             generation: 0,
