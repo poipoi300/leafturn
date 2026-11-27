@@ -9,7 +9,7 @@
 //! Linux only; macOS (`shm_open`, Seatbelt) and Windows (`DuplicateHandle`,
 //! Job Object) follow the same protocol and are design-only for now.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -20,6 +20,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use lt_format_api::scene::{
+    MAX_SCENE_GRANTS, MAX_SCENE_SOURCE_BYTES, SceneBounds, is_normalized_buffer_path,
+};
 use lt_format_api::transport::Channel;
 use lt_format_api::wire::{
     Confinement, HostMessage, PROTOCOL_VERSION, WORKER_FD, WORKER_FD_ENV, WireError, WorkerMessage,
@@ -638,8 +641,20 @@ impl Supervisor {
         request: &HostMessage,
         fd: Option<BorrowedFd<'_>>,
         deadline: Duration,
-        mut sink: Option<&mut dyn FrameSink>,
+        sink: Option<&mut dyn FrameSink>,
     ) -> Result<WorkerMessage, ProviderError> {
+        self.exchange_inner(request, fd, deadline, sink, None)
+            .map(|(message, _)| message)
+    }
+
+    fn exchange_inner(
+        &mut self,
+        request: &HostMessage,
+        fd: Option<BorrowedFd<'_>>,
+        deadline: Duration,
+        mut sink: Option<&mut dyn FrameSink>,
+        grants: Option<&BTreeMap<String, OwnedFd>>,
+    ) -> Result<(WorkerMessage, Option<SceneBounds>), ProviderError> {
         self.ensure_running()?;
         let started_at = Instant::now();
         let deadline = started_at + deadline;
@@ -650,6 +665,8 @@ impl Supervisor {
             None => &[],
         };
         let sent = process.channel.send(request, fds);
+        let mut grant_requests = 0_usize;
+        let mut seen_bounds = None;
         let result = sent.and_then(|()| {
             loop {
                 let message = match process.channel.recv::<WorkerMessage>(Some(deadline)) {
@@ -657,6 +674,36 @@ impl Supervisor {
                     Ok(_) => break Err(WireError::Protocol("worker sent a descriptor")),
                     Err(error) => break Err(error),
                 };
+                if let WorkerMessage::GrantRequest { uri } = &message {
+                    let Some(grants) = grants else {
+                        break Err(WireError::Protocol("grant request outside open"));
+                    };
+                    grant_requests += 1;
+                    if grant_requests > MAX_SCENE_GRANTS {
+                        break Err(WireError::Protocol("too many grant requests during open"));
+                    }
+                    let granted = is_normalized_buffer_path(uri)
+                        .then(|| grants.get(uri))
+                        .flatten();
+                    let sent = if let Some(granted) = granted {
+                        process
+                            .channel
+                            .send(&HostMessage::Grant { ok: true }, &[granted.as_fd()])
+                    } else {
+                        process.channel.send(&HostMessage::Grant { ok: false }, &[])
+                    };
+                    if let Err(error) = sent {
+                        break Err(error);
+                    }
+                    continue;
+                }
+                if let WorkerMessage::SceneMeta(bounds) = message {
+                    if grants.is_none() || seen_bounds.is_some() {
+                        break Err(WireError::Protocol("unexpected scene metadata"));
+                    }
+                    seen_bounds = Some(bounds);
+                    continue;
+                }
                 let reply = match message {
                     WorkerMessage::Reserve(shape) => {
                         output.reserve(sink.as_deref_mut(), &shape, process.arena.len())
@@ -679,7 +726,9 @@ impl Supervisor {
                 }
             }
         });
-        result.map_err(|error| self.fail(&error, Some((started_at, deadline))))
+        result
+            .map(|message| (message, seen_bounds))
+            .map_err(|error| self.fail(&error, Some((started_at, deadline))))
     }
 
     /// A protocol violation by a live worker: kill it like a crash.
@@ -857,6 +906,56 @@ impl WorkerProvider {
         lock(&self.shared).stats.clone()
     }
 
+    /// Opens a logical session with its own set of canonical relative buffer grants.
+    ///
+    /// Grants stay with this session and are reused if the worker restarts.
+    ///
+    /// # Errors
+    ///
+    /// Source preparation, grant validation or worker open failures.
+    pub fn open_with_grants(
+        &self,
+        source: Box<dyn ByteSource>,
+        grants: BTreeMap<String, OwnedFd>,
+    ) -> Result<WorkerSession, ProviderError> {
+        crate::scene::validate_grants(&grants)?;
+        let len = source.len();
+        let scene = self.info.media == [lt_format_api::MediaClass::Model3d];
+        let mut spool_bytes = lock(&self.shared).spec.spool_bytes;
+        if scene {
+            spool_bytes = spool_bytes.min(MAX_SCENE_SOURCE_BYTES as u64);
+            if len.is_some_and(|len| len > MAX_SCENE_SOURCE_BYTES as u64) {
+                return Err(ProviderError::LimitExceeded(Limit::ReadBytes));
+            }
+        }
+        let fd = match source.descriptor() {
+            Some(fd) => {
+                // Seccomp allows write on held descriptors, so a writable one
+                // would hand the worker the user's file.
+                let mode = rustix::fs::fcntl_getfl(fd)
+                    .map_err(|error| ProviderError::DependencyMissing(error.to_string()))?;
+                if mode & rustix::fs::OFlags::ACCMODE != rustix::fs::OFlags::RDONLY {
+                    return Err(ProviderError::DependencyMissing(
+                        "source descriptor is writable".into(),
+                    ));
+                }
+                fd.try_clone_to_owned()
+                    .map_err(|error| ProviderError::DependencyMissing(error.to_string()))?
+            }
+            None => spool(&*source, spool_bytes)?,
+        };
+        let mut session = WorkerSession {
+            shared: Arc::clone(&self.shared),
+            fd,
+            len,
+            remote: None,
+            grants,
+            scene_bounds: None,
+        };
+        session.remote(&mut lock(&self.shared))?;
+        Ok(session)
+    }
+
     /// The running worker's process ID.
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
@@ -868,7 +967,7 @@ impl WorkerProvider {
 }
 
 /// Copies a source without a descriptor into a sealed memfd.
-fn spool(source: &dyn ByteSource, limit: u64) -> Result<OwnedFd, ProviderError> {
+pub(crate) fn spool(source: &dyn ByteSource, limit: u64) -> Result<OwnedFd, ProviderError> {
     let io = |error: std::io::Error| ProviderError::DependencyMissing(format!("spool: {error}"));
     let fd = rustix::fs::memfd_create(
         "lt-worker-source",
@@ -924,43 +1023,28 @@ impl FormatProvider for WorkerProvider {
     }
 
     fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
-        let len = source.len();
-        let fd = match source.descriptor() {
-            Some(fd) => {
-                // Seccomp allows write on held descriptors, so a writable one
-                // would hand the worker the user's file.
-                let mode = rustix::fs::fcntl_getfl(fd)
-                    .map_err(|error| ProviderError::DependencyMissing(error.to_string()))?;
-                if mode & rustix::fs::OFlags::ACCMODE != rustix::fs::OFlags::RDONLY {
-                    return Err(ProviderError::DependencyMissing(
-                        "source descriptor is writable".into(),
-                    ));
-                }
-                fd.try_clone_to_owned()
-                    .map_err(|error| ProviderError::DependencyMissing(error.to_string()))?
-            }
-            None => spool(&*source, lock(&self.shared).spec.spool_bytes)?,
-        };
-        let mut session = WorkerSession {
-            shared: Arc::clone(&self.shared),
-            fd,
-            len,
-            remote: None,
-        };
-        session.remote(&mut lock(&self.shared))?;
-        Ok(Box::new(session))
+        self.open_with_grants(source, BTreeMap::new())
+            .map(|session| Box::new(session) as Box<dyn Session>)
     }
 }
 
 /// A session that survives worker restarts by reopening its descriptor.
-struct WorkerSession {
+pub struct WorkerSession {
     shared: Arc<Mutex<Supervisor>>,
     fd: OwnedFd,
     len: Option<u64>,
     remote: Option<(u64, u32)>,
+    grants: BTreeMap<String, OwnedFd>,
+    scene_bounds: Option<SceneBounds>,
 }
 
 impl WorkerSession {
+    /// Bounds reported on the most recent successful open of this session.
+    #[must_use]
+    pub const fn scene_bounds(&self) -> Option<SceneBounds> {
+        self.scene_bounds
+    }
+
     fn remote(&mut self, supervisor: &mut Supervisor) -> Result<u32, ProviderError> {
         supervisor.ensure_running()?;
         if let Some((generation, id)) = self.remote
@@ -975,10 +1059,23 @@ impl WorkerSession {
             len: self.len,
         };
         let deadline = supervisor.spec.deadlines.open;
-        match supervisor.exchange(&request, Some(self.fd.as_fd()), deadline, None)? {
+        let (reply, bounds) = supervisor.exchange_inner(
+            &request,
+            Some(self.fd.as_fd()),
+            deadline,
+            None,
+            Some(&self.grants),
+        )?;
+        match reply {
             WorkerMessage::Opened(result) => result?,
             _ => return Err(supervisor.violation("open answered out of turn")),
         }
+        self.scene_bounds = bounds
+            .map(SceneBounds::checked)
+            .transpose()
+            .inspect_err(|_| {
+                supervisor.violation("invalid scene metadata");
+            })?;
         self.remote = Some((supervisor.generation, id));
         Ok(id)
     }

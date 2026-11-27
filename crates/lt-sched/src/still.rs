@@ -160,7 +160,10 @@ impl Limits {
             bytes: 156 * MIB,
             input: 24 * MIB,
             scratch: 48 * MIB,
-            decoded: 84 * MIB,
+            // Once decode scratch is released, both pages of a spread can
+            // keep their pyramids, their fallback previews and visible tiles.
+            // The combined cap still applies while a decode is in flight.
+            decoded: 96 * MIB,
             prefetch: 42 * MIB,
             workers: 4,
             // 32 MiB scaled by 192/512, the low-memory share of the host budget.

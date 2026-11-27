@@ -22,6 +22,10 @@ wit-component = "0.263.0"
 [lints]
 workspace = true
 
+# Workspace tests enable the scene worker's mock peer without shipping it.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+lt-scene-worker = { path = "../../workers/lt-scene-worker", version = "0.1.0", features = ["fixtures"] }
+
 [dev-dependencies]
 lt-core.workspace = true
 lt-epub = { path = "../lt-epub", version = "0.1.0", features = ["builder"] }

@@ -32,4 +32,4 @@ pub use confine::{Allowances, confine, confine_with};
 ))]
 pub use pre_exec::{ExecConfinement, SEALED_EXEC_FLAGS};
 #[cfg(target_os = "linux")]
-pub use serve::{handshake, run, serve};
+pub use serve::{handshake, run, serve, single_threaded};
