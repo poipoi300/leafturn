@@ -7,10 +7,13 @@ use crate::csharp::decl::{self, EnumMember, Member, MemberKind};
 use crate::csharp::lexer::{Source, TokenKind};
 use crate::csharp::{ScanError, SourceTree, TypeRef};
 
-use super::props::{self, Obsolete};
+use super::commands::{Parameter, extract_polymorphic_parameters};
+use super::props::{self, Enums, Obsolete};
 
 /// File that registers the drag actions.
 pub const DRAG_ACTION_TABLE: &str = "NeeView/MouseInput/DragActionTable.cs";
+/// File that lists the polymorphic drag-action parameter types.
+pub const DRAG_ACTION_PARAMETERS: &str = "NeeView/MouseInput/DragActionParameter.cs";
 /// Directory of drag action classes.
 pub const DRAG_ACTIONS: &str = "NeeView/MouseInput/DragActions/";
 /// Directory of side panel classes.
@@ -186,6 +189,20 @@ fn drag_action(
         start = end + 1;
     }
     Ok(action)
+}
+
+/// Extracts the polymorphic drag-action parameter types from
+/// `JsonDragActionParameterConverter` in converter order.
+pub fn drag_parameters(
+    tree: &SourceTree,
+    enums: &mut Enums,
+) -> Result<Vec<(String, Parameter)>, ScanError> {
+    extract_polymorphic_parameters(
+        tree,
+        enums,
+        DRAG_ACTION_PARAMETERS,
+        "JsonDragActionParameterConverter",
+    )
 }
 
 /// A class that implements `IPanel`.
@@ -641,6 +658,30 @@ pub(crate) mod tests {
                     private DragActionTable() {
                         var list = new List<DragAction>() { new MoveDragAction(), new GestureDragAction(GestureDragActionName), new NamedDragAction("Other") };
                     }
+                }"#,
+            ),
+            (
+                DRAG_ACTION_PARAMETERS,
+                r#"public partial class DragActionParameter { }
+                public partial class SensitiveDragActionParameter : DragActionParameter {
+                    private double _sensitivity = 1.0;
+                    public double Sensitivity { get { return _sensitivity; } set { SetProperty(ref _sensitivity, value); } }
+                }
+                public partial class MoveDragActionParameter : DragActionParameter {
+                    private bool _isInertiaEnabled = true;
+                    public bool IsInertiaEnabled { get { return _isInertiaEnabled; } set { SetProperty(ref _isInertiaEnabled, value); } }
+                }
+                public partial class MoveScaleDragActionParameter : SensitiveDragActionParameter {
+                    private bool _isInertiaEnabled = true;
+                    public bool IsInertiaEnabled { get { return _isInertiaEnabled; } set { SetProperty(ref _isInertiaEnabled, value); } }
+                }
+                public sealed class JsonDragActionParameterConverter {
+                    private const string _typeNamePostfix = "DragActionParameter";
+                    private readonly static JsonDerivedTypeData[] _knownTypes = [
+                        new(typeof(MoveScaleDragActionParameter)),
+                        new(typeof(MoveDragActionParameter)),
+                        new(typeof(SensitiveDragActionParameter)),
+                    ];
                 }"#,
             ),
             (
@@ -1142,5 +1183,33 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("type `None`")
         );
+    }
+
+    #[test]
+    fn drag_parameters_extracts_all_three_types_with_inherited_properties() {
+        let mut enums = Enums::new();
+        let params = drag_parameters(&tree(), &mut enums).unwrap();
+        let keys: Vec<&str> = params.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["MoveScale", "Move", "Sensitive"]);
+        let move_scale = &params[0].1;
+        assert_eq!(move_scale.class, "MoveScaleDragActionParameter");
+        let props: Vec<(&str, &str)> = move_scale
+            .properties
+            .iter()
+            .map(|p| (p.name.as_str(), p.ty.as_str()))
+            .collect();
+        assert_eq!(
+            props,
+            [("Sensitivity", "double"), ("IsInertiaEnabled", "bool")]
+        );
+        assert_eq!(params[1].1.class, "MoveDragActionParameter");
+        assert_eq!(params[1].1.properties.len(), 1);
+        assert_eq!(params[2].1.class, "SensitiveDragActionParameter");
+        assert_eq!(params[2].1.properties.len(), 1);
+
+        let message = error_with(DRAG_ACTION_PARAMETERS, "_knownTypes", "_missing", |tree| {
+            drag_parameters(tree, &mut Enums::new()).err()
+        });
+        assert!(message.contains("_knownTypes"), "{message}");
     }
 }

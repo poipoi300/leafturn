@@ -3,16 +3,17 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use lt_catalog::library::{Located, LocatorKey, RecordKind, Resolution, Timestamp, TreeLeafId};
 use lt_core::book_setting::{
     AutoRotate, BookSetting, PageMode, PageSelectMode, PageSortMode, ReadOrder, SelectMode,
 };
+use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
 use lt_settings::neeview::commands::{Origin, Script};
 use lt_settings::neeview::paths::{Entry, PathMap, PathStyle, Probe};
-use lt_settings::neeview::report::Why;
+use lt_settings::neeview::report::{DeclineCategory, Why};
 use lt_settings::neeview::schema::Schema;
 use lt_settings::neeview::source::Profile;
 use lt_settings::neeview::{ImportError, ImportPlan, StagedProfile, Whole, dry_run};
@@ -64,14 +65,13 @@ fn backup_entries(directory: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 fn backup_zip(entries: &[(String, Vec<u8>)]) -> Cursor<Vec<u8>> {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut builder = ZipBuilder::new(Cursor::new(Vec::new()));
     for (name, bytes) in entries {
-        writer
-            .start_file(name.as_str(), zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(bytes).unwrap();
+        let mut spec = MemberSpec::stored(name.as_bytes());
+        spec.storage = Storage::Deflated;
+        builder.add(spec, bytes).unwrap();
     }
-    let mut cursor = writer.finish().unwrap();
+    let mut cursor = builder.finish(&[], Zip64::Auto).unwrap();
     cursor.set_position(0);
     cursor
 }
@@ -96,6 +96,7 @@ fn current_plan(map: &PathMap) -> ImportPlan {
     .unwrap()
 }
 
+// Name kept to match the ledger reference; search histories are now staged too.
 #[test]
 fn current_profile_stages_every_file_with_nothing_lost_but_the_search_history() {
     let plan = current_plan(&no_map());
@@ -138,17 +139,29 @@ fn current_profile_stages_every_file_with_nothing_lost_but_the_search_history() 
             ("playlists", 1),
             ("quick access entries", 3),
             ("quick access folders", 1),
-            ("scripts (disabled until reviewed)", 2),
+            ("scripts found", 2),
+            ("search history entries", 1),
             ("settings changed from default", 16),
             ("themes", 1),
         ]
     );
-    let unmapped: Vec<_> = report
-        .unmapped
-        .iter()
-        .map(|unmapped| (unmapped.at.as_str(), unmapped.why.clone()))
-        .collect();
-    assert_eq!(unmapped, [("BookshelfSearchHistory", Why::NotStaged)]);
+    assert!(report.unmapped.is_empty());
+    assert!(
+        report
+            .declined
+            .iter()
+            .any(|item| item.file == "Themes/Paper.json")
+    );
+    assert!(
+        report
+            .declined
+            .iter()
+            .any(|item| item.file.starts_with("Scripts/"))
+    );
+    assert_eq!(
+        plan.search_histories.get("BookshelfSearchHistory"),
+        Some(&vec!["vol".to_owned()])
+    );
     assert_eq!(report.conflicts, []);
     assert_eq!(plan.themes.iter().collect::<Vec<_>>(), ["Paper.json"]);
 }
@@ -527,6 +540,41 @@ fn import(files: &[(&str, &str)]) -> ImportPlan {
             .map(|&(name, text)| (name.to_owned(), text.as_bytes().to_vec())),
     );
     dry_run(&profile, &mini_schema(), &no_map(), None).unwrap()
+}
+
+#[test]
+fn search_history_keeps_valid_unique_words_and_reports_the_exact_mistyped_entries() {
+    let plan = import(&[(
+        "History.json",
+        r#"{
+            "Format": "NeeView.History/46.3.0",
+            "BookshelfSearchHistory": ["volume 2", "", "volume 1", "volume 2", 42],
+            "BookmarkSearchHistory": [""],
+            "PageListSearchHistory": "cover"
+        }"#,
+    )]);
+    assert_eq!(
+        plan.search_histories,
+        BTreeMap::from([(
+            "BookshelfSearchHistory".to_owned(),
+            vec!["volume 2".to_owned(), "volume 1".to_owned()],
+        )])
+    );
+    assert_eq!(plan.report.counts.get("search history entries"), Some(&2));
+    let [word, list] = plan.report.unmapped.as_slice() else {
+        panic!("expected two mistyped entries: {:?}", plan.report.unmapped);
+    };
+    assert_eq!(word.file, "History.json");
+    assert_eq!(word.at, "BookshelfSearchHistory[4]");
+    assert!(matches!(
+        word.why,
+        Why::WrongType {
+            expected: "a string"
+        }
+    ));
+    assert_eq!(list.file, "History.json");
+    assert_eq!(list.at, "PageListSearchHistory");
+    assert!(matches!(list.why, Why::WrongType { expected: "a list" }));
 }
 
 fn shortcuts(profile: &StagedProfile) -> Vec<(&str, &str)> {
@@ -1052,8 +1100,11 @@ fn legacy_profile_is_brought_up_to_46_3() {
             ("Config.Pagemark", Why::IgnoredByUpstream),
             ("Config.Mystery", Why::UnknownKey),
             ("Commands.ToggleVisibleTitleBar", Why::UnknownCommand),
-            ("SearchHistory", Why::NotStaged),
         ]
+    );
+    assert_eq!(
+        plan.search_histories.get("SearchHistory"),
+        Some(&vec!["vol".to_owned()])
     );
 
     let commands = &plan.keymap.commands;
@@ -1675,6 +1726,100 @@ fn the_slider_section_is_staged_and_read_as_native_slider_settings() {
 }
 
 #[test]
+fn cache_binaries_and_windows_features_are_explicitly_declined_never_dropped_silently() {
+    let entries = vec![
+        (
+            "UserSetting.json".to_owned(),
+            br#"{
+                "Format": "NeeView/46.3.0",
+                "Config": {
+                    "Susie": { "IsEnabled": true },
+                    "Image": { "Standard": { "UseWicInformation": true } },
+                    "Archive": { "SevenZip": { "X64DllPath": "C:\\Tools\\7z.dll" } },
+                    "Thumbnail": { "ThumbnailCacheFilePath": "C:\\NeeView\\Cache.db" }
+                },
+                "DragActions": {
+                    "Move": { "Parameter": { "$type": "Move", "IsInertiaEnabled": true } },
+                    "ScaleSlider": { "Parameter": { "$type": "Sensitive", "Sensitivity": 1.25 } },
+                    "MoveScale": { "Parameter": { "$type": "MoveScale", "Sensitivity": 0.9, "IsInertiaEnabled": false } }
+                },
+                "ContextMenu": { "Children": [] },
+                "SusiePlugins": { "ifjpeg.spi": { "IsEnabled": true } }
+            }"#
+            .to_vec(),
+        ),
+        (
+            "History.json".to_owned(),
+            br#"{
+                "Format": "NeeView.History/46.3.0",
+                "Items": [],
+                "BookshelfSearchHistory": ["alpha", "beta", "alpha"],
+                "BookmarkSearchHistory": ["fav"]
+            }"#
+            .to_vec(),
+        ),
+        ("Cache.db".to_owned(), b"NOT_READ_BINARY_CACHE".to_vec()),
+        (
+            r"Plugins\ifjpeg.spi".to_owned(),
+            b"MZ_FAKE_SUSIE_BINARY".to_vec(),
+        ),
+    ];
+    let profile = Profile::from_zip(backup_zip(&entries)).unwrap();
+    assert!(profile.file("Cache.db").is_none());
+    assert!(profile.file("Plugins/ifjpeg.spi").is_none());
+
+    let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+    assert!(plan.report.unmapped.is_empty());
+    assert_eq!(plan.keymap.drag_actions.len(), 3);
+    assert_eq!(
+        plan.search_histories["BookshelfSearchHistory"],
+        vec!["alpha", "beta"]
+    );
+    assert_eq!(plan.search_histories["BookmarkSearchHistory"], vec!["fav"]);
+
+    let declined: Vec<_> = plan
+        .report
+        .declined
+        .iter()
+        .map(|item| (item.at.as_str(), item.category))
+        .collect();
+    assert_eq!(
+        declined,
+        [
+            ("Config.Susie.IsEnabled", DeclineCategory::Susie),
+            (
+                "Config.Image.Standard.UseWicInformation",
+                DeclineCategory::Wic
+            ),
+            (
+                "Config.Archive.SevenZip.X64DllPath",
+                DeclineCategory::WindowsOnly
+            ),
+            (
+                "Config.Thumbnail.ThumbnailCacheFilePath",
+                DeclineCategory::CacheOrBinary
+            ),
+            ("ContextMenu", DeclineCategory::UnsupportedFeature),
+            ("SusiePlugins", DeclineCategory::Susie),
+            ("Cache.db", DeclineCategory::CacheOrBinary),
+            ("Plugins/ifjpeg.spi", DeclineCategory::CacheOrBinary),
+            ("DragActions.Move", DeclineCategory::UnsupportedFeature),
+            ("DragActions.MoveScale", DeclineCategory::UnsupportedFeature),
+            (
+                "DragActions.ScaleSlider",
+                DeclineCategory::UnsupportedFeature
+            ),
+        ]
+    );
+
+    let mut staged = StagedProfile::default();
+    let first = plan.apply(&mut staged);
+    assert_eq!(first.search_histories_changed, 3);
+    let second = plan.apply(&mut staged);
+    assert!(second.is_noop());
+}
+
+#[test]
 fn playlists_stage_as_neeview_and_the_catalog_read_them() {
     let old = json!({ "Format": "NeeView.Playlist/2.0.0", "Items": [
         { "Path": "\\\\Nas\\Comics\\a.zip\\001.jpg", "Name": "001.jpg" },
@@ -1723,4 +1868,124 @@ fn playlists_stage_as_neeview_and_the_catalog_read_them() {
             .any(|note| note.starts_with("Playlists/Foreign.nvpls: format NeeView.History/46.3.0"))
     );
     assert_eq!(plan.report.counts["playlists"], 3);
+}
+
+#[test]
+fn invalid_per_book_scales_leave_other_memory_fields_and_books_intact() {
+    let plan = import(&[(
+        "History.json",
+        r#"{"Format":"NeeView.History/46.3.0","Items":[
+            {"Path":"D:\\zero","Page":"one.jpg","Props":"Base=0 IsRecursive"},
+            {"Path":"D:\\nonfinite","Page":"two.jpg","Props":"Base=NaN Base=inf"},
+            {"Path":"D:\\malformed","Page":"three.jpg","Props":"Base=oops"},
+            {"Path":"D:\\valid","Page":"four.jpg","Props":"Base=2"}
+        ]}"#,
+    )]);
+    for name in ["zero", "nonfinite", "malformed"] {
+        let setting = &plan.records.books[&key(&format!(r"D:\{name}"))].setting;
+        assert_eq!(setting.base_scale, 1.0, "{name}");
+    }
+    assert!(
+        plan.records.books[&key(r"D:\zero")]
+            .setting
+            .recursive_folder
+    );
+    assert_eq!(
+        plan.records.books[&key(r"D:\valid")].setting.base_scale,
+        2.0
+    );
+    assert_eq!(plan.report.unmapped.len(), 4);
+
+    let legacy = import(&[(
+        "History.json",
+        r#"{"Format":"NeeView.History/39.5.0",
+            "Books":[{"Path":"D:\\legacy","Page":"five.jpg","BaseScale":-1}],
+            "Items":[{"Path":"D:\\legacy"}]}"#,
+    )]);
+    let setting = &legacy.records.books[&key(r"D:\legacy")].setting;
+    assert_eq!(setting.base_scale, 1.0);
+    assert_eq!(setting.page, "five.jpg");
+    assert!(
+        legacy
+            .report
+            .unmapped
+            .iter()
+            .any(|item| item.at == "Books[0].BaseScale")
+    );
+}
+
+#[test]
+fn blank_tree_folder_names_are_reported_and_valid_siblings_apply() {
+    let plan = import(&[
+        (
+            "Bookmark.json",
+            r#"{"Format":"NeeView.Bookmark/46.3.0","Nodes":{"Children":[
+            {"Name":"  ","Children":[{"Path":"D:\\under-blank"}]},
+            {"Name":"Kept","Children":[{"Path":"D:\\bookmark"}]}
+        ]}}"#,
+        ),
+        (
+            "QuicAccess.json",
+            r#"{"Format":"NeeView.QuickAccess/46.3.0","Items":[
+            {"Children":[]},{"Name":42,"Children":[]},{"Name":"\t","Children":[]},
+            {"Name":"Kept","Children":[{"Path":"D:\\access"}]}
+        ]}"#,
+        ),
+    ]);
+    assert_eq!(
+        plan.records.bookmark_folders.keys().collect::<Vec<_>>(),
+        [&vec!["Kept".to_owned()]]
+    );
+    assert_eq!(
+        plan.records.quick_access_folders.keys().collect::<Vec<_>>(),
+        [&vec!["Kept".to_owned()]]
+    );
+    assert_eq!(plan.records.bookmarks.len(), 1);
+    assert_eq!(plan.records.quick_access.len(), 1);
+    assert_eq!(plan.report.unmapped.len(), 4);
+    assert!(
+        plan.report
+            .unmapped
+            .iter()
+            .all(|item| item.at.ends_with(".Name"))
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let target = lt_settings::neeview::apply::ProfileTarget::single(dir.path());
+    let applied = lt_settings::neeview::apply::apply_to_profile(&plan, &target).unwrap();
+    assert_eq!(applied.bookmarks_written, 1);
+}
+
+#[test]
+fn invalid_native_numbers_are_reported_while_the_settings_file_stays_whole() {
+    let profile = Profile::from_files([("UserSetting.json".into(), br#"{
+        "Format":"NeeView/46.3.0","Config":{
+            "BookSetting":{"BaseScale":0,"EffectProfileId":2147483648},
+            "BookSettingDefault":{"BaseScale":-1,"EffectProfileId":-2147483649},
+            "View":{"AngleFrequency":-1,"ViewOriginCenterRatio":0,"ScrollDuration":-1,"PageMoveDuration":-1},
+            "Loupe":{"MinimumScale":0,"MaximumScale":-1,"DefaultScale":-1,"ScaleStep":0,"Speed":-1},
+            "Mouse":{"LongButtonDownTime":0},
+            "Theme":{"ThemeType":"Light"}
+        }}"#.to_vec())]);
+    let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+    assert!(plan.whole.settings && plan.whole.commands);
+    assert_eq!(
+        plan.settings.values.keys().collect::<Vec<_>>(),
+        ["Theme.ThemeType"]
+    );
+    assert_eq!(plan.report.unmapped.len(), 14);
+    assert!(
+        plan.report
+            .unmapped
+            .iter()
+            .all(|item| !matches!(item.why, Why::WrongType { .. }))
+    );
+    let defaults = lt_settings::native::NativeSettings::default();
+    let (settings, _) =
+        lt_settings::neeview::apply::apply_settings_to_native(&plan.settings, true, &defaults);
+    assert_eq!(settings.current_book, defaults.current_book);
+    assert_eq!(settings.default_book, defaults.default_book);
+    assert_eq!(settings.view_transforms, defaults.view_transforms);
+    assert_eq!(settings.loupe, defaults.loupe);
+    assert_eq!(settings.mouse, defaults.mouse);
+    assert_eq!(settings.theme, lt_theme::ThemeType::Light);
 }

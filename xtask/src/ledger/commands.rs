@@ -442,7 +442,24 @@ pub fn extract(tree: &SourceTree, enums: &mut Enums) -> Result<Commands, ScanErr
 }
 
 fn parameters(tree: &SourceTree, enums: &mut Enums) -> Result<Vec<(String, Parameter)>, ScanError> {
-    let converter = tree.require_in(COMMAND_PARAMETERS, "JsonCommandParameterConverter")?;
+    extract_polymorphic_parameters(
+        tree,
+        enums,
+        COMMAND_PARAMETERS,
+        "JsonCommandParameterConverter",
+    )
+}
+
+/// Extracts polymorphic parameter types listed in a `PolymorphicDiffJsonConverter`
+/// (`_knownTypes` + `_typeNamePostfix`), verifying every value-typed rw property
+/// has a resolvable literal default.
+pub(crate) fn extract_polymorphic_parameters(
+    tree: &SourceTree,
+    enums: &mut Enums,
+    path: &str,
+    converter_class: &str,
+) -> Result<Vec<(String, Parameter)>, ScanError> {
+    let converter = tree.require_in(path, converter_class)?;
     let source = converter.source;
     let members = converter.members()?;
     let field = |name: &str| {
@@ -451,11 +468,9 @@ fn parameters(tree: &SourceTree, enums: &mut Enums) -> Result<Vec<(String, Param
             .find(|member| member.name == name)
             .and_then(|member| member.init.clone())
     };
-    let known =
-        field("_knownTypes").ok_or_else(|| missing("field `_knownTypes`", COMMAND_PARAMETERS))?;
+    let known = field("_knownTypes").ok_or_else(|| missing("field `_knownTypes`", path))?;
     let postfix = field("_typeNamePostfix").and_then(|init| source.string_value(init.start));
-    let postfix =
-        postfix.ok_or_else(|| missing("string constant `_typeNamePostfix`", COMMAND_PARAMETERS))?;
+    let postfix = postfix.ok_or_else(|| missing("string constant `_typeNamePostfix`", path))?;
     let mut found = Vec::new();
     for index in known.filter(|index| source.is(*index, "typeof")) {
         let class = source.text_of(index + 2).to_owned();
@@ -484,10 +499,7 @@ fn parameters(tree: &SourceTree, enums: &mut Enums) -> Result<Vec<(String, Param
         found.push((key, parameter));
     }
     if found.is_empty() {
-        return Err(missing(
-            "typeof(...) entries in `_knownTypes`",
-            COMMAND_PARAMETERS,
-        ));
+        return Err(missing("typeof(...) entries in `_knownTypes`", path));
     }
     Ok(found)
 }

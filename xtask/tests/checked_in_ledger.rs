@@ -117,9 +117,24 @@ fn importer_schema_has_the_contracted_sections() {
         ("input_schemes", false),
         ("command_aliases", true),
         ("drag_actions", true),
+        ("drag_parameters", false),
     ] {
         assert_eq!(schema[section].is_array(), array, "{section}");
         assert_eq!(schema[section].is_object(), !array, "{section}");
+    }
+    let drag_parameters = schema["drag_parameters"].as_object().unwrap();
+    for (key, class) in [
+        ("MoveScale", "MoveScaleDragActionParameter"),
+        ("Move", "MoveDragActionParameter"),
+        ("Sensitive", "SensitiveDragActionParameter"),
+    ] {
+        assert_eq!(drag_parameters[key]["class"], class, "{key}");
+        assert!(
+            drag_parameters[key]["properties"]
+                .as_array()
+                .is_some_and(|props| !props.is_empty()),
+            "{key}"
+        );
     }
     let commands = schema["commands"].as_array().unwrap();
     for command in commands {
