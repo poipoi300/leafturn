@@ -154,6 +154,37 @@ fn opens_and_reads_a_sparse_two_gib_archive() {
 }
 
 #[test]
+fn reads_bcj2_with_lzma_streams_through_the_confined_worker() {
+    let mut worker = worker();
+    let source = FileSource::open(&fixture("bcj2-lzma.7z")).unwrap();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    let page = session.list(0, 2).unwrap();
+    let [entry] = page.entries.as_slice() else {
+        panic!("expected one archive member");
+    };
+    assert_eq!(entry.raw_name, b"page.bin");
+    let expected = b"\x90\xe8\0\0\0\0\x90\xe9\0\0\0\0".repeat(32);
+    let size = u32::try_from(expected.len()).unwrap();
+    assert_eq!(entry.size, Some(u64::from(size)));
+    assert_eq!(
+        session.read_member(entry.token, size - 1),
+        Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+    );
+    assert_eq!(session.read_member(entry.token, size).unwrap(), expected);
+}
+
+#[test]
+fn rejects_bcj2_dictionaries_that_exceed_the_combined_memory_limit() {
+    let mut worker = worker();
+    let source = FileSource::open(&fixture("bcj2-large-dictionaries.7z")).unwrap();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    assert_eq!(
+        session.read_member(0, MEMBER_BYTES),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+}
+
+#[test]
 fn encrypted_headers_members_and_unsupported_methods_return_typed_errors() {
     let mut worker = worker();
     let source = FileSource::open(&fixture("encrypted-header.7z")).unwrap();
