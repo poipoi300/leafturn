@@ -85,7 +85,24 @@ impl ExecConfinement {
     /// # Safety
     /// Call in the single-threaded child, with the prepared ruleset descriptor open.
     pub unsafe fn apply(&self) -> io::Result<()> {
-        // SAFETY: these calls take only integer arguments and the ruleset is open.
+        self.restrict_current_thread()?;
+        self.filter_current_thread()
+    }
+
+    fn filter_current_thread(&self) -> io::Result<()> {
+        // seccompiler's single-threaded installer calls prctl and seccomp on the
+        // precompiled slices. Its syscall errors contain an errno without allocating.
+        for filter in [&self.no_clone3, &self.allow] {
+            seccompiler::apply_filter(filter).map_err(|error| match error {
+                seccompiler::Error::Prctl(error) | seccompiler::Error::Seccomp(error) => error,
+                _ => io::Error::from_raw_os_error(libc::EINVAL),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn restrict_current_thread(&self) -> io::Result<()> {
+        // SAFETY: these calls take only integer arguments and the owned descriptor is open.
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0
             || unsafe {
                 libc::syscall(
@@ -96,14 +113,6 @@ impl ExecConfinement {
             } != 0
         {
             return Err(io::Error::last_os_error());
-        }
-        // seccompiler's single-threaded installer calls prctl and seccomp on the
-        // precompiled slices. Its syscall errors contain an errno without allocating.
-        for filter in [&self.no_clone3, &self.allow] {
-            seccompiler::apply_filter(filter).map_err(|error| match error {
-                seccompiler::Error::Prctl(error) | seccompiler::Error::Seccomp(error) => error,
-                _ => io::Error::from_raw_os_error(libc::EINVAL),
-            })?;
         }
         Ok(())
     }
@@ -214,7 +223,78 @@ fn allow_list(executable: RawFd) -> Result<BpfProgram, seccompiler::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::fs::File;
+    use std::io::{Read as _, Write as _};
+    use std::net::UdpSocket;
+
+    use seccompiler::{SeccompAction, SeccompFilter, TargetArch};
+
     use super::*;
+
+    #[test]
+    fn prepared_policy_denies_new_file_opens_and_sockets_and_keeps_held_descriptors() {
+        let mut sentinel = tempfile::NamedTempFile::new().unwrap();
+        sentinel.write_all(b"held").unwrap();
+        let path = sentinel.path().to_owned();
+        let mut open = File::open(&path).unwrap();
+        let confinement = ExecConfinement::prepare(512, None, &[]).unwrap();
+        std::thread::spawn(move || {
+            confinement.restrict_current_thread().unwrap();
+            // SAFETY: This query has no pointer arguments.
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) },
+                1
+            );
+            confinement.filter_current_thread().unwrap();
+            assert_eq!(
+                File::open(&path).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+            assert_eq!(
+                UdpSocket::bind("127.0.0.1:0").unwrap_err().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            let mut bytes = [0; 4];
+            open.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"held");
+        })
+        .join()
+        .unwrap();
+        assert!(File::open(sentinel.path()).is_ok());
+    }
+
+    #[test]
+    fn landlock_restriction_preserves_the_kernel_error_for_an_invalid_ruleset() {
+        let mut confinement = ExecConfinement::prepare(512, None, &[]).unwrap();
+        confinement.ruleset = tempfile::tempfile().unwrap().into();
+        let error = std::thread::spawn(move || confinement.restrict_current_thread())
+            .join()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADFD));
+    }
+
+    #[test]
+    fn filter_installation_preserves_the_kernel_error_when_seccomp_is_denied() {
+        let confinement = ExecConfinement::prepare(512, None, &[]).unwrap();
+        let deny_install: BpfProgram = SeccompFilter::new(
+            BTreeMap::from([(libc::SYS_seccomp, Vec::new())]),
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::EOPNOTSUPP.cast_unsigned()),
+            TargetArch::try_from(std::env::consts::ARCH).unwrap(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let error = std::thread::spawn(move || {
+            seccompiler::apply_filter(&deny_install).unwrap();
+            confinement.filter_current_thread().unwrap_err()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP));
+    }
 
     #[test]
     fn ruleset_accepts_flag_sets_from_older_abis() {

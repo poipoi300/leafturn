@@ -89,6 +89,27 @@ impl SealedLaunch {
 
     /// Runs in Command's child after its stdio and the protocol fd are ready.
     pub(super) unsafe fn exec(&self) -> io::Result<()> {
+        self.limit_descriptors()?;
+        // SAFETY: this is the single-threaded child and the ruleset is still open.
+        unsafe { self.confinement.apply()? };
+        let argv = [c"leafturn-plugin".as_ptr(), ptr::null()];
+        let envp = [self.environment.as_ptr(), ptr::null()];
+        // SAFETY: the payload is sealed and open. Both lists and all strings are
+        // NUL terminated. On failure Command forwards the errno to the parent.
+        unsafe {
+            libc::syscall(
+                libc::SYS_execveat,
+                self.executable.as_raw_fd(),
+                c"".as_ptr(),
+                argv.as_ptr(),
+                envp.as_ptr(),
+                SEALED_EXEC_FLAGS,
+            );
+        }
+        Err(io::Error::last_os_error())
+    }
+
+    fn limit_descriptors(&self) -> io::Result<()> {
         let executable = self.executable.as_raw_fd();
         let bound = u64::from(executable.cast_unsigned());
         let nofile = libc::rlimit {
@@ -109,23 +130,7 @@ impl SealedLaunch {
         {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: this is the single-threaded child and the ruleset is still open.
-        unsafe { self.confinement.apply()? };
-        let argv = [c"leafturn-plugin".as_ptr(), ptr::null()];
-        let envp = [self.environment.as_ptr(), ptr::null()];
-        // SAFETY: the payload is sealed and open. Both lists and all strings are
-        // NUL terminated. On failure Command forwards the errno to the parent.
-        unsafe {
-            libc::syscall(
-                libc::SYS_execveat,
-                executable,
-                c"".as_ptr(),
-                argv.as_ptr(),
-                envp.as_ptr(),
-                SEALED_EXEC_FLAGS,
-            );
-        }
-        Err(io::Error::last_os_error())
+        Ok(())
     }
 }
 
@@ -148,6 +153,10 @@ fn read_only_usr_library(fd: &OwnedFd) -> io::Result<bool> {
     if !fstatvfs(fd)?.f_flag.contains(StatVfsMountFlags::RDONLY) {
         return Ok(false);
     }
+    on_usr_library_mount(fd)
+}
+
+fn on_usr_library_mount(fd: &OwnedFd) -> io::Result<bool> {
     // The namespace supplies the system runtime. When it maps root's UID
     // away, accept only files on its read-only /usr mount itself, excluding
     // separate mounts below it.
@@ -220,10 +229,16 @@ fn unsupported_interpreter() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    use rustix::io::{FdFlags, fcntl_getfd};
+    use rustix::process::{Resource, Rlimit, getrlimit};
 
     use super::*;
+    use crate::plugins::{PayloadHash, Store};
 
     #[test]
     fn system_runtime_files_must_be_regular_and_trusted() {
@@ -249,6 +264,32 @@ mod tests {
             assert_eq!(
                 system_file(file.path()).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_mount_check_excludes_paths_outside_library_trees_and_other_mounts() {
+        let usr = open("/usr", OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        assert!(!on_usr_library_mount(&usr).unwrap());
+        let proc_file = open(
+            "/proc/self/status",
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert!(!on_usr_library_mount(&proc_file).unwrap());
+
+        if let Ok(library) = open("/usr/lib", OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
+            // A separately mounted /usr/lib is outside the allowed /usr mount.
+            let mount_id = |fd: &OwnedFd| {
+                statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+                    .unwrap()
+                    .stx_mnt_id
+            };
+            assert_eq!(
+                on_usr_library_mount(&library).unwrap(),
+                mount_id(&usr) == mount_id(&library)
             );
         }
     }
@@ -294,18 +335,110 @@ mod tests {
 
     #[test]
     fn rejects_non_elf_and_out_of_bounds_program_headers() {
-        let file = elf(None);
-        file.write_all_at(b"not ELF", 0).unwrap();
-        assert_eq!(
-            uses_system_loader(&file).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        for (field, offset, value) in [
+            ("magic", 0, b"not ELF".as_slice()),
+            ("ELF type", 16, &1_u16.to_le_bytes()),
+            ("machine", 18, &0_u16.to_le_bytes()),
+            ("program header stride", 54, &1_u16.to_le_bytes()),
+            ("empty program table", 56, &0_u16.to_le_bytes()),
+            ("oversized program table", 56, &u16::MAX.to_le_bytes()),
+            ("overflowing program table", 32, &u64::MAX.to_le_bytes()),
+        ] {
+            let file = elf(None);
+            file.write_all_at(value, offset).unwrap();
+            assert_eq!(
+                uses_system_loader(&file).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{field}"
+            );
+        }
+    }
 
-        let file = elf(None);
-        file.write_all_at(&u64::MAX.to_le_bytes(), 32).unwrap();
+    #[test]
+    fn rejects_duplicate_interpreter_headers() {
+        let system = CString::new(INTERPRETER).unwrap();
+        let file = elf(Some(system.as_bytes_with_nul()));
+        let mut program = [0; PROGRAM_HEADER_SIZE];
+        file.read_exact_at(&mut program, ELF_HEADER_SIZE as u64)
+            .unwrap();
+        // Move the second header directly after the first, with the name after both.
+        let second = (ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE) as u64;
+        let name = second + PROGRAM_HEADER_SIZE as u64;
+        program[8..16].copy_from_slice(&name.to_le_bytes());
+        file.write_all_at(&program, ELF_HEADER_SIZE as u64).unwrap();
+        file.write_all_at(&program, second).unwrap();
+        file.write_all_at(system.as_bytes_with_nul(), name).unwrap();
+        file.write_all_at(&2_u16.to_le_bytes(), 56).unwrap();
         assert_eq!(
             uses_system_loader(&file).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
+            io::ErrorKind::Unsupported,
+            "duplicate interpreter headers"
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_elf_headers_and_interpreter() {
+        let system = CString::new(INTERPRETER).unwrap();
+        let file = elf(Some(system.as_bytes_with_nul()));
+        for length in [
+            file.metadata().unwrap().len() - 1,
+            (ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE - 1) as u64,
+            (ELF_HEADER_SIZE - 1) as u64,
+        ] {
+            file.set_len(length).unwrap();
+            assert_eq!(
+                uses_system_loader(&file).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof,
+                "truncated at byte {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_descriptor_setup_closes_on_exec_and_reserves_the_payload_fd() {
+        const CHILD: &str = "LEAFTURN_TEST_NATIVE_DESCRIPTOR_SETUP";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "worker::sealed::tests::child_descriptor_setup_closes_on_exec_and_reserves_the_payload_fd",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // The descriptor flags and resource limit are process-wide.
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().join("store"));
+        let payload = directory.path().join("worker");
+        let mut bytes = vec![0; ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE];
+        elf(None).read_exact_at(&mut bytes, 0).unwrap();
+        fs::write(&payload, &bytes).unwrap();
+        let hash = PayloadHash::of(&bytes);
+        store.admit(&payload, hash, true).unwrap();
+        let launch = SealedLaunch::prepare(store.sealed(hash).unwrap()).unwrap();
+        let bound = u64::from(launch.executable.as_raw_fd().cast_unsigned());
+        let sentinel =
+            rustix::io::fcntl_dupfd_cloexec(File::open(&payload).unwrap(), WORKER_FD + 1).unwrap();
+        rustix::io::fcntl_setfd(&sentinel, FdFlags::empty()).unwrap();
+
+        launch.limit_descriptors().unwrap();
+        assert_eq!(fcntl_getfd(&sentinel).unwrap(), FdFlags::CLOEXEC);
+        assert_eq!(
+            getrlimit(Resource::Nofile),
+            Rlimit {
+                current: Some(bound),
+                maximum: Some(bound),
+            }
         );
     }
 }

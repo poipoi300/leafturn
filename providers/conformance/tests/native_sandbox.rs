@@ -49,7 +49,10 @@ fn installed_plugins_are_confined_at_entry() {
         "bundled-low-fd",
         "no-abi",
         "no-grant",
-        "blocked",
+        "no-close-range",
+        "no-landlock",
+        "no-seccomp",
+        "no-exec",
     ];
     if has_static {
         modes.push("static");
@@ -64,10 +67,13 @@ fn installed_plugins_are_confined_at_entry() {
         let denied = match mode {
             "no-abi" => Some(libc::SYS_landlock_create_ruleset),
             "no-grant" => Some(libc::SYS_landlock_add_rule),
-            "blocked" => Some(libc::SYS_landlock_restrict_self),
+            "no-close-range" => Some(libc::SYS_close_range),
+            "no-landlock" => Some(libc::SYS_landlock_restrict_self),
+            "no-seccomp" => Some(libc::SYS_seccomp),
+            "no-exec" => Some(libc::SYS_execveat),
             _ => None,
         };
-        let filter = denied.map(deny_landlock_call);
+        let filter = denied.map(deny_syscall);
         // SAFETY: dup2 and the installer for a precompiled seccomp program
         // make only async-signal-safe calls. The source file stays open.
         unsafe {
@@ -154,7 +160,10 @@ fn run_host(mode: &str) {
             matches!(result.err(), Some(PluginError::Worker(error)) if error.starts_with("spawn failed:")),
             "a rejected file grant must abort before hello"
         );
-    } else if matches!(mode, "no-abi" | "blocked") {
+    } else if matches!(
+        mode,
+        "no-abi" | "no-close-range" | "no-landlock" | "no-seccomp" | "no-exec"
+    ) {
         let error = io::Error::from_raw_os_error(libc::EOPNOTSUPP);
         assert_eq!(
             result.err(),
@@ -240,7 +249,7 @@ fn build_fixtures(dir: &Path, source: &Path) -> bool {
     has_static
 }
 
-fn deny_landlock_call(syscall: libc::c_long) -> seccompiler::BpfProgram {
+fn deny_syscall(syscall: libc::c_long) -> seccompiler::BpfProgram {
     SeccompFilter::new(
         BTreeMap::from([(syscall, Vec::new())]),
         SeccompAction::Allow,
