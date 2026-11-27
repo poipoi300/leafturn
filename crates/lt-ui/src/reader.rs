@@ -32,6 +32,7 @@ use lt_theme::LengthToken;
 use crate::page::{AtlasState, PageElement, PageModel, PageSettings, PageTag, SharedAtlas};
 
 mod accessibility;
+mod binding_inspector;
 mod canvas;
 mod canvas_bg;
 mod composition;
@@ -49,6 +50,7 @@ mod palette;
 mod placeholder;
 pub mod plugins;
 pub mod probe;
+mod quick_open;
 mod scheduled;
 pub mod settings;
 mod theme;
@@ -58,6 +60,7 @@ mod transforms;
 mod transition;
 pub mod video;
 mod viewport;
+mod which_key;
 mod window_commands;
 
 pub use decode::{
@@ -67,10 +70,16 @@ pub use decode::{
 };
 pub use thumbnails::ThumbnailSource;
 
+pub use binding_inspector::InspectorReport;
 pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
+pub use quick_open::{
+    Category as QuickOpenCategory, Collection, QuickOpenHost, QuickOpenItem, QuickOpenRow,
+    install_quick_open_host,
+};
 pub use theme::{ThemeSource, ThemeTypeChanged};
+pub use which_key::WhichKeyRow;
 
 /// A page prepared by the background loader.
 #[derive(Clone)]
@@ -867,6 +876,12 @@ pub struct ReaderView {
     text_inputs: Vec<FocusHandle>,
     /// The command palette, closed until `app.palette` opens it.
     palette: palette::Palette,
+    /// Quick-open, closed until `app.quick-open` opens it.
+    quick_open: quick_open::QuickOpen,
+    /// The binding inspector, closed until `app.binding-inspector` opens it.
+    binding_inspector: binding_inspector::Inspector,
+    /// What can follow the chords of a key sequence pressed so far.
+    which_key: which_key::WhichKey,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1120,6 +1135,8 @@ impl ReaderView {
         cx.observe_window_activation(window, |view: &mut Self, window, cx| {
             if !window.is_window_active() {
                 view.input.reset();
+                view.forget_inspector_input();
+                view.sync_which_key(window, cx);
                 view.end_drag(window, cx);
             }
         })
@@ -1194,6 +1211,9 @@ impl ReaderView {
             input: options.input.clone(),
             text_inputs: Vec::new(),
             palette: palette::Palette::new(),
+            quick_open: quick_open::QuickOpen::new(),
+            binding_inspector: binding_inspector::Inspector::new(),
+            which_key: which_key::WhichKey::default(),
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
@@ -1224,8 +1244,11 @@ impl ReaderView {
             |view, model, settings::KeymapEdited, window, cx| {
                 view.look.user_shortcuts = model.read(cx).shortcuts().overrides().clone();
                 view.apply_shortcuts();
-                // The palette lists the shortcuts as they are now.
+                // A sequence waiting under the old keymap is forgotten.
+                view.sync_which_key(window, cx);
+                // The palette and the inspector state the shortcuts as they are now.
                 view.restate_palette(window, cx);
+                view.restate_inspector(cx);
                 cx.notify();
             },
         );
@@ -2244,8 +2267,9 @@ impl Render for ReaderView {
             .overflow_hidden()
             .bg(rgba(u32::from_be_bytes(appearance.canvas())))
             .text_color(ink)
-            .capture_key_down(cx.listener(|reader, _: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|reader, event: &KeyDownEvent, window, cx| {
                 reader.slider_edge_key_down(cx);
+                reader.sequence_key(event, window, cx);
             }))
             .on_key_down(cx.listener(Self::key_down))
             .child(self.slider_pointer_tracker(cx))
@@ -2588,6 +2612,9 @@ impl Render for ReaderView {
             ))
             .children(self.token_inspector_panel(window, cx))
             .children(self.palette_overlay(window, cx))
+            .children(self.quick_open_overlay(window, cx))
+            .children(self.inspector_overlay(window, cx))
+            .children(self.which_key_overlay(chrome_bottom))
             .child(accessibility::LiveRegion::new(self.announcer.spoken()))
     }
 }
