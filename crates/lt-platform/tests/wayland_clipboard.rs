@@ -77,8 +77,10 @@ impl Session {
             display: OsString::new(),
             shell,
         };
-        session.assert_isolated();
         session.display = session.wait_for_socket();
+        // The shell can temporarily split environment entries at '=' during
+        // startup. Once sway listens, the shell has finished that parsing.
+        session.assert_isolated();
         session
     }
 
