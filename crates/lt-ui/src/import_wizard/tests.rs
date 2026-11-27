@@ -243,6 +243,102 @@ fn escape_navigates_back_and_skips_from_welcome() {
 }
 
 #[test]
+fn wizard_reports_source_errors_and_can_retry_after_a_blocked_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("neeview-source");
+    let target = ProfileTarget::single(dir.path().join("leafturn-profile"));
+    let mut app = TestApp::new();
+    let (mut window, events) = open_wizard(&mut app, target.clone());
+
+    window.simulate_keystroke("enter");
+    window.draw();
+    window.update(|view, window, cx| {
+        let error = view.preview(window, cx).unwrap_err();
+        assert!(error.contains("Choose a NeeView profile folder or .nvzip backup"));
+        assert_eq!(view.controller().error(), Some(error.as_str()));
+        view.set_source(source.to_str().unwrap(), window, cx);
+        assert!(view.controller().error().is_none());
+
+        let error = view.preview(window, cx).unwrap_err();
+        assert!(error.contains("cannot read"), "{error}");
+        assert!(error.contains(source.to_str().unwrap()), "{error}");
+        assert_eq!(view.step(), WizardStep::SourceAndMapping);
+    });
+
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("UserSetting.json"), "{broken").unwrap();
+    window.update(|view, window, cx| {
+        let error = view.preview(window, cx).unwrap_err();
+        assert!(error.starts_with("UserSetting.json:"), "{error}");
+        assert!(view.controller().plan().is_none());
+    });
+
+    sample_neeview_dir(&source);
+    window.update(|view, window, cx| view.preview(window, cx).unwrap());
+    window.draw();
+    fs::create_dir(&target.data_dir).unwrap();
+    let corrupt_state = b"{broken";
+    fs::write(target.import_state_path(), corrupt_state).unwrap();
+    window.simulate_keystroke("ctrl-enter");
+    window.read(|view, _| {
+        assert_eq!(view.step(), WizardStep::Review);
+        assert!(view.controller().apply_report().is_none());
+        let error = view.controller().error().unwrap();
+        assert!(error.contains("existing neeview-import-state.json could not be read safely"));
+    });
+    assert_eq!(fs::read(target.import_state_path()).unwrap(), corrupt_state);
+    assert!(!target.settings_path().exists());
+    assert!(!target.library_path().exists());
+    assert!(events.borrow().is_empty());
+
+    fs::write(
+        target.import_state_path(),
+        br#"{"schema_version":1,"sources":[],"search_histories":{}}"#,
+    )
+    .unwrap();
+    window.simulate_keystroke("escape");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.step(), WizardStep::SourceAndMapping);
+        assert!(view.controller().error().is_none());
+    });
+    window.simulate_keystroke("ctrl-enter");
+    window.draw();
+    assert_eq!(window.read(|view, _| view.step()), WizardStep::Review);
+    window.simulate_keystroke("ctrl-enter");
+    assert_eq!(window.read(|view, _| view.step()), WizardStep::Complete);
+    assert!(matches!(
+        events.borrow().as_slice(),
+        [ImportWizardEvent::Completed(report)] if report.settings_written && report.catalog_written
+    ));
+}
+
+#[test]
+fn wizard_dismissal_failure_keeps_the_wizard_open_until_the_data_path_is_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked-data");
+    fs::write(&blocked, "existing file").unwrap();
+    let target = ProfileTarget::new(dir.path().join("config"), &blocked);
+    let mut app = TestApp::new();
+    let (mut window, events) = open_wizard(&mut app, target.clone());
+
+    window.simulate_keystroke("escape");
+    window.read(|view, _| {
+        assert_eq!(view.step(), WizardStep::Welcome);
+        assert!(!view.controller().is_skipped());
+        let error = view.controller().error().unwrap();
+        assert!(error.starts_with("Could not save the import dismissal:"));
+    });
+    assert_eq!(fs::read_to_string(&blocked).unwrap(), "existing file");
+    assert!(events.borrow().is_empty());
+
+    fs::rename(&blocked, dir.path().join("saved-file")).unwrap();
+    window.simulate_keystroke("escape");
+    assert_eq!(events.borrow().as_slice(), &[ImportWizardEvent::Skipped]);
+    assert!(!target.needs_first_run_import());
+}
+
+#[test]
 fn wizard_theme_tokens_meet_wcag_contrast_across_all_built_in_themes() {
     for (name, choice) in BUILT_INS {
         let reader_theme = theme(choice);

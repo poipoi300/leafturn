@@ -542,6 +542,41 @@ fn import(files: &[(&str, &str)]) -> ImportPlan {
     dry_run(&profile, &mini_schema(), &no_map(), None).unwrap()
 }
 
+#[test]
+fn search_history_keeps_valid_unique_words_and_reports_the_exact_mistyped_entries() {
+    let plan = import(&[(
+        "History.json",
+        r#"{
+            "Format": "NeeView.History/46.3.0",
+            "BookshelfSearchHistory": ["volume 2", "", "volume 1", "volume 2", 42],
+            "BookmarkSearchHistory": [""],
+            "PageListSearchHistory": "cover"
+        }"#,
+    )]);
+    assert_eq!(
+        plan.search_histories,
+        BTreeMap::from([(
+            "BookshelfSearchHistory".to_owned(),
+            vec!["volume 2".to_owned(), "volume 1".to_owned()],
+        )])
+    );
+    assert_eq!(plan.report.counts.get("search history entries"), Some(&2));
+    let [word, list] = plan.report.unmapped.as_slice() else {
+        panic!("expected two mistyped entries: {:?}", plan.report.unmapped);
+    };
+    assert_eq!(word.file, "History.json");
+    assert_eq!(word.at, "BookshelfSearchHistory[4]");
+    assert!(matches!(
+        word.why,
+        Why::WrongType {
+            expected: "a string"
+        }
+    ));
+    assert_eq!(list.file, "History.json");
+    assert_eq!(list.at, "PageListSearchHistory");
+    assert!(matches!(list.why, Why::WrongType { expected: "a list" }));
+}
+
 fn shortcuts(profile: &StagedProfile) -> Vec<(&str, &str)> {
     profile
         .keymap

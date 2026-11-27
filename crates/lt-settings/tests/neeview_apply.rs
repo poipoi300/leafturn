@@ -1005,6 +1005,118 @@ fn import_preserves_native_preferences_and_maps_supported_settings() {
 }
 
 #[test]
+fn visual_import_keeps_gradient_points_tint_alpha_layer_order_and_enabled_state() {
+    use lt_core::effect::{Argb, ColorizePoint, ParamValue};
+
+    let mut staged = StagedSettings::default();
+    staged.values.insert(
+        "EffectProfiles".into(),
+        serde_json::json!({
+            "IdCounter": 7,
+            "Profiles": [
+                {},
+                {
+                    "Id": 7,
+                    "Name": "Warm gradient",
+                    "ResizeFilter": "Lanczos",
+                    "ImageEffect": {
+                        "IsEnabled": true,
+                        "PreviewSize": 200,
+                        "Layers": [
+                            {"Effect": {"$type": "Colorize", "Points": ["#FF091826, 2.5", "#FFABCDEF, 0.5"]}},
+                            {"IsEnabled": false, "Effect": {"$type": "Monochrome", "Color": "#80F0D0B0"}},
+                            {"Effect": null}
+                        ]
+                    }
+                }
+            ]
+        }),
+    );
+    let (native, declined) = apply_settings_to_native(&staged, true, &NativeSettings::default());
+    let profiles = &native.effect_profiles;
+    assert_eq!(profiles.id_counter, 7);
+    assert_eq!(profiles.get(0).unwrap().effects.layers.len(), 1);
+    let imported = profiles.get(7).unwrap();
+    assert_eq!(imported.name, "Warm gradient");
+    assert!(imported.effects.enabled);
+    let [gradient, tint, empty] = imported.effects.layers.as_slice() else {
+        panic!("expected two effects and one empty layer");
+    };
+    assert!(gradient.enabled);
+    assert_eq!(
+        gradient.effect.as_ref().unwrap().get("Points"),
+        Some(ParamValue::Points(vec![
+            ColorizePoint::new(Argb::new(255, 9, 24, 38), 2.5),
+            ColorizePoint::new(Argb::new(255, 171, 205, 239), 0.5),
+        ]))
+    );
+    assert!(!tint.enabled);
+    assert_eq!(
+        tint.effect.as_ref().unwrap().get("Color"),
+        Some(ParamValue::Color(Argb::new(128, 240, 208, 176)))
+    );
+    assert!(empty.enabled && empty.effect.is_none());
+    let mut declined_paths: Vec<_> = declined.iter().map(|item| item.at.as_str()).collect();
+    declined_paths.sort_unstable();
+    assert_eq!(
+        declined_paths,
+        [
+            "Config.EffectProfiles.Profiles[1].ImageEffect.PreviewSize",
+            "Config.EffectProfiles.Profiles[1].ResizeFilter",
+        ]
+    );
+}
+
+#[test]
+fn visual_import_identifies_invalid_effect_fields_and_preserves_existing_profiles() {
+    use lt_core::effect::MAX_POINTS;
+    use serde_json::json;
+
+    let mut existing = NativeSettings::default();
+    existing.effect_profiles.duplicate(0).unwrap();
+    for (profiles, reason) in [
+        (json!({"IdCounter": 1.5}), "IdCounter must be an integer"),
+        (json!({"Profiles": false}), "Profiles must be an array"),
+        (json!({"Profiles": [{"Name": 7}]}), ".Name must be a string"),
+        (
+            json!({"Profiles": [{"ImageEffect": true}]}),
+            ".ImageEffect must be an object",
+        ),
+        (
+            json!({"Profiles": [{"ImageEffect": {"IsEnabled": 1}}]}),
+            "IsEnabled must be a boolean",
+        ),
+        (
+            json!({"Profiles": [{"ImageEffect": {"Layers": [{"Effect": true}]}}]}),
+            "layer Effect must be an object",
+        ),
+        (
+            json!({"Profiles": [{"ImageEffect": {"Layers": [{"Mask": true}]}}]}),
+            "unsupported effect layer field Mask",
+        ),
+        (
+            json!({"Profiles": [{"ImageEffect": {"Layers": [{"Effect": {"$type": "Blur", "Color": "#FFFFFFFF"}}]}}]}),
+            "Blur has no native parameter Color",
+        ),
+        (
+            json!({"Profiles": [{"ImageEffect": {"Layers": [{"Effect": {"$type": "Colorize", "Points": vec!["#FFFFFFFF, 1"; MAX_POINTS + 1]}}]}}]}),
+            "invalid value for Colorize.Points",
+        ),
+    ] {
+        let mut staged = StagedSettings::default();
+        staged.values.insert("EffectProfiles".into(), profiles);
+        let (native, declined) = apply_settings_to_native(&staged, true, &existing);
+        assert_eq!(native.effect_profiles, existing.effect_profiles, "{reason}");
+        let [entry] = declined.as_slice() else {
+            panic!("expected one declined effect collection: {declined:?}");
+        };
+        assert_eq!(entry.at, "Config.EffectProfiles");
+        assert_eq!(entry.category, DeclineCategory::UnsupportedFeature);
+        assert!(entry.reason.contains(reason), "{}", entry.reason);
+    }
+}
+
+#[test]
 fn repeat_resolves_only_the_pending_custom_background_image() {
     let profile = Profile::from_files([(
         "UserSetting.json".into(),

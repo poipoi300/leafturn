@@ -10,7 +10,7 @@ use lt_core::book_setting::{BookSettingPolicy, PageSelectMode, SelectMode};
 use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
 use lt_settings::native::SettingsFile;
 
-fn run(args: &[&str], home: &Path) -> Output {
+fn app(home: &Path) -> Command {
     let runtime = home.join("runtime");
     fs::create_dir_all(&runtime).unwrap();
     #[cfg(unix)]
@@ -18,12 +18,15 @@ fn run(args: &[&str], home: &Path) -> Output {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    Command::new(env!("CARGO_BIN_EXE_lt-app"))
-        .args(args)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lt-app"));
+    command
         .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY")
         .env_remove("NIRI_SOCKET")
         .env_remove("SWAYSOCK")
+        .env_remove("I3SOCK")
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
         .env_remove("PULSE_SERVER")
         .env_remove("PIPEWIRE_REMOTE")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
@@ -32,9 +35,12 @@ fn run(args: &[&str], home: &Path) -> Output {
         .env("USERPROFILE", home)
         .env("APPDATA", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_DATA_HOME", home.join("data"))
-        .output()
-        .expect("launch lt-app")
+        .env("XDG_DATA_HOME", home.join("data"));
+    command
+}
+
+fn run(args: &[&str], home: &Path) -> Output {
+    app(home).args(args).output().expect("launch lt-app")
 }
 
 fn write_sample_backup(path: &Path) {
@@ -283,4 +289,47 @@ fn cli_preview_is_available_while_a_reader_holds_the_profile_lock() {
     assert!(!profile.join("settings.toml").exists());
     drop(lock);
     assert!(run(&args, home.path()).status.success());
+}
+
+#[test]
+fn first_run_startup_reports_unavailable_or_locked_profiles_before_opening_a_window() {
+    use lt_platform::profile::{Environment, Os, Profile, ProfileMode};
+
+    let home = tempfile::tempdir().unwrap();
+    let unavailable = app(home.path())
+        .arg("--import-wizard")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env_remove("APPDATA")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(unavailable.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("needs a Leafturn profile"));
+
+    let profile = Profile::resolve(
+        ProfileMode::Native,
+        &Environment {
+            os: Os::current(),
+            home: Some(home.path().to_path_buf()),
+            xdg_config_home: Some(home.path().join("config")),
+            xdg_data_home: Some(home.path().join("data")),
+            app_data: Some(home.path().to_path_buf()),
+            executable_directory: None,
+        },
+    )
+    .unwrap();
+    let config = profile.instance_directory();
+    fs::create_dir_all(config).unwrap();
+    let lock = fs::File::create(config.join("neeview-import-session.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let refused = run(&["--blank"], home.path());
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("Could not acquire the profile lock")
+    );
+    assert!(!profile.settings_path().exists());
+    assert!(!profile.library_path().exists());
 }
