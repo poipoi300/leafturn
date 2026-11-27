@@ -10,8 +10,7 @@
     "--socket=wayland",
     "--socket=fallback-x11",
     "--device=dri",
-    "--socket=pulseaudio",
-    "--share=network"
+    "--socket=pulseaudio"
   ],
   "build-options": {
     "append-path": "/usr/lib/sdk/rust-stable/bin",
