@@ -261,16 +261,20 @@ pub(super) enum Region {
     Filmstrip,
     PageList,
     History,
+    Effects,
+    FileInfo,
 }
 
 impl Region {
-    const ORDER: [Self; 6] = [
+    const ORDER: [Self; 8] = [
         Self::Toolbar,
         Self::Page,
         Self::Slider,
         Self::Filmstrip,
         Self::PageList,
         Self::History,
+        Self::Effects,
+        Self::FileInfo,
     ];
 
     fn name(self) -> &'static str {
@@ -281,6 +285,8 @@ impl Region {
             Self::Filmstrip => "filmstrip",
             Self::PageList => "page-list",
             Self::History => "history",
+            Self::Effects => "effects",
+            Self::FileInfo => "file-info",
         }
     }
 
@@ -300,6 +306,8 @@ impl ReaderView {
             Region::Filmstrip => self.filmstrip.visible && self.page_list.listing.is_some(),
             Region::PageList => self.page_list.open && self.page_list.listing.is_some(),
             Region::History => self.history.open,
+            Region::Effects => self.effects.open,
+            Region::FileInfo => self.file_info.open,
         }
     }
 
@@ -322,17 +330,76 @@ impl ReaderView {
             Region::Filmstrip => self.filmstrip.focus.is_focused(window),
             Region::PageList => self.page_list.focus.is_focused(window),
             Region::History => self.history.focus.is_focused(window),
+            Region::Effects => self
+                .effects
+                .active_controls()
+                .iter()
+                .any(|control| control.is_focused(window)),
+            Region::FileInfo => self.file_info.focus.is_focused(window),
         })
     }
 
     /// F6 and Shift+F6: the keyboard goes to the next or previous region on
     /// screen, wrapping around. Only the keyboard moves.
-    pub(super) fn cycle_region(
+    /// The name of the region holding the keyboard, for tests outside the
+    /// reader.
+    #[cfg(test)]
+    pub(crate) fn focused_region_name(&self, window: &Window) -> Option<&'static str> {
+        self.focused_region(window).map(Region::name)
+    }
+
+    /// The handle that gives the page the keyboard.
+    pub fn page_focus(&self) -> gpui_kit::FocusHandle {
+        self.focus.clone()
+    }
+
+    /// Lets `F6` and `Shift+F6` leave the reader past its last and first
+    /// open regions, for a host that cycles the keyboard through panels
+    /// around it, instead of wrapping around inside the reader.
+    pub fn set_hands_off_f6(&mut self, hands_off: bool) {
+        self.hands_off_f6 = hands_off;
+    }
+
+    /// Takes the keyboard from a host's `F6` cycle: at the first open region
+    /// going forward, at the last one going back.
+    pub fn enter_regions(
         &mut self,
         direction: Direction,
         window: &mut Window,
         cx: &mut gpui_kit::Context<Self>,
     ) {
+        let mut open = Region::ORDER
+            .into_iter()
+            .filter(|region| self.region_open(*region));
+        let region = match direction {
+            Direction::Forward => open.next(),
+            Direction::Backward => open.last(),
+        };
+        self.focus_region(region.unwrap_or(Region::Page), window, cx);
+    }
+
+    /// Moves the keyboard to the next or previous open region. Returns
+    /// `false`, moving nothing, when the reader hands `F6` off and the
+    /// keyboard is at the end it would wrap around.
+    pub(super) fn cycle_region(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> bool {
+        if self.hands_off_f6 {
+            let open: Vec<Region> = Region::ORDER
+                .into_iter()
+                .filter(|region| self.region_open(*region))
+                .collect();
+            let end = match direction {
+                Direction::Forward => open.last(),
+                Direction::Backward => open.first(),
+            };
+            if self.focused_region(window).as_ref() == end {
+                return false;
+            }
+        }
         let regions = Region::ORDER
             .into_iter()
             .map(|region| RegionSpec {
@@ -354,13 +421,25 @@ impl ReaderView {
             .cycle(direction)
             .and_then(|id| Region::ORDER.into_iter().find(|region| region.id() == *id))
             .expect("the page is always on screen");
-        match next {
+        self.focus_region(next, window, cx);
+        true
+    }
+
+    fn focus_region(
+        &mut self,
+        region: Region,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        match region {
             Region::Toolbar => self.appearance.toolbar_focus()[0].focus(window, cx),
             Region::Page => self.focus.focus(window, cx),
             Region::Slider => self.page_slider.focus.focus(window, cx),
             Region::Filmstrip => self.filmstrip.focus.focus(window, cx),
             Region::PageList => self.page_list.focus(window, cx),
             Region::History => self.history.focus.focus(window, cx),
+            Region::Effects => self.focus_effects(window, cx),
+            Region::FileInfo => self.file_info.focus(window, cx),
         }
         cx.notify();
     }

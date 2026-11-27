@@ -1,0 +1,336 @@
+# RFC 9 · Luau scripting
+
+Issues [#9](https://github.com/poipoi300/leafturn/issues/9) and
+[#56](https://github.com/poipoi300/leafturn/issues/56) · Reverses PLAN D8
+("Scripting stays JavaScript"). PLAN.md moved to the GitHub issues in #192,
+so this RFC holds the decision and the text that replaces PLAN §4.1
+(`lt-script`), the script row of §6.6, §8.6, the script import of §9 and
+the Phase 3 deliverable of §13. The evidence behind the choice is the
+[comparison on #9](https://github.com/poipoi300/leafturn/issues/9#issuecomment-7046844912).
+
+## Decision
+
+Leafturn ships no JavaScript: no JavaScript engine, no JavaScript plugin or
+script API, and no `.d.ts` file as a scripting contract. Scripts are
+[Luau](https://luau.org), interpreted by [`mlua`](https://github.com/mlua-rs/mlua)
+0.12 with its `luau` feature. A reader can edit a five-line script, get
+completion for Leafturn's commands and settings, and reload it without a
+build tool. Existing NeeView `.nvjs` scripts are reported, never run.
+
+| Rejected | Why |
+| --- | --- |
+| QuickJS via `rquickjs` (D8) | Ships a JavaScript engine and API, which the product no longer contains. |
+| Wasm components on the format executor | The runner-up, and the better fit for compiled extensions; editing a script would need a rebuild. |
+| Lua 5.4 or LuaJIT via `mlua` | 5.4 needs hooks on every coroutine and has types only in tooling; LuaJIT's compiled loops can miss hooks, and its FFI has no place in a grant. |
+| Rune, Rhai, Lust, Koto, Steel | None has a verified per-script heap cap together with schema-derived editor types and six-target support. |
+
+| Place | Was | Now |
+| --- | --- | --- |
+| D8 | QuickJS behind an `nv` facade compatible with `.nvjs` | Interpreted Luau behind a NeeView-shaped `nv` facade; `.nvjs` files are reported |
+| §4.1 `lt-script` | QuickJS host, `nv` compatibility facade, permissions | Luau host, `nv` facade, review gate and grants, command batches, `.nvjs` report |
+| §6.6 script row | `.nvjs` / Leafturn JS on a QuickJS worker, off until enabled | `.luau` on the script worker, one VM per run, off until reviewed |
+| §8.6 | QuickJS worker, `nv` facade, `SampleScripts/` as the suite, `leafturn.d.ts` | This RFC |
+| §9 import | Reads `Scripts/*.nvjs` | Reads `Scripts/*.nvjs` into the report below, keeps every file, ports nothing |
+| §13 Phase 3 | "QuickJS `nv`" | "Luau `nv`"; the `SampleScripts/` dispositions are the report and the Luau fixtures |
+
+## The runtime
+
+- **One VM per run.** Every run gets a fresh `mlua::Lua`, as NeeView gives
+  every run a fresh engine, created on the thread that runs it. The crate
+  does not enable `send` or `luau-jit`: a VM never crosses threads, and
+  every loop goes through the interpreter's interrupt.
+- **Source only.** The host compiles the reviewed text for every run
+  (`ChunkMode::Text`). Bytecode never comes from a file. A source is at most
+  1 MiB, and one that does not compile cannot be loaded or reviewed.
+- **Libraries.** Base, `string`, `table`, `math`, `utf8` and `bit32`. Of the
+  globals, only `assert`, `error`, `getmetatable`, `ipairs`, `next`, `pairs`,
+  `pcall`, `rawequal`, `rawget`, `rawlen`, `rawset`, `select`,
+  `setmetatable`, `tonumber`, `tostring`, `type`, `typeof`, `unpack`,
+  `xpcall`, `_G` and `_VERSION` stay. The host removes `require` (mlua's
+  default reads files), `loadstring`, `getfenv`, `setfenv`, `print`,
+  `collectgarbage`, `gcinfo` and `newproxy`, and never loads `os`, `io`,
+  `debug`, `coroutine`, `buffer` or `vector`. The compiler treats `vector`
+  and `buffer` as mutable globals, because it otherwise compiles their calls
+  to builtins that run without the library. Nothing reaches files, the
+  network or other processes.
+- **Sandbox.** `Lua::sandbox(true)` makes the libraries, the globals and `nv`
+  read-only; a script's global assignments stay in its own environment.
+  `nv`, `nv.Args` and `nv.Environment` are read-only tables without a
+  metatable; for the book, page lists, pages, settings and commands,
+  which are host objects, `getmetatable` returns `false`.
+
+## Limits and cancellation
+
+| Limit | Default | Enforced by | Ends the run as |
+| --- | --- | --- | --- |
+| Heap | 16 MiB for the whole VM; zero leaves none | mlua's allocator cap (`Lua::set_memory_limit`) | `OutOfMemory` |
+| Wall time | 100 ms, compile included | the interrupt reads a monotonic clock at every safepoint: each call and each loop back-edge | `TimedOut` |
+| Cancellation | a `CancelToken` any thread may raise | the same interrupt, and again before the commit | `Cancelled` |
+| One batch | 256 operations and 64 KiB of text | the host, as each effect is queued | `BatchLimit` |
+| One dispatch | 64 runs | the host, as it starts each run that one call and the commits after it trigger | later triggers are `Skipped` |
+
+The host sets the limits; a coordinator may pass its own `Limits`. A script
+cannot catch the end of its run: the host's `pcall` and `xpcall` re-raise
+it. Its `xpcall` calls the handler after a protected call rather than inside
+Luau's error handling, where the handler's result would replace the error
+and the handler's own failure, heap exhaustion included, would become
+`"error in error handling"`; a failing handler still yields that value. Luau
+reports heap exhaustion in script code as the value `"not enough memory"`,
+so a protected call that fails with that exact value, even one the script
+raised itself, ends the run as `OutOfMemory`.
+
+The heap cap covers Luau's heap, not the host's, so the facade never copies
+an unbounded script string. A setting or command name longer than 128 bytes
+names nothing and is refused before it is copied, and an error quotes at
+most 64 bytes of the value it rejects.
+
+The interrupt runs between instructions. Compilation and a single native
+call run without a safepoint, and nothing in the VM bounds how long they
+take: `string.find(s, t, 1, true)` on strings of a few megabytes, well
+inside the heap cap, runs for tens of seconds, and neither the time limit
+nor a `CancelToken` stops it. `ScriptHost::dispatch` runs scripts on the
+caller's thread, so it must not run on the UI thread. A hard deadline over
+native calls, compilation and stalled host calls belongs to the supervisor
+that runs the script worker, which must kill an unresponsive worker before
+third-party scripts are enabled. Qualify the packaged worker's hard timeouts
+and memory recovery on all six target combinations before claiming them;
+mlua's own CI runs Luau only on Linux x86-64, Windows x86-64 and Apple
+silicon.
+
+## One run
+
+1. **Snapshot.** The coordinator builds a `Snapshot` before each callback:
+   the open book (path, flags, every page and the pages on screen) and the
+   settings scripts may read, each with its type. The script reads only
+   the snapshot, never live reader state.
+2. **Overlay.** A setting write is checked against the setting's type and
+   kept in the run's overlay; later reads in the same run see it. NeeView's
+   `MediaVolumeUp` relies on this: it adds 0.05 and reads the value back to
+   clamp it.
+3. **Batch.** Every effect (a setting change, a command, a message, a toast)
+   is appended to the run's batch in the order the script proposed it.
+4. **Commit.** When the chunk ends cleanly, `Coordinator::commit` receives
+   one `Batch` and applies it in order, without interleaving other
+   changes. A run that is unreviewed, fails, times out, is cancelled or
+   overfills its batch commits nothing.
+5. **Events.** `commit` returns the script triggers that applying the batch
+   raised, such as the `OnPageChanged` a page turn causes. They run after
+   the callback, in order, each with the chain of triggers that led to it.
+   A run whose script already ran earlier in its chain is suppressed,
+   whether an event or the script's own `Script_<stem>` command started it:
+   no handler re-enters itself through what it caused, directly or through
+   another handler, and no chain holds a script twice. Scripts that do not
+   re-enter themselves can still fan out, each batch raising many triggers,
+   so one dispatch runs at most `Limits::runs` scripts and reports the
+   triggers after that as `Skipped`.
+
+Commands are deferred. `Execute` queues a command and returns nothing; the
+command runs after the script, so reads in the same run do not see its
+effect. NeeView runs a command at once and returns whether it ran. A
+command's availability is the coordinator's to check when it applies the
+batch.
+
+## Review and grants
+
+Every script starts unreviewed, and an unreviewed script never runs.
+Importing, creating or copying a script approves nothing; startup hooks
+follow the same rule and run from the first start after their review.
+
+A review approves one exact text, identified by its SHA-256, and allows
+some or all of the grants that text declares. Changing the text refuses
+the script (`Changed`), or `GrantsExpanded` when the new text also asks for
+more grants. Withdrawing the review disables it.
+
+| Grant | Allows |
+| --- | --- |
+| `config` | changing settings through `nv.Config` |
+| `command` | queuing reader commands through `nv.Command` |
+| `message` | `nv.ShowMessage` and `nv.ShowToast` |
+
+Reading needs no grant. A call that needs a grant the review did not allow
+raises an error that names it. A script declares its grants in its leading
+block of `--` comments, beside the tags NeeView's `ScriptCommandSource.cs`
+reads:
+
+```luau
+-- @name Volume up
+-- @description Raises the video volume by 0.05, up to 1.
+-- @grant config
+
+nv.Config.Archive.Media.Volume += 0.05
+if nv.Config.Archive.Media.Volume > 1.0 then
+    nv.Config.Archive.Media.Volume = 1.0
+end
+```
+
+Tags are case-insensitive, the first `@name` counts, and the first line that
+is neither blank nor a comment ends the block. An unknown grant refuses the
+file. The binding tags (`@shortcutkey`, `@mousegesture`, `@touchgesture`,
+`@args`) keep their NeeView meaning for the keymap.
+
+## The `nv` facade
+
+Scripts are files named by their command: `Volume.luau` is `Script_Volume`.
+A file named after an event handles it: `OnStartup`, `OnBookLoaded`,
+`OnPageChanged`, `OnPageEnd` or `OnWindowStateChanged`. `Startup.luau` is
+an ordinary command. The facade keeps NeeView 46.3's names where the
+concept is unchanged, so a port changes syntax rather than vocabulary.
+
+| Member | Reads or does |
+| --- | --- |
+| `nv.Book.Path` | the book's path, or `nil` without a book |
+| `nv.Book.IsMedia`, `IsNew`, `IsBookmarked` | the book's flags; `false` without a book |
+| `nv.Book.Pages`, `nv.Book.ViewPages` | every page, and the pages on screen in display order: positions from 1, `#` for the count, and `for position, page in nv.Book.Pages do` |
+| a page's `Index`, `Path`, `RawPath`, `Size`, `IsBook` | as upstream; `Index` counts from 0 like NeeView's |
+| a view page's `Width`, `Height` | the content's size in pixels before scaling |
+| `nv.Book.Page(i)`, `nv.Book.ViewPage(i)` | raise NeeView 46.3's error for these members, retired in 38: "Page() is obsolete. Use Pages[] instead." |
+| `nv.Config.<section>.<name>` | a setting, with NeeView's dotted path; writes need `config` and the setting's type |
+| `nv.Command.<NeeView name>`, `nv.Command["<Leafturn ID>"]` | one command, through the `lt-command` resolver |
+| `command:Execute(parameter?)` | queues the command; needs `command` |
+| `nv.ShowMessage(text)`, `nv.ShowToast(text)` | queue a message or a toast; need `message` |
+| `nv.Args` | the trigger's arguments, from position 1 |
+| `nv.Environment.NeeViewCompat` | `"46.3"`, the NeeView surface `nv` follows |
+
+Page lists are made as they are read, so a large book costs nothing until a
+script walks it; `ipairs` does not take them. A setting is a boolean, a
+finite number, a whole number, UTF-8 text or one member of an enumeration,
+spelled as NeeView writes it; any other value raises an error naming what
+the setting takes. `Execute` takes a scalar parameter (a boolean, a page
+number from 1, a reading order, `"Toggle"`, `"On"` or `"Off"`, or a
+background); a command whose parameter is structured runs with its default
+until the generated parameter bindings land. A name with no Leafturn action
+raises the reason: a later phase, a clone, or a script command.
+
+## Typings
+
+Luau's gradual types and the luau-lsp language server accept a definition
+file. Leafturn generates `leafturn.d.luau` from the sources the runtime
+binds, never by hand: the command roster in `lt-command` (Leafturn IDs,
+NeeView names, parameter schemas), the settings schema in `lt-settings` and
+the facade's classes. Editors load it with luau-lsp's `--definitions`, and
+scripts may opt into `--!strict`. Its shape:
+
+```luau
+declare class Page
+    Index: number
+    Path: string
+    RawPath: string
+    Size: number
+    IsBook: boolean
+end
+
+declare class ViewPage extends Page
+    Width: number
+    Height: number
+end
+
+declare class PageList
+    function __len(self): number
+    function __index(self, position: number): Page?
+    function __iter(self): (PageList, number) -> (number?, Page?)
+end
+
+declare class ViewPageList
+    function __len(self): number
+    function __index(self, position: number): ViewPage?
+    function __iter(self): (ViewPageList, number) -> (number?, ViewPage?)
+end
+
+declare class Command
+    function Execute(self, parameter: (boolean | number | string)?): ()
+end
+
+declare nv: {
+    Book: { Path: string?, IsNew: boolean, Pages: PageList, ViewPages: ViewPageList },
+    Command: { NextPage: Command, ["page.next"]: Command },
+    Config: { Archive: { Media: { Volume: number } } },
+    ShowMessage: (text: string) -> (),
+    Args: { boolean | number | string },
+    Environment: { NeeViewCompat: "46.3" },
+}
+```
+
+The generator lands in `xtask` with the settings bindings, and runs as part
+of the build so a new command or setting appears in completion without an
+edit.
+
+## Importing `.nvjs`
+
+The NeeView importer reads `Scripts/*.nvjs` from a profile directory or a
+backup as before, stages each file disabled, and keeps it where it was found,
+unchanged. It never runs or translates one. `lt_script::nvjs_report::Report`
+is the report on one file; the importer does not show it yet, and
+connecting the two is follow-up work. A report holds:
+
+- the trigger: the event the file name reserves, or its `Script_<stem>`
+  command. `Startup.nvjs` is NeeView's example for its `--script` option,
+  a command; only `OnStartup.nvjs` handles the start-up event;
+- every line that uses `nv`, `System` or an engine global (`log`, `sleep`,
+  `system`, `include`), with the member as written, its `nv` replacement,
+  the grant the replacement needs, and what changes or why there is no
+  replacement yet;
+- the grants a port declares, whether every line has a replacement, and the
+  porting guide for its trigger.
+
+A tokenizer finds the members, so text in strings, comments and template
+literals is not read as a use. Where JavaScript's grammar needs a parser it
+guesses: a `/` after `)` or `}` reads as division, so a regular expression
+there can show up as a use, and a `++` ending one line makes a member that
+starts the next a write. The report guides a person porting the script;
+it is not a proof. Nothing is evaluated.
+
+| NeeView 46.3 | Luau port |
+| --- | --- |
+| `nv.Command.NextPage.Execute()` | `nv.Command.NextPage:Execute()`, queued; it returns nothing |
+| `nv.Book.ViewPages[0]`, `nv.Args[0]` | `nv.Book.ViewPages[1]`, `nv.Args[1]`: lists start at 1 |
+| `nv.Args.length` | `#nv.Args` |
+| `nv.Book.Page(i)`, `nv.Book.PageSize` | `nv.Book.Pages[i + 1]`, `#nv.Book.Pages` |
+| `!=`, `!`, `&&`, `\|\|`, `+` on strings, `var` | `~=`, `not`, `and`, `or`, `..`, `local` |
+| `path.match(/\(A\)/)` | `string.find(path, "%(A%)")` |
+| `nv.Command.X.Patch({...}).Execute()` | `nv.Command.X:Execute(parameter)` for a scalar parameter; none yet for structured ones |
+| `nv.Command.X.Parameter.Y = ...`, `.ShortCutKey = ...` | none yet: parameters and bindings live in `keymap.toml` |
+| `System.IO.File.Exists(path)` | none yet: a scoped file-exists check needs its own grant |
+| `nv.ShowDialog`, `nv.ShowInputDialog` | none: a callback cannot wait for the user; `nv.ShowMessage` can say it |
+| `nv.MoveFile`, `nv.CopyFile`, `nv.DeleteFile`, `system(...)` | none: files and processes need grants this runtime does not offer |
+| `log`, `sleep`, `include` | none: no console yet, a callback cannot wait, and a reviewed script is one file |
+| `nv.Bookshelf`, `nv.PageList`, other panels | arrive with their panels |
+
+| Trigger | Porting guide |
+| --- | --- |
+| `OnStartup` | runs once after Leafturn starts; stays disabled until reviewed, like every script |
+| `OnBookLoaded` | runs after a book opens; `nv.Book` is the new book; commands it queues run after it ends |
+| `OnPageChanged` | runs after the pages on screen change; read `nv.Book.ViewPages`; a page change its commands cause does not run it again |
+| `OnPageEnd` | runs when a turn goes past either end of the book; the direction is `nv.Args[1]` |
+| `OnWindowStateChanged` | runs after the window's state changes |
+| a command | runs from a binding as `Script_<name>`; port it to `<name>.luau` beside the original |
+
+## Conformance
+
+NeeView's 22 `SampleScripts/` are no longer a suite to run. Luau ports of
+their patterns live in `crates/lt-script/tests/fixtures/luau/` and are
+compared on the operations they commit, the values they read back and the
+grants they need: the page-change fixture of #56, `MediaVolumeUp`,
+`TogglePageEndAction`, `SlideshowSpeedUp`, `IncreaseCustomWidth`,
+`ToggleFullScreenAndMediaPlay` and `Startup`. Phase 3 completes the set
+against the dispositions on #9: 14 samples port directly, 4 need the
+extended facade, and 4 need a decision (a scoped file check, a chosen
+destination, or an approved external program).
+
+## Ledger
+
+The parity target becomes the event and command surface, not JavaScript
+source compatibility. The ledger re-tiers, in its own change:
+
+- `file.Scripts/*.nvjs`: the import keeps each file and stages it disabled,
+  and nothing runs; `lt_script::nvjs_report` reports what porting it takes,
+  and the import shows that report once the two are connected. Tests:
+  `test:lt-script::a_page_change_script_needs_a_decision_for_its_file_check`,
+  `test:lt-script::startup_is_reported_as_a_command_not_the_startup_event`.
+- `cmd.Script_OnPageChanged`:
+  `test:lt-script::approved_page_change_script_commits_one_serialized_command_batch`,
+  `test:lt-script::disabled_or_cancelled_script_cannot_publish_commands`.
+- `api.Book.Page` and `api.Book.ViewPage`: raise the 46.3 obsolete error;
+  `nv.Book.Pages` and `nv.Book.ViewPages` read the pages. Test:
+  `test:lt-script::approved_page_change_script_commits_one_serialized_command_batch`.
+- The rows that wait for "the runtime that replaces QuickJS (#9)" now wait
+  for this one.

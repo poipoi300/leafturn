@@ -1,0 +1,67 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:@SERIAL@",
+  "version": 1,
+  "metadata": {
+    "timestamp": "@TIMESTAMP@",
+    "component": {
+      "type": "application",
+      "bom-ref": "leafturn-media-pack",
+      "name": "leafturn-media-pack",
+      "description": "The FFmpeg libraries Leafturn's media worker links, built by packaging/ffmpeg/build-lgpl.sh."
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/ffmpeg@@VERSION@",
+      "name": "ffmpeg",
+      "version": "@VERSION@",
+      "supplier": {
+        "name": "FFmpeg project",
+        "url": ["https://ffmpeg.org"]
+      },
+      "licenses": [
+        {
+          "license": {
+            "id": "LGPL-2.1-or-later"
+          }
+        }
+      ],
+      "purl": "pkg:generic/ffmpeg@@VERSION@",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "@SHA256@"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "@URL@"
+        },
+        {
+          "type": "vcs",
+          "url": "https://git.ffmpeg.org/ffmpeg.git"
+        }
+      ],
+      "properties": [
+        {
+          "name": "leafturn:configure",
+          "value": "@CONFIGURE@"
+        },
+        {
+          "name": "leafturn:libraries",
+          "value": "libavcodec libavformat libavfilter libavutil libswresample libswscale"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "leafturn-media-pack",
+      "dependsOn": ["pkg:generic/ffmpeg@@VERSION@"]
+    }
+  ]
+}

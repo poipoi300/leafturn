@@ -142,6 +142,13 @@ fn passes_pipeline_through_the_readback_ring_in_order() {
     );
     let mut out = Bgra8Image::filled(256, 128, [0; 4]);
     assert!(
+        matches!(
+            gpu.render(&uploaded, &job, &mut out),
+            Err(FxError::TargetBusy)
+        ),
+        "a call that waits for its own pass needs the ring idle"
+    );
+    assert!(
         matches!(gpu.finish(&second, &mut out), Err(FxError::OutOfOrder)),
         "finish runs in order"
     );

@@ -4,6 +4,7 @@
 pub mod archive_name;
 pub mod atlas_budget;
 pub mod book_setting;
+pub mod effect;
 pub mod frame;
 pub mod geom;
 pub mod locator;

@@ -572,7 +572,9 @@ impl MediaProbe {
             }),
             // The worst case for the atlas: a window that animates at the
             // display rate even when it is not focused.
-            inactive_frame_interval: None,
+            inactive_frame_interval: crate::pacing::inactive_frame_interval(
+                crate::pacing::WindowRole::Probe,
+            ),
             ..WindowOptions::default()
         };
         let load = config.ui_load;

@@ -290,7 +290,10 @@ impl Clip {
         if self.subtitles {
             std::fs::write(&srt, self.srt())?;
         }
+        // The command line's own libraries, even when the worker under test
+        // runs against another FFmpeg build through LD_LIBRARY_PATH.
         let output = Command::new("ffmpeg")
+            .env_remove("LD_LIBRARY_PATH")
             .args(self.ffmpeg_args(self.subtitles.then_some(srt.as_path()), &out))
             .output()?;
         if !output.status.success() {

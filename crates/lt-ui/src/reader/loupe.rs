@@ -13,7 +13,7 @@ use lt_core::{
 };
 use lt_input::{Button, mouse::MINIMUM_DRAG_DISTANCE};
 
-use super::{ReaderView, TOOLBAR_HEIGHT, theme};
+use super::{ReaderView, theme};
 
 /// Gap between the upper-right loupe badge and the toolbar / right edge, in
 /// logical pixels.
@@ -319,21 +319,28 @@ impl ReaderView {
         &self,
         ink: Hsla,
         surface: Hsla,
+        toolbar_height: f32,
     ) -> Option<impl IntoElement + use<>> {
         let text = self.loupe.indicator_text()?;
         let label = format!("Loupe {text}");
-        Some(loupe_badge(&text, &label, ink, surface))
+        Some(loupe_badge(&text, &label, ink, surface, toolbar_height))
     }
 }
 
 /// Upper-right magnification indicator pill painted with the reader's OSD tokens.
-fn loupe_badge(text: &str, label: &str, ink: Hsla, surface: Hsla) -> impl IntoElement + use<> {
+fn loupe_badge(
+    text: &str,
+    label: &str,
+    ink: Hsla,
+    surface: Hsla,
+    toolbar_height: f32,
+) -> impl IntoElement + use<> {
     div()
         .id("loupe-info")
         .role(Role::Status)
         .aria_label(label.to_owned())
         .absolute()
-        .top(px(TOOLBAR_HEIGHT + INDICATOR_MARGIN))
+        .top(px(toolbar_height + INDICATOR_MARGIN))
         .right(px(INDICATOR_MARGIN))
         .h(px(30.0))
         .px_4()
@@ -717,7 +724,14 @@ mod tests {
         let dark = theme(BUILT_INS[1].1);
         let ink = super::super::theme::paint(dark.color(ColorToken::OsdForeground));
         let surface = super::super::theme::paint(dark.osd_background(BackgroundMode::Themed));
-        let element = loupe_badge("×2.5", "Loupe ×2.5", ink, surface).into_element();
+        let element = loupe_badge(
+            "×2.5",
+            "Loupe ×2.5",
+            ink,
+            surface,
+            super::super::TOOLBAR_HEIGHT,
+        )
+        .into_element();
         let mut info = Default::default();
         element.write_a11y_info(&mut info);
         assert_eq!(element.a11y_role(), Some(Role::Status));

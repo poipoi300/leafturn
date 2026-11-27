@@ -61,6 +61,10 @@ hardware decode (FFmpeg has a `HwPolicy::Software` seam only), bitmap subtitles,
 metadata, a Windows or macOS transport (the arena and ring are `memfd`/`mmap`; `lt-format-api::stream` is
 `cfg(unix)`, the worker and host are Linux-only like spike D's).
 
+Since the spike, wire revision 4 (#177) added video pages over `lt:format`, worker confinement, `SetRate`
+with time-stretched audio, bitmap subtitles, colour and HDR handling and display matrices; see
+[the media pages](../media/video.md). This report keeps the state it measured.
+
 
 ## Setup
 

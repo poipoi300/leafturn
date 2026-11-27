@@ -59,6 +59,45 @@ impl AtlasLimits {
     };
 }
 
+impl AtlasLimits {
+    /// Refresh periods of upload credit that one upload of `bytes` spends.
+    ///
+    /// A paint admits its first upload whatever its size, so an image larger
+    /// than one frame's allowance still appears in the paint that asks for
+    /// it; the credit then stays in debt, and other uploads wait, for the
+    /// rest of these refreshes. A full-resolution 2560 × 1440 compositor
+    /// frame (14.1 MiB) or its 18 sprites (18 MiB) spend one refresh at the
+    /// default 32 MiB; at the original 8 MiB they spent two and three.
+    #[must_use]
+    pub const fn refreshes_to_upload(self, bytes: u64) -> u64 {
+        if self.upload_bytes_per_frame == 0 {
+            return 0;
+        }
+        bytes.div_ceil(self.upload_bytes_per_frame)
+    }
+
+    /// The most decoded sprite bytes the process can hold in RAM when its
+    /// CPU sprite caches hold `cpu_cache_bytes`.
+    ///
+    /// GPUI 0.3.12 has no way to free an image's CPU bytes once they are in
+    /// an atlas (`docs/atlas-budget/README.md`, #156), so every tracked atlas
+    /// sprite also keeps its bytes in RAM, whether or not a CPU cache still
+    /// counts it. The wgpu atlas also copies each new upload and keeps the
+    /// copy until the next presented frame flushes it, so up to one burst of
+    /// upload credit is staged on top. That term assumes each paint is
+    /// presented (GPUI skips the flush when the surface is lost or occluded)
+    /// and leaves out compositor frames, which the budget does not pace.
+    #[must_use]
+    pub const fn sprite_ram_ceiling(self, cpu_cache_bytes: u64) -> u64 {
+        cpu_cache_bytes
+            .saturating_add(self.tracked_bytes)
+            .saturating_add(
+                self.upload_bytes_per_frame
+                    .saturating_mul(BURST_FRAMES as u64),
+            )
+    }
+}
+
 impl Default for AtlasLimits {
     fn default() -> Self {
         Self::DEFAULT
@@ -313,6 +352,51 @@ mod tests {
         assert_eq!(AtlasLimits::DEFAULT.tracked_bytes, 256 << 20);
         assert_eq!(AtlasLimits::LOW_MEMORY.tracked_bytes, 96 << 20);
         assert_eq!(AtlasLimits::DEFAULT.upload_bytes_per_frame, 32 << 20);
+    }
+
+    #[test]
+    fn full_resolution_1440p_frames_spend_one_refresh_of_the_default_allowance() {
+        let whole = |width: u64, height: u64| width * height * 4;
+        let tiled = |width: u32, height: u32| {
+            let level = Pyramid::new(width, height, TileGrid::DEFAULT).level(0);
+            u64::from(level.cols * level.rows) * TileGrid::DEFAULT.sprite_bytes()
+        };
+        // A rung-2 or rung-3 frame re-enters GPUI as one image; cut into
+        // atlas sprites it would be 6 × 3 of them.
+        assert_eq!(whole(2560, 1440), 14_745_600);
+        assert_eq!(tiled(2560, 1440), 18 << 20);
+        for limits in [AtlasLimits::DEFAULT, AtlasLimits::LOW_MEMORY] {
+            assert_eq!(limits.refreshes_to_upload(whole(2560, 1440)), 1);
+            assert_eq!(limits.refreshes_to_upload(tiled(2560, 1440)), 1);
+            // A 4K frame still fits one refresh as one image, but not as 40 sprites.
+            assert_eq!(limits.refreshes_to_upload(whole(3840, 2160)), 1);
+            assert_eq!(limits.refreshes_to_upload(tiled(3840, 2160)), 2);
+        }
+        assert_eq!(PACED.refreshes_to_upload(whole(2560, 1440)), 2);
+        assert_eq!(PACED.refreshes_to_upload(tiled(2560, 1440)), 3);
+        let unpaced = AtlasLimits {
+            upload_bytes_per_frame: 0,
+            ..AtlasLimits::DEFAULT
+        };
+        assert_eq!(unpaced.refreshes_to_upload(1 << 20), 0);
+    }
+
+    #[test]
+    fn the_ram_ceiling_counts_atlas_sprites_and_staged_uploads_beside_the_cache() {
+        let cache = 224 << 20;
+        assert_eq!(
+            AtlasLimits::DEFAULT.sprite_ram_ceiling(cache),
+            (224 + 256 + 4 * 32) << 20
+        );
+        assert_eq!(
+            AtlasLimits::LOW_MEMORY.sprite_ram_ceiling(cache),
+            (224 + 96 + 4 * 32) << 20
+        );
+        assert_eq!(
+            AtlasLimits::DEFAULT.sprite_ram_ceiling(u64::MAX),
+            u64::MAX,
+            "saturates"
+        );
     }
 
     #[test]

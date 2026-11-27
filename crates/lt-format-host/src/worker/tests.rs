@@ -22,6 +22,7 @@ fn buf(width: u32, height: u32) -> FrameBuf {
         page_count: 0,
         orientation: 0,
         icc_profile: None,
+        color: lt_format_api::ColorInfo::default(),
         modes: lt_format_api::DecodeModes {
             full: true,
             scaled: false,
@@ -196,6 +197,10 @@ fn the_default_spec_follows_the_plan() {
     let spec = WorkerSpec::new("worker".into());
     assert_eq!(spec.backoff, [100, 400, 1600].map(Duration::from_millis));
     assert!(spec.confine);
+    assert!(
+        !spec.large_sources,
+        "a worker stages large sources unless trusted not to"
+    );
 }
 
 #[test]
