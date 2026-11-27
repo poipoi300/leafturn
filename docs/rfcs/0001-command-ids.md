@@ -116,8 +116,8 @@ so replay can still distinguish in/out, left/right and black/white. This
 gives the MVP 50 IDs while retaining the entry points for those workflows.
 The two physical page turns have Leafturn IDs of their own. The Phase 1
 stretch cycle covers actual size and fit. Fill, fit by one axis, slideshow,
-file operations, richer library actions, effects and media keep their
-later-phase dispositions. The compatibility table also records the commands
+file operations, richer library actions and media keep their later-phase
+dispositions. The compatibility table also records the commands
 superseded by OS window switching or tap zones and the retired names without
 a usable successor.
 
@@ -220,6 +220,22 @@ reader dispatches it and reports the panel as its checked state. It runs only
 where the application has opened a library; elsewhere the palette lists it as
 not available here.
 
+[#178](https://github.com/poipoi300/leafturn/issues/178) adds the effect
+commands, whose behaviour [RFC 0178](0178-image-effects.md) specifies.
+`effect.toggle` (`ToggleEffect`, **Ctrl+E**) shows or hides the current
+profile's effects and reports that as its checked state.
+`effect.profile.next` and `effect.profile.previous` (`NextEffectProfile`,
+`PrevEffectProfile`) step through the profiles and wrap, as NeeView's
+`GetNext` does. `effect.profile.set` (`SetEffectProfile`) takes the new
+argument kind `EffectProfile`, a profile id defaulting to 0, and the new
+availability `EffectProfile`, which reports `NoEffectProfile` for an id no
+profile has, as NeeView's `CanExecute` asks. The reader state gains the
+profile ids and the window state whether effects and the Effects panel are
+shown. `panel.effects.toggle` (`ToggleVisibleEffectInfo`, **E**) shows or
+hides the Effects panel and reports it as its checked state. The four effect
+commands confirm on the OSD whatever the chrome, as NeeView shows their
+message; the panel toggle stays quiet.
+
 [#39](https://github.com/poipoi300/leafturn/issues/39) gives
 `window.fullscreen`, `window.maximize`, `window.focus.reader` and `app.close`
 their behaviour and keeps their IDs, parameters and availability. The source
@@ -265,8 +281,9 @@ restore; the other platforms toggle.
 it gives the keyboard back to what had it before, if that is still there;
 otherwise the page takes the keyboard and the command remembers where it came
 from. Without the toggle it only takes the keyboard. `NeedClosePanels` closes
-the page list and the recent books first. It runs from the keymap and the palette, moves no page and
-needs a window and nothing else, as NeeView's `CanExecute` is always true.
+the page list, the recent books and the Effects panel first. It runs from the
+keymap and the palette, moves no page and needs a window and nothing else, as
+NeeView's `CanExecute` is always true.
 
 **Close.** `CloseApplication` has no key in NeeView and none here, but a user
 can bind one, which the reader hands to the application as the palette does.
@@ -346,3 +363,8 @@ pairing is queried outside facing mode.
 | `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite`, `SetBackgroundAuto`, `SetBackgroundCheck`, `SetBackgroundCheckDark`, `SetBackgroundCustom` |
 | `view.background.toggle` | `ToggleBackground` |
 | `app.token-inspector` | Leafturn |
+| `effect.toggle` | `ToggleEffect` |
+| `effect.profile.next` | `NextEffectProfile` |
+| `effect.profile.previous` | `PrevEffectProfile` |
+| `effect.profile.set` | `SetEffectProfile` |
+| `panel.effects.toggle` | `ToggleVisibleEffectInfo` |

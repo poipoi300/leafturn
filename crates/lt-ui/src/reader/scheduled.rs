@@ -34,6 +34,8 @@ enum Navigated {
     Moved,
     /// Nothing changed. A turn names its direction.
     Stayed(Option<Turn>),
+    /// Only a book setting the reader already shows changed.
+    Kept,
 }
 
 struct PageDemand {
@@ -162,7 +164,7 @@ impl ReadState {
     }
 
     fn can_navigate(&self, command: Command) -> bool {
-        if matches!(command, Command::Jump(..)) {
+        if matches!(command, Command::Jump(..) | Command::Profile(_)) {
             return true;
         }
         // If unknown dimensions can still change pairing or a divided half,
@@ -215,6 +217,10 @@ impl ReadState {
                     self.anchor = frame.restart();
                     return Navigated::Moved;
                 }
+            }
+            Command::Profile(id) => {
+                self.options.book.effect_profile_id = id;
+                return Navigated::Kept;
             }
             Command::Sort(command) => {
                 let current = self.options.book.sort_mode;
@@ -727,6 +733,7 @@ pub(super) async fn run(
     loop {
         let mut moved = false;
         let mut stayed = false;
+        let mut kept = false;
         let mut edge = None;
         while pending
             .front()
@@ -742,7 +749,13 @@ pub(super) async fn run(
                     stayed = true;
                     edge = turn.or(edge);
                 }
+                Navigated::Kept => kept = true,
             }
+        }
+        if kept && !moved && state.preview_sent {
+            // The book hears the frame it shows with the setting as it is
+            // now; a frame still to come tells it then.
+            state.remember(&mut book);
         }
         if stayed && !moved && state.preview_sent && state.drawable() {
             // A turn that moved nowhere keeps the demands and pixels of the

@@ -193,6 +193,7 @@ pub(in crate::book_open) fn gate(
         book: matches!(status, Some(Status::Loading | Status::Open(_))).then(BookState::default),
         loading: status == Some(&Status::Loading),
         retryable: status == Some(&Status::Failed) && address,
+        ..ReaderState::default()
     };
     id.spec().enabled(&state)
 }

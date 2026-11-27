@@ -435,11 +435,15 @@ pub const HIDDEN: &[(&str, &str)] = &[
     ),
     (
         "BookSettingDefault.EffectProfileId",
-        "Leafturn has no effect profiles yet.",
+        "Profiles are picked in the Effects panel; the window has no profile list yet.",
     ),
     (
         "BookSettingPolicy.EffectProfileId",
-        "Leafturn has no effect profiles yet.",
+        "Profiles are picked in the Effects panel; the window has no profile list yet.",
+    ),
+    (
+        "EffectProfiles.*",
+        "The Effects panel edits effect profiles and their layers.",
     ),
     (
         "Background.CustomBackground.ImageFileName",

@@ -267,6 +267,9 @@ impl HistoryPanel {
         Some(
             div()
                 .id("history-panel")
+                // The Effects panel may slide over this one in a narrow
+                // window; each panel keeps pointer events to itself.
+                .occlude()
                 .role(Role::ListBox)
                 .aria_label(crate::i18n::RECENT_BOOKS.shared())
                 .track_focus(&self.focus)

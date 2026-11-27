@@ -76,6 +76,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         },
         film_strip: lt_settings::native::FilmStripSettings::default(),
         slider: lt_settings::native::SliderSettings::default(),
+        effect_profiles: lt_core::effect::EffectProfiles::default(),
         look: lt_settings::native::LookSettings::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,

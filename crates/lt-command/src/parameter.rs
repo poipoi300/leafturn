@@ -103,6 +103,8 @@ pub enum Argument {
     },
     /// Canvas color.
     Background(Background),
+    /// The id of an effect profile.
+    EffectProfile(i32),
 }
 
 macro_rules! argument_kinds {
@@ -151,6 +153,8 @@ argument_kinds! {
     Focus { .. },
     /// A canvas color.
     Background(_),
+    /// An effect profile's id.
+    EffectProfile(_),
 }
 
 /// What an invocation accepts and supplies when a value is omitted.

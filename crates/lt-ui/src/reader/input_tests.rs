@@ -669,7 +669,8 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
         &[
             (CommandId::RotateLeft, "Q"),
             (CommandId::FlipHorizontal, "W"),
-            (CommandId::ZoomIn, "E"),
+            // E is the Effects panel's in every preset, as in NeeView.
+            (CommandId::ZoomIn, "J"),
             (CommandId::ResetView, "Y"),
             (CommandId::RotateRight, "U"),
             (CommandId::FlipVertical, "I"),
@@ -692,7 +693,7 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
         field.focus(window, cx);
         field
     });
-    for key in ["q", "w", "e", "y", "u", "i", "k"] {
+    for key in ["q", "w", "j", "y", "u", "i", "k"] {
         window.simulate_keystroke(key);
         assert_eq!(view_state(&window), untouched, "{key} types");
     }
@@ -704,9 +705,9 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
     assert_eq!(view_state(&window).0, -45.0, "Q rotates left");
     window.simulate_keystroke("w");
     assert!(view_state(&window).2, "W flips horizontally");
-    window.simulate_keystroke("e");
+    window.simulate_keystroke("j");
     let zoomed = view_state(&window).1;
-    assert!(zoomed > 1.0, "E zooms in");
+    assert!(zoomed > 1.0, "J zooms in");
     window.simulate_keystroke("k");
     assert!(view_state(&window).1 < zoomed, "K zooms out");
     window.simulate_keystroke("u");
@@ -819,7 +820,7 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
             },
             "W",
         ),
-        (ltr_slot, "E"),
+        (ltr_slot, "T"),
         (rtl_slot, "Y"),
         (
             Slot {
@@ -855,7 +856,7 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
         field.focus(window, cx);
         field
     });
-    for key in ["q", "w", "e", "y", "u", "i"] {
+    for key in ["q", "w", "t", "y", "u", "i"] {
         window.simulate_keystroke(key);
         settle(&mut app, &mut window);
         assert_eq!(book(&window), initial, "{key} types into the text field");
@@ -899,7 +900,7 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
         "Left arrow advances in RTL"
     );
 
-    window.simulate_keystroke("e");
+    window.simulate_keystroke("t");
     settle(&mut app, &mut window);
     assert_eq!(book(&window).read_order, ReadOrder::LeftToRight);
     assert_eq!(placements(&window), [(0, PagePortion::Left)]);

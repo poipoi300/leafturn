@@ -762,7 +762,7 @@ fn a_closure_loader_decodes_only_the_last_scrub_of_a_burst() {
         view.apply(Ok(stale), window, cx);
         assert_eq!(indices(view), [5, 4]);
         assert_eq!(
-            view.notice.as_ref().map(|notice| notice.text),
+            view.notice.as_ref().map(|notice| notice.text.as_ref()),
             Some("Last page")
         );
     });

@@ -335,7 +335,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 59);
+    assert_eq!(published.len(), 64);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -356,6 +356,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             slider_visible: true,
             ..WindowState::default()
         }),
+        effect_profiles: vec![0],
         ..ReaderState::default()
     };
     let mut available_facing = available.clone();
@@ -397,9 +398,8 @@ fn reading_command_roster_uses_unique_typed_ids() {
                 Availability::Window
                 | Availability::Fullscreen
                 | Availability::Filmstrip
-                | Availability::Slider => {
-                    Err(DisabledReason::NoWindow)
-                }
+                | Availability::Slider
+                | Availability::EffectProfile => Err(DisabledReason::NoWindow),
                 _ => Err(DisabledReason::NoBook),
             },
             "{dotted}"
@@ -494,7 +494,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 66);
+    assert_eq!(aliases.len(), 71);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -618,6 +618,9 @@ fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
             close_panels: boolean("NeedClosePanels"),
             toggle: boolean("IsToggle"),
         },
+        Some("SetEffectProfile") => {
+            EffectProfile(i32::try_from(value("Id").as_integer().unwrap()).unwrap())
+        }
         Some(other) => panic!("Unexpected upstream parameter {other}"),
         None => match name {
             "SetBookReadOrderLeft" => ReadOrder(lt_core::book_setting::ReadOrder::LeftToRight),
@@ -955,6 +958,54 @@ fn filmstrip_commands_report_the_strip_and_need_it_for_auto_hide() {
         hide.enabled(&ReaderState::default()),
         Err(DisabledReason::NoWindow)
     );
+}
+
+#[test]
+fn effect_commands_report_the_effects_and_need_a_known_profile() {
+    let state = |enabled, panel, profiles: Vec<i32>| ReaderState {
+        window: Some(WindowState {
+            effects_enabled: enabled,
+            effects_panel_visible: panel,
+            ..WindowState::default()
+        }),
+        effect_profiles: profiles,
+        ..ReaderState::default()
+    };
+    let toggle = CommandId::ToggleEffects.spec();
+    let panel = CommandId::ToggleEffectsPanel.spec();
+    let set = CommandId::SetEffectProfile.spec();
+    assert_eq!(toggle.checked(&state(false, false, vec![0])), Some(false));
+    assert_eq!(toggle.checked(&state(true, false, vec![0])), Some(true));
+    assert_eq!(panel.checked(&state(false, true, vec![0])), Some(true));
+    for spec in [toggle, panel, CommandId::NextEffectProfile.spec()] {
+        assert_eq!(spec.enabled(&state(false, false, vec![0])), Ok(()));
+        assert_eq!(
+            spec.enabled(&ReaderState::default()),
+            Err(DisabledReason::NoWindow)
+        );
+    }
+    // NeeView's `SetEffectProfile` runs only for an id some profile has.
+    let to = |id| {
+        set.invocation(Some(Argument::EffectProfile(id)))
+            .expect("the command takes a profile id")
+    };
+    let profiles = state(false, false, vec![0, 3]);
+    assert_eq!(
+        set.enabled(&profiles),
+        Ok(()),
+        "the default asks for profile 0"
+    );
+    assert_eq!(to(3).enabled(&profiles), Ok(()));
+    assert_eq!(
+        to(4).enabled(&profiles),
+        Err(DisabledReason::NoEffectProfile)
+    );
+    assert_eq!(
+        set.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoWindow)
+    );
+    assert_eq!(set.osd, OsdPolicy::Always);
+    assert_eq!(panel.osd, OsdPolicy::Never);
 }
 
 #[test]

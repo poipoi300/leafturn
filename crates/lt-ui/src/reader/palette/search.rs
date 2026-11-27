@@ -304,6 +304,10 @@ impl Ask {
             ArgumentKind::ReadOrder => Some(Self::Choice(READ_ORDERS)),
             ArgumentKind::Background => Some(Self::Choice(BACKGROUNDS)),
             ArgumentKind::Pan => Some(Self::Choice(PANS)),
+            // The profiles are the user's, so there is no fixed list to
+            // offer; the Effects panel picks one, and the palette runs the
+            // default profile.
+            ArgumentKind::EffectProfile => None,
             // These always have a default, so the palette never asks.
             ArgumentKind::Reversible
             | ArgumentKind::ScrollPage

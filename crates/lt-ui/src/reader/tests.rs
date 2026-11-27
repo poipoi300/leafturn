@@ -4599,7 +4599,7 @@ mod book_edge {
                                 }
                                 window.read(|view, _| {
                                     assert_eq!(
-                                        view.notice.as_ref().map(|notice| notice.text),
+                                        view.notice.as_ref().map(|notice| notice.text.as_ref()),
                                         Some(notice),
                                         "{case}"
                                     );
@@ -4646,7 +4646,10 @@ mod book_edge {
             assert!(!view.placeholder_visible());
             assert_eq!(view.status, None);
             assert_eq!(view.completed_intent, view.intent);
-            assert_eq!(view.notice.as_ref().map(|n| n.text), Some("Last page"));
+            assert_eq!(
+                view.notice.as_ref().map(|n| n.text.as_ref()),
+                Some("Last page")
+            );
         });
         assert_eq!(decodes(), decoded, "the same page decoded again");
     }
@@ -4667,7 +4670,10 @@ mod book_edge {
                 assert_eq!(indices(view), [1], "{loader:?}");
                 assert!(!view.loading);
                 assert_eq!(view.completed_intent, view.intent);
-                assert_eq!(view.notice.as_ref().map(|n| n.text), Some("Last page"));
+                assert_eq!(
+                    view.notice.as_ref().map(|n| n.text.as_ref()),
+                    Some("Last page")
+                );
             });
             // Moving away, even from the detailed frame the scheduled reader
             // falls back from, does not say it again.
@@ -4755,13 +4761,14 @@ mod book_edge {
             BookSetting::default(),
         );
         let text = |window: &TestAppWindow<ReaderView>| {
-            window.read(|view, _| view.notice.as_ref().map(|notice| notice.text))
+            window.read(|view, _| view.notice.as_ref().map(|notice| notice.text.clone()))
         };
         assert_eq!(text(&window), None);
         window.simulate_keystroke("pagedown");
         window.draw();
-        assert_eq!(text(&window), Some("Last page"));
-        let toast = notice_toast("Last page", gpui_kit::white(), gpui_kit::black()).into_element();
+        assert_eq!(text(&window).as_deref(), Some("Last page"));
+        let toast =
+            notice_toast("Last page".into(), gpui_kit::white(), gpui_kit::black()).into_element();
         assert_eq!(toast.a11y_role(), Some(Role::Status));
         let mut node = Default::default();
         toast.write_a11y_info(&mut node);
@@ -4770,9 +4777,9 @@ mod book_edge {
         // Another notice restarts the time rather than ending with the first.
         app.advance_clock(NOTICE_TIME / 2);
         window.simulate_keystroke("pageup");
-        assert_eq!(text(&window), Some("First page"));
+        assert_eq!(text(&window).as_deref(), Some("First page"));
         app.advance_clock(NOTICE_TIME * 3 / 4);
-        assert_eq!(text(&window), Some("First page"));
+        assert_eq!(text(&window).as_deref(), Some("First page"));
         app.advance_clock(NOTICE_TIME / 2);
         assert_eq!(text(&window), None);
     }

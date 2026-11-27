@@ -91,6 +91,10 @@ pub struct WindowState {
     pub filmstrip_hidden: bool,
     /// A canvas color selected by a background command.
     pub background: Option<Background>,
+    /// The effects of the current profile show (`ImageEffect.IsEnabled`).
+    pub effects_enabled: bool,
+    /// The Effects panel is shown.
+    pub effects_panel_visible: bool,
     /// The live token inspector is open.
     pub token_inspector: bool,
 }
@@ -107,6 +111,8 @@ pub struct ReaderState {
     /// The window has no book because its last open failed, though it still
     /// knows what it tried to open. NeeView's `ReLoad` retries that address.
     pub retryable: bool,
+    /// The ids of the effect profiles, in list order.
+    pub effect_profiles: Vec<i32>,
 }
 
 /// Why a registered action cannot run in the current state.
@@ -136,6 +142,8 @@ pub enum DisabledReason {
     AlreadyInFullscreenState,
     /// The window's filmstrip is not enabled.
     NoFilmstrip,
+    /// No effect profile has the requested id.
+    NoEffectProfile,
     /// The window's page slider is not enabled.
     NoSlider,
     /// The command applies only in single-page mode.
@@ -184,6 +192,9 @@ pub enum Availability {
     /// A book must be open or opening, so closing it has something to stop.
     /// NeeView's `CanUnload` is true while the loader is busy.
     Close,
+    /// A reader window, and an effect profile with the requested id, as
+    /// NeeView's `SetEffectProfile` asks before it runs.
+    EffectProfile,
 }
 
 impl Availability {
@@ -203,6 +214,12 @@ impl Availability {
                     .filmstrip_visible
                     .then_some(())
                     .ok_or(Reason::NoFilmstrip);
+            }
+            Self::EffectProfile => {
+                state.window.ok_or(Reason::NoWindow)?;
+                let known = matches!(argument, Some(Argument::EffectProfile(id))
+                    if state.effect_profiles.contains(&id));
+                return known.then_some(()).ok_or(Reason::NoEffectProfile);
             }
             Self::Slider => {
                 let window = state.window.ok_or(Reason::NoWindow)?;
@@ -332,6 +349,10 @@ pub enum Checked {
     HidePageSlider,
     /// Canvas color matches the argument supplied to the action.
     Background,
+    /// The current profile's effects show.
+    Effects,
+    /// The Effects panel is visible.
+    EffectsPanel,
     /// The token inspector is open.
     TokenInspector,
 }
@@ -373,6 +394,8 @@ impl Checked {
                 };
                 window?.background == Some(color)
             }
+            Self::Effects => window?.effects_enabled,
+            Self::EffectsPanel => window?.effects_panel_visible,
             Self::TokenInspector => window?.token_inspector,
         })
     }

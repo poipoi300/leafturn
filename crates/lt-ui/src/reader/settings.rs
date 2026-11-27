@@ -3,8 +3,8 @@
 //!
 //! One [`SettingsModel`] holds the settings and the user's shortcut changes.
 //! An edit applies to every open reader at once and is saved sparsely, in
-//! edit order, off the UI thread: settings to `settings.toml`, shortcuts to
-//! `keymap.toml`.
+//! edit order, off the UI thread: settings and effect profiles to
+//! `settings.toml`, shortcuts to `keymap.toml`.
 
 mod window;
 
@@ -16,6 +16,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, px, svg,
 };
 use lt_command::Preset;
+use lt_core::effect::EffectProfiles;
 use lt_input::{Overrides, ShortcutEditor};
 use lt_settings::{
     keymap::KeymapFile,
@@ -44,7 +45,16 @@ pub struct SettingEdited(pub &'static Setting);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeymapEdited;
 
-type Edit = (&'static Setting, SettingValue);
+/// The effect profiles were edited. Every reader shows its profile as it is
+/// now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectsEdited;
+
+/// A change queued for the settings file, applied in the order made.
+enum Edit {
+    Setting(&'static Setting, SettingValue),
+    Effects(EffectProfiles),
+}
 
 /// The reader's native settings and shortcuts, and where edits to them are
 /// saved.
@@ -60,6 +70,8 @@ pub struct SettingsModel {
 impl EventEmitter<SettingEdited> for SettingsModel {}
 
 impl EventEmitter<KeymapEdited> for SettingsModel {}
+
+impl EventEmitter<EffectsEdited> for SettingsModel {}
 
 struct Installed(Entity<SettingsModel>);
 
@@ -179,11 +191,39 @@ impl SettingsModel {
         setting.set(&mut self.settings, &value)?;
         if let Some(writer) = &self.writer {
             // An unbounded channel only refuses sends after quitting closes it.
-            let _ = writer.try_send((setting, value));
+            let _ = writer.try_send(Edit::Setting(setting, value));
         }
         cx.emit(SettingEdited(setting));
         cx.notify();
         Ok(())
+    }
+
+    /// Changes the effect profiles for every reader and queues them for
+    /// saving when `change` reports a change.
+    ///
+    /// # Panics
+    ///
+    /// When the change leaves the profiles invalid. The Effects panel edits
+    /// them only through operations that keep them valid.
+    pub fn edit_effects(
+        &mut self,
+        change: impl FnOnce(&mut EffectProfiles) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let profiles = &mut self.settings.effect_profiles;
+        if !change(profiles) {
+            return false;
+        }
+        if let Err(error) = profiles.validate() {
+            panic!("an effect edit left the profiles invalid: {error}");
+        }
+        if let Some(writer) = &self.writer {
+            // An unbounded channel only refuses sends after quitting closes it.
+            let _ = writer.try_send(Edit::Effects(profiles.clone()));
+        }
+        cx.emit(EffectsEdited);
+        cx.notify();
+        true
     }
 }
 
@@ -294,10 +334,13 @@ fn write(file: &SettingsFile, edits: &[Edit]) -> Result<(), String> {
         .map_err(|error| error.to_string())?
         .settings()
         .clone();
-    for (setting, value) in edits {
-        setting
-            .set(&mut settings, value)
-            .map_err(|error| error.to_string())?;
+    for edit in edits {
+        match edit {
+            Edit::Setting(setting, value) => setting
+                .set(&mut settings, value)
+                .map_err(|error| error.to_string())?,
+            Edit::Effects(profiles) => settings.effect_profiles.clone_from(profiles),
+        }
     }
     file.save(&settings).map_err(|error| error.to_string())
 }

@@ -11,12 +11,14 @@ use lt_theme::{BackgroundMode, BrushType, CanvasColors, CustomBackground, Densit
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
-use super::{FilmStripSettings, HistorySettings, LookSettings, NativeSettings, SliderSettings};
+use super::{
+    FilmStripSettings, HistorySettings, LookSettings, NativeSettings, SliderSettings, effects,
+};
 use crate::neeview::schema::Schema;
 
 const VERSION: i64 = 1;
 const VERSION_KEY: &str = "schema_version";
-const SOURCE_KEY: &str = "default_source";
+pub(super) const SOURCE_KEY: &str = "default_source";
 const CURRENT: &str = "BookSetting";
 const DEFAULT: &str = "BookSettingDefault";
 const POLICY: &str = "BookSettingPolicy";
@@ -44,7 +46,7 @@ const SLIDER_SOURCE: &str = "neeview-46.3-slider-config";
 const LOOK: &str = "Look";
 const LOOK_SOURCE: &str = "leafturn-1-look-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 13] = [
+pub(super) const TABLES: [&str; 14] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -57,6 +59,7 @@ pub(super) const TABLES: [&str; 13] = [
     HISTORY,
     FILM_STRIP,
     SLIDER,
+    effects::TABLE,
     LOOK,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
@@ -160,6 +163,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     );
     let slider: SliderValues =
         read_table(document.remove(SLIDER), SLIDER, SLIDER_SOURCE, &mut issues);
+    let effect_profiles = effects::read(document.remove(effects::TABLE), &mut issues);
     let look: LookValues = read_table(document.remove(LOOK), LOOK, LOOK_SOURCE, &mut issues);
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
@@ -202,6 +206,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
             image_width: film_strip.image_width,
         },
         slider: slider.settings(),
+        effect_profiles,
         look: look.settings(),
     })
 }
@@ -218,6 +223,7 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_film_strip(&film_strip)?;
     let slider = SliderValues::of(settings);
     validate_slider(&slider)?;
+    effects::parse(&effects::full(&settings.effect_profiles))?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
         (
@@ -306,6 +312,10 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             Value::Table(write_table(slider, SLIDER_SOURCE)?),
         ),
         (
+            effects::TABLE.into(),
+            Value::Table(effects::sparse(&settings.effect_profiles)),
+        ),
+        (
             LOOK.into(),
             Value::Table(write_table(LookValues::of(settings), LOOK_SOURCE)?),
         ),
@@ -341,6 +351,7 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
             image_width: settings.film_strip.image_width,
         }),
         SLIDER => Table::try_from(SliderValues::of(settings)),
+        effects::TABLE => Ok(effects::full(&settings.effect_profiles)),
         LOOK => Table::try_from(LookValues::of(settings)),
         _ => return None,
     };
@@ -428,6 +439,7 @@ pub(super) fn assign(
             validate_slider(&slider)?;
             settings.slider = slider.settings();
         }
+        effects::TABLE => settings.effect_profiles = effects::parse(&full)?,
         LOOK => {
             let look: LookValues = full.try_into().map_err(invalid)?;
             settings.look = look.settings();
@@ -530,7 +542,7 @@ fn image_width_alias(table: Option<Value>) -> Option<Value> {
     Some(Value::Table(table))
 }
 
-fn report_unknown(path: String, value: Value, issues: &mut Vec<SettingIssue>) {
+pub(super) fn report_unknown(path: String, value: Value, issues: &mut Vec<SettingIssue>) {
     let upstream = Schema::neeview_46_3();
     if upstream
         .config
