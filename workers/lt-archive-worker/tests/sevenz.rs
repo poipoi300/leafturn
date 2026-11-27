@@ -111,7 +111,13 @@ fn opens_7z_and_cb7_books_and_decodes_pngs_in_both_directions() {
             priority: 0,
         })
         .unwrap();
-    for name in ["pages.7z", "solid.cb7", "stored.7z"] {
+    for name in [
+        "pages.7z",
+        "solid.cb7",
+        "stored.7z",
+        "ppmd.7z",
+        "bzip2-solid.7z",
+    ] {
         let mut stills = Registry::default();
         stills
             .register(Registration {
@@ -185,20 +191,77 @@ fn rejects_bcj2_dictionaries_that_exceed_the_combined_memory_limit() {
 }
 
 #[test]
-fn encrypted_headers_members_and_unsupported_methods_return_typed_errors() {
+fn reads_ppmd_and_solid_bzip2_members_through_the_confined_worker() {
+    let mut worker = worker();
+    let confinement = worker.stats().confinement;
+    assert!(confinement.no_new_privs && confinement.seccomp && confinement.landlock_abi >= 1);
+
+    for (name, access) in [
+        ("ppmd.7z", AccessClass::Random),
+        ("bzip2-solid.7z", AccessClass::SolidGroup),
+    ] {
+        let source = FileSource::open(&fixture(name)).unwrap();
+        let mut session = worker.open(Box::new(source)).unwrap();
+        let page = session.list(2, 2).unwrap();
+        assert!(page.entries.iter().all(|entry| entry.access == access));
+        for (token, expected) in [
+            (
+                3,
+                include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png")
+                    .as_slice(),
+            ),
+            (
+                2,
+                include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-64-adam7.png")
+                    .as_slice(),
+            ),
+        ] {
+            let size = u32::try_from(expected.len()).unwrap();
+            assert_eq!(
+                session.read_member(token, size - 1),
+                Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+            );
+            assert_eq!(session.read_member(token, size).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn rejects_ppmd_models_over_the_member_memory_limit() {
+    let mut worker = worker();
+    let source = FileSource::open(&fixture("ppmd-large-model.7z")).unwrap();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    assert_eq!(
+        session.read_member(2, MEMBER_BYTES),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+}
+
+#[test]
+fn member_only_codecs_do_not_decode_encoded_headers() {
+    let mut worker = worker();
+    for name in ["ppmd-header.7z", "bzip2-header.7z"] {
+        let source = FileSource::open(&fixture(name)).unwrap();
+        assert_eq!(
+            worker.open(Box::new(source)).err(),
+            Some(ProviderError::Unsupported)
+        );
+    }
+}
+
+#[test]
+fn encrypted_headers_and_members_return_password_required() {
     let mut worker = worker();
     let source = FileSource::open(&fixture("encrypted-header.7z")).unwrap();
     assert_eq!(
         worker.open(Box::new(source)).err(),
         Some(ProviderError::PasswordRequired)
     );
-    for (name, expected) in [
-        ("encrypted-data.7z", ProviderError::PasswordRequired),
-        ("ppmd.7z", ProviderError::Unsupported),
-    ] {
-        let source = FileSource::open(&fixture(name)).unwrap();
-        let mut session = worker.open(Box::new(source)).unwrap();
-        assert_eq!(session.list(0, 10).unwrap().entries.len(), 4);
-        assert_eq!(session.read_member(2, MEMBER_BYTES), Err(expected));
-    }
+    let source = FileSource::open(&fixture("encrypted-data.7z")).unwrap();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    assert_eq!(session.list(0, 10).unwrap().entries.len(), 4);
+    assert_eq!(
+        session.read_member(2, MEMBER_BYTES),
+        Err(ProviderError::PasswordRequired)
+    );
 }
