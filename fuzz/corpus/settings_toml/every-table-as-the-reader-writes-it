@@ -25,6 +25,9 @@ default_source = "neeview-46.3-book-setting-config"
 [BookSettingPolicy]
 default_source = "neeview-46.3-book-setting-policy-config"
 
+[EffectProfiles]
+default_source = "neeview-46.3-effect-profile-collection-config"
+
 [FilmStrip]
 ImageWidth = 128.0
 default_source = "neeview-46.3-film-strip-config"
@@ -32,6 +35,15 @@ default_source = "neeview-46.3-film-strip-config"
 [History]
 IsSaveHistory = false
 default_source = "neeview-46.3-history-config"
+
+[Look]
+default_source = "leafturn-1-look-config"
+
+[Loupe]
+default_source = "neeview-46.3-loupe-config"
+
+[Mouse]
+default_source = "neeview-46.3-mouse-config"
 
 [Notice]
 NowLoadingShowMessageStyle = "TinyIconOnly"
