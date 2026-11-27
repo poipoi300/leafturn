@@ -1,7 +1,7 @@
 //! Typed parameters shared by bindings, replay and palette prompts.
 
 pub use lt_core::pan_zoom::{Direction, LineBreakStop, ScrollPattern};
-use lt_core::{book_setting::ReadOrder, stretch::StretchCycle};
+use lt_core::{book_setting::ReadOrder, stretch::StretchCycle, strip::StripOrientation};
 
 /// What a boolean command should do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +105,8 @@ pub enum Argument {
     Background(Background),
     /// The id of an effect profile.
     EffectProfile(i32),
+    /// Primary layout axis for continuous strip / panorama mode.
+    StripOrientation(StripOrientation),
 }
 
 macro_rules! argument_kinds {
@@ -155,6 +157,8 @@ argument_kinds! {
     Background(_),
     /// An effect profile's id.
     EffectProfile(_),
+    /// A strip orientation.
+    StripOrientation(_),
 }
 
 /// What an invocation accepts and supplies when a value is omitted.

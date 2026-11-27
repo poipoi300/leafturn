@@ -104,6 +104,12 @@ enum Message {
         mpsc::Sender<Result<bool, StoreError>>,
     ),
     IsBookmarked(PathBuf, mpsc::Sender<Result<bool, StoreError>>),
+    SpreadShift(PathBuf, mpsc::Sender<Result<Option<bool>, StoreError>>),
+    SetSpreadShift(
+        PathBuf,
+        Option<bool>,
+        mpsc::Sender<Result<Option<bool>, StoreError>>,
+    ),
     Recent(mpsc::Sender<Result<Vec<RecentBook>, StoreError>>),
     Flush(mpsc::Sender<Result<(), StoreError>>),
     SaveHistory(bool, mpsc::Sender<()>),
@@ -308,6 +314,39 @@ impl JournalHandle {
         Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
     }
 
+    /// Returns the persisted per-book `spread.shift` override for `path`, or
+    /// `None` if no override has been saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog failure, or that the journal stopped.
+    pub fn spread_shift(&self, path: PathBuf) -> Result<Option<bool>, JournalError> {
+        let (reply, answer) = mpsc::channel();
+        self.sender
+            .send(Message::SpreadShift(path, reply))
+            .map_err(|_| JournalError::Stopped)?;
+        Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
+    }
+
+    /// Persists or clears the per-book `spread.shift` override for `path` in
+    /// one immediate transaction. Durable on return, even when history saving
+    /// is disabled. Clearing an unknown book creates no record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog failure, or that the journal stopped.
+    pub fn set_spread_shift(
+        &self,
+        path: PathBuf,
+        shifted: Option<bool>,
+    ) -> Result<Option<bool>, JournalError> {
+        let (reply, answer) = mpsc::channel();
+        self.sender
+            .send(Message::SetSpreadShift(path, shifted, reply))
+            .map_err(|_| JournalError::Stopped)?;
+        Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
+    }
+
     /// The books in history, newest first, as [`Catalog::recent_books`]
     /// lists them. Reports still waiting are written first, so a book read a
     /// moment ago is listed in its place. When the journal does not save
@@ -483,6 +522,16 @@ fn run(
                     None => Ok(false),
                 });
                 let _ = reply.send(answer);
+            }
+            Ok(Message::SpreadShift(path, reply)) => {
+                let answer = catalog.find_native(&path).and_then(|found| match found {
+                    Some(id) => catalog.spread_shift(id),
+                    None => Ok(None),
+                });
+                let _ = reply.send(answer);
+            }
+            Ok(Message::SetSpreadShift(path, shifted, reply)) => {
+                let _ = reply.send(change_spread_shift(&mut catalog, &path, shifted));
             }
             Ok(Message::Recent(reply)) => {
                 let answer = write_all(&mut catalog, &mut pending, shared, |_| true)
@@ -663,6 +712,27 @@ fn change_bookmark(
         };
         writer.set_bookmark(id, bookmarked.then(now))?;
         Ok(bookmarked)
+    })
+}
+
+/// Persists or clears the per-book `spread.shift` override for `path`.
+/// Clearing an unseen book creates no row.
+fn change_spread_shift(
+    catalog: &mut Catalog,
+    path: &std::path::Path,
+    shifted: Option<bool>,
+) -> Result<Option<bool>, StoreError> {
+    catalog.write(|writer| {
+        let Some(id) = writer.find_native(path)? else {
+            let Some(value) = shifted else {
+                return Ok(None);
+            };
+            let id = writer.native_book(path)?;
+            writer.set_spread_shift(id, Some(value))?;
+            return Ok(Some(value));
+        };
+        writer.set_spread_shift(id, shifted)?;
+        Ok(shifted)
     })
 }
 

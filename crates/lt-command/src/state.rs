@@ -1,6 +1,9 @@
 //! A reader snapshot used by the registry's pure availability and checked queries.
 
-use lt_core::book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder};
+use lt_core::{
+    book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder},
+    strip::StripOrientation,
+};
 
 use crate::{Argument, Background, Stretch, ToggleMode};
 
@@ -70,6 +73,12 @@ pub struct BookState {
     pub flipped_vertical: bool,
     /// Magnifying glass (loupe) mode is active on the current view.
     pub loupe_active: bool,
+    /// Continuous strip / panorama reading mode is active.
+    pub strip_mode: bool,
+    /// Primary layout axis for continuous strip mode.
+    pub strip_orientation: StripOrientation,
+    /// Slideshow playback is currently running.
+    pub slideshow_playing: bool,
 }
 
 /// State that is meaningful only while a reader window exists.
@@ -369,6 +378,14 @@ pub enum Checked {
     EffectsPanel,
     /// The token inspector is open.
     TokenInspector,
+    /// Continuous strip / panorama reading mode is active.
+    StripMode,
+    /// Strip orientation matches the argument supplied to the action.
+    StripOrientation,
+    /// Spread alignment is shifted (single first page).
+    SpreadShift,
+    /// Slideshow playback is currently active.
+    Slideshow,
 }
 
 impl Checked {
@@ -413,6 +430,15 @@ impl Checked {
             Self::Effects => window?.effects_enabled,
             Self::EffectsPanel => window?.effects_panel_visible,
             Self::TokenInspector => window?.token_inspector,
+            Self::StripMode => book?.strip_mode,
+            Self::StripOrientation => {
+                let Some(Argument::StripOrientation(orientation)) = argument else {
+                    return None;
+                };
+                book?.strip_orientation == orientation
+            }
+            Self::SpreadShift => book?.settings.single_first_page,
+            Self::Slideshow => book?.slideshow_playing,
         })
     }
 }

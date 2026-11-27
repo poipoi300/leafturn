@@ -18,6 +18,8 @@ pub mod read_guard;
 pub mod reading;
 pub mod residency;
 pub mod slider;
+pub mod slideshow;
 pub mod spread;
 pub mod stretch;
+pub mod strip;
 pub mod view_transform;

@@ -26,7 +26,7 @@ use lt_settings::{
     native::{LoadError, LoadOutcome, NativeSettings, SettingsFile},
 };
 use lt_ui::reader::{
-    PathsDropped, ReaderOptions, ReaderView, ThemeSource,
+    PathsDropped, ReaderOptions, ReaderView, SpreadShiftChanged, ThemeSource,
     settings::{SettingEdited, SettingsModel},
 };
 
@@ -392,6 +392,9 @@ impl ReaderLaunch {
             film_strip: self.settings.film_strip,
             slider: self.settings.slider,
             loupe: self.settings.loupe_config(),
+            strip: self.settings.strip,
+            scroll_overlap_cue: self.settings.scroll_overlap_cue,
+            slide_show: self.settings.slide_show,
             input: InputRouter::new(
                 InputSettings {
                     preset: self.keymap.base,
@@ -458,7 +461,27 @@ impl ReaderLaunch {
             .library
             .as_ref()
             .and_then(|library| library.recall(&path));
-        let options = this.options_for(remembered.as_ref().map(|memory| &memory.setting));
+        let remembered_shift = this
+            .library
+            .as_ref()
+            .and_then(|library| library.spread_shift(&path));
+        let mut options = this.options_for(remembered.as_ref().map(|memory| &memory.setting));
+        if let Some(shifted) = remembered_shift {
+            options.book.single_first_page = shifted;
+        }
+        if let Some(library) = this.library.clone() {
+            let book_path = path.clone();
+            cx.subscribe_self(move |_, SpreadShiftChanged(shifted), cx| {
+                let key = match ActiveBooks::status(id, cx) {
+                    Some(Status::Open(root)) => root,
+                    _ => book_path.clone(),
+                };
+                if !key.as_os_str().is_empty() {
+                    library.set_spread_shift(&key, Some(*shifted));
+                }
+            })
+            .detach();
+        }
         let policy = this.settings.book_policy.clone();
         let opened = options.book.clone();
         let journal = this.library.as_ref().map(remember::Library::handle);
@@ -1683,5 +1706,113 @@ PresetPageReadOrder = "LeftToRight"
         app.run_until_parked();
         app.update(|cx| cx.shutdown());
         assert_eq!(live.library().unwrap().recall(&book).unwrap(), before);
+    }
+
+    #[test]
+    fn per_book_spread_shift_persists_across_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let book_a = directory.path().join("alpha.cbz");
+        let book_b = directory.path().join("beta.cbz");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
+        std::fs::copy(&fixture, &book_a).unwrap();
+        std::fs::copy(&fixture, &book_b).unwrap();
+
+        let make_launch = |target: &Path| {
+            let args = super::super::arguments()
+                .try_get_matches_from([
+                    "lt-app".as_ref(),
+                    "--library".as_ref(),
+                    library.as_os_str(),
+                    target.as_os_str(),
+                ])
+                .unwrap();
+            ReaderLaunch::from_args(&args).unwrap()
+        };
+
+        // Session 1: open book_a, toggle spread.shift on, verify persisted in SQLite.
+        let launch_a = make_launch(&book_a);
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch_a.bind_open(cx);
+            super::super::open_window(book_a.clone(), launch_a.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        let initial = app.update(|cx| {
+            window
+                .update(cx, |view, _, _| view.book_setting().single_first_page)
+                .unwrap()
+        });
+        assert!(!initial);
+
+        let toggle_shift = CommandId::ToggleSpreadShift
+            .spec()
+            .invocation(Some(lt_command::Argument::Toggle(ToggleMode::Toggle)))
+            .unwrap();
+        app.update(|cx| {
+            window
+                .update(cx, |reader, window, cx| {
+                    assert!(reader.dispatch_registered(toggle_shift, window, cx));
+                })
+                .unwrap();
+        });
+        app.run_until_parked();
+        let after = app.update(|cx| {
+            window
+                .update(cx, |view, _, _| view.book_setting().single_first_page)
+                .unwrap()
+        });
+        assert!(after);
+        app.update(|cx| cx.shutdown());
+        assert_eq!(
+            launch_a.library().unwrap().spread_shift(&book_a),
+            Some(true)
+        );
+        drop(launch_a);
+
+        // Session 2: reopen book_a -> spread.shift restored to true.
+        let reopen_a = make_launch(&book_a);
+        let app2 = gpui_kit::TestAppContext::single();
+        let window2 = app2.update(|cx| {
+            reopen_a.bind_open(cx);
+            super::super::open_window(book_a.clone(), reopen_a.clone(), cx).unwrap()
+        });
+        app2.run_until_parked();
+        let restored_a = app2.update(|cx| {
+            window2
+                .update(cx, |view, _, _| view.book_setting().single_first_page)
+                .unwrap()
+        });
+        assert!(
+            restored_a,
+            "reopened book_a must restore spread.shift = true"
+        );
+        app2.update(|cx| cx.shutdown());
+        drop(reopen_a);
+
+        // Session 3: open book_b (never shifted) -> stays at default false.
+        let open_b = make_launch(&book_b);
+        let app3 = gpui_kit::TestAppContext::single();
+        let window3 = app3.update(|cx| {
+            open_b.bind_open(cx);
+            super::super::open_window(book_b.clone(), open_b.clone(), cx).unwrap()
+        });
+        app3.run_until_parked();
+        let default_b = app3.update(|cx| {
+            window3
+                .update(cx, |view, _, _| view.book_setting().single_first_page)
+                .unwrap()
+        });
+        assert!(
+            !default_b,
+            "unshifted book_b must keep default single_first_page"
+        );
+        app3.update(|cx| cx.shutdown());
     }
 }

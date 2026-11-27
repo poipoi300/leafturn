@@ -369,15 +369,25 @@ impl ReaderView {
     /// The state the registry decides availability and checkmarks from: what
     /// this reader shows, and what the application adds.
     pub fn command_state(&self, window: &Window, cx: &App) -> ReaderState {
+        let can_turn = |turn| {
+            if self.strip.enabled {
+                self.strip.can_step(turn, self.transforms.book.read_order)
+            } else {
+                self.can_turn(turn, self.turn_unit)
+            }
+        };
         let book = self.frame.map(|(_, count)| BookState {
             settings: self.transforms.book.clone(),
             page_count: count.get(),
-            can_turn_next: self.can_turn(Turn::Next, self.turn_unit),
-            can_turn_previous: self.can_turn(Turn::Previous, self.turn_unit),
+            can_turn_next: can_turn(Turn::Next),
+            can_turn_previous: can_turn(Turn::Previous),
             stretch: self.sizing.selection.mode(),
             flipped_horizontal: self.transforms.manual.flipped(FlipAxis::Horizontal),
             flipped_vertical: self.transforms.manual.flipped(FlipAxis::Vertical),
             loupe_active: self.loupe.is_active(),
+            strip_mode: self.strip.enabled,
+            strip_orientation: self.strip.orientation,
+            slideshow_playing: self.slideshow.is_playing(),
             ..BookState::default()
         });
         let mut state = ReaderState {

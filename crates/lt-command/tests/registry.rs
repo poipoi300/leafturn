@@ -269,7 +269,7 @@ fn replay_preserves_alias_arguments_and_distinguishes_metadata() {
     assert_eq!(resolve_neeview("ExportImageAs:1"), Err(NotCloneable));
     for (name, disposition) in [
         (
-            "ToggleSlideShow",
+            "ToggleAutoScroll",
             Disposition::Deferred(DeferredPhase::Library),
         ),
         (
@@ -335,7 +335,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 72);
+    assert_eq!(published.len(), 79);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -410,7 +410,10 @@ fn reading_command_roster_uses_unique_typed_ids() {
             spec.checked(state).is_some(),
             !matches!(
                 spec.checked_state,
-                Checked::None | Checked::Background | Checked::ReadOrder
+                Checked::None
+                    | Checked::Background
+                    | Checked::ReadOrder
+                    | Checked::StripOrientation
             ),
             "{dotted}"
         );
@@ -495,7 +498,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 77);
+    assert_eq!(aliases.len(), 83);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -642,6 +645,12 @@ fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
             "SetBackgroundCustom" => Background(lt_command::Background::Custom),
             "SetFullScreen" => Toggle(ToggleMode::On),
             "CancelFullScreen" => Toggle(ToggleMode::Off),
+            "SetPageOrientationHorizontal" => {
+                StripOrientation(lt_command::StripOrientation::Horizontal)
+            }
+            "SetPageOrientationVertical" => {
+                StripOrientation(lt_command::StripOrientation::Vertical)
+            }
             _ => return None,
         },
     })
@@ -1343,4 +1352,84 @@ fn wide_and_divide_page_commands_require_their_page_mode() {
         wide.enabled(&ReaderState::default()),
         Err(DisabledReason::NoBook)
     );
+}
+
+#[test]
+fn strip_spread_shift_and_slideshow_commands_resolve_and_report_state() {
+    use CommandId::{
+        PauseSlideshow, PlaySlideshow, SetStripOrientation, ToggleSlideshow, ToggleSpreadShift,
+        ToggleStripMode, ToggleStripOrientation,
+    };
+
+    for (legacy, expected_id) in [
+        ("ToggleIsPanorama", ToggleStripMode),
+        ("TogglePageOrientation", ToggleStripOrientation),
+        ("SetPageOrientationHorizontal", SetStripOrientation),
+        ("SetPageOrientationVertical", SetStripOrientation),
+        ("ToggleIsSupportedSingleFirstPage", ToggleSpreadShift),
+        ("ToggleSlideShow", ToggleSlideshow),
+    ] {
+        let invocation = resolve_neeview(legacy)
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(invocation.id(), expected_id, "{legacy}");
+    }
+
+    // ToggleSlideShow drops F5 from Leafturn presets so book.reload keeps F5.
+    for preset in Preset::ALL {
+        assert!(ToggleSlideshow.spec().preset_shortcuts(preset).is_empty());
+    }
+
+    // Availability & checked states on empty vs open book.
+    let mut state = ReaderState::default();
+    assert_eq!(
+        ToggleSlideshow.spec().enabled(&state),
+        Err(DisabledReason::NoBook)
+    );
+    state.book = Some(BookState::default());
+    assert_eq!(
+        ToggleSlideshow.spec().enabled(&state),
+        Err(DisabledReason::NoPages)
+    );
+    assert_eq!(
+        PlaySlideshow.spec().enabled(&state),
+        Err(DisabledReason::NoPages)
+    );
+    assert_eq!(
+        PauseSlideshow.spec().enabled(&state),
+        Err(DisabledReason::NoPages)
+    );
+    assert_eq!(ToggleStripMode.spec().enabled(&state), Ok(()));
+    assert_eq!(ToggleSpreadShift.spec().enabled(&state), Ok(()));
+
+    let book = state.book.as_mut().unwrap();
+    book.page_count = 4;
+    book.strip_mode = true;
+    book.strip_orientation = lt_command::StripOrientation::Vertical;
+    book.settings.single_first_page = true;
+    book.slideshow_playing = true;
+    assert_eq!(ToggleStripMode.spec().checked(&state), Some(true));
+    assert_eq!(ToggleSpreadShift.spec().checked(&state), Some(true));
+    assert_eq!(ToggleSlideshow.spec().checked(&state), Some(true));
+    assert_eq!(PlaySlideshow.spec().checked(&state), Some(true));
+    assert_eq!(ToggleSlideshow.spec().enabled(&state), Ok(()));
+    assert_eq!(PlaySlideshow.spec().enabled(&state), Ok(()));
+    assert_eq!(PauseSlideshow.spec().enabled(&state), Ok(()));
+
+    let vert = SetStripOrientation
+        .spec()
+        .invocation(Some(Argument::StripOrientation(
+            lt_command::StripOrientation::Vertical,
+        )))
+        .unwrap();
+    let horiz = SetStripOrientation
+        .spec()
+        .invocation(Some(Argument::StripOrientation(
+            lt_command::StripOrientation::Horizontal,
+        )))
+        .unwrap();
+    assert_eq!(vert.checked(&state), Some(true));
+    assert_eq!(horiz.checked(&state), Some(false));
 }
