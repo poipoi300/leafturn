@@ -7,6 +7,8 @@ pub mod book;
 pub mod conformance;
 mod deadline;
 pub mod document;
+#[cfg(target_os = "linux")]
+pub mod media;
 pub mod plugins;
 pub mod registry;
 pub mod source;

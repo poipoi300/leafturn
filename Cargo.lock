@@ -5400,6 +5400,7 @@ dependencies = [
  "gstreamer-video",
  "libc",
  "libmpv2-sys",
+ "lt-codec-worker",
  "lt-format-api",
  "lt-format-host",
  "lt-provider-zip",
@@ -5779,8 +5780,6 @@ dependencies = [
  "lt-format-api",
  "lt-format-host",
  "lt-provider-zip",
- "lt-source",
- "rustix",
  "tempfile",
 ]
 

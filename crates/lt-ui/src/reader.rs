@@ -50,6 +50,7 @@ mod theme;
 mod thumbnails;
 mod transforms;
 mod transition;
+pub mod video;
 mod viewport;
 mod window_commands;
 

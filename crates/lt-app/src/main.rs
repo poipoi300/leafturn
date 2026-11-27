@@ -989,7 +989,62 @@ fn stills(policy: StillPolicy) -> Registry {
         Box::new(lt_image::ImageProvider::reader()),
         Executor::Builtin,
     );
+    #[cfg(target_os = "linux")]
+    if let Some(worker) = video_pages() {
+        register(&mut stills, Box::new(worker), Executor::Worker);
+    }
     stills
+}
+
+/// The media pack's page worker, started on first use and shared by every
+/// still registry, so a video is a page that shows its poster. `None` when
+/// the pack is not installed or does not start; videos are then not pages.
+#[cfg(target_os = "linux")]
+fn video_pages() -> Option<lt_format_host::worker::WorkerProvider> {
+    static WORKER: std::sync::OnceLock<Option<lt_format_host::worker::WorkerProvider>> =
+        std::sync::OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            media_program(
+                std::env::var_os("LEAFTURN_MEDIA_WORKER"),
+                std::env::current_exe(),
+            )
+            .and_then(start_video_pages)
+        })
+        .clone()
+}
+
+/// Starts the page worker at `program`, reading videos in place.
+#[cfg(target_os = "linux")]
+fn start_video_pages(program: PathBuf) -> Option<lt_format_host::worker::WorkerProvider> {
+    use lt_format_host::worker::{WorkerProvider, WorkerSpec};
+
+    let mut spec = WorkerSpec::new(program.clone());
+    spec.large_sources = true;
+    WorkerProvider::start(spec)
+        .inspect_err(|error| {
+            eprintln!(
+                "Videos are not pages: the media pack at {} did not start — {error}",
+                program.display()
+            );
+        })
+        .ok()
+}
+
+/// The page worker's executable: `LEAFTURN_MEDIA_WORKER`, or
+/// `lt-media-format` beside this one, when the file exists.
+#[cfg(target_os = "linux")]
+fn media_program(
+    configured: Option<std::ffi::OsString>,
+    current_exe: std::io::Result<PathBuf>,
+) -> Option<PathBuf> {
+    let program = match configured {
+        Some(path) => PathBuf::from(path),
+        None => current_exe.ok()?.with_file_name("lt-media-format"),
+    };
+    std::fs::canonicalize(program)
+        .ok()
+        .filter(|program| program.is_file())
 }
 
 #[cfg(test)]
@@ -1994,6 +2049,33 @@ mod tests {
                 .contains("lt-archive-worker")
         );
         assert!(rar_program(None, Err(std::io::Error::other("no executable path"))).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_media_pack_is_optional_and_a_broken_one_leaves_videos_out() {
+        let path = std::env::current_exe().unwrap();
+        assert_eq!(
+            media_program(Some(path.clone().into_os_string()), Ok(PathBuf::new())),
+            Some(path.canonicalize().unwrap())
+        );
+        assert_eq!(media_program(None, Ok(fixture("lt-app"))), None);
+        assert_eq!(
+            media_program(None, Err(std::io::Error::other("no executable path"))),
+            None
+        );
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+        assert_eq!(
+            media_program(Some(directory.into_os_string()), Ok(PathBuf::new())),
+            None
+        );
+        // A program that is not a worker never says hello.
+        assert!(start_video_pages(PathBuf::from("/bin/true")).is_none());
+        // Without a pack beside the test binary, stills have no video provider.
+        assert!(
+            !stills(StillPolicy::default())
+                .supports_extension(lt_format_api::MediaClass::Video, "mp4")
+        );
     }
 
     fn portable_launch(program: &Path) -> (ReaderLaunch, clap::ArgMatches) {

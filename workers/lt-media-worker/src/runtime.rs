@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{
-    BackendKind, BoundInfo, FrameArena, FrameLayout, PcmRing, SLOTS, STREAM_PROTOCOL, StreamHost,
-    StreamWorker,
+    BackendKind, BoundInfo, FrameArena, FrameLayout, MAX_RATE_MILLI, MIN_RATE_MILLI, PcmRing,
+    SLOTS, STREAM_PROTOCOL, StreamHost, StreamWorker,
 };
 use lt_format_api::transport::Channel;
-use lt_format_api::wire::{WORKER_FD, WORKER_FD_ENV, WireError};
+use lt_format_api::wire::{Confinement, WORKER_FD, WORKER_FD_ENV, WireError};
 use lt_source::{ByteSource, FileSource, Window};
 
 use crate::backend::{Backend, backend_for};
@@ -30,6 +30,26 @@ struct Session {
     backend: Box<dyn Backend>,
     output: Option<Output>,
     opened: bool,
+    /// Nothing but the hello has been exchanged, so `Confine` may come.
+    fresh: bool,
+}
+
+/// Whether this process runs a single thread, so confinement covers every
+/// thread it will ever have.
+fn single_threaded() -> bool {
+    std::fs::read_dir("/proc/self/task").is_ok_and(|tasks| tasks.count() == 1)
+}
+
+/// Confines the process when the backend works confined and nothing but
+/// this thread runs yet; reports what is in force either way. The runtime
+/// duplicates the socket and the shared memory descriptors it already holds
+/// for its threads, and nothing else beyond the codec workers' policy.
+fn confine(backend: &dyn Backend) -> Confinement {
+    if backend.confinable() && single_threaded() {
+        lt_codec_worker::confine_with(lt_codec_worker::Allowances { duplicate: true })
+    } else {
+        Confinement::default()
+    }
 }
 
 fn expect_fds(fds: &[OwnedFd], count: usize, what: &'static str) -> Result<(), WireError> {
@@ -166,6 +186,7 @@ pub fn serve(
         backend,
         output: None,
         opened: false,
+        fresh: true,
     };
     let result = session.run(&recv);
     if let Some(output) = &session.output {
@@ -193,8 +214,36 @@ impl Session {
     }
 
     fn handle(&mut self, message: StreamHost, mut fds: Vec<OwnedFd>) -> Result<(), WireError> {
+        let fresh = std::mem::replace(&mut self.fresh, false);
         match message {
             StreamHost::Hello { .. } => Err(WireError::Protocol("second hello")),
+            StreamHost::Confine => {
+                if !fresh {
+                    return Err(WireError::Protocol("confine after the media was opened"));
+                }
+                let confinement = confine(self.backend.as_ref());
+                self.send.send(&StreamWorker::Confined(confinement), &[])
+            }
+            StreamHost::Describe => {
+                if !self.opened {
+                    return Err(WireError::Protocol("describe before open"));
+                }
+                let details = self.backend.details();
+                match &self.output {
+                    Some(output) => {
+                        output.reply(&StreamWorker::Described(details));
+                        Ok(())
+                    }
+                    None => self.send.send(&StreamWorker::Described(details), &[]),
+                }
+            }
+            StreamHost::Colour(target) => {
+                if !self.opened || self.output.is_some() {
+                    return Err(WireError::Protocol("colour outside open and bind"));
+                }
+                let chosen = self.backend.set_colour(target);
+                self.send.send(&StreamWorker::ColourSet(chosen), &[])
+            }
             StreamHost::Open {
                 offset,
                 len,
@@ -241,8 +290,8 @@ impl Session {
             }
             StreamHost::SetRate { milli } => {
                 let output = self.bound()?;
-                if !(500..=2000).contains(&milli) {
-                    return Err(WireError::Protocol("rate outside 0.5x to 2x"));
+                if !(MIN_RATE_MILLI..=MAX_RATE_MILLI).contains(&milli) {
+                    return Err(WireError::Protocol("rate outside 0.25x to 4x"));
                 }
                 let result = self.backend.set_rate(milli);
                 self.settle(&output, result)

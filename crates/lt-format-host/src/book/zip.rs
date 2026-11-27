@@ -481,7 +481,7 @@ fn is_page(
     entry: EntryView<'_>,
     encoding: NameEncoding,
 ) -> bool {
-    !entry.is_directory(encoding) && archive_image(stills, exclusions, &label(entry, encoding))
+    !entry.is_directory(encoding) && archive_page(stills, exclusions, &label(entry, encoding))
 }
 
 fn zip_order(
