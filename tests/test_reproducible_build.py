@@ -120,7 +120,7 @@ def test_workspace_has_one_build_script_and_it_builds_test_guests_only():
     scripts = sorted(
         str(path.relative_to(ROOT))
         for path in ROOT.rglob("build.rs")
-        if not set(path.relative_to(ROOT).parts).intersection({"target", ".git"})
+        if not set(path.relative_to(ROOT).parts).intersection({"target", ".git", ".claude"})
     )
     assert scripts == ["providers/conformance/build.rs"]
     for package in ["crates/lt-app", "workers/lt-archive-worker", "workers/lt-media-worker"]:

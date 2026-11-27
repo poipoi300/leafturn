@@ -129,7 +129,7 @@ def test_attribution_audit_covers_assets_licenses_checklist_and_outreach():
 
     # Every checked-in UI icon is named in the attribution audit, and no font binaries are bundled.
     icons = sorted(p.stem for p in (ROOT / "crates/lt-ui/data/icons").glob("*.svg"))
-    assert icons == ["dark", "file", "light", "loading", "settings", "system"]
+    assert icons == ["chevron-down", "dark", "file", "light", "loading", "settings", "system"]
     for icon in icons:
         assert icon in text
     bundled_fonts = [
