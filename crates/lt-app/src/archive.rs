@@ -10,15 +10,19 @@ use lt_format_host::registry::Registry;
 enum ArchiveKind {
     Rar,
     SevenZip,
+    Tar,
+    Lha,
 }
 
 impl ArchiveKind {
-    const ALL: [Self; 2] = [Self::Rar, Self::SevenZip];
+    const ALL: [Self; 4] = [Self::Rar, Self::SevenZip, Self::Tar, Self::Lha];
 
     const fn extensions(self) -> [&'static str; 2] {
         match self {
             Self::Rar => ["rar", "cbr"],
             Self::SevenZip => ["7z", "cb7"],
+            Self::Tar => ["tar", "cbt"],
+            Self::Lha => ["lha", "lzh"],
         }
     }
 
@@ -26,6 +30,8 @@ impl ArchiveKind {
         match self {
             Self::Rar => "RAR/CBR",
             Self::SevenZip => "7z/CB7",
+            Self::Tar => "TAR/CBT",
+            Self::Lha => "LHA/LZH",
         }
     }
 
@@ -91,7 +97,7 @@ mod pack {
 
     use lt_format_api::{
         AccessClass, ByteSource, FormatProvider, MediaClass, ProbeResult, ProviderError,
-        ProviderInfo, Session,
+        ProviderInfo, Session, archive_head,
     };
     use lt_format_host::{
         book::MEMBER_BYTES,
@@ -105,6 +111,8 @@ mod pack {
             match self {
                 Self::Rar => "LEAFTURN_RAR_WORKER",
                 Self::SevenZip => "LEAFTURN_7Z_WORKER",
+                Self::Tar => "LEAFTURN_TAR_WORKER",
+                Self::Lha => "LEAFTURN_LHA_WORKER",
             }
         }
 
@@ -112,6 +120,17 @@ mod pack {
             match self {
                 Self::Rar => "org.leafturn.rar",
                 Self::SevenZip => "org.leafturn.7z",
+                Self::Tar => "org.leafturn.tar",
+                Self::Lha => "org.leafturn.lha",
+            }
+        }
+
+        const fn worker_argument(self) -> Option<&'static str> {
+            match self {
+                Self::Rar => None,
+                Self::SevenZip => Some("--7z"),
+                Self::Tar => Some("--tar"),
+                Self::Lha => Some("--lha"),
             }
         }
     }
@@ -191,6 +210,8 @@ mod pack {
                 ArchiveKind::SevenZip if head.starts_with(b"7z\xbc\xaf\x27\x1c") => {
                     AccessClass::SolidGroup
                 }
+                ArchiveKind::Tar if archive_head::tar(head) => AccessClass::Forward,
+                ArchiveKind::Lha if archive_head::lha(head) => AccessClass::Forward,
                 _ => return Ok(ProbeResult::NOT_MINE),
             };
             Ok(ProbeResult {
@@ -224,8 +245,8 @@ mod pack {
     ) -> Result<WorkerProvider, ProviderError> {
         let mut spec = WorkerSpec::new(program.to_owned());
         spec.arena_bytes = u64::from(MEMBER_BYTES);
-        if matches!(kind, ArchiveKind::SevenZip) {
-            spec.args.push("--7z".into());
+        if let Some(argument) = kind.worker_argument() {
+            spec.args.push(argument.into());
         }
         let worker = WorkerProvider::start(spec).map_err(|error| {
             ProviderError::DependencyMissing(format!(
@@ -370,6 +391,44 @@ mod pack {
         }
 
         #[test]
+        fn probing_tar_and_lha_checks_bytes_without_starting_the_packs() {
+            let mut tar = [0; 512];
+            tar[0] = b'a';
+            tar[148..156].copy_from_slice(b"000541\0 ");
+            let lha =
+                include_bytes!("../../../workers/lt-archive-worker/tests/fixtures/lh5-pages.lzh");
+            for (kind, name, head, id, argument) in [
+                (
+                    ArchiveKind::Tar,
+                    "chapter.cbt",
+                    tar.as_slice(),
+                    "org.leafturn.tar",
+                    "--tar",
+                ),
+                (
+                    ArchiveKind::Lha,
+                    "chapter.lzh",
+                    lha.as_slice(),
+                    "org.leafturn.lha",
+                    "--lha",
+                ),
+            ] {
+                let mut provider = ArchivePack::new(kind, PathBuf::from("missing-pack"), true);
+                assert_eq!(provider.info().id, id);
+                assert_eq!(kind.worker_argument(), Some(argument));
+                assert_eq!(
+                    provider.probe(head, Some(name)).unwrap().access,
+                    AccessClass::Forward
+                );
+                assert_eq!(
+                    provider.probe(b"PK\x03\x04", Some(name)).unwrap(),
+                    ProbeResult::NOT_MINE
+                );
+                assert!(provider.worker.is_none());
+            }
+        }
+
+        #[test]
         fn probing_rar_and_cbr_does_not_start_the_pack() {
             let mut provider =
                 ArchivePack::new(ArchiveKind::Rar, PathBuf::from("missing-pack"), true);
@@ -426,24 +485,24 @@ mod tests {
             ),
             Ok(())
         );
-        for name in ["book.RAR", "book.cbr", "book.7Z", "book.cb7"] {
+        for name in [
+            "book.RAR", "book.cbr", "book.7Z", "book.cb7", "book.tar", "book.CBT", "book.lha",
+            "book.LZH",
+        ] {
             assert_eq!(
                 register_workers_with(&mut registry, &directory.path().join(name), &zip, missing),
                 Err("archive pack unavailable".into())
             );
         }
         let zip = ZipOptions {
-            extensions: vec!["7z".to_owned()],
+            extensions: vec!["7z".to_owned(), "tar".to_owned()],
             ..zip
         };
-        assert_eq!(
-            register_workers_with(
-                &mut registry,
-                &directory.path().join("custom.7z"),
-                &zip,
-                missing
-            ),
-            Ok(())
-        );
+        for name in ["custom.7z", "custom.tar"] {
+            assert_eq!(
+                register_workers_with(&mut registry, &directory.path().join(name), &zip, missing),
+                Ok(())
+            );
+        }
     }
 }

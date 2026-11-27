@@ -1,9 +1,10 @@
 //! The WIT-derived provider traits and native worker wire schema.
 //! May use interface bindings and wire types shared by hosts and providers.
 //!
-//! [`WIT`] is the contract; every type and function here mirrors it, and
-//! `tests/wit_mirror.rs` fails when they drift.
+//! [`WIT`] is the provider contract. `tests/wit_mirror.rs` checks that the
+//! provider types and methods still mirror it.
 
+pub mod archive_head;
 mod document;
 mod frame;
 mod provider;
