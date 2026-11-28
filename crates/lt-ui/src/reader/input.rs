@@ -545,8 +545,9 @@ impl ReaderView {
     /// it checks its touch slop only on `Moved`, so a finger that lands and
     /// lifts far away with no move between still reads as a tap. The unclaimed
     /// `TouchDragEvent::Started` carries the real start, kept in
-    /// `touch_origin`; a lift beyond NeeView's `Touch.GestureMinimumDistance`
-    /// from it is no tap.
+    /// `touch_origin`; a lift without an observed start (such as across window
+    /// deactivation) or beyond NeeView's `Touch.GestureMinimumDistance` from it
+    /// is no tap.
     ///
     /// Only backends that emit `TouchEvent` reach this. Verified emitters in the
     /// GPUI this builds on are iOS and the web; macOS reports trackpad pinch and
@@ -556,6 +557,9 @@ impl ReaderView {
     /// runs. A native Windows touch tap needs upstream `gpui-fast-windows`
     /// support, tracked as a follow-up.
     fn touch_tapped(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(origin) = self.touch_origin.take() else {
+            return;
+        };
         let scene = self.scene(window, cx);
         // The page area leaves out the toolbar, the slider, the filmstrip and
         // docked panels, so a tap on those is never a zone tap.
@@ -570,7 +574,7 @@ impl ReaderView {
         let outcome = self.input.touch_tap(
             scene,
             modifiers(window.modifiers()),
-            self.touch_origin.take(),
+            Some(origin),
             point(event.position),
             area,
         );

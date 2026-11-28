@@ -2006,3 +2006,36 @@ fn a_lift_far_from_where_the_finger_landed_is_no_tap_even_with_no_move() {
         );
     }
 }
+
+#[test]
+fn a_touch_lift_after_deactivation_and_reactivation_does_not_tap() {
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        touch_options(ReadOrder::RightToLeft, InputScheme::TypeB),
+    );
+    let mut other = app.open_window(|_, _| gpui_kit::Empty);
+    window.update(|_, window, _| window.activate_window());
+    settle(&mut app, &mut window);
+
+    let start = in_page(&mut window, 0.2, 0.2) + point(px(40.0), px(40.0));
+    let far = start - point(px(40.0), px(0.0));
+    touch(&mut window, TouchPhase::Started, start);
+    other.update(|_, window, _| window.activate_window());
+    settle(&mut app, &mut window);
+    assert!(!window.update(|_, window, _| window.is_window_active()));
+    window.update(|_, window, _| window.activate_window());
+    settle(&mut app, &mut window);
+    assert!(window.update(|_, window, _| window.is_window_active()));
+
+    // GPUI may still deliver the lift after reactivation; without the cleared
+    // touch origin, the reader must not dispatch a zone tap.
+    touch(&mut window, TouchPhase::Ended, far);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START]);
+
+    // A fresh tap after reactivation still works normally.
+    tap(&mut window, start);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START + 1]);
+}
