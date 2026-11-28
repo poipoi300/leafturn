@@ -510,9 +510,14 @@ impl ReaderView {
         cx.stop_propagation();
         let modifiers = keystroke.modifiers;
         if keystroke.key == "escape" && !modifiers.modified() {
-            self.close_binding_inspector(window, cx);
+            // Repeats of the Escape that cancelled a gesture are spent: they
+            // must not close an inspector opened since.
+            if !self.escape_spent {
+                self.close_binding_inspector(window, cx);
+            }
             return;
         }
+        self.escape_spent = false;
         if keystroke.key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
             self.focus_inspector_field(window, cx);
             return;

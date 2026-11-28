@@ -6,8 +6,9 @@ use std::{
 
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, CursorStyle, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, NavigationDirection, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
+    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, NavigationDirection, ParentElement as _,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
+    px, rgba,
 };
 use lt_command::{Argument, CommandId, InputSettings, Invocation, ToggleMode, TurnDirection};
 use lt_core::{
@@ -42,6 +43,7 @@ mod dock;
 mod effects;
 mod file_info;
 mod filmstrip;
+mod gesture_hud;
 mod history;
 mod input;
 mod look;
@@ -77,6 +79,7 @@ pub use thumbnails::ThumbnailSource;
 
 pub use binding_inspector::InspectorReport;
 pub use file_info::PageFileInfo;
+pub use gesture_hud::{GestureHud, GestureHudRow};
 pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
@@ -986,6 +989,16 @@ pub struct ReaderView {
     binding_inspector: binding_inspector::Inspector,
     /// What can follow the chords of a key sequence pressed so far.
     which_key: which_key::WhichKey,
+    /// What the right-button gesture being drawn would do, once it has a
+    /// stroke.
+    gesture_hud: Option<lt_input::GestureHudState>,
+    /// The Escape that cancelled a gesture may still repeat, and until it comes
+    /// up or another key goes down its repeats belong to nobody.
+    escape_spent: bool,
+    /// The press just dispatched is the one GPUI synthesizes for a touch tap.
+    touch_press: bool,
+    /// Where the touch that is now tapping began, as GPUI offered it.
+    touch_origin: Option<lt_input::mouse::Point>,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1302,6 +1315,10 @@ impl ReaderView {
                 }
                 view.forget_inspector_input();
                 view.sync_which_key(window, cx);
+                view.escape_spent = false;
+                view.touch_press = false;
+                view.touch_origin = None;
+                view.sync_gesture_hud(window, cx);
                 view.end_drag(window, cx);
             }
         })
@@ -1403,6 +1420,10 @@ impl ReaderView {
             quick_open: quick_open::QuickOpen::new(),
             binding_inspector: binding_inspector::Inspector::new(),
             which_key: which_key::WhichKey::default(),
+            gesture_hud: None,
+            escape_spent: false,
+            touch_press: false,
+            touch_origin: None,
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
@@ -1440,6 +1461,7 @@ impl ReaderView {
                 view.apply_shortcuts();
                 // A sequence waiting under the old keymap is forgotten.
                 view.sync_which_key(window, cx);
+                view.sync_gesture_hud(window, cx);
                 // The palette and the inspector state the shortcuts as they are now.
                 view.restate_palette(window, cx);
                 view.restate_inspector(cx);
@@ -1891,6 +1913,9 @@ impl ReaderView {
                 cx.emit(SpreadShiftChanged(loaded.book.single_first_page));
             }
         }
+        // A gesture held across a change of reading order shows the command
+        // it would now run.
+        self.sync_gesture_hud(window, cx);
         if !loaded.refinement {
             let reordered = match (&self.page_list.listing, &loaded.listing) {
                 (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
@@ -2553,6 +2578,9 @@ impl gpui_kit::EventEmitter<SpreadShiftChanged> for ReaderView {}
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_maximize(window);
+        // A text field that gained focus, or loupe mode, under a gesture ends
+        // it, even if focus is back on the page before the button comes up.
+        self.refresh_gesture_hud(window, cx);
         // Whether the overlaid slider is up decides what is drawn below.
         self.sync_slider_overlay(window, cx);
         // An open palette ranks its rows by the interface language's names.
@@ -2627,7 +2655,13 @@ impl Render for ReaderView {
             .text_color(ink)
             .capture_key_down(cx.listener(|reader, event: &KeyDownEvent, window, cx| {
                 reader.slider_edge_key_down(cx);
+                // Escape ends a gesture, and the key sequence waiting beside
+                // it, before the sequence would take it.
+                reader.gesture_key(event, window, cx);
                 reader.sequence_key(event, window, cx);
+            }))
+            .capture_key_up(cx.listener(|reader, event: &KeyUpEvent, _, _| {
+                reader.gesture_key_up(event);
             }))
             .on_key_down(cx.listener(Self::key_down))
             .child(self.slider_pointer_tracker(cx))
@@ -3020,6 +3054,7 @@ impl Render for ReaderView {
             .children(self.quick_open_overlay(window, cx))
             .children(self.inspector_overlay(window, cx))
             .children(self.which_key_overlay(chrome_bottom))
+            .children(self.gesture_hud_overlay(toolbar_height))
             .child(accessibility::LiveRegion::new(self.announcer.spoken()))
     }
 }

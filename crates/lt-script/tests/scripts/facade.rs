@@ -4,8 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lt_command::{Argument, Background, CommandId, ScriptEvent, ToggleMode, resolve_neeview};
-use lt_core::book_setting::ReadOrder;
+use lt_command::{
+    Argument, Background, CommandId, Direction, LineBreakStop, ScriptEvent, ScrollPage,
+    ScrollPattern, ToggleMode, resolve_neeview,
+};
+use lt_core::{book_setting::ReadOrder, stretch::StretchCycle};
 use lt_script::{
     Batch, Call, CancelToken, Coordinator, Grant, Limits, Operation, Outcome, ReviewError, Scalar,
     Script, ScriptError, ScriptHost, Snapshot, Trigger, UndeclaredGrant,
@@ -269,8 +272,6 @@ fn commands_resolve_either_spelling_and_check_their_parameter() {
          fails(function() nv.Command.ToggleFullScreen:Execute('Sideways') end,\n\
              'its Toggle parameter does not take \"Sideways\"')\n\
          fails(function() nv.Command.ToggleFullScreen:Execute(1) end, 'its Toggle parameter does not take 1')\n\
-         fails(function() nv.Command.ViewRotateLeft:Execute({degrees = 90}) end,\n\
-             'its Rotate parameter cannot be passed yet; call Execute() for the default')\n\
          fails(function() nv.Command.NextPage:Execute('yes') end, 'its Reversible parameter does not take \"yes\"')\n\
          fails(function() nv.Command.ToggleMediaPlay:Execute() end,\n\
              '`ToggleMediaPlay` has no Leafturn action until Phase 3 delivers it')\n\
@@ -313,6 +314,202 @@ fn commands_resolve_either_spelling_and_check_their_parameter() {
             execute(CommandId::FitToWindow, Some(Argument::StretchToggle(true))),
         ]
     );
+}
+
+#[test]
+fn structured_command_parameters_queue_typed_arguments() {
+    let (outcome, operations) = run(
+        "-- @grant command",
+        r#"
+        nv.Command.NextScrollPage:Execute({
+            reversible = false, pattern = "ZType", fraction = 0.25, end_margin = 12,
+            stop_seconds = 0.5, stop_at = "Page", pages_as_one = true,
+        })
+        nv.Command["view.stretch.toggle"]:Execute({
+            wrap = false, actual_size = true, fit = false, fill = true,
+            match_area = false, fit_height = true, fit_width = false,
+        })
+        nv.Command["view.pan"]:Execute({ direction = "Left", fraction = 1, allow_cross_scroll = true })
+        nv.Command.ViewScaleDown:Execute({ fraction = 0, snap_to_default = false })
+        nv.Command.ViewRotateLeft:Execute({ degrees = 180.0, stretch = true })
+        nv.Command["window.focus.reader"]:Execute({ close_panels = true, toggle = false })
+        "#,
+    );
+    let execute =
+        |id: CommandId, argument| Operation::Execute(id.spec().invocation(Some(argument)).unwrap());
+    assert_eq!(outcome, completed(6));
+    assert_eq!(
+        operations,
+        [
+            execute(
+                CommandId::NextScrollPage,
+                Argument::ScrollPage(ScrollPage {
+                    reversible: false,
+                    pattern: ScrollPattern::ZType,
+                    fraction: 0.25,
+                    end_margin: 12.0,
+                    stop_seconds: 0.5,
+                    stop_at: LineBreakStop::Page,
+                    pages_as_one: true,
+                })
+            ),
+            execute(
+                CommandId::CycleStretch,
+                Argument::StretchCycle(StretchCycle {
+                    wrap: false,
+                    enabled: [true, false, true, false, true, false],
+                })
+            ),
+            execute(
+                CommandId::PanView,
+                Argument::Pan {
+                    direction: Direction::Left,
+                    fraction: 1.0,
+                    allow_cross_scroll: true,
+                }
+            ),
+            execute(
+                CommandId::ZoomOut,
+                Argument::Zoom {
+                    fraction: 0.0,
+                    snap_to_default: false
+                }
+            ),
+            execute(
+                CommandId::RotateLeft,
+                Argument::Rotate {
+                    degrees: 180,
+                    stretch: true
+                }
+            ),
+            execute(
+                CommandId::FocusReader,
+                Argument::Focus {
+                    close_panels: true,
+                    toggle: false
+                }
+            ),
+        ]
+    );
+}
+
+#[test]
+fn structured_command_parameters_reject_invalid_fields_without_queuing() {
+    let (outcome, operations) = run(
+        "-- @grant command",
+        r#"
+        local scroll = {
+            reversible = true, pattern = "NType", fraction = 1, end_margin = 0,
+            stop_seconds = 0, stop_at = "Line", pages_as_one = false,
+        }
+        for _, case in {
+            { "pattern", "ntype" }, { "fraction", 0.09 }, { "fraction", 1.01 },
+            { "end_margin", -1 }, { "end_margin", math.huge }, { "stop_seconds", -1 },
+            { "stop_seconds", 2^64 }, { "stop_at", "Other" }, { "reversible", 1 },
+            { "pages_as_one", "false" },
+        } do
+            local field, value = unpack(case)
+            local previous = scroll[field]
+            scroll[field] = value
+            fails(function() nv.Command.NextScrollPage:Execute(scroll) end, field)
+            scroll[field] = previous
+        end
+        fails(function() nv.Command.ToggleStretchMode:Execute({
+            wrap = false, actual_size = false, fit = false, fill = false, match_area = false,
+            fit_height = false, fit_width = 1,
+        }) end, "'fit_width'")
+        fails(function() nv.Command["view.pan"]:Execute({ direction = "Diagonal", fraction = .5,
+            allow_cross_scroll = false }) end, "'direction'")
+        fails(function() nv.Command["view.pan"]:Execute({ direction = "Up", fraction = 0/0,
+            allow_cross_scroll = false }) end, "'fraction'")
+        fails(function() nv.Command.ViewScaleUp:Execute({ fraction = "0.2", snap_to_default = true }) end,
+            "'fraction'")
+        fails(function() nv.Command.ViewScaleUp:Execute({ fraction = -0.01, snap_to_default = true }) end,
+            "'fraction'")
+        for _, degrees in {-1, 1.5, 181, math.huge, "90"} do
+            fails(function() nv.Command.ViewRotateLeft:Execute({degrees = degrees, stretch = false}) end,
+                "'degrees'")
+        end
+        fails(function() nv.Command.FocusMainView:Execute(true) end, "expects a table")
+        fails(function() nv.Command.FocusMainView:Execute({ toggle = true }) end, "'close_panels'")
+        fails(function() nv.Command.FocusMainView:Execute({ toggle = true, close_panels = false,
+            extra = false }) end, 'unknown field "extra"')
+        fails(function() nv.Command.FocusMainView:Execute({ toggle = true, close_panels = false,
+            [1] = false }) end, "unknown field 1")
+        local meta = {
+            __index = function() error("unexpected __index") end,
+            __iter = function() error("unexpected __iter") end,
+            __tostring = function() error("unexpected __tostring") end,
+        }
+        fails(function() nv.Command.FocusMainView:Execute(setmetatable({ toggle = true }, meta)) end,
+            "'close_panels'")
+        fails(function() nv.Command.FocusMainView:Execute({ toggle = setmetatable({}, meta),
+            close_panels = false }) end, "'toggle'")
+        fails(function() nv.Command.FocusMainView:Execute({ toggle = true, close_panels = false,
+            [setmetatable({}, meta)] = false }) end, "unknown field table")
+        nv.Command.FocusMainView:Execute(setmetatable({ toggle = true, close_panels = false }, meta))
+        "#,
+    );
+    assert_eq!(outcome, completed(1));
+    assert_eq!(
+        operations,
+        [Operation::Execute(
+            CommandId::FocusReader.spec().invocation(None).unwrap()
+        )]
+    );
+}
+
+#[test]
+fn structured_command_parameters_preserve_defaults_and_override_alias_presets() {
+    let (outcome, operations) = run(
+        "-- @grant command",
+        r#"
+        for _, name in { "PrevScrollPage", "ToggleStretchMode", "ViewScaleUp", "ViewRotateRight",
+            "FocusMainView", "ViewScrollRight", "SetEffectProfile", "SetPageOrientationVertical" } do
+            nv.Command[name]:Execute()
+            nv.Command[name]:Execute(nil)
+        end
+        nv.Command.ViewScrollRight:Execute({ direction = "Down", fraction = 0.5, allow_cross_scroll = false })
+        fails(function() nv.Command["view.pan"]:Execute() end, "Missing(Pan)")
+        fails(function() nv.Command["view.pan"]:Execute(nil) end, "Missing(Pan)")
+        fails(function() nv.Command.SetEffectProfile:Execute(1) end, "EffectProfile parameter does not take 1")
+        fails(function() nv.Command.SetPageOrientationVertical:Execute("Horizontal") end,
+            'StripOrientation parameter does not take "Horizontal"')
+        "#,
+    );
+    let mut expected = Vec::new();
+    for name in [
+        "PrevScrollPage",
+        "ToggleStretchMode",
+        "ViewScaleUp",
+        "ViewRotateRight",
+        "FocusMainView",
+        "ViewScrollRight",
+        "SetEffectProfile",
+        "SetPageOrientationVertical",
+    ] {
+        let invocation = resolve_neeview(name)
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        expected.extend([
+            Operation::Execute(invocation),
+            Operation::Execute(invocation),
+        ]);
+    }
+    expected.push(Operation::Execute(
+        CommandId::PanView
+            .spec()
+            .invocation(Some(Argument::Pan {
+                direction: Direction::Down,
+                fraction: 0.5,
+                allow_cross_scroll: false,
+            }))
+            .unwrap(),
+    ));
+    assert_eq!(outcome, completed(expected.len()));
+    assert_eq!(operations, expected);
 }
 
 #[test]

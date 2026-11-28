@@ -10,7 +10,10 @@ mod runtime;
 mod script;
 mod snapshot;
 
-pub use command::{CommandBinding, ExecuteParameter, ScalarParameter, command_bindings};
+pub use command::{
+    CommandBinding, CommandParameter, ExecuteParameter, ParameterField, ParameterFieldType,
+    StructuredParameter, command_bindings,
+};
 pub use host::{Call, CancelToken, Coordinator, Limits, Outcome, ReviewError, Run, ScriptHost};
 pub use runtime::{NEEVIEW_COMPAT, ScriptError};
 pub use script::{
