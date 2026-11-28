@@ -319,10 +319,6 @@ static NEXT_SPOOL_ID: AtomicU64 = AtomicU64::new(1);
 struct OpenDir {
     path: PathBuf,
     handle: Arc<Dir>,
-    #[cfg(target_os = "linux")]
-    parent: Dir,
-    #[cfg(target_os = "linux")]
-    name: String,
 }
 
 /// An opaque name for one file written by [`Spool::write_file`], valid only
@@ -575,10 +571,6 @@ impl Spool {
                     *guard = Some(OpenDir {
                         path: path.clone(),
                         handle: Arc::clone(&handle),
-                        #[cfg(target_os = "linux")]
-                        parent: base,
-                        #[cfg(target_os = "linux")]
-                        name,
                     });
                     return Ok((path, handle));
                 }
@@ -711,83 +703,17 @@ impl Drop for Spool {
         for name in &files {
             let _ = open.handle.remove_file(name);
         }
-        #[cfg(target_os = "linux")]
-        let OpenDir {
-            handle,
-            parent,
-            name,
-            ..
-        } = open;
-        #[cfg(not(target_os = "linux"))]
         let OpenDir { handle, .. } = open;
-        // Prefer handle-based removal (follows renames on Unix, closes the
-        // handle first on Windows). On Linux only (where `O_PATH` allows
-        // non-listable roots such as mode 0300, unlike macOS where Apple ACLs
-        // also bypass `st_mode`), fall back to removing via the retained
-        // parent handle only when the parent is exclusively owner-writable
-        // (same UID, no group/other write bits, and no ACL xattrs), our
-        // directory inode stays pinned open, and the entry still matches this
-        // directory's (dev, ino).
+        // Remove the opened directory via its retained handle (follows renames
+        // on listable Unix roots and closes the handle before `remove_dir` on
+        // Windows). If the parent root cannot be listed (e.g. mode 0300),
+        // leave the empty directory in place rather than issuing a non-atomic
+        // check-then-remove by name; all owned files inside it have already
+        // been unlinked above.
         if let Some(dir) = Arc::into_inner(handle) {
-            #[cfg(target_os = "linux")]
-            let pin = dir.try_clone().ok();
-            #[cfg(target_os = "linux")]
-            let dir_id = {
-                use cap_std::fs::MetadataExt as _;
-                pin.as_ref()
-                    .and_then(|pinned| pinned.dir_metadata().ok())
-                    .map(|meta| (meta.dev(), meta.ino(), meta.uid()))
-            };
-            if let Err(err) = dir.remove_open_dir() {
-                #[cfg(target_os = "linux")]
-                if err.kind() == io::ErrorKind::PermissionDenied
-                    && let Some((dev, ino, uid)) = dir_id
-                {
-                    use cap_std::fs::MetadataExt as _;
-                    let parent_exclusive = parent
-                        .dir_metadata()
-                        .ok()
-                        .is_some_and(|meta| meta.uid() == uid && meta.mode() & 0o022 == 0)
-                        && parent_has_no_acl(&parent);
-                    if parent_exclusive
-                        && parent
-                            .symlink_metadata(&name)
-                            .ok()
-                            .is_some_and(|meta| meta.dev() == dev && meta.ino() == ino)
-                    {
-                        let _ = parent.remove_dir(&name);
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = err;
-            }
-            #[cfg(target_os = "linux")]
-            drop(pin);
+            let _ = dir.remove_open_dir();
         }
     }
-}
-
-/// Checks via `/proc/self/fd` (which works on Linux `O_PATH` directory handles)
-/// that the parent directory carries no ACL extended attribute that could grant
-/// another user write permission despite `mode & 0o022 == 0`. Fails closed on
-/// any error other than `ENODATA` / `EOPNOTSUPP`.
-#[cfg(target_os = "linux")]
-fn parent_has_no_acl(parent: &Dir) -> bool {
-    use std::os::fd::{AsFd as _, AsRawFd as _};
-
-    let fd_path = format!("/proc/self/fd/{}", parent.as_fd().as_raw_fd());
-    [
-        "system.posix_acl_access",
-        "system.nfs4_acl",
-        "system.richacl",
-    ]
-    .into_iter()
-    .all(|attr| {
-        matches!(
-            rustix::fs::getxattr_query(&fd_path, attr),
-            Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP)
-        )
-    })
 }
 
 /// A read-only spooled inner archive backed by an opaque file in a [`Spool`].
@@ -1250,9 +1176,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn dropping_a_spool_under_a_non_listable_root_cleans_up_and_spares_replacements() {
+    fn dropping_a_spool_under_a_non_listable_root_unlinks_files_and_spares_replacements() {
         use std::os::unix::fs::PermissionsExt as _;
 
         struct RestoreMode(PathBuf);
@@ -1267,27 +1193,16 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let _restore = RestoreMode(root.clone());
 
-        // Check whether removing read permission binds this process before
-        // running the non-listable cleanup cases.
         fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
         if fs::read_dir(&root).is_ok() {
             return;
         }
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // Create each spool while the root is readable so macOS (which lacks
-        // O_PATH) opens the parent cleanly, then drop it under mode 0300.
-        let spool = Spool::new(Some(root.clone()));
-        let file = write(&spool, b"mine");
-        let dir = spool.directory().unwrap();
-        assert!(dir.join(file.file_name()).exists());
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
-        drop(spool);
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(!dir.exists());
-
-        // Renamed spool with an empty replacement at the old path spares the
-        // replacement while still unlinking our owned file via the handle.
+        // Under a non-listable parent root, owned files are still unlinked via
+        // the retained handle; any replacement directory at the old path
+        // survives because directory removal never falls back to an unguarded
+        // name-based `remove_dir`.
         let spool = Spool::new(Some(root.clone()));
         let file = write(&spool, b"mine");
         let dir = spool.directory().unwrap();
@@ -1299,18 +1214,6 @@ mod tests {
         drop(spool);
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!moved.join(file.file_name()).exists());
-        assert!(dir.is_dir());
-
-        // A non-listable root writable by group/others is not under exclusive
-        // control: owned files are still unlinked, while the empty directory
-        // is left in place rather than risking a cross-user rename race.
-        let spool = Spool::new(Some(root.clone()));
-        let file = write(&spool, b"mine");
-        let dir = spool.directory().unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o333)).unwrap();
-        drop(spool);
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(!dir.join(file.file_name()).exists());
         assert!(dir.is_dir());
     }
 
