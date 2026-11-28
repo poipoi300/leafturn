@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::{Context, ScrollDelta, ScrollEvent, Window};
+use gpui_kit::{Context, ScrollDelta, ScrollEvent, ScrollSource, Window};
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
     geom::Point,
@@ -83,24 +83,32 @@ impl ReaderView {
     /// keymap binds no wheel turn to: the page follows the fingers by the
     /// pixels the platform reports. An axis with a binding keeps counting
     /// notches for it, so a bound wheel runs its command whatever device
-    /// turned it, and so does a wheel's line delta, which is never a pan.
+    /// turned it. A wheel's line delta and a touchscreen's finger are never
+    /// a pan, and neither is an event whose bound command ran, which keeps
+    /// the glide and overlap cue that command began.
     /// `unbound` marks the vertical and then the horizontal wheel as turned
-    /// with no binding. Returns whether the pan used the event up.
+    /// with no binding, and `ran` that a bound command ran on the event.
+    /// Returns whether the pan used the event up.
     pub(super) fn precision_pan(
         &mut self,
         event: &ScrollEvent,
         scene: Scene,
         unbound: [bool; 2],
+        ran: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let ScrollDelta::Pixels(pixels) = event.delta else {
             return false;
         };
-        if !unbound.contains(&true)
+        if ran
+            || event.source != ScrollSource::Pointer
+            || !unbound.contains(&true)
             || scene.context != lt_input::Context::Viewer
             || super::input::modifiers(event.modifiers) != lt_input::Modifiers::default()
             || !self.input.held().is_empty()
+            || self.strip.enabled
+            || !self.frame_drawable
             || !self.on_page(event.position, window)
         {
             return false;
@@ -115,7 +123,36 @@ impl ReaderView {
             }
         };
         let delta = Point::new(axis(unbound[1], pixels.x), axis(unbound[0], pixels.y));
-        delta != Point::default() && self.pan_drag(delta, cx)
+        let Some(geometry) = self.transforms.geometry else {
+            return false;
+        };
+        if delta == Point::default() {
+            return false;
+        }
+        // Whether the page would move, found on copies, so a pan that moves
+        // nothing leaves a running glide and the overlap cue alone. The
+        // fraction of a pixel it carries is kept.
+        let transforms = &self.transforms;
+        let (mut manual, mut pan_zoom) = (transforms.manual, transforms.pan_zoom);
+        let mut remainder = self.drag_pan_remainder;
+        pan_zoom.drag(
+            ViewContext {
+                preferences: &transforms.preferences,
+                order: transforms.book.read_order,
+                geometry,
+            },
+            &mut manual,
+            delta,
+            &mut remainder,
+        );
+        if manual == transforms.manual {
+            self.drag_pan_remainder = remainder;
+            return false;
+        }
+        // The page moves from where it is, so a pinch still zooming from
+        // older state would put it back.
+        self.pinch.cancel();
+        self.pan_drag(delta, cx)
     }
 
     /// Dispatches a registered pan, zoom, reset or scroll-then-turn command to

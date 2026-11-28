@@ -355,20 +355,44 @@ fn a_pinch_over_chrome_does_nothing() {
     }
 }
 
+fn toolbar(window: &TestAppWindow<ReaderView>) -> At {
+    window.read(|view, _| point(px(60.0), px(view.appearance.metrics().toolbar * 0.5)))
+}
+
 #[test]
-fn a_pinch_that_starts_on_the_page_and_ends_over_chrome_still_ends() {
+fn a_pinch_that_crosses_chrome_loses_no_delta_and_ends_there() {
     let mut app = TestApp::new();
     let mut window = open(&mut app);
+    let before = manual(&window);
     let at = view_centre(&mut window);
-    let bar = window.read(|view, _| point(px(60.0), px(view.appearance.metrics().toolbar * 0.5)));
+    let bar = toolbar(&window);
     started(&mut window, at);
     moved(&mut window, at, 0.5);
-    let zoomed = manual(&window);
-    // The fingers cross the toolbar: nothing zooms there.
+    // The fingers cross the toolbar and come back: the gesture is still the
+    // same one, so the deltas over the toolbar count.
     moved(&mut window, bar, 0.5);
-    assert_eq!(manual(&window), zoomed);
+    assert!(close(manual(&window).scale(), before.scale() * 2.0));
+    moved(&mut window, at, -1.0);
+    assert_eq!(manual(&window), before);
     ended(&mut window, bar);
     assert!(!pinching(&window), "the gesture ended anywhere");
+}
+
+#[test]
+fn a_pinch_the_system_cancels_over_chrome_still_rolls_back() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    let before = window.read(|view, _| (view.transforms.manual, view.transforms.pan_zoom));
+    let at = view_centre(&mut window);
+    let bar = toolbar(&window);
+    started(&mut window, at);
+    moved(&mut window, at, 0.5);
+    assert_ne!(manual(&window), before.0);
+    pinch(&mut window, bar, 0.0, TouchPhase::Cancelled);
+    let after = window.read(|view, _| (view.transforms.manual, view.transforms.pan_zoom));
+    assert_eq!(after.0, before.0, "the transform is put back");
+    assert_eq!(after.1, before.1, "and so is the position state");
+    assert!(!pinching(&window));
 }
 
 #[test]
@@ -717,4 +741,171 @@ fn a_two_finger_scroll_pans_only_the_page_and_only_plainly() {
         before,
         "a text field owns the turn"
     );
+}
+
+#[test]
+fn an_overlay_that_opens_and_closes_between_events_still_ends_the_pinch() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    let at = view_centre(&mut window);
+    started(&mut window, at);
+    moved(&mut window, at, 0.5);
+    let zoomed = manual(&window);
+    dispatch(&mut window, CommandId::CommandPalette);
+    settle(&mut app, &mut window);
+    assert!(window.read(|view, _| view.palette_open()));
+    assert!(!pinching(&window), "the viewer lost the page");
+    window.simulate_keystroke("escape");
+    settle(&mut app, &mut window);
+    assert!(!window.read(|view, _| view.palette_open()));
+    moved(&mut window, at, 0.5);
+    assert_eq!(manual(&window), zoomed, "the old gesture does not resume");
+    // A new pinch does, once the pointer has moved over the page again.
+    window.simulate_event(MouseMoveEvent {
+        position: at,
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    });
+    window.draw();
+    started(&mut window, at);
+    moved(&mut window, at, 0.5);
+    assert!(close(manual(&window).scale(), zoomed.scale() * 1.5));
+}
+
+#[test]
+fn a_precision_pan_ends_the_pinch_and_the_next_move_does_not_undo_it() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    let at = view_centre(&mut window);
+    started(&mut window, at);
+    moved(&mut window, at, 3.0);
+    let zoomed = manual(&window);
+    pixels(&mut window, at, 30.0, 0.0, Modifiers::default());
+    let panned = manual(&window);
+    assert_ne!(panned.offset(), zoomed.offset());
+    assert!(!pinching(&window));
+    moved(&mut window, at, 0.5);
+    ended(&mut window, at);
+    assert_eq!(manual(&window), panned, "the pan and the zoom both stay");
+}
+
+#[test]
+fn a_touchscreen_pan_is_not_a_precision_pan() {
+    for (source, pans) in [(ScrollSource::Pointer, true), (ScrollSource::Touch, false)] {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app);
+        let at = view_centre(&mut window);
+        zoom_past_the_view(&mut window, at);
+        let before = manual(&window).offset();
+        window.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(30.0), px(0.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source,
+        });
+        window.draw();
+        assert_eq!(manual(&window).offset() != before, pans, "{source:?}");
+    }
+}
+
+#[test]
+fn a_bound_notch_in_a_diagonal_scroll_keeps_its_glide() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    let at = view_centre(&mut window);
+    zoom_past_the_view(&mut window, at);
+    app.update(|cx| cx.set_reduce_motion(false));
+    let before = manual(&window).offset();
+    // One notch of WheelDown, which scrolls the zoomed page and glides there,
+    // with a sideways part nothing is bound to.
+    pixels(&mut window, at, 30.0, -120.0, Modifiers::default());
+    let after = manual(&window).offset();
+    assert_ne!(after.y, before.y, "the bound notch scrolled");
+    assert_eq!(after.x, before.x, "the command had the event");
+    assert!(
+        window.read(|view, _| view.transforms.is_gliding()),
+        "the glide it began is still running"
+    );
+}
+
+#[test]
+fn a_pan_that_moves_nothing_leaves_a_glide_and_the_cue_alone() {
+    use lt_core::pan_zoom::{OverlapBand, OverlapEdge};
+
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    let at = view_centre(&mut window);
+    zoom_past_the_view(&mut window, at);
+    app.update(|cx| cx.set_reduce_motion(false));
+    window.update(|view, _, cx| {
+        let now = view.transforms.now();
+        view.transforms.glide.glide(
+            lt_core::geom::Point::new(10.0, 10.0),
+            now,
+            std::time::Duration::from_secs(1),
+        );
+        let rect = view.transforms.geometry.unwrap().view;
+        view.show_overlap_cue(
+            OverlapBand {
+                rect,
+                frontier: OverlapEdge::Bottom,
+            },
+            cx,
+        );
+    });
+    let before = manual(&window).offset();
+    // Less than a device pixel across, and a part for the bound axis that
+    // does not complete a notch.
+    window.draw();
+    pixels(&mut window, at, 0.2, -10.0, Modifiers::default());
+    assert_eq!(manual(&window).offset(), before);
+    assert!(window.read(|view, _| view.transforms.is_gliding()));
+    assert!(window.read(|view, _| view.has_active_overlap_cue()));
+    // The fractions it carried add up to a pixel and then move the page.
+    for _ in 0..4 {
+        pixels(&mut window, at, 0.2, 0.0, Modifiers::default());
+    }
+    assert_ne!(manual(&window).offset(), before);
+}
+
+/// Pinches out to the zoom limit and lets go, so the next pinch starts there.
+fn zoom_to_the_limit(window: &mut TestAppWindow<ReaderView>, at: At) {
+    started(window, at);
+    moved(window, at, 1e9);
+    ended(window, at);
+    assert_eq!(manual(window).scale(), ZOOM_LIMITS.1);
+}
+
+#[test]
+fn an_overshoot_that_comes_back_ends_where_it_began() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    let before = manual(&window);
+    let at = view_centre(&mut window);
+    started(&mut window, at);
+    moved(&mut window, at, 8191.0);
+    assert_eq!(manual(&window).scale(), ZOOM_LIMITS.1);
+    moved(&mut window, at, -8191.0);
+    assert_eq!(manual(&window), before);
+}
+
+#[test]
+fn a_pinch_from_the_top_limit_reaches_the_bottom_one() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    let at = view_centre(&mut window);
+    zoom_to_the_limit(&mut window, at);
+    started(&mut window, at);
+    moved(&mut window, at, -1.0);
+    assert_eq!(manual(&window).scale(), ZOOM_LIMITS.0);
+    ended(&mut window, at);
+    // And as magnification, where it takes steps to get there.
+    let mut window = open_as(&mut app, Convention::Relative, |_| {});
+    zoom_to_the_limit(&mut window, at);
+    started(&mut window, at);
+    for _ in 0..40 {
+        moved(&mut window, at, -0.5);
+    }
+    assert_eq!(manual(&window).scale(), ZOOM_LIMITS.0);
 }

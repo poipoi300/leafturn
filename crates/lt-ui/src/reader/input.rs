@@ -714,14 +714,14 @@ impl ReaderView {
                         });
                     }
                 });
-                // A pinch the page never heard, because the pointer was off it
-                // or an overlay covered it, still ends, or is cancelled when
-                // the viewer is no longer the page's, with the gesture.
+                // A pinch the page accepted is followed here, wherever the
+                // pointer goes, so it never loses a delta over chrome.
                 let pinched = reader.clone();
                 window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble {
-                        let _ =
-                            pinched.update(cx, |reader, cx| reader.pinch_seen(event, window, cx));
+                    if phase == DispatchPhase::Capture {
+                        let _ = pinched.update(cx, |reader, cx| {
+                            reader.pinch_gesture(event, window, cx);
+                        });
                     }
                 });
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -797,6 +797,7 @@ impl ReaderView {
         let mut handled = false;
         let mut strip = [0.0; 2];
         let mut unbound = [false; 2];
+        let mut ran = false;
         for (axis, units) in [vertical, horizontal].into_iter().enumerate() {
             if units == 0.0 {
                 continue;
@@ -820,6 +821,7 @@ impl ReaderView {
                     !self.input.keymap().is_overridden(binding.slot)
                 });
             let outcome = self.input.wheel(scene, modifiers, is_horizontal, units);
+            ran |= matches!(outcome, Outcome::Run { times, .. } if times > 0);
             if matches!(outcome, Outcome::Run { .. }) {
                 self.drag_pan_remainder = DevicePoint::default();
             }
@@ -838,7 +840,7 @@ impl ReaderView {
             }
         }
         handled |= self.strip_wheel(strip[0], strip[1], window, cx);
-        handled |= self.precision_pan(event, scene, unbound, window, cx);
+        handled |= self.precision_pan(event, scene, unbound, ran, window, cx);
         self.sync_gesture_hud(window, cx);
         if handled {
             self.loupe.cancel_hold();

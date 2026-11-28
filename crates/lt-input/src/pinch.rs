@@ -10,17 +10,19 @@
 //! the pinch began from by [`Pinch::factor`], so how finely the events
 //! arrive never changes where the zoom ends.
 
-/// The tightest factor a pinch may reach, far past the zoom limits it is
-/// applied under, so a runaway sum stays finite and never reaches zero.
-pub const MIN_FACTOR: f64 = 1.0 / 4096.0;
+/// The tightest factor [`Pinch::factor`] reports, far past the range the zoom
+/// limits allow from any starting zoom, so the zoom limits and not this
+/// decide where a pinch stops.
+pub const MIN_FACTOR: f64 = 1.0 / 16_777_216.0;
 
-/// The widest factor a pinch may reach.
-pub const MAX_FACTOR: f64 = 4096.0;
+/// The widest factor [`Pinch::factor`] reports.
+pub const MAX_FACTOR: f64 = 16_777_216.0;
 
 /// What a pinch event's delta is relative to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Convention {
-    /// The magnification since the previous event, as macOS reports it.
+    /// The magnification since the previous event, as macOS and Windows
+    /// report it.
     Relative,
     /// The change in the gesture's absolute scale since the previous event,
     /// as Wayland and X11 report it.
@@ -31,7 +33,7 @@ impl Convention {
     /// The convention of the platform this is built for.
     #[must_use]
     pub const fn native() -> Self {
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
             Self::Relative
         } else {
             Self::Absolute
@@ -40,10 +42,22 @@ impl Convention {
 }
 
 /// One pinch gesture's accumulated magnification.
+///
+/// What it adds up is never limited, so a gesture that overshoots and comes
+/// back lands where it began. Only what [`Pinch::factor`] reports is kept
+/// finite and positive.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pinch {
-    convention: Convention,
-    factor: f64,
+    total: Total,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Total {
+    /// The sum of the deltas.
+    Absolute(f64),
+    /// The product of `1 + delta`, as a mantissa in `[0.5, 1)` and a power
+    /// of two, which a product too large or small for a float still fits.
+    Relative(f64, i64),
 }
 
 impl Pinch {
@@ -51,8 +65,10 @@ impl Pinch {
     #[must_use]
     pub const fn new(convention: Convention) -> Self {
         Self {
-            convention,
-            factor: 1.0,
+            total: match convention {
+                Convention::Absolute => Total::Absolute(0.0),
+                Convention::Relative => Total::Relative(0.5, 1),
+            },
         }
     }
 
@@ -60,8 +76,23 @@ impl Pinch {
     /// below 1 zooms out. Always finite and within
     /// [`MIN_FACTOR`]..=[`MAX_FACTOR`].
     #[must_use]
-    pub const fn factor(&self) -> f64 {
-        self.factor
+    pub fn factor(&self) -> f64 {
+        let factor = match self.total {
+            Total::Absolute(sum) => 1.0 + sum,
+            Total::Relative(mantissa, exponent) => {
+                if exponent > 64 {
+                    MAX_FACTOR
+                } else if exponent < -64 {
+                    MIN_FACTOR
+                } else {
+                    // `exponent` is within `i32`.
+                    #[allow(clippy::cast_possible_truncation)]
+                    let exponent = exponent as i32;
+                    mantissa * 2f64.powi(exponent)
+                }
+            }
+        };
+        factor.clamp(MIN_FACTOR, MAX_FACTOR)
     }
 
     /// Adds one event's `delta`. Returns whether it counted: a delta that is
@@ -72,19 +103,23 @@ impl Pinch {
             return false;
         }
         let delta = f64::from(delta);
-        let next = match self.convention {
-            Convention::Relative => {
+        match &mut self.total {
+            Total::Absolute(sum) => *sum += delta,
+            Total::Relative(mantissa, exponent) => {
                 let step = 1.0 + delta;
                 if step <= 0.0 {
                     return false;
                 }
-                self.factor * step
+                // The mantissa is below 1 and the step is at least 2^-24 and
+                // below 2^129, so the product is a normal float, and its
+                // exponent bits give the power of two to carry.
+                let product = *mantissa * step;
+                let bits = product.to_bits();
+                let carried = i64::try_from((bits >> 52) & 0x7ff).unwrap_or(0) - 1022;
+                *mantissa = f64::from_bits((bits & !(0x7ff << 52)) | (1022 << 52));
+                *exponent += carried;
             }
-            Convention::Absolute => self.factor + delta,
-        };
-        // A sum that crossed zero is pinned to the tightest factor, so the
-        // gesture keeps meaning "as small as it goes" until it comes back.
-        self.factor = next.clamp(MIN_FACTOR, MAX_FACTOR);
+        }
         true
     }
 }
@@ -166,22 +201,22 @@ mod tests {
     }
 
     #[test]
-    fn an_absolute_sum_below_zero_is_pinned_to_the_tightest_factor() {
+    fn an_absolute_sum_below_zero_reports_the_tightest_factor_and_still_counts() {
         let mut pinch = Pinch::new(Convention::Absolute);
         assert!(pinch.push(-5.0));
         assert_eq!(pinch.factor(), MIN_FACTOR);
         assert!(pinch.push(5.0));
-        assert!(close(pinch.factor(), MIN_FACTOR + 5.0));
+        assert_eq!(pinch.factor(), 1.0, "the sum kept what it was given");
     }
 
     #[test]
-    fn a_runaway_gesture_stays_finite_and_positive() {
+    fn a_runaway_gesture_reports_a_finite_positive_factor() {
         for convention in [Convention::Relative, Convention::Absolute] {
             let mut up = Pinch::new(convention);
             for _ in 0..200 {
                 up.push(f32::MAX / 4.0);
             }
-            assert_eq!(up.factor(), MAX_FACTOR);
+            assert_eq!(up.factor(), MAX_FACTOR, "{convention:?}");
             let mut down = Pinch::new(convention);
             for _ in 0..200 {
                 down.push(-0.99);
@@ -191,9 +226,62 @@ mod tests {
     }
 
     #[test]
+    fn an_overshoot_that_comes_back_lands_where_it_began() {
+        // Native 1 -> 8192 -> 1 on an absolute scale.
+        let mut absolute = Pinch::new(Convention::Absolute);
+        absolute.push(8191.0);
+        assert_eq!(absolute.factor(), 8192.0);
+        absolute.push(-8191.0);
+        assert_eq!(absolute.factor(), 1.0);
+        // Far past the reported range and back.
+        let mut absolute = Pinch::new(Convention::Absolute);
+        absolute.push(1e30);
+        assert_eq!(absolute.factor(), MAX_FACTOR);
+        absolute.push(-1e30);
+        assert_eq!(absolute.factor(), 1.0);
+        // The same for magnification: 2^20 times, which a float product
+        // still holds, and 2^2000 times, which it does not.
+        let mut relative = Pinch::new(Convention::Relative);
+        let up = 2f32.powi(20) - 1.0;
+        let down = 2f32.powi(-20) - 1.0;
+        relative.push(up);
+        assert_eq!(relative.factor(), 2f64.powi(20));
+        relative.push(down);
+        assert_eq!(relative.factor(), 1.0);
+        let mut relative = Pinch::new(Convention::Relative);
+        for _ in 0..100 {
+            relative.push(up);
+        }
+        assert_eq!(relative.factor(), MAX_FACTOR, "2^2000 overflows a float");
+        for _ in 0..99 {
+            relative.push(down);
+        }
+        assert_eq!(relative.factor(), 2f64.powi(20));
+        relative.push(down);
+        assert_eq!(relative.factor(), 1.0);
+    }
+
+    #[test]
+    fn a_relative_gesture_that_goes_out_and_back_ends_at_one() {
+        // 1 -> 1.5 -> 2.25 -> 1, as Windows and macOS report it.
+        let mut pinch = Pinch::new(Convention::Relative);
+        pinch.push(0.5);
+        pinch.push(0.5);
+        assert!(close(pinch.factor(), 2.25));
+        pinch.push(1.0 / 2.25 - 1.0);
+        assert!(close(pinch.factor(), 1.0));
+        // The same deltas read as absolute scale would not come back.
+        let mut wrong = Pinch::new(Convention::Absolute);
+        wrong.push(0.5);
+        wrong.push(0.5);
+        wrong.push(1.0 / 2.25 - 1.0);
+        assert!(!close(wrong.factor(), 1.0));
+    }
+
+    #[test]
     fn the_native_convention_follows_the_platform() {
         let native = Convention::native();
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
             assert_eq!(native, Convention::Relative);
         } else {
             assert_eq!(native, Convention::Absolute);

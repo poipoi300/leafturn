@@ -7,8 +7,9 @@
 //! makes: about the preferences' scale centre (the pinch's start for a
 //! cursor-centred one), within the zoom limits and the movement constraint.
 //!
-//! A pinch only zooms the viewer's page, with the pointer on the page area
-//! and a frame to draw. Anything else that changes the view, or the frame the
+//! A pinch only starts on the viewer's page, with the pointer on the page area
+//! and a frame to draw. Once it has, the window follows it wherever the
+//! pointer goes, so crossing chrome loses no delta. Anything else that changes the view, or the frame the
 //! pinch was zooming, ends the session, and what is left of that gesture
 //! does nothing.
 
@@ -71,6 +72,7 @@ impl PinchState {
     }
 
     /// Whether a pinch is zooming the page.
+    #[cfg(test)]
     pub(super) const fn is_active(&self) -> bool {
         matches!(self.phase, Phase::Active(_))
     }
@@ -84,31 +86,35 @@ impl PinchState {
 }
 
 impl ReaderView {
-    /// A pinch over the page. Returns whether it is used up.
+    /// A pinch begins over the page. Only the start needs the pointer on the
+    /// page: [`Self::pinch_gesture`] follows the rest of the gesture wherever
+    /// the pointer goes.
     pub(super) fn viewport_pinched(
         &mut self,
         event: &PinchEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pinched(event, window, cx) {
+        if event.phase == TouchPhase::Started && self.pinched(event, window, cx) {
             cx.stop_propagation();
         }
     }
 
-    /// Follows a pinch event after the page has had its chance at it: the
-    /// end of a gesture ends it wherever the pointer is, and an event the
-    /// page did not take cancels a gesture that can no longer zoom it.
-    pub(super) fn pinch_seen(
+    /// The window's own first look at a pinch event, before any element. A
+    /// gesture the page accepted belongs to the reader until it ends, so
+    /// crossing the toolbar, the slider or a panel loses none of its deltas
+    /// and a cancellation rolls it back wherever it lands. A new start ends
+    /// whatever the platform never finished.
+    pub(super) fn pinch_gesture(
         &mut self,
         event: &PinchEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+        if event.phase == TouchPhase::Started {
             self.pinch.reset();
-        } else if self.pinch.is_active() && !self.pinch_ready(window, cx) {
-            self.pinch.cancel();
+        } else if self.pinched(event, window, cx) {
+            cx.stop_propagation();
         }
     }
 
@@ -166,9 +172,6 @@ impl ReaderView {
                 }
                 if !self.pinch_ready(window, cx) {
                     self.pinch.cancel();
-                    return false;
-                }
-                if !self.on_page(event.position, window) {
                     return false;
                 }
                 self.pinch_step(event.delta, cx);
