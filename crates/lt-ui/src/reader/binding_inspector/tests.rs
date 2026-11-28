@@ -814,6 +814,91 @@ fn presets_and_verdicts_are_named_in_words() {
         preset_name(preset(InputScheme::TypeC, PageReadOrder::RightToLeft)),
         "Type C, right to left"
     );
+    assert_eq!(
+        preset_name(preset(InputScheme::Modern, PageReadOrder::RightToLeft)),
+        "Modern, right to left"
+    );
+    assert_eq!(
+        preset_name(preset(InputScheme::Vim, PageReadOrder::LeftToRight)),
+        "Vim, left to right"
+    );
+    assert_eq!(
+        preset_name(preset(InputScheme::Mpv, PageReadOrder::RightToLeft)),
+        "mpv, right to left"
+    );
+}
+
+#[test]
+fn leafturns_presets_are_credited_to_leafturn_and_neeviews_to_neeview() {
+    use std::num::NonZeroUsize;
+
+    use crate::reader::tests::listed;
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    use lt_input::ShortcutEditor;
+    use lt_settings::native::NativeSettings;
+
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        SettingsModel::install(NativeSettings::default(), None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Presets".into(),
+            ReaderOptions::default(),
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    window.update(|_, window, _| window.activate_window());
+    let use_preset = |app: &mut TestApp, scheme, order| {
+        let editor = ShortcutEditor::new(&Overrides::new(Preset { scheme, order })).unwrap();
+        app.update(|cx| model.update(cx, |model, cx| model.use_keymap(editor, None, cx)));
+    };
+    for (scheme, order, input, command, origin) in [
+        (
+            InputScheme::Vim,
+            PageReadOrder::LeftToRight,
+            "Shift+G",
+            CommandId::LastPage,
+            "Leafturn's preset (Vim, left to right)",
+        ),
+        (
+            InputScheme::Modern,
+            PageReadOrder::RightToLeft,
+            "Ctrl+WheelUp",
+            CommandId::ZoomIn,
+            "Leafturn's preset (Modern, right to left)",
+        ),
+        (
+            InputScheme::Mpv,
+            PageReadOrder::RightToLeft,
+            "Backspace",
+            CommandId::ResetView,
+            "Leafturn's preset (mpv, right to left)",
+        ),
+        (
+            InputScheme::TypeB,
+            PageReadOrder::LeftToRight,
+            "WheelDown",
+            CommandId::NextPage,
+            "NeeView's preset (Type B, left to right)",
+        ),
+    ] {
+        use_preset(&mut app, scheme, order);
+        settle(&mut app, &mut window);
+        if !is_open(&window) {
+            window.simulate_keystrokes("ctrl-k i");
+            settle(&mut app, &mut window);
+        }
+        type_input(&mut window, input);
+        let inspected = report(&window);
+        assert_eq!(inspected.command, Some(command), "{scheme:?}");
+        assert_eq!(inspected.origin.as_deref(), Some(origin), "{scheme:?}");
+    }
 }
 
 #[test]

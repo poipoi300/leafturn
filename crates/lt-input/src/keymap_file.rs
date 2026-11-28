@@ -40,6 +40,9 @@
 //! bottom = 0.75
 //! ```
 //!
+//! `PresetInputScheme` is one of NeeView's `TypeA`, `TypeB` and `TypeC`, or
+//! Leafturn's `Modern`, `Vim` and `Mpv`.
+//!
 //! A command with one upstream name takes a list. A command with several,
 //! such as `view.pan`, takes a table keyed by the upstream names it has.
 //! A trigger carries no parameter of its own: one the preset gives that slot
@@ -80,11 +83,16 @@ const MIRROR_RTL: &str = "mirror_rtl";
 const MIRRORED: &str = "mirrored";
 const CENTER: &str = "center";
 
-const SCHEMES: [(InputScheme, &str); 3] = [
-    (InputScheme::TypeA, "TypeA"),
-    (InputScheme::TypeB, "TypeB"),
-    (InputScheme::TypeC, "TypeC"),
-];
+const SCHEMES: [(InputScheme, &str); 6] = {
+    let mut schemes = [(InputScheme::TypeA, ""); 6];
+    let mut index = 0;
+    while index < schemes.len() {
+        let scheme = InputScheme::ALL[index];
+        schemes[index] = (scheme, scheme.name());
+        index += 1;
+    }
+    schemes
+};
 const ORDERS: [(PageReadOrder, &str); 2] = [
     (PageReadOrder::RightToLeft, "RightToLeft"),
     (PageReadOrder::LeftToRight, "LeftToRight"),
@@ -935,7 +943,10 @@ ViewScrollSideways = []
             ),
             (
                 "schema_version = 1\n[Command]\nPresetInputScheme = \"TypeD\"",
-                expected("Command.PresetInputScheme", "one of TypeA, TypeB, TypeC"),
+                expected(
+                    "Command.PresetInputScheme",
+                    "one of TypeA, TypeB, TypeC, Modern, Vim, Mpv",
+                ),
             ),
             (
                 "schema_version = 1\n[Shortcuts]\n\"page.nope\" = []",

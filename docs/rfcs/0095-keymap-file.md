@@ -65,9 +65,24 @@ bottom = 0.75
   `[Gestures]`, `[TapZones]` and `[TapGrid]` load unchanged.
 - `Command` names the preset the changes are from, with NeeView 46.3's
   config names and spellings: `PresetInputScheme` is `TypeA`, `TypeB` or
-  `TypeC`, and `PresetPageReadOrder` is `RightToLeft` or `LeftToRight`. A
-  missing key is NeeView's default, `TypeA` and `RightToLeft`. The writer
-  always writes both. Until `settings.toml` carries the `Command` settings,
+  `TypeC`, or one of Leafturn's own, `Modern`, `Vim` or `Mpv` (case matters;
+  anything else, `TypeD` and `vim` included, fails), and `PresetPageReadOrder`
+  is `RightToLeft` or `LeftToRight`. A missing key is NeeView's default,
+  `TypeA` and `RightToLeft`. The writer always writes both. NeeView's own
+  settings import knows only its three schemes.
+  Leafturn's schemes start from Type A's mouse, wheel, gesture and tap-zone
+  bindings and change keys: `Modern` adds Space and Shift+Space for the next
+  and previous page, Ctrl with the wheel to zoom, Alt+Enter for fullscreen and
+  Shift+H to flip horizontally; `Vim` gives `h` and `l` the left and right
+  turn, `j` and `k` the pan down and up, `g` and Shift+G the first and last
+  page, `n` and Shift+N the next and previous book, `/` quick open and Shift+F
+  fullscreen, and moves the history panel to Ctrl+H; `Mpv` adds Space, `.` and
+  `,` to turn and step, Backspace to reset the view, `f` for fullscreen, `r`
+  and Shift+R to rotate, `m` for the loupe, and moves fit to window to Shift+F
+  and reapply stretch mode to Ctrl+R. Keys that name a side (Shift+Left and
+  Shift+Right in `Modern` and `Mpv`, Shift+H and Shift+L in `Vim`) trade
+  places under `LeftToRight`, as NeeView's do; keys that name a place or a
+  step do not. Every scheme binds each trigger to one command in both orders. Until `settings.toml` carries the `Command` settings,
   this table is also where the reader's preset comes from.
 - `Shortcuts` maps a command ID to the complete list of triggers it now
   answers to. An empty list unbinds it. A command whose shortcuts NeeView
@@ -191,6 +206,22 @@ command, which removes it from them, or cancel, which changes nothing.
 Nothing is reassigned without that choice. A preset trigger that a user
 binding has taken stays listed on its own row with the command that runs it
 instead, as RFC 0001 says the editor lists the keymap's conflicts.
+
+**Preset.** At the top of Keys & Clicks, above the rows and scrolling with
+them, two radio groups choose the preset: the input scheme (Type A, Type B,
+Type C, Modern, Vim, mpv) and the reading order its page keys assume. Each
+choice is a button, reached by Tab and pressed with Enter. A choice
+applies at once to every open reader, is written to `[Command]`, ends any
+recording in progress and says "Preset set to Vim, left to right." in the
+status line. Changing the preset keeps the user's changes: a slot they
+changed keeps their triggers and wins over the new preset's keys wherever the
+two meet, with the key the preset gives to another command listed as run
+instead; a change that equals what the new preset gives is dropped as
+redundant. Drag actions, gestures, tap zones and the tap-zone grid are not
+touched. Reset all is how the changes are discarded. The binding inspector
+credits a key to "NeeView's preset (Type A, right to left)" or, for Leafturn's
+schemes, "Leafturn's preset (Vim, left to right)". A search hides the
+groups, so that the page shows only what answers it.
 
 **Removing and resetting.** Each trigger is a button that removes it. Reset
 on a changed row returns it to the preset's triggers; when another command

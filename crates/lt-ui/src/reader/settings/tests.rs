@@ -4829,3 +4829,208 @@ fn a_long_notice_leaves_the_rows_room_at_the_smallest_window() {
         assert_eq!(node(view.status_line()), named(Role::Status, &long));
     });
 }
+
+// The preset switcher.
+
+/// Chooses a preset the way the keyboard does: focus a control, press Enter.
+fn choose_preset(window: &mut TestAppWindow<SettingsWindow>, scheme: usize, order: usize) {
+    window.update(|view, window, cx| view.shortcuts.presets[scheme].focus(window, cx));
+    activate_focused(window);
+    window.update(|view, window, cx| view.shortcuts.orders[order].focus(window, cx));
+    activate_focused(window);
+}
+
+fn preset_of(window: &TestAppWindow<SettingsWindow>) -> lt_command::Preset {
+    window.read(|view, cx| view.preset(cx))
+}
+
+#[test]
+fn the_preset_switcher_applies_live_saves_and_survives_a_reload() {
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    use lt_input::{Overrides, ShortcutEditor, editor::first_slot, keymap_file};
+    let mut app = TestApp::new();
+    let (_directory, keymap, mut reader, mut window) = shortcuts_window(&mut app);
+    let (page_left, rotate, refit) = (
+        first_slot(CommandId::PageLeft),
+        first_slot(CommandId::RotateRight),
+        first_slot(CommandId::RefitView),
+    );
+    assert_eq!(preset_of(&window), Preset::default());
+    assert_eq!(bound(&window, refit), ["r"]);
+    // Type A's R reapplies the stretch mode and rotates nothing.
+    reader.simulate_keystroke("r");
+    assert_eq!(angle(&reader), 0.0);
+
+    // mpv, left to right, by the keyboard: both groups say what is chosen.
+    let mpv = InputScheme::ALL
+        .iter()
+        .position(|scheme| *scheme == InputScheme::Mpv)
+        .unwrap();
+    choose_preset(&mut window, mpv, 1);
+    let expected = Preset {
+        scheme: InputScheme::Mpv,
+        order: PageReadOrder::LeftToRight,
+    };
+    assert_eq!(preset_of(&window), expected);
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Preset set to mpv, left to right.")
+    );
+    // The page shows the new preset's keys at once, and the open reader
+    // runs them: R now rotates.
+    assert_eq!(bound(&window, rotate), ["]", "r"]);
+    assert_eq!(bound(&window, refit), ["Ctrl+r"]);
+    reader.simulate_keystroke("r");
+    assert_ne!(angle(&reader), 0.0);
+    // The file holds the preset and no changes beside it, and loads back.
+    app.run_until_parked();
+    let text = written_keymap(&keymap);
+    assert!(text.contains("PresetInputScheme = \"Mpv\""), "{text}");
+    assert!(
+        text.contains("PresetPageReadOrder = \"LeftToRight\""),
+        "{text}"
+    );
+    assert!(!text.contains("[Shortcuts"), "{text}");
+    let loaded = keymap_file::decode(&text).unwrap();
+    assert_eq!(loaded, Overrides::new(expected));
+    assert_eq!(ShortcutEditor::new(&loaded).unwrap().preset(), expected);
+
+    // Vim, right to left: its keys replace mpv's, and the status says so.
+    let vim = InputScheme::ALL
+        .iter()
+        .position(|scheme| *scheme == InputScheme::Vim)
+        .unwrap();
+    choose_preset(&mut window, vim, 0);
+    assert_eq!(bound(&window, page_left), ["Left", "h"]);
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Preset set to Vim, right to left.")
+    );
+    // Choosing what is chosen changes nothing and says so.
+    window.update(|view, window, cx| view.shortcuts.presets[vim].focus(window, cx));
+    activate_focused(&mut window);
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("The preset is already Vim, right to left.")
+    );
+    app.run_until_parked();
+    assert!(written_keymap(&keymap).contains("PresetInputScheme = \"Vim\""));
+}
+
+#[test]
+fn switching_preset_ends_a_recording_and_keeps_the_users_changes() {
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    use lt_input::{Resolution, editor::first_slot};
+    let mut app = TestApp::new();
+    let (_directory, keymap, _reader, mut window) = shortcuts_window(&mut app);
+    let rotate = first_slot(CommandId::RotateRight);
+    let zoom = first_slot(CommandId::ZoomIn);
+    edit_shortcuts(&mut app, |editor| {
+        editor.bind(rotate, trigger("Shift+Q"), Resolution::Refuse)?;
+        editor.bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+    });
+    window.read(|view, cx| {
+        let editor = view.model.read(cx).shortcuts();
+        assert!(editor.shortcut(rotate).modified && editor.shortcut(zoom).modified);
+    });
+
+    record_found(&mut window, "rotate right");
+    window.read(|view, _| assert_eq!(view.shortcuts.recording(), Some(rotate)));
+    let modern = Preset {
+        scheme: InputScheme::Modern,
+        order: PageReadOrder::RightToLeft,
+    };
+    window.update(|view, _, cx| view.set_preset(modern, cx));
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.shortcuts.recording(), None);
+        assert_eq!(view.conflict(), None);
+    });
+    assert_eq!(preset_of(&window), modern);
+    // Shift+Q is still the user's. Ctrl+WheelUp is Modern's own, so the
+    // change that made it is redundant and goes.
+    assert_eq!(bound(&window, rotate), ["]", "Shift+q"]);
+    window.read(|view, cx| {
+        let editor = view.model.read(cx).shortcuts();
+        assert!(editor.shortcut(rotate).modified);
+        assert!(!editor.shortcut(zoom).modified);
+        assert!(
+            editor
+                .shortcut(zoom)
+                .triggers
+                .contains(&trigger("Ctrl+WheelUp"))
+        );
+    });
+    app.run_until_parked();
+    let text = written_keymap(&keymap);
+    assert!(text.contains("PresetInputScheme = \"Modern\""), "{text}");
+    assert!(text.contains("view.rotate.right"), "{text}");
+    assert!(!text.contains("view.zoom.in"), "{text}");
+}
+
+#[test]
+fn the_preset_switcher_scrolls_with_the_rows_and_stays_reachable_when_small() {
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    smallest(&mut window);
+    show(&mut window, SubTab::Keys);
+    frame(&mut window);
+    // The fixed heading is no taller than before the switcher: the rows keep
+    // the room the smallest window gives them.
+    let room = window.read(|view, _| f32::from(view.scroll.bounds().size.height));
+    assert!(room >= 100.0, "the panel has {room} px");
+    let in_view = |window: &TestAppWindow<SettingsWindow>,
+                   pick: fn(&SettingsWindow) -> gpui_kit::FocusHandle| {
+        window.read(|view, _| {
+            let control = view
+                .shortcuts
+                .reveal
+                .bounds_of(&pick(view))
+                .expect("laid out");
+            let panel = view.scroll.bounds();
+            control.top() >= panel.top() && control.bottom() <= panel.bottom()
+        })
+    };
+    for (group, position) in [(0, 0), (1, 1)] {
+        window.update(|view, window, cx| {
+            let focus = if group == 0 {
+                view.shortcuts.presets[position].clone()
+            } else {
+                view.shortcuts.orders[position].clone()
+            };
+            view.shortcuts.reveal.focus(&focus, window, cx);
+        });
+        for _ in 0..4 {
+            frame(&mut window);
+        }
+        let (control, panel) = window.read(|view, _| {
+            let focus = if group == 0 {
+                &view.shortcuts.presets[position]
+            } else {
+                &view.shortcuts.orders[position]
+            };
+            (view.shortcuts.reveal.bounds_of(focus), view.scroll.bounds())
+        });
+        let control = control.expect("laid out");
+        assert!(
+            control.top() >= panel.top() && control.bottom() <= panel.bottom(),
+            "group {group}: {control:?} in {panel:?}"
+        );
+    }
+    // Scrolled away, the keyboard brings a control back.
+    window.update(|view, _, _| view.scroll.set_offset(point(px(0.0), px(-600.0))));
+    frame(&mut window);
+    window.update(|view, window, cx| {
+        view.shortcuts
+            .reveal
+            .focus(&view.shortcuts.presets[5].clone(), window, cx);
+    });
+    for _ in 0..4 {
+        frame(&mut window);
+    }
+    window.update(|view, window, _| assert!(view.shortcuts.presets[5].is_focused(window)));
+    assert!(in_view(&window, |view| view.shortcuts.presets[5].clone()));
+    // The rows still follow the switcher, one lead child above the first.
+    window.update(|view, window, cx| view.go_to_found_shortcut(window, cx));
+    window.draw();
+}

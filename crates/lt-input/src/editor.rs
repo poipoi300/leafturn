@@ -9,7 +9,7 @@
 //! input that another slot or drag action lists is refused unless the caller
 //! resolves the conflict explicitly; nothing is ever moved silently.
 
-use lt_command::{CommandId, CommandSpec, RetiredAlias};
+use lt_command::{CommandId, CommandSpec, Preset, RetiredAlias};
 
 use crate::{
     drag::{DragActionId, DragCategory, DragKey},
@@ -612,6 +612,34 @@ impl ShortcutEditor {
         self.replace(&Overrides::new(self.overrides.base))
     }
 
+    /// Moves the editor onto `preset`, keeping what the user changed.
+    ///
+    /// Slots the user never changed adopt the new preset's keys. A change
+    /// stays, and wins over the new preset's keys wherever the two meet, unless
+    /// it now equals what the new preset gives, which makes it redundant and
+    /// drops it. [`Self::reset_all`] is how the user discards their changes.
+    /// Returns whether the preset changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the keymap's error and leaves the editor unchanged.
+    pub fn set_preset(&mut self, preset: Preset) -> Result<bool, KeymapError> {
+        if self.overrides.base == preset {
+            return Ok(false);
+        }
+        let defaults = Keymap::preset(preset)?;
+        let overrides = self.overrides.clone().rebased(preset).pruned(&defaults);
+        self.keymap = Keymap::new(preset, &overrides)?;
+        self.overrides = overrides;
+        Ok(true)
+    }
+
+    /// The preset the editor's changes are from.
+    #[must_use]
+    pub const fn preset(&self) -> Preset {
+        self.overrides.base
+    }
+
     /// Whether any drag action differs from NeeView's default key.
     #[must_use]
     pub fn has_drag_changes(&self) -> bool {
@@ -1132,7 +1160,7 @@ pub const fn first_slot(command: CommandId) -> Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lt_command::Preset;
+    use lt_command::{InputScheme, PageReadOrder};
 
     fn trigger(text: &str) -> Trigger {
         text.parse().unwrap()
@@ -1437,6 +1465,144 @@ mod tests {
         assert_eq!(editor.drag_action(DragActionId::Scale).key, DragKey::NONE);
         assert!(editor.gestures_for(rotate).is_empty());
         assert!(editor.taps_for(first).is_empty());
+    }
+
+    fn preset(scheme: InputScheme, order: PageReadOrder) -> Preset {
+        Preset { scheme, order }
+    }
+
+    #[test]
+    fn switching_preset_swaps_untouched_keys_and_keeps_the_users_changes() {
+        let mut editor = editor();
+        let next = first_slot(CommandId::NextPage);
+        let rotate = first_slot(CommandId::RotateRight);
+        let vim = preset(InputScheme::Vim, PageReadOrder::LeftToRight);
+        let pan_down = Slot {
+            command: CommandId::PanView,
+            variant: 1,
+        };
+        assert_eq!(editor.preset(), Preset::default());
+        assert!(!editor.set_preset(Preset::default()).unwrap());
+
+        editor
+            .bind(rotate, trigger("Shift+Q"), Resolution::Refuse)
+            .unwrap();
+        assert!(editor.set_preset(vim).unwrap());
+        assert_eq!(editor.preset(), vim);
+        assert_eq!(editor.overrides().base, vim);
+        // The user's key stays; the preset's keys follow the new preset.
+        assert!(
+            editor
+                .shortcut(rotate)
+                .triggers
+                .contains(&trigger("Shift+Q"))
+        );
+        assert!(editor.shortcut(rotate).modified);
+        assert_eq!(
+            editor.keymap().lookup(&trigger("J")).unwrap().slot,
+            pan_down
+        );
+        assert!(!editor.shortcut(next).modified);
+        assert_eq!(
+            editor.shortcut(next).triggers,
+            editor.shortcut(next).defaults
+        );
+        assert!(editor.shortcut(next).triggers.contains(&trigger("Space")));
+        assert!(!editor.set_preset(vim).unwrap());
+        // Going back brings the old defaults back and keeps the change.
+        assert!(editor.set_preset(Preset::default()).unwrap());
+        assert!(
+            editor
+                .shortcut(rotate)
+                .triggers
+                .contains(&trigger("Shift+Q"))
+        );
+        assert!(editor.keymap().lookup(&trigger("J")).is_none());
+        assert_eq!(
+            editor.keymap().lookup(&trigger("LeftClick")).unwrap().slot,
+            next
+        );
+    }
+
+    #[test]
+    fn a_change_that_the_new_preset_already_makes_is_dropped() {
+        let mut editor = editor();
+        let zoom = first_slot(CommandId::ZoomIn);
+        editor
+            .bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+            .unwrap();
+        assert!(editor.has_shortcut_changes());
+        let modern = preset(InputScheme::Modern, PageReadOrder::RightToLeft);
+        // Modern adds Ctrl+WheelUp to zooming in, beside every key Type A
+        // gives it. The user's list is Type A's with it, which is now the
+        // default.
+        assert!(editor.set_preset(modern).unwrap());
+        assert!(!editor.has_shortcut_changes(), "{:?}", editor.overrides());
+        assert!(!editor.shortcut(zoom).modified);
+    }
+
+    #[test]
+    fn a_change_wins_over_the_new_presets_key_and_reports_it_shadowed() {
+        let mut editor = editor();
+        let rotate = first_slot(CommandId::RotateRight);
+        editor
+            .bind(rotate, trigger("Space"), Resolution::Refuse)
+            .unwrap();
+        let modern = preset(InputScheme::Modern, PageReadOrder::RightToLeft);
+        assert!(editor.set_preset(modern).unwrap());
+        let next = first_slot(CommandId::NextPage);
+        assert_eq!(
+            editor.keymap().lookup(&trigger("Space")).unwrap().slot,
+            rotate
+        );
+        assert_eq!(editor.shortcut(next).shadowed, [(trigger("Space"), rotate)]);
+    }
+
+    #[test]
+    fn every_preset_switch_leaves_a_keymap_without_conflicts() {
+        let mut editor = editor();
+        for to in Preset::ALL.into_iter().chain(Preset::ALL.into_iter().rev()) {
+            editor.set_preset(to).unwrap();
+            assert_eq!(editor.preset(), to);
+            assert!(editor.overrides().is_empty(), "{to:?}");
+            assert!(editor.keymap().conflicts().is_empty(), "{to:?}");
+            let fresh = Keymap::preset(to).unwrap();
+            for slot in fresh.slots() {
+                assert_eq!(
+                    editor.keymap().assignments(slot),
+                    fresh.assignments(slot),
+                    "{to:?} {slot:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn switching_preset_keeps_gestures_taps_drags_and_the_grid() {
+        let mut editor = editor();
+        let first = first_slot(CommandId::FirstPage);
+        let rotate = first_slot(CommandId::RotateRight);
+        let grid = TapZoneGrid::new(0.35, 0.5, None, true).unwrap();
+        editor
+            .bind_gesture(rotate, "UC".parse().unwrap(), Resolution::Refuse)
+            .unwrap();
+        editor
+            .bind_tap(first, TapZone::Center, Resolution::Refuse)
+            .unwrap();
+        editor
+            .bind_drag(
+                DragActionId::Scale,
+                "MiddleButton".parse().unwrap(),
+                Resolution::Refuse,
+            )
+            .unwrap();
+        editor.set_tap_grid(grid).unwrap();
+        let mpv = preset(InputScheme::Mpv, PageReadOrder::LeftToRight);
+        assert!(editor.set_preset(mpv).unwrap());
+        assert!(editor.has_gesture_changes() && editor.has_tap_changes());
+        assert!(editor.has_drag_changes());
+        assert_eq!(editor.overrides().tap_grid(), Some(grid));
+        assert!(!editor.has_shortcut_changes());
     }
 
     #[test]
