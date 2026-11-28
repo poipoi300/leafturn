@@ -222,7 +222,7 @@ impl Pass {
     }
 
     /// The most rows a layer's window holds.
-    fn window_rows(self, bands: Bands) -> u64 {
+    pub(super) fn window_rows(self, bands: Bands) -> u64 {
         self.window.map_or(bands.window(), |(_, rows)| rows)
     }
 
@@ -345,30 +345,40 @@ pub(super) fn primitive_nanos(
         filter::Kind::ConvolveMatrix(convolve) => {
             let matrix = convolve.matrix();
             let (columns, rows) = (u64::from(matrix.columns()), u64::from(matrix.rows()));
-            let mut nanos =
-                PRIMITIVE_NANOS.saturating_add((columns * rows).saturating_mul(KERNEL_NANOS));
-            if convolve.edge_mode() == filter::EdgeMode::Wrap {
-                // resvg wraps a cell left of or above the region a width or
-                // height at a time, the column's steps again in every row
-                // of the kernel and the row's in every column. The region
-                // may lie a pixel narrower than priced.
-                let steps = |target: u32, size: u32| {
-                    // The sum of `ceil(d / size)` for `d` from 1 to `target`.
-                    let target = u64::from(target);
-                    let size = u64::from(size.saturating_sub(1).max(1));
-                    let (whole, rest) = (target / size, target % size);
-                    size.saturating_mul(whole.saturating_mul(whole + 1) / 2)
-                        .saturating_add((whole + 1).saturating_mul(rest))
-                };
-                let wrapped = rows
-                    .saturating_mul(steps(matrix.target_x(), width))
-                    .saturating_add(columns.saturating_mul(steps(matrix.target_y(), height)));
-                nanos = nanos.saturating_add(wrapped.saturating_mul(WRAP_NANOS));
-            }
-            nanos
+            PRIMITIVE_NANOS.saturating_add((columns * rows).saturating_mul(KERNEL_NANOS))
         }
         _ => PRIMITIVE_NANOS,
     }
+}
+
+/// What a render of a primitive of `kind` spends wrapping cells back into
+/// an input of `cols` by `rows`, which may be narrower than the region.
+///
+/// resvg wraps a cell left of the input a width at a time. Across a row of
+/// `w` pixels, a kernel column `d` left of the target takes the sum of
+/// `ceil((d - x) / w)` over the row's `x`, which is `d` whatever `w` is.
+/// So each row of the input takes, in each kernel row, the sum of every
+/// distance up to the target's column, and each column of it, in each
+/// kernel column, the sum up to the target's row.
+pub(super) fn wrap_nanos(kind: &filter::Kind, (cols, rows): (u64, u64)) -> u64 {
+    let filter::Kind::ConvolveMatrix(convolve) = kind else {
+        return 0;
+    };
+    if convolve.edge_mode() != filter::EdgeMode::Wrap {
+        return 0;
+    }
+    let matrix = convolve.matrix();
+    let triangle = |target: u32| {
+        let target = u64::from(target);
+        target * (target + 1) / 2
+    };
+    rows.saturating_mul(u64::from(matrix.rows()))
+        .saturating_mul(triangle(matrix.target_x()))
+        .saturating_add(
+            cols.saturating_mul(u64::from(matrix.columns()))
+                .saturating_mul(triangle(matrix.target_y())),
+        )
+        .saturating_mul(WRAP_NANOS)
 }
 
 /// A Gaussian blur's pixel, as resvg chooses its method: a box blur once

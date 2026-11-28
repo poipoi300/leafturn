@@ -111,7 +111,8 @@ fn a_plain_drawing_holds_only_path_scratch() {
         Ok(Peak::bytes(RECT.max(outline(&path, 1.0, 1.0))))
     );
     assert_eq!(visits(drawing, 1.0), Ok(2));
-    // A dashed stroke holds every dash: 70.7 units cut every 2.
+    // A dashed stroke holds every dash, six line verbs and their edges:
+    // 70.7 units cut every 2.
     let line = built(|builder| {
         builder.move_to(0.0, 0.0);
         builder.line_to(50.0, 50.0);
@@ -122,7 +123,9 @@ fn a_plain_drawing_holds_only_path_scratch() {
     );
     assert_eq!(
         dashed,
-        Ok(Peak::bytes(outline(&line, 1.0, 1.0) + 36 * DASH_BYTES))
+        Ok(Peak::bytes(
+            outline(&line, 1.0, 1.0) + 36 * 6 * DASH_LINE_BYTES
+        ))
     );
     // A curve's dashes are curves; tiny-skia makes a million at most.
     let arch = built(|builder| {
@@ -400,7 +403,7 @@ fn windows_spare_layers_that_straddle_no_window_edge() {
     let windows = Windows {
         rows: 0,
         whole: vec![(100, 150)],
-        too_many: false,
+        ..Windows::default()
     };
     // Bands of 60: 120 lies inside, the window of the band at 0 or 300
     // ends or starts there.
@@ -415,7 +418,7 @@ fn windows_spare_layers_that_straddle_no_window_edge() {
     let above = Windows {
         rows: 0,
         whole: vec![(-100, -40)],
-        too_many: false,
+        ..Windows::default()
     };
     assert!(!above.spares(50, 4));
     assert!(above.spares(200, 4));
@@ -931,4 +934,81 @@ fn a_dash_offset_may_start_a_contour_partway_through_a_period() {
     assert_eq!(dashed("2"), (2, true));
     assert_eq!(dashed("0"), (1, false));
     assert_eq!(dashed("-10"), (1, false));
+}
+
+#[test]
+fn a_lone_band_cuts_a_layer_straddling_its_window() {
+    // A band of 10 rows fits layers to rows -20 to 30.
+    let lit = Windows {
+        whole: vec![(0, 100)],
+        ..Windows::default()
+    };
+    assert!(!lit.spares(10, 1));
+    assert!(lit.spares(100, 1));
+    // Too many to keep: one band whose window cuts none of their rows.
+    let many = Windows {
+        too_many: true,
+        hull: Some((0, 100)),
+        ..Windows::default()
+    };
+    assert!(!many.spares(10, 1));
+    assert!(many.spares(100, 1));
+    // Layers that must stay whole need their rows in every band.
+    let strict = Windows {
+        strict: 50,
+        ..Windows::default()
+    };
+    assert!(!strict.spares(40, 1));
+    assert!(strict.spares(50, 3));
+}
+
+#[test]
+fn turbulence_refuses_a_lattice_with_a_flat_gradient() {
+    // Seed 346 makes channel 1's gradient 164 of no length.
+    assert!(flat_gradient(346));
+    assert!(!flat_gradient(0));
+    assert!(!flat_gradient(1));
+    assert!(approx_zero(0.0) && approx_zero(f32::from_bits(4)));
+    assert!(!approx_zero(f32::from_bits(5)) && !approx_zero(f32::EPSILON / 2.0));
+}
+
+#[test]
+fn a_dash_of_a_curve_holds_the_edges_of_its_caps_and_its_curve() {
+    // Round caps 100 pixels wide: a straight dash of 20 verbs, 16 of them
+    // quads, and two more quads along the curve.
+    let arch = built(|builder| {
+        builder.move_to(0.0, 0.0);
+        builder.cubic_to(0.0, 500.0, 500.0, 500.0, 500.0, 0.0);
+    });
+    let pen = Pen {
+        width: 100.0,
+        round: true,
+    };
+    let verbs = stroke::outline(&arch, pen, Place::Exact { res_scale: 1.0 }, u64::MAX).unwrap();
+    let (lone, curves) = stroke::dash_verbs(pen, 1.0);
+    let per_dash = (lone - curves) * DASH_LINE_BYTES + (curves + 2) * DASH_CURVE_BYTES;
+    assert!(per_dash > CURVED_DASH_BYTES);
+    let dashes = dashes(
+        &arch,
+        tree(r#"<path d="M0 0 C0 500 500 500 500 0" fill="none" stroke="red" stroke-width="100" stroke-linecap="round" stroke-dasharray="10 10"/>"#)
+            .root()
+            .children()
+            .iter()
+            .find_map(|node| match node {
+                Node::Path(path) => path.stroke().cloned(),
+                _ => None,
+            })
+            .as_ref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        peak(
+            r#"<path d="M0 0 C0 500 500 500 500 0" fill="none" stroke="red" stroke-width="100" stroke-linecap="round" stroke-dasharray="10 10"/>"#,
+            1.0
+        ),
+        Ok(Peak::bytes(
+            STROKE_BYTES + verbs * RENDER_VERB_BYTES + dashes * per_dash
+        ))
+    );
 }

@@ -2310,8 +2310,53 @@ fn extreme_filters() -> Vec<String> {
             "",
             r#"<feConvolveMatrix order="3" kernelMatrix="1 1 1 1 1 1 1 1 1" divisor="1e-38"/>"#,
         ),
+        // A kernel summed past `f32` before it is divided.
+        filtered(
+            "",
+            r#"<feConvolveMatrix order="3" kernelMatrix="3e38 3e38 0 0 0 0 0 0 0" divisor="10"/>"#,
+        ),
+        // A value of a discrete function, and an angle, past `f32`.
+        filtered(
+            "",
+            r#"<feComponentTransfer><feFuncR type="discrete" tableValues="1e39"/></feComponentTransfer>"#,
+        ),
+        filtered("", r#"<feColorMatrix type="hueRotate" values="1e39"/>"#),
+        // A surface scale resvg squares unscaled, though the view box
+        // shrinks it to 10^4 pixels.
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 1e35 1e35"><filter id="f"><feDiffuseLighting surfaceScale="1e38"><feDistantLight/></feDiffuseLighting></filter><rect x="2e34" y="2e34" width="6e34" height="6e34" fill="white" filter="url(#f)"/></svg>"##.into(),
+        filtered(
+            "",
+            r#"<feDiffuseLighting diffuseConstant="3e38"><feDistantLight elevation="90"/></feDiffuseLighting>"#,
+        ),
+        // A cosine of a steep edge raised to a fraction.
+        filtered(
+            r#"filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10""#,
+            r#"<feSpecularLighting surfaceScale="100" specularExponent="1.5"><feDistantLight elevation="0"/></feSpecularLighting>"#,
+        ),
+        filtered(
+            "",
+            r#"<feDiffuseLighting><feDistantLight azimuth="1e39"/></feDiffuseLighting>"#,
+        ),
+        // Lights mapped past `f32`.
+        scaled(r#"<feDiffuseLighting><fePointLight x="3e38" y="0" z="1"/></feDiffuseLighting>"#),
+        scaled(
+            r#"<feSpecularLighting><feSpotLight x="0" y="0" z="1" pointsAtX="3e38"/></feSpecularLighting>"#,
+        ),
+        scaled(r#"<feSpecularLighting><feSpotLight x="3e38" y="0" z="1"/></feSpecularLighting>"#),
+        // Turbulence under a scale smaller than `f32::EPSILON`, which
+        // resvg still draws, and a seed whose lattice holds a gradient of
+        // no length.
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 1e11 1e11"><filter id="f"><feTurbulence baseFrequency="0.1"/></filter><rect width="1e11" height="1e11" filter="url(#f)"/></svg>"##.into(),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="300" height="300"><feTurbulence baseFrequency="1" numOctaves="4" seed="346"/></filter><rect width="300" height="300" filter="url(#f)"/></svg>"##.into(),
     ];
     documents.into()
+}
+
+/// `primitive` filtering a white rect drawn at twice its size.
+fn scaled(primitive: &str) -> String {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 10 10"><filter id="f">{primitive}</filter><rect width="10" height="10" fill="white" filter="url(#f)"/></svg>"##
+    )
 }
 
 #[test]
@@ -2452,5 +2497,203 @@ fn a_stop_inheriting_current_color_looks_for_it_through_every_ancestor() {
             )
         ),
         r##"<rect width="1" height="1" fill="url(#g)"/>"##.repeat(200)
+    )));
+}
+
+/// Opens and renders `svg` whole, or gives up after `seconds`.
+fn rendered_within(seconds: f64, svg: String) -> Option<Result<(), ProviderError>> {
+    let start = std::time::Instant::now();
+    let rendering = std::thread::spawn(move || opened_and_rendered(&svg));
+    while !rendering.is_finished() {
+        if start.elapsed().as_secs_f64() > seconds {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Some(
+        rendering
+            .join()
+            .unwrap_or(Err(ProviderError::Corrupt("panicked".into()))),
+    )
+}
+
+#[test]
+fn a_filter_asserting_its_inputs_size_never_reads_a_layer_of_another() {
+    // Lighting reads the layer resvg fits to its window, or joins of its
+    // filters' regions, and asserts it is its own region's size: across
+    // the 10 pixel target's window, below a lone band's, in an
+    // `feImage`'s region, in a pattern's tile, and beside a taller filter.
+    let lit = r#"<feDiffuseLighting><feDistantLight/></feDiffuseLighting>"#;
+    let filter = |width: u32, height: u32| {
+        format!(
+            r#"<filter id="l" filterUnits="userSpaceOnUse" x="0" y="0" width="{width}" height="{height}">{lit}</filter>"#
+        )
+    };
+    let documents = [
+        svg_of(&format!(
+            r##"{}<rect width="10" height="10" filter="url(#l)"/>"##,
+            filter(100, 10)
+        )),
+        svg_of(&format!(
+            r##"{}<rect width="10" height="10" filter="url(#l)"/>"##,
+            filter(10, 100)
+        )),
+        svg_of(&format!(
+            r##"<defs>{}<g id="k"><rect width="100" height="100" filter="url(#l)"/></g></defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feImage href="#k"/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+            filter(100, 100)
+        )),
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="100"><defs>{}</defs><pattern id="p" width="100" height="10" patternUnits="userSpaceOnUse"><rect width="100" height="10" filter="url(#l)"/></pattern><rect width="10" height="10" fill="url(#p)"/></svg>"##,
+            filter(100, 10)
+        ),
+        svg_of(&format!(
+            r##"<filter id="a" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="20"><feFlood/></filter>{}<rect width="10" height="10" filter="url(#a) url(#l)"/>"##,
+            filter(10, 10)
+        )),
+    ];
+    for svg in documents {
+        assert_eq!(
+            opened_and_rendered(&svg),
+            Err(ProviderError::LimitExceeded(Limit::Memory)),
+            "{svg}"
+        );
+    }
+    // Arithmetic over floods reads only results the region's size.
+    let floods = svg_of(
+        r##"<filter id="a" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="20"><feFlood/></filter><filter id="l" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feFlood result="a"/><feComposite in="a" in2="a" operator="arithmetic" k2="1"/></filter><rect width="10" height="10" filter="url(#a) url(#l)"/>"##,
+    );
+    assert_eq!(opened_and_rendered(&floods), Ok(()));
+}
+
+#[test]
+fn a_kernel_order_past_u32_is_refused_before_usvg_multiplies_it() {
+    // usvg multiplies the order's sides in `u32`: a panic in a debug
+    // build, and in a release one a wrapped product that admits a matrix
+    // shorter than resvg reads.
+    for order in ["65536 65536", "65536 65537"] {
+        let svg = svg_of(&format!(
+            r##"<filter id="f"><feConvolveMatrix order="{order}"/></filter><rect width="10" height="10" filter="url(#f)"/>"##
+        ));
+        assert_eq!(
+            open(&svg).map(|_| ()),
+            Err(ProviderError::LimitExceeded(Limit::Memory)),
+            "{order}"
+        );
+    }
+    // A side that is not positive leaves usvg's 3 by 3.
+    let three = svg_of(
+        r##"<filter id="f"><feConvolveMatrix order="-65536 65536"/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+    );
+    assert_eq!(opened_and_rendered(&three), Ok(()));
+}
+
+#[test]
+fn a_region_of_the_bounding_box_past_f32_is_refused_before_usvg_builds_it() {
+    let refused = [
+        // A width past `f32` times the box's.
+        r##"<filter id="f" width="3e38"><feFlood/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+        // A thousandth of a pixel added to a million leaves it there.
+        r##"<filter id="f" width="0.001"><feFlood/></filter><rect x="1000000" width="1" height="1" filter="url(#f)"/>"##,
+        r##"<filter id="f" width="0.001"><feFlood/></filter><g filter="url(#f)"><rect x="1000000" width="1" height="1"/></g>"##,
+        // A subregion past `f32` times the region's.
+        r##"<filter id="f" primitiveUnits="objectBoundingBox"><feOffset width="3e38"/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+        r##"<filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="objectBoundingBox" x="0" y="0" width="10" height="10"><feFlood width="3e38"/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+        // A function's region around a box near `f32`'s end, in place and
+        // through a copy.
+        r##"<rect x="-3e38" width="3e38" height="10" filter="blur(1)"/>"##,
+        r##"<defs><rect id="r" x="-3e38" width="3e38" height="10"/></defs><filter id="f"><feFlood/></filter><g filter="url(#f)"><use href="#r"/></g>"##,
+    ];
+    for body in refused {
+        assert_eq!(
+            open(&svg_of(body)).map(|_| ()),
+            Err(ProviderError::LimitExceeded(Limit::Memory)),
+            "{body}"
+        );
+    }
+    let drawn = [
+        r##"<filter id="f"><feFlood/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+        r##"<filter id="f" x="0.25" width="0.5"><feFlood/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+        r##"<filter id="f"><feFlood/></filter><g filter="url(#f)"><rect width="10" height="10"/><circle r="3"/></g>"##,
+        r##"<filter id="f"><feFlood/></filter><text filter="url(#f)">hi</text>"##,
+        r##"<rect width="10" height="10" filter="blur(1)"/>"##,
+    ];
+    for body in drawn {
+        assert_eq!(opened_and_rendered(&svg_of(body)), Ok(()), "{body}");
+    }
+}
+
+#[test]
+fn a_wrapping_kernel_counts_its_steps_over_the_layer_it_reads() {
+    // The layer a 10,000 column region reads on a one pixel target is
+    // five columns wide, so each of 40,000 cells left of it wraps back
+    // five pixels at a time: 18 s.
+    let kernel = ["0"; 40_000].join(" ");
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="40"><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="10000" height="40"><feConvolveMatrix order="40000 1" targetX="39999" edgeMode="wrap" kernelMatrix="{kernel}"/></filter><rect width="1" height="40" filter="url(#f)"/></svg>"##
+    );
+    assert_eq!(
+        rendered_within(5.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn an_fe_image_prices_its_content_where_its_subregion_moves_it() {
+    // 100 rects of a 4,096-stop gradient lie left of the region until the
+    // subregion moves them 5,000 pixels into it: past 30 s.
+    let stops: String = (0..4096)
+        .map(|stop| {
+            format!(
+                r#"<stop offset="{}" stop-color="{}"/>"#,
+                f64::from(stop) / 4096.0,
+                if stop % 2 == 0 { "red" } else { "blue" }
+            )
+        })
+        .collect();
+    let svg = padded(&format!(
+        r##"<defs><linearGradient id="g">{stops}</linearGradient><g id="k">{}</g></defs><filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="1000" height="1000"><feImage href="#k" x="5000" y="0" width="1000" height="1000"/></filter><rect width="1" height="1" filter="url(#f)"/>"##,
+        r##"<rect x="-5000" width="1000" height="1000" fill="url(#g)"/>"##.repeat(100)
+    ));
+    assert_eq!(
+        rendered_within(10.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_pattern_in_an_fe_image_fits_its_layers_to_the_region() {
+    // Each of 3,000 translucent layers in the pattern's tile holds the
+    // region's 1,000 rows, not five of the one row bands: past 30 s.
+    let svg = padded(&format!(
+        r##"<defs><pattern id="p" width="1000" height="1000" patternUnits="userSpaceOnUse">{}</pattern><g id="k"><rect width="1000" height="1000" fill="url(#p)"/></g></defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1000" height="1000"><feImage href="#k"/></filter><rect width="1" height="1" filter="url(#f)"/>"##,
+        r##"<g opacity="0.5"><rect width="1000" height="1000" fill="red"/></g>"##.repeat(3000)
+    ));
+    assert_eq!(
+        rendered_within(10.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn an_inexact_shape_past_f32_is_refused_not_dropped() {
+    // The rect's width is 100% of the viewport's width, 10^36, which the
+    // survey reads as its height, 10^38: so its right edge, and its arcs,
+    // lie past `f32` though usvg's lie within it, and divide into 1.3
+    // million cubics: 49 MiB from 142 bytes.
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1e36" height="1e38"><rect x="3e38" y="0" width="100%" height="1e36" rx="50%"/></svg>"#;
+    assert_eq!(
+        within(2.0, svg.into()),
+        Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+    );
+}
+
+#[test]
+fn a_tref_reads_its_copied_text_once() {
+    // 20,000 `tref` elements name a group of 20,000 elements without
+    // text, which the survey read again for each: 12.7 s.
+    refused_in_time(padded(&format!(
+        r##"<defs><g id="s">{}</g></defs><text>{}</text>"##,
+        "<g/>".repeat(20_000),
+        r##"<tref href="#s"/>"##.repeat(20_000)
     )));
 }

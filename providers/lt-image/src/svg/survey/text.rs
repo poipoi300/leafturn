@@ -289,6 +289,35 @@ pub(super) struct Laid<'a, 'input> {
     pub own: HashMap<NodeId, Vec<Range<usize>>>,
 }
 
+/// What an element a `tref` copies holds: its nodes, which usvg reads,
+/// and its text nodes, with their bytes and characters.
+pub(super) struct Subtree<'a> {
+    pub nodes: u64,
+    pub texts: Vec<&'a str>,
+    pub bytes: u64,
+    pub chars: usize,
+}
+
+impl<'a> Subtree<'a> {
+    fn of(target: Node<'a, '_>) -> Self {
+        let mut subtree = Subtree {
+            nodes: 0,
+            texts: Vec::new(),
+            bytes: 0,
+            chars: 0,
+        };
+        for node in target.descendants() {
+            subtree.nodes += 1;
+            if let Some(text) = node.text().filter(|_| node.is_text()) {
+                subtree.texts.push(text);
+                subtree.bytes = subtree.bytes.saturating_add(text.len() as u64);
+                subtree.chars = subtree.chars.saturating_add(text.chars().count());
+            }
+        }
+        subtree
+    }
+}
+
 impl Laid<'_, '_> {
     /// The characters `node` holds itself.
     pub fn own_chars(&self, node: NodeId) -> Vec<char> {
@@ -371,14 +400,14 @@ impl<'a, 'input> Survey<'a, 'input> {
                     }
                     steps.push(Step::Leave(node, start));
                     if name == "tref" {
-                        if let Some(copied) = self.copied(node).0 {
-                            let texts: Vec<&'a str> = copied
-                                .descendants()
-                                .filter(Node::is_text)
-                                .filter_map(|text| text.text())
-                                .collect();
-                            steps
-                                .extend(texts.into_iter().rev().map(|text| Step::Text(node, text)));
+                        if let Some((_, copied)) = self.copied(node).0 {
+                            steps.extend(
+                                copied
+                                    .texts
+                                    .iter()
+                                    .rev()
+                                    .map(|&text| Step::Text(node, text)),
+                            );
                         }
                         continue;
                     }
@@ -474,10 +503,14 @@ impl<'a, 'input> Survey<'a, 'input> {
     }
 
     /// The element a `tref` copies the text of, when usvg finds one it
-    /// knows, and the element tests usvg makes to find and read it: it
-    /// looks through the XML from its start for the first element with
-    /// the id, then collects every text node within it.
-    pub(super) fn copied(&mut self, tref: Node<'a, 'input>) -> (Option<Node<'a, 'input>>, u64) {
+    /// knows, with what it holds, and the element tests usvg makes to find
+    /// and read it: it looks through the XML from its start for the first
+    /// element with the id, then collects every text node within it. The
+    /// survey reads each such element once, however many copy it.
+    pub(super) fn copied(
+        &mut self,
+        tref: Node<'a, 'input>,
+    ) -> (Option<(Node<'a, 'input>, Arc<Subtree<'a>>)>, u64) {
         let Some(id) = tree::xml_href(tref) else {
             return (None, 0);
         };
@@ -487,11 +520,13 @@ impl<'a, 'input> Survey<'a, 'input> {
         if tree::known(target).is_none() {
             return (None, tests);
         }
-        let read = *self
-            .subtrees
-            .entry(target.id())
-            .or_insert_with(|| target.descendants().count() as u64);
-        (Some(target), tests.saturating_add(read))
+        let subtree = Arc::clone(
+            self.subtrees
+                .entry(target.id())
+                .or_insert_with(|| Arc::new(Subtree::of(target))),
+        );
+        let read = subtree.nodes;
+        (Some((target, subtree)), tests.saturating_add(read))
     }
 
     /// What usvg holds and does when it parses a `tref` it copies text
@@ -508,14 +543,8 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         let (copied, tests) = self.copied(node);
         self.work(tests)?;
-        Ok(copied.map_or(0, |copied| {
-            let text = copied
-                .descendants()
-                .filter(Node::is_text)
-                .filter_map(|node| node.text())
-                .map(|text| text.len() as u64)
-                .fold(0, u64::saturating_add);
-            super::TEXT_NODE_BYTES.saturating_add(text.saturating_mul(2))
+        Ok(copied.map_or(0, |(_, copied)| {
+            super::TEXT_NODE_BYTES.saturating_add(copied.bytes.saturating_mul(2))
         }))
     }
 

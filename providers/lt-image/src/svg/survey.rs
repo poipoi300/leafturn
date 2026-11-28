@@ -68,6 +68,7 @@ use super::stroke::{self, Pen, Place, STROKE_BYTES, VERB_BYTES};
 
 mod fixes;
 mod preflight;
+mod regions;
 mod shapes;
 mod text;
 mod tree;
@@ -258,6 +259,8 @@ const SPAN_STROKES: u64 = 9;
 const TEXT_NODE_WALK_NANOS: u64 = 1024;
 /// Bytes of the span usvg makes of each piece of a text node, 808 measured.
 const SPAN_BYTES: u64 = 1024;
+/// Bytes of each baseline shift a span lists.
+const SHIFT_BYTES: u64 = 8;
 /// Strokes usvg resolves for each span: its own and three decorations'.
 const SPAN_RESOLVES: u64 = 4;
 
@@ -291,6 +294,13 @@ const PROPERTIES: [&str; 21] = [
     "overflow",
     "text-decoration",
 ];
+// Each property's index is a bit of the `u32` masks and a `u8` slot.
+const _: () = assert!(PROPERTIES.len() <= 32);
+
+/// The slot a property's index takes in a kept cascade.
+fn slot(index: usize) -> u8 {
+    u8::try_from(index).expect("property indices are under 32")
+}
 const FILL: usize = 0;
 const STROKE: usize = 1;
 const CLIP_PATH: usize = 5;
@@ -590,6 +600,10 @@ struct Inherited<'a> {
     /// element or any ancestor names, as usvg looks for a span's
     /// decorations through every ancestor its tree places it in.
     decorations: u8,
+    /// The elements from it up to its `text` element, that one left out,
+    /// that hold a baseline shift: usvg lists each element's in every span
+    /// it makes of its text.
+    shift_list: u32,
 }
 
 /// The width or height a `use` naming an `svg` gives it, which usvg keeps
@@ -648,6 +662,7 @@ impl Default for Inherited<'_> {
             rotated: false,
             stretched: false,
             decorations: 0,
+            shift_list: 0,
         }
     }
 }
@@ -752,6 +767,70 @@ struct Cascade<'a> {
     /// through every ancestor as it builds its tree.
     em: u32,
     inherit_walks: u32,
+}
+
+/// An element's cascade as the survey keeps it: the values it declares, by
+/// property, and the values each `inherit` takes for each [`Ancestry`], by
+/// property, but for those an `inherit` nothing replaces takes.
+struct Kept<'a> {
+    declared: Box<[(u8, Value<'a>)]>,
+    outcomes: Box<[(u8, [Outcome<'a>; 3])]>,
+    /// By bit, the properties whose `inherit` nothing replaces.
+    plain_inherits: u32,
+    inherits: u32,
+    copies: u64,
+    work: u64,
+    em: u32,
+    inherit_walks: u32,
+}
+
+impl<'a> Kept<'a> {
+    fn cascade(&self) -> Cascade<'a> {
+        let mut declared = [None; PROPERTIES.len()];
+        for &(index, value) in &self.declared {
+            declared[usize::from(index)] = Some(value);
+        }
+        Cascade {
+            declared,
+            inherits: self.inherits,
+            copies: self.copies,
+            work: self.work,
+            em: self.em,
+            inherit_walks: self.inherit_walks,
+        }
+    }
+
+    /// Bytes it holds in the table, its entry's and its lists'.
+    fn bytes(&self) -> u64 {
+        (size_of::<(NodeId, Self)>() + size_of_val(&*self.declared) + size_of_val(&*self.outcomes))
+            as u64
+    }
+}
+
+/// What an `inherit` that nothing replaces takes for property `index`, for
+/// each [`Ancestry`]: the default without an ancestor, which usvg leaves
+/// out for a font family, else the ancestor's.
+fn plain_inherit<'a>(index: usize) -> [Outcome<'a>; 3] {
+    let alone = if index == FONT_FAMILY {
+        Outcome::Absent
+    } else {
+        Outcome::Fallback
+    };
+    [alone, Outcome::Ancestor, Outcome::Ancestor]
+}
+
+/// Whether `taken` is what an `inherit` that nothing replaces takes for
+/// property `index`.
+fn is_plain_inherit(index: usize, taken: &[Outcome; 3]) -> bool {
+    let plain = plain_inherit(index);
+    taken.iter().zip(&plain).all(|pair| {
+        matches!(
+            pair,
+            (Outcome::Absent, Outcome::Absent)
+                | (Outcome::Fallback, Outcome::Fallback)
+                | (Outcome::Ancestor, Outcome::Ancestor)
+        )
+    })
 }
 
 /// What one referenced resource costs each time conversion copies it.
@@ -1078,6 +1157,29 @@ fn price_within(
     Ok(bytes)
 }
 
+/// Whether usvg 0.46 multiplies the sides of `convolve`'s `order` within
+/// `u32`: it truncates each number to `i32`, keeps 3 by 3 unless both are
+/// positive, and multiplies them unchecked, which panics in a debug build
+/// and, in a release one, wraps into a product that admits a matrix
+/// shorter than the cells resvg reads.
+fn orderable(convolve: Node) -> bool {
+    let Some(order) = tree::attribute(convolve, "order") else {
+        return true;
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "usvg truncates the numbers so"
+    )]
+    let side = |number: f64| number as i32;
+    let mut numbers = NumberListParser::from(order);
+    let x = numbers.next().and_then(Result::ok).map_or(3, side);
+    let y = numbers.next().and_then(Result::ok).map_or(x, side);
+    match (u32::try_from(x), u32::try_from(y)) {
+        (Ok(x), Ok(y)) if x > 0 && y > 0 => x.checked_mul(y).is_some(),
+        _ => true,
+    }
+}
+
 fn too_big() -> ProviderError {
     ProviderError::LimitExceeded(Limit::Memory)
 }
@@ -1165,10 +1267,17 @@ struct Survey<'a, 'input> {
     /// What each element above a span of copied text hands its children,
     /// by element and copy.
     copy_contexts: HashMap<(NodeId, usize), Inherited<'a>>,
-    cascades: HashMap<NodeId, Cascade<'a>>,
-    /// The values of a property an element declares `inherit` for, by
-    /// element and property, for each [`Ancestry`].
-    outcomes: HashMap<(NodeId, usize), [Outcome<'a>; 3]>,
+    cascades: HashMap<NodeId, Kept<'a>>,
+    /// How far from the origin the box of each element may lie.
+    reaches: regions::Reaches,
+    /// What each filter list asks of the box of what it filters.
+    region_lists: regions::Lists<'a, 'input>,
+    /// Each filter's regions.
+    filter_specs: regions::Specs,
+    /// Bytes the survey's own tables of cascades and of what elements hand
+    /// their children hold, which must fit the budget beside the tree as
+    /// usvg's tree must after them.
+    memo: u64,
     /// Geometry, by element and the bits of the font size it resolves `em`
     /// against and of the viewport it resolves percentages against.
     shapes: HashMap<(NodeId, u32, u32), Shape>,
@@ -1177,8 +1286,8 @@ struct Survey<'a, 'input> {
     /// Nanoseconds laying each `text` element out takes, by element, the
     /// family it inherits and how its text paths are measured.
     layouts: HashMap<(NodeId, Option<Spelled<'a>>, Accuracy), u64>,
-    /// Nodes within each element a `tref` copies, by element.
-    subtrees: HashMap<NodeId, u64>,
+    /// What each element a `tref` copies holds, by element.
+    subtrees: HashMap<NodeId, Arc<text::Subtree<'a>>>,
     /// Each path a `textPath` follows, as usvg measures it, by element.
     courses: HashMap<NodeId, Course>,
     /// The one spelling of each text kept, by every slice read so far, and
@@ -1308,7 +1417,10 @@ impl<'a, 'input> Survey<'a, 'input> {
             contexts: HashMap::new(),
             copy_contexts: HashMap::new(),
             cascades: HashMap::new(),
-            outcomes: HashMap::new(),
+            reaches: HashMap::new(),
+            region_lists: HashMap::new(),
+            filter_specs: HashMap::new(),
+            memo: 0,
             shapes: HashMap::new(),
             laid: HashMap::new(),
             layouts: HashMap::new(),
@@ -2083,9 +2195,13 @@ impl<'a, 'input> Survey<'a, 'input> {
             .saturating_mul(NAME_BYTES)
             .saturating_add(listed.bytes);
         let pieces = laid.pieces(node.id());
+        // Every span keeps its own copy of the baseline shifts above it.
+        let shifts = u64::from(inherited.shift_list).saturating_mul(SHIFT_BYTES);
         let mut bytes = (characters.len() as u64)
             .saturating_mul(CLUSTER_BYTES)
-            .saturating_add(pieces.saturating_mul(list.saturating_add(SPAN_BYTES)));
+            .saturating_add(
+                pieces.saturating_mul(list.saturating_add(SPAN_BYTES).saturating_add(shifts)),
+            );
         // Every span resolves its stroke and its decorations' again, and
         // keeps a copy of the dash list in each copy of each.
         if inherited.dashes > 0 {
@@ -2252,14 +2368,9 @@ impl<'a, 'input> Survey<'a, 'input> {
             // it copies.
             if element.has_tag_name("tref")
                 && self.tree.trefs.contains(&element.id())
-                && let Some(copied) = self.copied(element).0
+                && let Some((_, copied)) = self.copied(element).0
             {
-                let characters = copied
-                    .descendants()
-                    .filter(Node::is_text)
-                    .filter_map(|node| node.text())
-                    .map(|text| text.chars().count())
-                    .sum::<usize>();
+                let characters = copied.chars;
                 if characters > 0 {
                     carry += 2.0 * characters as f32 * advance;
                     self.walk(
@@ -2341,6 +2452,9 @@ impl<'a, 'input> Survey<'a, 'input> {
         let mut bytes = 0u64;
         for (slot, edge) in Edge::OWN {
             if let Some((list, _)) = handed.local[slot] {
+                if edge == Edge::Filter {
+                    self.regions(node, list, handed)?;
+                }
                 let callers = self.callers();
                 bytes = bytes.saturating_add(self.listed(node, list, edge, depth)?);
                 self.resolve_callers(callers, handed, node, depth)?;
@@ -3107,6 +3221,9 @@ impl<'a, 'input> Survey<'a, 'input> {
             let Some(name) = tree::known(child).filter(|name| PRIMITIVES.contains(name)) else {
                 continue;
             };
+            if name == "feConvolveMatrix" && !orderable(child) {
+                return Err(too_big());
+            }
             let lists: &[&str] = match name {
                 "feColorMatrix" => &["values"],
                 "feConvolveMatrix" => &["kernelMatrix"],
@@ -3390,6 +3507,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         for ancestor in path.into_iter().rev() {
             inherited = self.hands(inherited, ancestor)?;
+            self.remember(size_of::<(NodeId, Inherited)>() as u64)?;
             self.contexts.insert(ancestor.id(), inherited);
         }
         Ok(inherited)
@@ -3424,6 +3542,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         for (element, key) in path.into_iter().rev() {
             inherited = self.hands(inherited, element)?;
+            self.remember(size_of::<((NodeId, usize), Inherited)>() as u64)?;
             self.copy_contexts.insert(key, inherited);
         }
         Ok(inherited)
@@ -3436,8 +3555,8 @@ impl<'a, 'input> Survey<'a, 'input> {
     /// the survey's own matching counts as work, whatever later prices the
     /// element.
     fn cascade(&mut self, node: Node<'a, 'input>) -> Result<Cascade<'a>, ProviderError> {
-        if let Some(&cascade) = self.cascades.get(&node.id()) {
-            return Ok(cascade);
+        if let Some(kept) = self.cascades.get(&node.id()) {
+            return Ok(kept.cascade());
         }
         let mut declarations = Vec::new();
         let mut walks = (0u32, 0u32);
@@ -3509,14 +3628,20 @@ impl<'a, 'input> Survey<'a, 'input> {
                 declaration.value.text == "inherit" && declaration.index != TRANSFORM
             })
             .fold(0u32, |bits, declaration| bits | 1 << declaration.index);
+        // The values each `inherit` takes for each ancestry, kept but for
+        // those an `inherit` that nothing replaces takes.
+        let mut plain_inherits = 0u32;
+        let mut outcomes = Vec::new();
         if inherits != 0 {
             let plain = settle(&declarations, Ancestry::Plain);
             let important = settle(&declarations, Ancestry::Important);
             for index in (0..PROPERTIES.len()).filter(|index| inherits & 1 << index != 0) {
-                self.outcomes.insert(
-                    (node.id(), index),
-                    [settled[index], plain[index], important[index]],
-                );
+                let taken = [settled[index], plain[index], important[index]];
+                if is_plain_inherit(index, &taken) {
+                    plain_inherits |= 1 << index;
+                } else {
+                    outcomes.push((slot(index), taken));
+                }
             }
         }
         let cascade = Cascade {
@@ -3528,8 +3653,33 @@ impl<'a, 'input> Survey<'a, 'input> {
             inherit_walks: walks.1,
         };
         self.work(cascade.work)?;
-        self.cascades.insert(node.id(), cascade);
+        let kept = Kept {
+            declared: declared
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| value.map(|value| (slot(index), value)))
+                .collect(),
+            outcomes: outcomes.into(),
+            plain_inherits,
+            inherits,
+            copies,
+            work: work.get(),
+            em: walks.0,
+            inherit_walks: walks.1,
+        };
+        self.remember(kept.bytes())?;
+        self.cascades.insert(node.id(), kept);
         Ok(cascade)
+    }
+
+    /// Counts `bytes` more of the survey's own tables, refusing them past
+    /// the budget.
+    fn remember(&mut self, bytes: u64) -> Result<(), ProviderError> {
+        self.memo = self.memo.saturating_add(bytes);
+        if self.memo > self.budget {
+            return Err(too_big());
+        }
+        Ok(())
     }
     /// What `node` hands its children where its parent hands `parent`:
     /// the parent's inherited values with its own applied, an `inherit`
@@ -3611,6 +3761,13 @@ impl<'a, 'input> Survey<'a, 'input> {
             }
         }
         let mut inherited = inherit(handed, &own, self.percent_of(&parent));
+        inherited.shift_list = if node.has_tag_name("text") {
+            0
+        } else {
+            inherited
+                .shift_list
+                .saturating_add(u32::from(inherited.local[BASELINE_SLOT].is_some()))
+        };
         for slot in inherited
             .refs
             .iter_mut()
@@ -3649,9 +3806,18 @@ impl<'a, 'input> Survey<'a, 'input> {
         ancestry: Ancestry,
     ) -> Outcome<'a> {
         if cascade.inherits & 1 << index != 0
-            && let Some(outcomes) = self.outcomes.get(&(node, index))
+            && let Some(kept) = self.cascades.get(&node)
         {
-            return outcomes[ancestry as usize];
+            if kept.plain_inherits & 1 << index != 0 {
+                return plain_inherit(index)[ancestry as usize];
+            }
+            if let Some((_, outcomes)) = kept
+                .outcomes
+                .iter()
+                .find(|&&(kept, _)| usize::from(kept) == index)
+            {
+                return outcomes[ancestry as usize];
+            }
         }
         cascade.declared[index].map_or(Outcome::Absent, Outcome::Fixed)
     }

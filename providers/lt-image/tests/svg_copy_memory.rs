@@ -801,3 +801,37 @@ fn every_nested_state_holds_the_context_stroke_dash_list() {
         )),
     );
 }
+
+#[test]
+fn the_survey_holds_its_own_tables_within_the_credit() {
+    // The survey's memo of each element's cascade, and of the values each
+    // `inherit` takes, held 27.80 MiB for 15,000 empty groups against a
+    // credit of 16.46 MiB, and 216 MiB for 100,000 elements inheriting
+    // five properties beside a 14 MiB comment.
+    let documents = [
+        ("empty groups", svg_of(&"<g/>".repeat(15_000))),
+        (
+            "inherited properties",
+            svg_of(&format!(
+                "<!--{}-->{}",
+                "x".repeat(14 << 20),
+                r#"<rect fill="inherit" stroke="inherit" filter="inherit" clip-path="inherit" mask="inherit"/>"#
+                    .repeat(100_000)
+            )),
+        ),
+    ];
+    let mut report = String::new();
+    for (name, svg) in documents {
+        let credit = SvgProvider::input_credit(svg.len() as u64);
+        let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
+        let baseline = LIVE.load(Ordering::Relaxed);
+        PEAK.store(baseline, Ordering::Relaxed);
+        let opened = SvgProvider::default().open(source).map(|_| ());
+        let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+        println!("{name}: {opened:?}, held {held} against a credit of {credit}");
+        if held > credit {
+            report.push_str(&format!("{name}: {opened:?}, held {held} of {credit}\n"));
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}

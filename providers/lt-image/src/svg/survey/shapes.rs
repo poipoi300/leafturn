@@ -71,9 +71,26 @@ pub(super) fn shape(node: Node, font: f32, percent: f32, max_points: u64) -> Sha
             runaway: true,
             ..Shape::default()
         },
-        _ => basic(node, font, percent)
-            .map_or_else(Shape::default, |(ops, exact)| count(&ops, exact)),
+        _ => match basic(node, font, percent) {
+            // A length read larger than usvg's may overflow where usvg's
+            // does not, so a point past any `f32` may stand for a shape
+            // usvg draws, its arcs uncounted.
+            Some((ops, false)) if !finite(&ops) => Shape {
+                runaway: true,
+                ..Shape::default()
+            },
+            Some((ops, exact)) => count(&ops, exact),
+            None => Shape::default(),
+        },
     }
+}
+
+/// Whether every point of a basic shape's path is finite.
+fn finite(ops: &[Op]) -> bool {
+    ops.iter().all(|&op| match op {
+        Op::Move(x, y) | Op::Line(x, y) | Op::Arc { x, y, .. } => x.is_finite() && y.is_finite(),
+        Op::Close => true,
+    })
 }
 
 /// Whether a length of a basic shape, in units the survey resolves only as
@@ -366,7 +383,11 @@ fn basic(node: Node, font: f32, percent: f32) -> Option<(Vec<Op>, bool)> {
             ry = ry.min(height / 2.0);
             // usvg's test of a zero radius: within four units in the last place.
             if rx.abs().to_bits() <= 4 {
-                let rect = Rect::from_xywh(x, y, width, height)?;
+                let Some(rect) = Rect::from_xywh(x, y, width, height) else {
+                    // usvg draws no rect past any `f32`, but lengths read
+                    // larger than its may put one there.
+                    return (!exact).then(|| (vec![Op::Move(x + width, y + height)], false));
+                };
                 let (left, top, right, bottom) =
                     (rect.left(), rect.top(), rect.right(), rect.bottom());
                 return Some((

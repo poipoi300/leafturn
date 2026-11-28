@@ -62,10 +62,18 @@ const FILL_BYTES: u64 = 1024;
 /// tiny-skia's scratch per dash of a straight path, round caps included;
 /// 368 measured.
 const DASH_BYTES: u64 = 512;
-/// tiny-skia's scratch per outline verb of a dash: 120,000 dashes of 68
-/// verbs each, round caps 10,000 pixels wide, held 279 MiB, 36 bytes a
-/// verb.
-const DASH_VERB_BYTES: u64 = 64;
+/// tiny-skia's scratch per outline verb of a dash, with the edges it
+/// builds of the outline where it is drawn, for a line and for a curve: of
+/// 20,000 dashes drawn, butt ones of six verbs held 506 bytes each, round
+/// caps 4 pixels wide (eight quads of twelve verbs) 1,807, and 100 wide
+/// (16 of 20) 3,583. 120,000 dashes drawn nowhere held 36 a verb.
+const DASH_LINE_BYTES: u64 = 128;
+const DASH_CURVE_BYTES: u64 = 256;
+/// Outline verbs a dash of a curve takes beyond a straight one: its piece
+/// of the curve is offset as curves. 5,696 dashes of a looping cubic took
+/// 0.9 more each; a dash along more of a curve takes no more than the
+/// curve's own outline, which is counted besides.
+const CURVED_DASH_VERBS: u64 = 2;
 /// tiny-skia's scratch per dash of a curved path.
 const CURVED_DASH_BYTES: u64 = 4 << 10;
 /// The most dashes tiny-skia makes of a path; past it, it draws none.
@@ -187,32 +195,41 @@ pub(super) struct Windows {
     /// not reach: those holding a lighting, displacement or arithmetic
     /// filter, which panics on a cut layer.
     pub whole: Vec<(i64, i64)>,
-    /// More such layers than are kept; only one band holds them all.
+    /// More such layers than are kept; only one band whose window cuts
+    /// none of their rows together holds them all.
     pub too_many: bool,
+    /// The rows every such layer spans together.
+    pub hull: Option<(i64, i64)>,
+    /// The fewest rows a band may have for the windows of such layers, and
+    /// of every layer around them, to hold them whole.
+    pub strict: u64,
 }
 
 impl Windows {
-    /// Whether bands of `rows` rows, `count` of them, cut none of the
-    /// layers in `whole`. A band's window runs from two bands above it to
-    /// three below, so it cuts a layer straddling a multiple of `rows`
-    /// from two above the first band to three below the last.
+    /// Whether bands of `rows` rows, `count` of them, are tall enough for
+    /// the layers that must stay whole and cut none of the layers in
+    /// `whole`. A band's window runs from two bands above it to three
+    /// below, so it cuts a layer straddling a multiple of `rows` from two
+    /// above the first band to three below the last; a lone band's window
+    /// too.
     pub fn spares(&self, rows: u32, count: u32) -> bool {
-        if count <= 1 {
-            return true;
-        }
-        if self.too_many {
+        if u64::from(rows) < self.strict {
             return false;
         }
         let rows = i64::from(rows);
         let count = i64::from(count);
-        self.whole.iter().all(|&(top, bottom)| {
+        let cuts = |&(top, bottom): &(i64, i64)| {
             // The multiples of `rows` strictly inside the layer, against a
             // window's top (two above a band) and bottom (three below).
             let first = top.div_euclid(rows) + 1;
             let last = (bottom - 1).div_euclid(rows);
             let meets = |low: i64, high: i64| first.max(low) <= last.min(high);
-            !meets(-2, count - 3) && !meets(3, count + 2)
-        })
+            meets(-2, count - 3) || meets(3, count + 2)
+        };
+        if self.too_many {
+            return count <= 1 && !self.hull.as_ref().is_some_and(cuts);
+        }
+        !self.whole.iter().any(cuts)
     }
 }
 
@@ -404,12 +421,18 @@ struct Scope {
     chain: u64,
     /// How the second walk counts the node's work.
     pass: Pass,
-    /// The most columns resvg gives a layer: five targets in the band and
-    /// a pattern's tile, an `feImage`'s region within it.
-    window: u64,
+    /// The left column of the innermost layer around as resvg fits it, or
+    /// of the pixmap, which the windows of layers inside start from.
+    left: i64,
+    /// The columns of resvg's window for a layer, from `left`: five
+    /// targets from two to the left, in the band and in a pattern's tile,
+    /// and an `feImage`'s region within it.
+    span: (i64, i64),
+    /// The rows of that window from `origin` where no band moves it: an
+    /// `feImage`'s region, and a pattern's tile within one.
+    rows: Option<(i64, i64)>,
     /// How far, in device pixels, the origin resvg draws in may lie from
-    /// the plan's, beyond the layers' own: the subregions of the
-    /// `feImage` elements around.
+    /// the plan's, beyond the layers' own.
     reach: f32,
 }
 
@@ -425,20 +448,22 @@ impl Scope {
             anchor: None,
             chain: 0,
             pass,
-            window: u64::from(width) * 5,
+            left: 0,
+            span: (-2 * i64::from(width), 3 * i64::from(width)),
+            rows: None,
             reach: 0.0,
         }
     }
 
     /// A pixmap rendered whole within `self`, its windows starting at its
-    /// own origin, `window` columns wide at most and its origin `reach`
-    /// from the plan's.
+    /// own origin, spanning `span` columns and `rows` rows from it, and
+    /// its origin `reach` from the plan's.
     fn whole(
         self,
         transform: Transform,
         frame: Frame,
         pass: Pass,
-        (window, reach): (u64, f32),
+        (span, rows, reach): ((i64, i64), Option<(i64, i64)>, f32),
     ) -> Self {
         Self {
             transform,
@@ -448,20 +473,50 @@ impl Scope {
             anchor: None,
             chain: 0,
             pass,
-            window,
+            left: 0,
+            span,
+            rows,
             reach,
+        }
+    }
+
+    /// The most columns resvg gives a layer.
+    fn window(self) -> u64 {
+        time::span(self.span.0, self.span.1)
+    }
+
+    /// `extent` as resvg fits a layer of it to its window: on columns, and
+    /// on rows where no band moves the window.
+    fn fit(self, extent: Extent) -> Extent {
+        let (top, bottom) = match self.rows {
+            Some((low, high)) => {
+                let origin = self.origin.unwrap_or(0);
+                (
+                    extent.top.max(origin.saturating_add(low)),
+                    extent.bottom.min(origin.saturating_add(high)),
+                )
+            }
+            None => (extent.top, extent.bottom),
+        };
+        Extent {
+            left: extent.left.max(self.left.saturating_add(self.span.0)),
+            right: extent.right.min(self.left.saturating_add(self.span.1)),
+            top,
+            bottom,
         }
     }
 
     /// Inside a layer of `extent`, processed in `pass`.
     fn inside(self, extent: Extent, pass: Pass) -> Self {
         let link = self.origin.map_or(0, |origin| extent.contained(origin));
+        let fitted = self.fit(extent);
         Self {
-            origin: Some(extent.top),
+            origin: Some(fitted.top),
             depth: self.depth + 1,
             anchor: self.anchor.or(Some((extent.top, extent.bottom))),
             chain: self.chain.max(link),
             pass,
+            left: fitted.left,
             ..self
         }
     }
@@ -491,7 +546,7 @@ struct Walk {
     /// The edges of the path being priced.
     edges: time::Edges,
     /// Outline verbs of a lone dash, by pen and resolution.
-    dash_outlines: HashMap<(u32, bool, u32), u64>,
+    dash_outlines: HashMap<(u32, bool, u32), (u64, u64)>,
 }
 
 impl Walk {
@@ -587,29 +642,37 @@ impl Walk {
         if dashes == 0 {
             return Ok(outline);
         }
-        let curved = data
-            .segments()
-            .any(|segment| matches!(segment, PathSegment::QuadTo(..) | PathSegment::CubicTo(..)));
-        let base = if curved {
+        let base = if curved(data) {
             CURVED_DASH_BYTES
         } else {
             DASH_BYTES
         };
-        // Wide round caps split into many quads, wherever the dash lies.
-        let caps = self
-            .dash_verbs(stroke, transform)
-            .saturating_mul(DASH_VERB_BYTES);
+        // Wide round caps split into many quads, wherever the dash lies,
+        // and each verb's edges where it is drawn. The outline of the path
+        // undashed, counted above, holds what a dash along more of a curve
+        // takes.
+        let (verbs, curves) = self.dash_verbs(data, stroke, transform);
+        let caps = (verbs - curves)
+            .saturating_mul(DASH_LINE_BYTES)
+            .saturating_add(curves.saturating_mul(DASH_CURVE_BYTES));
         Ok(outline.saturating_add(base.max(caps).saturating_mul(dashes)))
     }
 
-    /// Outline verbs of a lone straight dash of `stroke` under
-    /// `transform`, its caps included, counted once per pen and resolution.
-    fn dash_verbs(&mut self, stroke: &Stroke, transform: Transform) -> u64 {
+    /// Outline verbs of a lone dash of `stroke` under `transform` along
+    /// `data`, its caps included, and how many are curves: a straight
+    /// one's, counted once per pen and resolution, and a few more curves
+    /// along a curve.
+    fn dash_verbs(&mut self, data: &PathData, stroke: &Stroke, transform: Transform) -> (u64, u64) {
         let (pen, res_scale) = (pen(stroke), resolution(transform));
-        *self
+        let (verbs, curves) = *self
             .dash_outlines
             .entry((pen.width.to_bits(), pen.round, res_scale.to_bits()))
-            .or_insert_with(|| stroke::dash_verbs(pen, res_scale))
+            .or_insert_with(|| stroke::dash_verbs(pen, res_scale));
+        if curved(data) {
+            (verbs + CURVED_DASH_VERBS, curves + CURVED_DASH_VERBS)
+        } else {
+            (verbs, curves)
+        }
     }
 
     /// `render::render_nodes`.
@@ -651,13 +714,16 @@ impl Walk {
             bounded(bbox, scope.reach)?;
         }
         let extent = Extent::layer(bbox, filtered);
+        for filter in group.filters() {
+            matched(filter, transform, bbox, scope.fit(extent))?;
+        }
         self.windows_for(group, extent, scope);
-        let layer = Layers::of(extent, scope.window);
+        let layer = Layers::of(extent, scope.window());
         let inside = self.layer(extent, scope)?;
         let inner = scope.inside(extent, inside.pass);
         let mut peak = self.nodes(group, inner)?;
         for filter in group.filters() {
-            peak = peak.or(self.filter(filter, inner, inside.pixels)?);
+            peak = peak.or(self.filter(filter, inner, &inside)?);
         }
         if let Some(clip) = group.clip_path() {
             peak = peak.or(self.clip(clip, inner, layer, inside.pixels)?);
@@ -671,12 +737,19 @@ impl Walk {
     /// Notes the rows bands need for a layer of `extent`: a filtered
     /// layer, or one with two layers around it, must lie whole in its
     /// window wherever a band shows it, and in a pattern's tile every
-    /// layer must.
+    /// layer must. A layer holding a lighting, displacement or arithmetic
+    /// filter must, and every layer around it, or resvg panics.
     fn windows_for(&mut self, group: &Group, extent: Extent, scope: Scope) {
         let contained = scope.origin.map_or(0, |origin| extent.contained(origin));
+        let asserting = group.filters().iter().any(|filter| asserts(filter));
         match scope.frame {
             Frame::Region => {}
-            Frame::Tile => self.need(contained),
+            Frame::Tile => {
+                self.need(contained);
+                if asserting {
+                    self.windows.strict = self.windows.strict.max(contained);
+                }
+            }
             Frame::Band => {
                 if !group.filters().is_empty() {
                     // Shown by a band, it lies within two bands of it.
@@ -686,9 +759,16 @@ impl Walk {
                 if scope.depth >= 2 {
                     self.need(contained);
                 }
-                if group.filters().iter().any(|filter| asserts(filter)) {
-                    self.need(scope.chain.max(contained));
+                if asserting {
+                    let chain = scope.chain.max(contained);
+                    self.need(chain);
+                    self.windows.strict = self.windows.strict.max(chain);
                     let rows = scope.anchor.unwrap_or((extent.top, extent.bottom));
+                    self.windows.hull = Some(
+                        self.windows
+                            .hull
+                            .map_or(rows, |(top, bottom)| (top.min(rows.0), bottom.max(rows.1))),
+                    );
                     if self.windows.whole.len() < MAX_WHOLE {
                         self.windows.whole.push(rows);
                     } else {
@@ -706,11 +786,12 @@ impl Walk {
             return Ok(Inside {
                 pass: scope.pass,
                 pixels: 0,
+                size: (0, 0),
             });
         };
         let pass = scope.pass;
         let renders = pass.layer_renders(bands, extent.top, extent.bottom);
-        let cols = extent.cols().min(scope.window);
+        let cols = extent.cols().min(scope.window());
         let inner = pass.inside(renders, cols);
         let pixels = cols.saturating_mul(inner.rows(bands, extent.top, extent.bottom));
         let composited = if pass.depth == 0 && pass.whole.is_none() {
@@ -728,6 +809,7 @@ impl Walk {
         Ok(Inside {
             pass: inner,
             pixels,
+            size: (cols, extent.rows().min(pass.window_rows(bands))),
         })
     }
 
@@ -886,7 +968,7 @@ impl Walk {
         let pixels = pass
             .cols(bands, extent.left, extent.right)
             .saturating_mul(pass.rows(bands, extent.top, extent.bottom));
-        let dash_verbs = DASH_VERBS.max(self.dash_verbs(stroke, scope.transform));
+        let dash_verbs = DASH_VERBS.max(self.dash_verbs(data, stroke, scope.transform).0);
         let made = verbs
             .saturating_mul(time::STROKE_NANOS + time::SEGMENT_NANOS)
             .saturating_add(dashes.saturating_mul(
@@ -1014,11 +1096,22 @@ impl Walk {
         let tile = (u64::from(width), u64::from(height));
         let renders = scope.pass.renders;
         self.charge(renders.saturating_mul((tile.0 * tile.1).saturating_mul(time::TILE_NANOS)))?;
+        // The tile fits its layers to the windows around it, from its own
+        // origin.
+        let frame = if scope.rows.is_some() {
+            Frame::Region
+        } else {
+            Frame::Tile
+        };
+        let pass = Pass {
+            window: scope.pass.window,
+            ..Pass::whole(renders, tile)
+        };
         let content = scope.whole(
             Transform::from_scale(sx, sy),
-            Frame::Tile,
-            Pass::whole(renders, tile),
-            (scope.window, scope.reach),
+            frame,
+            pass,
+            (scope.span, scope.rows, scope.reach),
         );
         let content = self.nodes(pattern.root(), content)?;
         Ok(content.and(Peak::bytes(rgba(width, height))))
@@ -1106,7 +1199,7 @@ impl Walk {
         &mut self,
         filter: &filter::Filter,
         scope: Scope,
-        layer_pixels: u64,
+        layer: &Inside,
     ) -> Result<Peak, ProviderError> {
         let transform = scope.transform;
         let Some(region) = filter.rect().transform(transform) else {
@@ -1136,29 +1229,38 @@ impl Walk {
         let mut fixed = bytes.saturating_mul(primitives.saturating_add(6));
         let (sx, sy) = transform.get_scale();
         // The region is the layer, at most, in every render reaching it.
-        let processed = layer_pixels.min(scope.pass.renders.saturating_mul(pixels));
+        let processed = layer.pixels.min(scope.pass.renders.saturating_mul(pixels));
+        // An input is the layer or the region, whichever a wrapping kernel
+        // takes longer over.
+        let input = (
+            layer.size.0.max(u64::from(width)),
+            layer.size.1.max(u64::from(height)),
+        );
         let mut per_pixel = time::FILTER_NANOS;
+        let mut wrapped = 0u64;
         for (primitive, subregion) in filter.primitives().iter().zip(subregions) {
             per_pixel = per_pixel.saturating_add(time::primitive_nanos(
                 primitive.kind(),
                 (width, height),
                 (sx, sy),
             ));
+            wrapped = wrapped.saturating_add(time::wrap_nanos(primitive.kind(), input));
             if let filter::Kind::Image(image) = primitive.kind() {
-                // Its layers are clipped to the region, not to the band,
-                // and drawn from the subregion's origin.
+                // Its layers are fitted to the region, not to the band, and
+                // drawn from the subregion's corner within the layer.
                 #[expect(clippy::cast_precision_loss, reason = "a reach within 2^29")]
-                let offset = subregion.map_or(0.0, |subregion| {
-                    (subregion
-                        .left()
-                        .unsigned_abs()
-                        .max(subregion.top().unsigned_abs())) as f32
+                let (dx, dy) = subregion.map_or((0.0, 0.0), |subregion| {
+                    (
+                        (i64::from(subregion.left()) - scope.left) as f32,
+                        (i64::from(subregion.top()) - scope.origin.unwrap_or(0)) as f32,
+                    )
                 });
+                let (cols, rows) = (i64::from(region.width()), i64::from(region.height()));
                 let content = scope.whole(
-                    Transform::from_scale(sx, sy),
+                    Transform::from_row(sx, 0.0, 0.0, sy, dx, dy),
                     Frame::Region,
                     Pass::region(scope.pass.renders, (u64::from(width), u64::from(height))),
-                    (u64::from(width), scope.reach + offset),
+                    ((0, cols), Some((0, rows)), scope.reach),
                 );
                 let content = self.nodes(image.root(), content)?;
                 fixed = fixed
@@ -1171,7 +1273,11 @@ impl Walk {
                     .saturating_add(content.fixed);
             }
         }
-        self.charge(processed.saturating_mul(per_pixel))?;
+        self.charge(
+            processed
+                .saturating_mul(per_pixel)
+                .saturating_add(scope.pass.renders.saturating_mul(wrapped)),
+        )?;
         Ok(Peak::bytes(fixed))
     }
 }
@@ -1182,6 +1288,8 @@ struct Inside {
     pass: Pass,
     /// Its pixels over every render.
     pixels: u64,
+    /// The most columns and rows it has in a render.
+    size: (u64, u64),
 }
 
 /// A segment of a path under its device transform.
@@ -1458,6 +1566,12 @@ impl Nib {
     }
 }
 
+/// Whether `data` holds a curve.
+fn curved(data: &PathData) -> bool {
+    data.segments()
+        .any(|segment| matches!(segment, PathSegment::QuadTo(..) | PathSegment::CubicTo(..)))
+}
+
 /// What of `stroke` sets the size of its outline.
 fn pen(stroke: &Stroke) -> Pen {
     Pen {
@@ -1503,16 +1617,108 @@ fn asserts(filter: &filter::Filter) -> bool {
     filter
         .primitives()
         .iter()
-        .any(|primitive| match primitive.kind() {
-            filter::Kind::DiffuseLighting(_)
-            | filter::Kind::SpecularLighting(_)
-            | filter::Kind::DisplacementMap(_) => true,
-            filter::Kind::Composite(composite) => matches!(
-                composite.operator(),
-                filter::CompositeOperator::Arithmetic { .. }
-            ),
-            _ => false,
-        })
+        .any(|primitive| asserting(primitive.kind()))
+}
+
+/// Whether a primitive of `kind` asserts that its inputs are as large as
+/// the region its output takes.
+fn asserting(kind: &filter::Kind) -> bool {
+    match kind {
+        filter::Kind::DiffuseLighting(_)
+        | filter::Kind::SpecularLighting(_)
+        | filter::Kind::DisplacementMap(_) => true,
+        filter::Kind::Composite(composite) => matches!(
+            composite.operator(),
+            filter::CompositeOperator::Arithmetic { .. }
+        ),
+        _ => false,
+    }
+}
+
+/// Refuses a filter resvg would run on a layer of another size than its
+/// region, `transform` mapping it to the device, when a primitive that
+/// asserts its inputs' size reads one as large as the layer: resvg fits a
+/// layer of `bbox`, its filters' regions joined, to its window as
+/// `fitted`, and the region is the filter's own.
+///
+/// # Errors
+///
+/// [`Limit::Memory`] for such a filter, which panics.
+fn matched(
+    filter: &filter::Filter,
+    transform: Transform,
+    bbox: NonZeroRect,
+    fitted: Extent,
+) -> Result<(), ProviderError> {
+    // resvg skips a layer its window leaves nothing of.
+    if !asserts(filter) || fitted.left >= fitted.right || fitted.top >= fitted.bottom {
+        return Ok(());
+    }
+    // resvg moves the layer to the fitted corner before taking the region.
+    #[expect(clippy::cast_precision_loss, reason = "as resvg converts the corner")]
+    let corner = (fitted.left as f32, fitted.top as f32);
+    let shift = (
+        bbox.x() - (bbox.x() - corner.0),
+        bbox.y() - (bbox.y() - corner.1),
+    );
+    let shifted = Transform::from_translate(-shift.0, -shift.1).pre_concat(transform);
+    // A region that does not transform fails the filter before it runs.
+    let Some(region) = filter.rect().transform(shifted) else {
+        return Ok(());
+    };
+    let region = int_rect(region)?;
+    let sized = (u64::from(region.width()), u64::from(region.height()));
+    if sized == (fitted.cols(), fitted.rows()) || !reads_layer(filter) {
+        Ok(())
+    } else {
+        Err(beyond())
+    }
+}
+
+/// Whether a primitive of `filter` that asserts its inputs' size reads the
+/// layer, or a result as large as it: the source, or what a primitive that
+/// keeps its input's size made of it. The rest make their result the
+/// region's size.
+fn reads_layer(filter: &filter::Filter) -> bool {
+    let mut layered: Vec<(&str, bool)> = Vec::new();
+    for primitive in filter.primitives() {
+        // resvg takes an unknown name for the source.
+        let of = |input: &filter::Input| match input {
+            filter::Input::SourceGraphic | filter::Input::SourceAlpha => true,
+            filter::Input::Reference(name) => layered
+                .iter()
+                .rev()
+                .find(|(result, _)| *result == name.as_str())
+                .is_none_or(|&(_, layer)| layer),
+        };
+        let kind = primitive.kind();
+        let (reads, keeps) = match kind {
+            filter::Kind::Blend(blend) => (of(blend.input1()) || of(blend.input2()), false),
+            filter::Kind::Composite(composite) => {
+                (of(composite.input1()) || of(composite.input2()), false)
+            }
+            filter::Kind::DisplacementMap(map) => (of(map.input1()) || of(map.input2()), false),
+            filter::Kind::Merge(merge) => (merge.inputs().iter().any(of), false),
+            filter::Kind::Tile(tile) => (of(tile.input()), false),
+            filter::Kind::DiffuseLighting(lighting) => (of(lighting.input()), false),
+            filter::Kind::SpecularLighting(lighting) => (of(lighting.input()), false),
+            filter::Kind::DropShadow(shadow) => (of(shadow.input()), true),
+            filter::Kind::GaussianBlur(blur) => (of(blur.input()), true),
+            filter::Kind::Offset(offset) => (of(offset.input()), true),
+            filter::Kind::ComponentTransfer(transfer) => (of(transfer.input()), true),
+            filter::Kind::ColorMatrix(matrix) => (of(matrix.input()), true),
+            filter::Kind::ConvolveMatrix(convolve) => (of(convolve.input()), true),
+            filter::Kind::Morphology(morphology) => (of(morphology.input()), true),
+            filter::Kind::Flood(_) | filter::Kind::Image(_) | filter::Kind::Turbulence(_) => {
+                (false, false)
+            }
+        };
+        if reads && asserting(kind) {
+            return true;
+        }
+        layered.push((primitive.result(), reads && keeps));
+    }
+    false
 }
 
 /// What a pixel of `paint` costs.
@@ -1858,7 +2064,15 @@ fn computable(
         ]
         .into_iter()
         .try_for_each(|function| match function {
-            filter::TransferFunction::Identity | filter::TransferFunction::Discrete(_) => Ok(()),
+            filter::TransferFunction::Identity => Ok(()),
+            // A discrete function's output is one of its values.
+            filter::TransferFunction::Discrete(values) => {
+                if values.iter().all(|value| value.is_finite()) {
+                    Ok(())
+                } else {
+                    Err(beyond())
+                }
+            }
             filter::TransferFunction::Table(values) => finite(values),
             filter::TransferFunction::Linear { slope, intercept } => finite(&[*slope, *intercept]),
             // Zero to a negative power is infinite.
@@ -1876,34 +2090,136 @@ fn computable(
         filter::Kind::ColorMatrix(matrix) => match matrix.kind() {
             filter::ColorMatrixKind::Matrix(values) => values.chunks(5).try_for_each(&finite),
             filter::ColorMatrixKind::Saturate(value) => finite(&[value.get(), value.get()]),
-            _ => Ok(()),
+            // The angle's cosine and sine.
+            filter::ColorMatrixKind::HueRotate(angle) => {
+                if angle.is_finite() {
+                    Ok(())
+                } else {
+                    Err(beyond())
+                }
+            }
+            filter::ColorMatrixKind::LuminanceToAlpha => Ok(()),
         },
         filter::Kind::Composite(composite) => match composite.operator() {
             filter::CompositeOperator::Arithmetic { k1, k2, k3, k4 } => finite(&[k1, k2, k3, k4]),
             _ => Ok(()),
         },
-        // Each output divides the kernel's sum by the divisor and adds the
-        // bias, the alpha's times the bias again.
+        // Each output sums the kernel's products in `f32`, then divides
+        // the sum by the divisor and adds the bias, the alpha's times the
+        // bias again.
         filter::Kind::ConvolveMatrix(convolve) => {
             let matrix = convolve.matrix();
-            let kernel: f64 = (0..matrix.rows())
-                .flat_map(|row| (0..matrix.columns()).map(move |column| (column, row)))
-                .map(|(column, row)| f64::from(matrix.get(column, row).abs()))
+            // usvg multiplies the order's sides in `u32`, which wraps in a
+            // release build, and resvg reads every cell of both sides.
+            if matrix.data().len() as u64 != u64::from(matrix.columns()) * u64::from(matrix.rows())
+            {
+                return Err(beyond());
+            }
+            let kernel: f64 = matrix
+                .data()
+                .iter()
+                .map(|value| f64::from(value.abs()))
                 .sum();
             let alpha = kernel / f64::from(convolve.divisor().get().abs())
                 + f64::from(convolve.bias().abs());
             let colour = alpha * (1.0 + f64::from(convolve.bias().abs()));
-            if colour <= f64::from(f32::MAX) / 4.0 {
+            if kernel.max(colour) <= f64::from(f32::MAX) / 4.0 {
                 Ok(())
             } else {
                 Err(beyond())
             }
         }
-        // A surface's normal squared stays finite.
-        filter::Kind::DiffuseLighting(lighting) => device(lighting.surface_scale(), 0.0),
-        filter::Kind::SpecularLighting(lighting) => device(lighting.surface_scale(), 0.0),
+        filter::Kind::DiffuseLighting(lighting) => lit(
+            Lighting {
+                surface_scale: lighting.surface_scale(),
+                constant: lighting.diffuse_constant(),
+                exponent: 1.0,
+                light: lighting.light_source(),
+            },
+            transform,
+            region,
+        ),
+        filter::Kind::SpecularLighting(lighting) => lit(
+            Lighting {
+                surface_scale: lighting.surface_scale(),
+                constant: lighting.specular_constant(),
+                exponent: lighting.specular_exponent(),
+                light: lighting.light_source(),
+            },
+            transform,
+            region,
+        ),
         _ => Ok(()),
     }
+}
+
+/// The largest surface scale whose normals resvg squares within `f32`:
+/// each normal is at most twice the scale on an axis.
+const MAX_SURFACE_SCALE: f32 = 1e15;
+/// The farthest from a region's corner, on any axis, a light may lie for
+/// resvg's vector from it to each pixel to square within `f32`, the
+/// region's size and the surface's height added: `f32::MAX.sqrt() / 8`.
+const MAX_LIGHT_REACH: f64 = 2.3e18;
+/// The largest spot light exponent resvg raises a cosine to: a cosine
+/// rounds to at most 1 + 2^-21, which this exponent keeps within 1.04.
+const MAX_SPOT_EXPONENT: f32 = 65_536.0;
+
+/// What of a lighting primitive resvg computes with.
+struct Lighting {
+    surface_scale: f32,
+    constant: f32,
+    /// The specular exponent, 1 for diffuse lighting.
+    exponent: f32,
+    light: filter::LightSource,
+}
+
+/// Refuses lighting whose values resvg would compute into a value that is
+/// not finite, under `transform` over `region`: a surface scale it squares
+/// unscaled, a constant it multiplies every channel by, a cosine raised to
+/// a fraction, which is not a number for the negative cosines steep edges
+/// make, or a light so far that its distance squared is not finite.
+fn lit(lighting: Lighting, transform: Transform, region: IntRect) -> Result<(), ProviderError> {
+    let exponent = lighting.exponent;
+    let whole = exponent.fract() == 0.0 || exponent.to_bits().abs_diff(1f32.to_bits()) <= 4;
+    if !(lighting.surface_scale.abs() <= MAX_SURFACE_SCALE
+        && lighting.constant.abs() <= f32::MAX / 512.0
+        && whole)
+    {
+        return Err(beyond());
+    }
+    // resvg maps a light's point, takes the region's corner from it (the
+    // left edge from both coordinates of a spot light) and scales its
+    // height by the transform's mean diagonal.
+    let ts = transform;
+    let (left, top) = (f64::from(region.x()), f64::from(region.y()));
+    let height = (f64::from(ts.sx).powi(2) + f64::from(ts.sy).powi(2)).sqrt() / 2f64.sqrt();
+    let near = |x: f32, y: f32, z: f32, from_y: f64| {
+        let mapped_x =
+            f64::from(x) * f64::from(ts.sx) + f64::from(y) * f64::from(ts.kx) + f64::from(ts.tx);
+        let mapped_y =
+            f64::from(x) * f64::from(ts.ky) + f64::from(y) * f64::from(ts.sy) + f64::from(ts.ty);
+        (mapped_x - left).abs() <= MAX_LIGHT_REACH
+            && (mapped_y - from_y).abs() <= MAX_LIGHT_REACH
+            && (f64::from(z) * height).abs() <= MAX_LIGHT_REACH
+    };
+    let reachable = match lighting.light {
+        filter::LightSource::DistantLight(light) => {
+            light.azimuth.is_finite() && light.elevation.is_finite()
+        }
+        filter::LightSource::PointLight(light) => near(light.x, light.y, light.z, top),
+        filter::LightSource::SpotLight(light) => {
+            near(light.x, light.y, light.z, left)
+                && near(
+                    light.points_at_x,
+                    light.points_at_y,
+                    light.points_at_z,
+                    left,
+                )
+                && light.specular_exponent.get() <= MAX_SPOT_EXPONENT
+                && light.limiting_cone_angle.is_none_or(f32::is_finite)
+        }
+    };
+    if reachable { Ok(()) } else { Err(beyond()) }
 }
 
 /// Refuses turbulence whose integer lattice resvg would push past `i32`:
@@ -1944,9 +2260,14 @@ fn turbulent(
         let reach = farthest * frequency * doubled;
         reach.is_finite() && reach <= limit
     };
-    // resvg draws nothing when either scale is nearly zero.
-    if sx.abs() < f32::EPSILON || sy.abs() < f32::EPSILON {
+    // resvg draws nothing when either scale is within four steps of
+    // zero.
+    if approx_zero(sx) || approx_zero(sy) {
         return Ok(());
+    }
+    // A gradient of no length normalizes into values that are not numbers.
+    if flat_gradient(turbulence.seed()) {
+        return Err(beyond());
     }
     if axis(
         region.x(),
@@ -1966,6 +2287,39 @@ fn turbulent(
         Err(beyond())
     }
 }
+/// Whether `value` is zero as float-cmp's `approx_zero_ulps(4)` finds it:
+/// zero, or positive and within four steps of it.
+fn approx_zero(value: f32) -> bool {
+    value == 0.0 || (value.is_sign_positive() && value.to_bits() <= 4)
+}
+
+/// Whether resvg's turbulence lattice for `seed` holds a gradient of no
+/// length: its random sequence, from the seed as resvg starts it, gives
+/// each of 256 gradients of each of four channels two coordinates.
+fn flat_gradient(seed: i32) -> bool {
+    const MODULUS: i32 = 2_147_483_647;
+    // Park and Miller's sequence, by Schrage's method, as resvg runs it.
+    let random = |seed: i32| {
+        let next = 16_807 * (seed % 127_773) - 2_836 * (seed / 127_773);
+        if next <= 0 { next + MODULUS } else { next }
+    };
+    let mut seed = seed;
+    if seed <= 0 {
+        seed = -seed % (MODULUS - 1) + 1;
+    }
+    seed = seed.min(MODULUS - 1);
+    for _ in 0..4 * 256 {
+        seed = random(seed);
+        let x = seed % 512 - 256;
+        seed = random(seed);
+        let y = seed % 512 - 256;
+        if x == 0 && y == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,

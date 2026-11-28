@@ -2744,3 +2744,23 @@ fn every_copy_of_a_text_paint_resolves_its_callers_paint() {
     };
     assert!(priced("url(#p1)") - priced("none") >= 10 * elements(10));
 }
+
+#[test]
+fn every_span_holds_the_baseline_shifts_above_it() {
+    // usvg lists the baseline shift of each of the 50 elements above a
+    // span, a keyword or an absolute length as much as a relative one, in
+    // each of the 2,000 spans the copied text makes.
+    let priced = |shift: &str| {
+        price_of(&format!(
+            r##"<defs><text id="s">a</text></defs><text>{}{}{}</text>"##,
+            format!("<tspan{shift}>").repeat(50),
+            r##"<tref href="#s"/>"##.repeat(2000),
+            "</tspan>".repeat(50)
+        ))
+        .unwrap()
+    };
+    let plain = priced("");
+    for shift in [r#" baseline-shift="2""#, r#" baseline-shift="sub""#] {
+        assert!(priced(shift) - plain >= 2000 * 50 * SHIFT_BYTES, "{shift}");
+    }
+}
