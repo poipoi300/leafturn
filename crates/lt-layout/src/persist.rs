@@ -117,6 +117,14 @@ pub fn dump_state(state: &StateLayout) -> Result<String, DumpError> {
     write(&state.layout, Some(state.auto_hide))
 }
 
+/// Serialise the workspace in use as TOML.
+pub fn dump_active(preset: Preset) -> Result<String, DumpError> {
+    Ok(toml::to_string(&ActiveFile {
+        schema: SCHEMA,
+        workspace: preset,
+    })?)
+}
+
 fn write(layout: &Layout, auto_hide: Option<bool>) -> Result<String, DumpError> {
     layout.validate()?;
     Ok(toml::to_string(&FileRef {
@@ -344,21 +352,15 @@ impl LayoutStore {
         Ok(())
     }
 
-    /// The workspace in use, or *NeeView Classic* when none was saved or the
-    /// file cannot be loaded.
+    /// The workspace in use, or *Reader* when none was saved or the file
+    /// cannot be loaded.
     pub fn active(&self) -> Restored<Preset> {
-        read(&self.dir.join(ACTIVE_FILE), load_active, || {
-            Preset::NeeViewClassic
-        })
+        read(&self.dir.join(ACTIVE_FILE), load_active, || Preset::Reader)
     }
 
     /// Remember the workspace in use.
     pub fn set_active(&self, preset: Preset) -> Result<(), StoreError> {
-        let text = toml::to_string(&ActiveFile {
-            schema: SCHEMA,
-            workspace: preset,
-        })
-        .map_err(DumpError::from)?;
+        let text = dump_active(preset)?;
         self.replace(&self.dir.join(ACTIVE_FILE), &text, |text| {
             load_active(text).map(drop)
         })

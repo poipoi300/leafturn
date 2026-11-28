@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use lt_catalog::store::{BookResolution, Catalog};
 use lt_core::book_setting::{BookSettingPolicy, PageSelectMode, SelectMode};
 use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
-use lt_settings::native::SettingsFile;
+use lt_settings::{native::SettingsFile, neeview::apply::ProfileTarget};
 
 fn app(home: &Path) -> Command {
     let runtime = home.join("runtime");
@@ -238,7 +238,7 @@ fn cli_dry_run_apply_idempotent_rerun_and_json_output_work_headlessly() {
     assert!(dry_out.contains("Dry run only:"), "{dry_out}");
     assert!(!profile_dir.exists());
 
-    // 2) First apply commits atomically into --profile and writes all 4 files.
+    // 2) First apply commits atomically into --profile.
     let applied = run(
         &[
             "import",
@@ -262,6 +262,16 @@ fn cli_dry_run_apply_idempotent_rerun_and_json_output_work_headlessly() {
     assert!(
         applied_out.contains("Apply result: committed"),
         "{applied_out}"
+    );
+
+    assert!(
+        applied_out.contains("layouts/workspace.toml written: true"),
+        "{applied_out}"
+    );
+    let target = ProfileTarget::single(&profile_dir);
+    assert_eq!(
+        fs::read_to_string(target.workspace_path()).unwrap(),
+        "schema = 1\nworkspace = \"neeview-classic\"\n",
     );
 
     let settings = SettingsFile::new(profile_dir.join("settings.toml"))
@@ -321,6 +331,10 @@ fn cli_dry_run_apply_idempotent_rerun_and_json_output_work_headlessly() {
         "{json_out}"
     );
     assert!(json_out.contains("\"keymap_written\": false"), "{json_out}");
+    assert!(
+        json_out.contains("\"workspace_written\": false"),
+        "{json_out}"
+    );
     assert!(
         json_out.contains("\"catalog_written\": false"),
         "{json_out}"

@@ -45,8 +45,9 @@ Dragging with the mouse to pan arrives with the drag actions.
 ## Rotation and flips
 
 Press **[** or **]** to rotate 45° left or right. Hold **Shift** for the
-navigator's quarter-turn with refit. **H** and **V** flip horizontally and
-vertically. **N** switches between filtered and exact nearest-neighbour
+navigator's quarter-turn with refit. **V** flips vertically. **H** toggles the
+History panel. Horizontal flip is unbound by default and can be bound in
+Shortcuts. **N** switches between filtered and exact nearest-neighbour
 sampling. Leafturn composes an interactive preview, then redraws at device
 resolution when the view settles.
 

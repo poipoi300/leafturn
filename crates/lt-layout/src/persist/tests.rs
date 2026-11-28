@@ -413,17 +413,20 @@ fn reset_forgets_a_workspace_but_keeps_its_backups_and_other_workspaces() {
 }
 
 #[test]
-fn the_active_workspace_defaults_to_neeview_classic_and_is_remembered() {
+fn the_active_workspace_defaults_to_reader_and_is_remembered() {
     let (_dir, store) = store();
     let first = store.active();
-    assert_eq!(first.value, Preset::NeeViewClassic);
+    assert_eq!(first.value, Preset::Reader);
     assert!(matches!(first.origin, Origin::Preset));
-    store.set_active(Preset::Organiser).unwrap();
+    store.set_active(Preset::NeeViewClassic).unwrap();
     let text = fs::read_to_string(store.dir().join(ACTIVE_FILE)).unwrap();
-    assert_eq!(text, "schema = 1\nworkspace = \"organiser\"\n");
-    let again = store.active();
-    assert_eq!(again.value, Preset::Organiser);
-    assert!(again.origin.is_saved());
+    assert_eq!(text, "schema = 1\nworkspace = \"neeview-classic\"\n");
+    let classic = store.active();
+    assert_eq!(classic.value, Preset::NeeViewClassic);
+    assert!(classic.origin.is_saved());
+    store.set_active(Preset::Reader).unwrap();
+    assert_eq!(store.active().value, Preset::Reader);
+    assert!(store.active().origin.is_saved());
 }
 
 #[test]
@@ -437,7 +440,7 @@ fn a_corrupt_or_unknown_active_workspace_is_kept_as_bak() {
     ] {
         write_file(&path, text.as_bytes());
         let restored = store.active();
-        assert_eq!(restored.value, Preset::NeeViewClassic, "{text}");
+        assert_eq!(restored.value, Preset::Reader, "{text}");
         let Origin::Recovered { backup, .. } = restored.origin else {
             panic!("expected a recovery for {text}");
         };

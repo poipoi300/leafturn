@@ -255,6 +255,7 @@ fn wizard_walks_welcome_source_mapping_review_apply_and_idempotent_rerun() {
             .expect("apply report recorded");
         assert!(!report.is_noop());
         assert!(report.settings_written);
+        assert!(report.workspace_written);
         assert!(report.catalog_written);
     });
     assert_eq!(events.borrow().len(), 1);
@@ -280,7 +281,7 @@ fn wizard_walks_welcome_source_mapping_review_apply_and_idempotent_rerun() {
     second_window.draw();
     assert!(matches!(
         &second_events.borrow()[0],
-        ImportWizardEvent::Completed(report) if report.is_noop()
+        ImportWizardEvent::Completed(report) if report.is_noop() && !report.workspace_written
     ));
 }
 

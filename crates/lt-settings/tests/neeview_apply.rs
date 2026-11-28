@@ -25,6 +25,7 @@ use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction
 use lt_core::spread::Half;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter};
 use lt_input::{Keymap, Overrides, Slot};
+use lt_layout::{LayoutStore, Preset as WorkspacePreset};
 use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
 use lt_settings::keymap::KeymapFile;
 use lt_settings::native::{NativeSettings, SettingsFile};
@@ -473,17 +474,27 @@ fn full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immut
     let data_dir = workspace.path().join("profile-data");
     let target = ProfileTarget::new(&config_dir, &data_dir);
 
+    let layouts = LayoutStore::new(config_dir.join("layouts"));
+    assert!(target.needs_first_run_import());
+    assert_eq!(layouts.active().value, WorkspacePreset::Reader);
+
     let first = apply_to_profile(&plan_zip, &target).unwrap();
     assert!(!first.is_noop());
     assert!(first.settings_written);
     assert!(first.keymap_written);
+    assert!(first.workspace_written);
+    assert_eq!(layouts.active().value, WorkspacePreset::NeeViewClassic);
+    assert!(layouts.active().origin.is_saved());
+    assert!(!target.needs_first_run_import());
     assert!(first.catalog_written);
     assert!(first.import_state_written);
     assert_eq!(first.books_written, 3);
     assert_eq!(first.history_written, 3);
     assert_eq!(first.bookmarks_written, 2);
     assert_eq!(first.search_histories_added, 3);
-    assert!(first.to_string().contains("Apply result: committed"));
+    let summary = first.to_string();
+    assert!(summary.contains("Apply result: committed"));
+    assert!(summary.contains("layouts/workspace.toml written: true"));
 
     // Verify native settings.toml round-trips every mapped field and all 5 BookSettingPolicy modes.
     let loaded_settings = SettingsFile::new(target.settings_path()).load().unwrap();
@@ -660,6 +671,7 @@ fn full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immut
     // Second apply of same source + path map MUST be a strict idempotent no-op.
     let second = apply_to_profile(&plan_zip, &target).unwrap();
     assert!(second.is_noop());
+    assert!(!second.workspace_written);
     assert!(second.to_string().contains("Apply result: no-op"));
     assert_eq!(tree_snapshot(&config_dir), config_after_first);
     assert_eq!(tree_snapshot(&data_dir), data_after_first);
@@ -745,6 +757,51 @@ fn full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immut
 }
 
 #[test]
+fn importing_preserves_a_selected_workspace_and_a_repeat_leaves_it_unset() {
+    let source = Profile::from_files(realistic_redacted_entries());
+    let plan = dry_run(&source, Schema::neeview_46_3(), &mapped_rules(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = ProfileTarget::single(dir.path());
+    let layouts = LayoutStore::new(target.layouts_dir());
+    layouts.set_active(WorkspacePreset::Browser).unwrap();
+    let saved = tree_snapshot(layouts.dir());
+
+    let first = apply_to_profile(&plan, &target).unwrap();
+    assert!(!first.is_noop());
+    assert!(!first.workspace_written);
+    assert_eq!(layouts.active().value, WorkspacePreset::Browser);
+    assert_eq!(tree_snapshot(layouts.dir()), saved);
+
+    fs::remove_file(target.workspace_path()).unwrap();
+    let second = apply_to_profile(&plan, &target).unwrap();
+    assert!(second.is_noop());
+    assert!(!second.workspace_written);
+    assert!(!target.workspace_path().exists());
+    assert_eq!(layouts.active().value, WorkspacePreset::Reader);
+}
+
+#[test]
+fn importing_preserves_a_workspace_created_after_staging() {
+    let source = Profile::from_files(realistic_redacted_entries());
+    let plan = dry_run(&source, Schema::neeview_46_3(), &mapped_rules(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = ProfileTarget::single(dir.path());
+    let layouts = LayoutStore::new(target.layouts_dir());
+
+    let report = apply_to_profile_with_fault(&plan, &target, |step| {
+        if step == CommitStep::Workspace {
+            layouts.set_active(WorkspacePreset::Browser).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(!report.workspace_written);
+    assert_eq!(layouts.active().value, WorkspacePreset::Browser);
+    assert!(report.import_state_written);
+}
+
+#[test]
 fn commit_failure_at_any_step_rolls_back_fresh_and_existing_profiles_completely() {
     let entries = realistic_redacted_entries();
     let source = Profile::from_files(entries);
@@ -753,13 +810,20 @@ fn commit_failure_at_any_step_rolls_back_fresh_and_existing_profiles_completely(
     for failing_step in [
         CommitStep::Settings,
         CommitStep::Keymap,
-        CommitStep::Catalog,
+        CommitStep::Workspace,
         CommitStep::ImportState,
+        CommitStep::Catalog,
     ] {
         // 1) Fresh empty profile: rollback removes every newly created file.
         let fresh_dir = tempfile::tempdir().unwrap();
         let fresh_target = ProfileTarget::single(fresh_dir.path());
         let err = apply_to_profile_with_fault(&plan, &fresh_target, |step| {
+            if matches!(step, CommitStep::ImportState | CommitStep::Catalog) {
+                assert_eq!(
+                    LayoutStore::new(fresh_target.layouts_dir()).active().value,
+                    WorkspacePreset::NeeViewClassic,
+                );
+            }
             if step == failing_step {
                 Err(io::Error::other(format!("injected fault at {step}")))
             } else {
@@ -780,6 +844,7 @@ fn commit_failure_at_any_step_rolls_back_fresh_and_existing_profiles_completely(
         );
         assert!(!fresh_target.settings_path().exists(), "{failing_step}");
         assert!(!fresh_target.keymap_path().exists(), "{failing_step}");
+        assert!(!fresh_target.workspace_path().exists(), "{failing_step}");
         assert!(!fresh_target.library_path().exists(), "{failing_step}");
         assert!(!fresh_target.import_state_path().exists(), "{failing_step}");
 
@@ -842,6 +907,7 @@ fn commit_failure_at_any_step_rolls_back_fresh_and_existing_profiles_completely(
             } if step == failing_step
         ));
 
+        assert!(!existing_target.workspace_path().exists(), "{failing_step}");
         for (path, expected_bytes) in &prior_bytes {
             assert_eq!(
                 &fs::read(path).unwrap(),

@@ -1,7 +1,7 @@
-//! Applies a reviewed NeeView import to Leafturn's settings, keymap and
-//! library. Configuration files are staged under their save locks, with synced
-//! copies for rollback on errors. The catalog performs its own SQLite merge
-//! transaction and keeps the batch for catalog rollback.
+//! Applies a reviewed NeeView import to Leafturn's settings, keymap, workspace
+//! and library. Configuration files are staged under their save locks, with
+//! synced copies for rollback on errors. The catalog performs its own SQLite
+//! merge transaction and keeps the batch for catalog rollback.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -20,6 +20,10 @@ use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, Vert
 use lt_core::reading::PageEndAction;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use lt_input::{Assignment, Keymap, Overrides, Slot, Trigger, keymap_file};
+use lt_layout::{
+    Preset as WorkspacePreset,
+    persist::{ACTIVE_FILE, dump_active},
+};
 use lt_theme::{BackgroundMode, ThemeType};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,7 +47,7 @@ pub const IMPORT_STATE_FILE: &str = "neeview-import-state.json";
 /// Target directories of a Leafturn profile to apply an [`ImportPlan`] into.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileTarget {
-    /// Directory holding `settings.toml` and `keymap.toml`.
+    /// Directory holding `settings.toml`, `keymap.toml` and `layouts/`.
     pub config_dir: PathBuf,
     /// Directory holding `library.sqlite` and `neeview-import-state.json`.
     pub data_dir: PathBuf,
@@ -80,6 +84,18 @@ impl ProfileTarget {
     #[must_use]
     pub fn keymap_path(&self) -> PathBuf {
         self.config_dir.join("keymap.toml")
+    }
+
+    /// Path to the workspace layout directory.
+    #[must_use]
+    pub fn layouts_dir(&self) -> PathBuf {
+        self.config_dir.join("layouts")
+    }
+
+    /// Path to `layouts/workspace.toml`.
+    #[must_use]
+    pub fn workspace_path(&self) -> PathBuf {
+        self.layouts_dir().join(ACTIVE_FILE)
     }
 
     /// Path to `library.sqlite`.
@@ -135,6 +151,8 @@ pub enum CommitStep {
     Settings,
     /// `keymap.toml`
     Keymap,
+    /// `layouts/workspace.toml`
+    Workspace,
     /// `library.sqlite`
     Catalog,
     /// `neeview-import-state.json`
@@ -146,6 +164,7 @@ impl fmt::Display for CommitStep {
         match self {
             Self::Settings => f.write_str("settings.toml"),
             Self::Keymap => f.write_str("keymap.toml"),
+            Self::Workspace => write!(f, "layouts/{ACTIVE_FILE}"),
             Self::Catalog => f.write_str("library.sqlite"),
             Self::ImportState => f.write_str(IMPORT_STATE_FILE),
         }
@@ -176,6 +195,9 @@ pub enum ProfileApplyError {
     /// Computed keymap overrides failed validation/encoding before any commit.
     #[error("could not encode imported keymap: {0}")]
     KeymapEncode(#[from] keymap_file::EncodeError),
+    /// The workspace selection could not be encoded before commit.
+    #[error("could not encode the imported workspace: {0}")]
+    WorkspaceEncode(#[from] lt_layout::persist::DumpError),
     /// The current or staged catalog could not be opened.
     #[error("catalog error: {0}")]
     Catalog(#[from] StoreError),
@@ -254,6 +276,8 @@ pub struct ProfileApplyReport {
     pub settings_written: bool,
     /// Whether `keymap.toml` was written.
     pub keymap_written: bool,
+    /// Whether `layouts/workspace.toml` was written.
+    pub workspace_written: bool,
     /// Whether `library.sqlite` was written.
     pub catalog_written: bool,
     /// Whether `neeview-import-state.json` was written.
@@ -288,6 +312,7 @@ impl ProfileApplyReport {
     pub const fn is_noop(&self) -> bool {
         !self.settings_written
             && !self.keymap_written
+            && !self.workspace_written
             && !self.catalog_written
             && !self.import_state_written
     }
@@ -368,6 +393,12 @@ impl fmt::Display for ProfileApplyReport {
             self.keymap.slots_mapped,
             self.keymap.deferred_or_unregistered,
             self.keymap.unparsed_triggers
+        )?;
+        writeln!(
+            f,
+            "  {} written: {}",
+            CommitStep::Workspace,
+            self.workspace_written
         )?;
         writeln!(
             f,
@@ -1009,6 +1040,7 @@ where
 {
     let settings_path = target.settings_path();
     let keymap_path = target.keymap_path();
+    let workspace_path = target.workspace_path();
     let library_path = target.library_path();
     let state_path = target.import_state_path();
 
@@ -1075,6 +1107,10 @@ where
             .map_err(|source| stage_error(&keymap_path, source))?
             || next_keymap != existing_keymap);
     let state_dirty = next_state != existing_state;
+    let workspace_dirty = !source_seen
+        && !workspace_path
+            .try_exists()
+            .map_err(|source| stage_error(&workspace_path, source))?;
 
     let mut pending = Vec::new();
     if settings_dirty {
@@ -1097,6 +1133,21 @@ where
             true,
         )?;
     }
+    let _workspace_lock = if workspace_dirty {
+        ensure_dir(&target.layouts_dir())?;
+        let lock = profile_lock(&workspace_path)?;
+        let encoded = dump_active(WorkspacePreset::NeeViewClassic)?;
+        stage_change(
+            &mut pending,
+            CommitStep::Workspace,
+            &workspace_path,
+            encoded.as_bytes(),
+            false,
+        )?;
+        Some(lock)
+    } else {
+        None
+    };
     if state_dirty {
         let encoded = serde_json::to_vec_pretty(&next_state)
             .map_err(|error| stage_error(&state_path, io::Error::other(error)))?;
@@ -1118,6 +1169,7 @@ where
     // live reader connections and its own rollback journal or WAL. A new database
     // is created privately and installed only after a successful import.
     let mut committed = Vec::new();
+    let mut workspace_written = false;
     let result = (|| {
         let mut last_step = None;
         for change in pending {
@@ -1126,10 +1178,19 @@ where
                 fault(step).map_err(|source| commit_error(step, source))?;
                 last_step = Some(step);
             }
-            change
-                .next
-                .persist(&change.path)
-                .map_err(|error| commit_error(step, error.error))?;
+            if step == CommitStep::Workspace {
+                match change.next.persist_noclobber(&change.path) {
+                    Ok(_) => workspace_written = true,
+                    // A workspace selected during staging takes precedence.
+                    Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(commit_error(step, error.error)),
+                }
+            } else {
+                change
+                    .next
+                    .persist(&change.path)
+                    .map_err(|error| commit_error(step, error.error))?;
+            }
             committed.push((change.path, change.backup));
             sync_parent(&committed.last().expect("just committed").0)
                 .map_err(|source| commit_error(step, source))?;
@@ -1167,6 +1228,7 @@ where
         fingerprint: plan.fingerprint.0.clone(),
         settings_written: settings_dirty,
         keymap_written: keymap_dirty,
+        workspace_written,
         catalog_written: outcome
             .as_ref()
             .is_some_and(|outcome| outcome.batch.is_some()),
@@ -1447,4 +1509,18 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     }
     let _ = path;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProfileApplyReport;
+
+    #[test]
+    fn a_workspace_write_counts_as_a_profile_change() {
+        let report = ProfileApplyReport {
+            workspace_written: true,
+            ..ProfileApplyReport::default()
+        };
+        assert!(!report.is_noop());
+    }
 }
