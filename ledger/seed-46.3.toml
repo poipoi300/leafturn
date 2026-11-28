@@ -1782,7 +1782,6 @@ ids = [
     "cmd.Script_{FileName}",
     "cmd.Script_OnStartup",
     "cmd.Script_OnBookLoaded",
-    "cmd.Script_OnPageChanged",
     "cmd.Script_OnPageEnd",
     "cmd.Script_OnWindowStateChanged",
 ]
@@ -1791,6 +1790,32 @@ tests = [
     "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition",
 ]
 input_accepted = true
+
+[[rules]]
+ids = ["cmd.Script_OnPageChanged"]
+tests = [
+    "test:lt-settings::script_commands_resolve_against_the_script_file",
+    "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition",
+    "test:lt-script::approved_page_change_script_commits_one_serialized_command_batch",
+    "test:lt-script::disabled_or_cancelled_script_cannot_publish_commands",
+]
+input_accepted = true
+behaviour_matches = true
+expected = "NeeView 46.3 handled page-view changes with a JavaScript event script. At Leafturn's `lt-script` host boundary, a dispatched page-change event runs the reviewed `OnPageChanged.luau` handler against the coordinator's snapshot. The fixture delivers its setting write, command and message in one ordered batch and suppresses the page-change event that batch raises. Unreviewed scripts, scripts that need a new review, and runs stopped by cancellation, timeout or heap exhaustion publish no commands."
+
+[[rules]]
+ids = ["api.Book.Page"]
+tests = ["test:lt-script::approved_page_change_script_commits_one_serialized_command_batch"]
+input_accepted = true
+behaviour_matches = true
+expected = "In the native Luau facade, `nv.Book.Page(0)` raises the NeeView 46.3 diagnostic `Page() is obsolete. Use Pages[] instead.` The page-change fixture reads the snapshot's total page count with `#nv.Book.Pages`."
+
+[[rules]]
+ids = ["api.Book.ViewPage"]
+tests = ["test:lt-script::approved_page_change_script_commits_one_serialized_command_batch"]
+input_accepted = true
+behaviour_matches = true
+expected = "In the native Luau facade, `nv.Book.ViewPage(0)` raises the NeeView 46.3 diagnostic `ViewPage() is obsolete. Use ViewPages[] instead.` The page-change fixture reads the first displayed page at `nv.Book.ViewPages[1]` and iterates the displayed pages in snapshot order."
 
 [[rules]]
 ids = [
