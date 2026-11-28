@@ -469,7 +469,8 @@ impl<'a, 'input> Survey<'a, 'input> {
     }
 
     /// What usvg holds and does when it parses a `tref` it copies text
-    /// into: the copy, and the element tests that found it.
+    /// into: the copy, a text node like any other, and the element tests
+    /// that found it.
     ///
     /// # Errors
     ///
@@ -482,13 +483,13 @@ impl<'a, 'input> Survey<'a, 'input> {
         let (copied, tests) = self.copied(node);
         self.work(tests)?;
         Ok(copied.map_or(0, |copied| {
-            copied
+            let text = copied
                 .descendants()
                 .filter(Node::is_text)
                 .filter_map(|node| node.text())
                 .map(|text| text.len() as u64)
-                .sum::<u64>()
-                .saturating_add(super::DECLARATION_BYTES)
+                .fold(0, u64::saturating_add);
+            super::TEXT_NODE_BYTES.saturating_add(text.saturating_mul(2))
         }))
     }
 

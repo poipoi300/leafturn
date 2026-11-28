@@ -1,7 +1,8 @@
 //! Documents whose `use` copies would outgrow the open credit are refused
 //! before usvg builds them, as a counting allocator measures it: a pattern
-//! shadowed by a copy that shares its id, and `use` fan-outs within a
-//! pattern nothing uses.
+//! shadowed by a copy that shares its id, `use` fan-outs within a pattern
+//! nothing uses or one copied out of `metadata`, and the text nodes of
+//! every copy of text.
 
 #[path = "../../../fixtures/large-stills/allocation.rs"]
 mod allocation;
@@ -54,10 +55,37 @@ fn copies_past_the_credit_are_refused_before_usvg_builds_them() {
         );
     }
     fanned += "</pattern>";
+    let copied_out = |wrap: (&str, &str)| svg_of(&format!("{}{fanned}{}", wrap.0, wrap.1));
+    let text = |l0: &str, fans: &[usize]| {
+        let mut body = format!(r#"<pattern id="unused"><g id="l0">{l0}</g>"#);
+        for (level, &copies) in fans.iter().enumerate() {
+            body += &format!(
+                r#"<g id="l{}">{}</g>"#,
+                level + 1,
+                format!(r##"<use href="#l{level}"/>"##).repeat(copies)
+            );
+        }
+        svg_of(&(body + "</pattern>"))
+    };
+    let long = format!("<text>{}</text>", "a".repeat(1 << 16));
+    let split = format!("<text>{}</text>", "a<!-- -->".repeat(400));
     let mut report = String::new();
     for (name, svg) in [
         ("a pattern shadowed by a copy", shadowed),
         ("fan-outs in an unused pattern", svg_of(&fanned)),
+        (
+            "fan-outs in a pattern copied out of metadata",
+            copied_out(("<metadata>", r##"</metadata><use href="#unused"/>"##)),
+        ),
+        (
+            "fan-outs in defs copied out of metadata",
+            copied_out((
+                r#"<metadata><defs id="d">"#,
+                r##"</defs></metadata><use href="#d"/>"##,
+            )),
+        ),
+        ("copies of a long text", text(&long, &[10, 10, 10, 4])),
+        ("copies of split text", text(&split, &[10, 10, 10, 2])),
     ] {
         let credit = SvgProvider::input_credit(svg.len() as u64);
         let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));

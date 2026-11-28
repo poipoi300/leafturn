@@ -575,3 +575,67 @@ fn sessions_at_the_frame_cap_cover_their_frame_tables() {
         ("WebP".into(), riff(&chunks), Expect::Plays),
     ]);
 }
+
+/// A 16 by 16 APNG declaring two frames, of `chunks` after the signature,
+/// `IHDR` and `acTL`, built by kind: `C` a frame control, `I` and `F` a
+/// frame's data as `IDAT` or `fdAT`, `E` a 65 MiB `eXIf`.
+fn apng_of(chunks: &str) -> Vec<u8> {
+    let data = frame_data();
+    let mut ihdr = 16u32.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut actl = 2u32.to_be_bytes().to_vec();
+    actl.extend_from_slice(&0u32.to_be_bytes());
+    let mut out = [
+        b"\x89PNG\r\n\x1a\n".to_vec(),
+        png_chunk(b"IHDR", &ihdr),
+        png_chunk(b"acTL", &actl),
+    ]
+    .concat();
+    let mut sequence = 0u32;
+    let mut next = || {
+        sequence += 1;
+        (sequence - 1).to_be_bytes().to_vec()
+    };
+    for kind in chunks.chars() {
+        out.extend(match kind {
+            'C' => {
+                let mut payload = next();
+                for field in [16u32, 16, 0, 0] {
+                    payload.extend_from_slice(&field.to_be_bytes());
+                }
+                payload.extend_from_slice(&[0, 10, 0, 100, 0, 0]);
+                png_chunk(b"fcTL", &payload)
+            }
+            'I' => png_chunk(b"IDAT", &data),
+            'F' => png_chunk(b"fdAT", &[next(), data.clone()].concat()),
+            'E' => exif(65 * MIB),
+            other => panic!("no chunk {other}"),
+        });
+    }
+    out.extend(png_chunk(b"IEND", b""));
+    out
+}
+
+/// The decoder keeps only the last of two frame controls in a row, so the
+/// scan's frames no longer matched its own: it had counted the second
+/// frame done at the first data, then skipped an `eXIf` the decoder
+/// buffered on its way to the second frame's data.
+#[test]
+fn every_exif_the_decoder_passes_on_its_way_to_frame_data_counts() {
+    let _turn = serial();
+    check(vec![
+        (
+            "two controls in a row".into(),
+            apng_of("CCICF"),
+            Expect::Still,
+        ),
+        (
+            "an eXIf after two controls in a row".into(),
+            apng_of("CCIECF"),
+            Expect::Still,
+        ),
+        // After the last frame's data, it is never read.
+        ("after the frames".into(), apng_of("CICFE"), Expect::Plays),
+    ]);
+}

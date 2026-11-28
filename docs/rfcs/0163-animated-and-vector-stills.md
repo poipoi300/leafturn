@@ -58,7 +58,10 @@ description and the copy `describe` returns: at the 65,536-frame cap, 1 by
 controls its `acTL` declares: a 1 by 1 file declaring 2 of 65,536 had
 held 2.8 MB against 1.05 MB. A second `acTL` before the image data could
 lower that count after the controls the first allowed were kept, so such a
-file is not a valid APNG and opens as a still. The scan stops
+file is not a valid APNG and opens as a still. Nor is one with two frame
+controls in a row: the decoder keeps only the second, so the scan's frames
+no longer matched its own, and an `eXIf` before the second frame's data
+went unpriced, 193.1 MiB held against 1.0 MiB declared. The scan stops
 at the frame past the cap and answers `unsupported`, rather than reading
 the stop as a cut stream. A GIF frame may be larger
 than its screen, so its largest frame counts, with the plane of palette
@@ -67,7 +70,10 @@ buffer. The gif crate grows that plane, a byte a pixel or a row for an
 interlaced frame, by doubling, holding the old one beside the new while it
 copies, so the scan follows its growth frame by frame and prices its peak.
 Frames that each needed a little more than the last had held 132.1 MiB
-against 109.0 MiB declared; such a file now opens as a still. The png crate expands each APNG frame into a buffer the size of the
+against 109.0 MiB declared; such a file now opens as a still. Each decode
+follows the plane's growth again and refuses a frame that would outgrow
+its price before the plane grows, such as one no longer interlaced since
+the file opened. The png crate expands each APNG frame into a buffer the size of the
 whole image, sized from the first `IHDR`, so a second `IHDR` is `corrupt`
 and the decoder's header must give the priced canvas before it allocates
 any rows. Every container's frame buffer, and the area a
@@ -137,8 +143,9 @@ allocator (`tests/animated_metadata_memory.rs`):
   decoded and 54,624,528 B with the session open, against 1,052,672 B
   declared, 52 times too little. An 8 MiB one held 16,881,912 B and
   16,875,792 B. `apng::Exif` follows the buffer over the
-  chunk lengths in stream order, up to where the last frame's image data
-  ends and the decoder stops reading. It prices each doubling with the old
+  chunk lengths in stream order. The decoder reads a chunk only on its way
+  to image data, so each `eXIf` counts once data follows it, and one after
+  the last frame's data never does. It prices each doubling with the old
   and the new buffer together, and the copy beside the final buffer. It
   now declares 55,578,624 B for the 20 MiB file and 17,829,888 B for the
   8 MiB one, within 1 MiB of what each held. Text and `iCCP` chunks are
@@ -198,7 +205,7 @@ working set answers `unsupported`.
   resumes on, and frame 0 when a played-out animation starts again. A pause
   keeps the frame on screen, so resuming had waited out the next frame's
   delay instead. Nothing is owed while paused, nor for a frame whose decode
-  failed, so no timer spins.
+  failed until a play tries it again, so no timer spins.
 - **Settings.** `Image.Standard.IsAnimatedGifEnabled`,
   `IsAnimatedPngEnabled` and `IsAnimatedWebpEnabled` choose
   `Playback::Still` for their container, sniffed from the file's signature:
@@ -345,12 +352,25 @@ would hold, and refuses the document as soon as the count passes the credit:
   A `tref` within text copies every text node of the first element
   of the XML with its id. usvg parses that copy wherever the `tref` lies, even
   in a resource no one names, and searches the XML from its start to find
-  it at every parse. So does a `use`: usvg expands every one it parses, so
-  the survey copies, and prices the style sheet on, what each `use` in a
-  pattern, mask, clip path, filter, marker or gradient names even when
-  nothing names the resource. Fan-outs in an unused pattern had held
-  182.7 MB against a 16.9 MB credit. The survey prices the copy, counts the search as cascade
-  work, and lays the copy out like the text it copies.
+  it at every parse. The survey prices the copy as a text node, counts the
+  search as cascade work, and lays the copy out like the text it copies.
+- **Copies.** usvg expands every `use` it parses as it builds its tree: in
+  place, within a copy, and within a pattern, mask, clip path, filter,
+  marker or gradient, whether or not anything names the resource, and
+  wherever a copy brings it from. The survey copies what each names, and
+  prices the style sheet on it, the same way. Fan-outs in an unused
+  pattern had held 182.7 MB against a 16.9 MB credit, and 174.3 MiB in one
+  copied out of `metadata`.
+  - Every copy of text holds its text nodes, at 128 bytes each and twice
+    their text: a copy of 64 KiB held 1.06 times its length. 4,000 copies
+    of 64 KiB had held 321.0 MiB against 16.5 MiB.
+  - A copied span keeps its id, which usvg copies and hashes into its links
+    for every copy, at 4 ns a byte: 6,000 copies of a 2 MB id ran past 30 s.
+  - At every `use`, usvg searches all of the XML within what it names for a
+    `use` that leads back, comments and elements it drops included, and
+    resolves the link of every `use` it finds there. The survey counts
+    16 ns a node and 8 ns a byte of link: 2,000 searches past a 2 MB link
+    had taken 25.8 s.
 - **References.** usvg breaks only reference cycles of one or two links, so a
   longer cycle would recurse until the stack overflowed. The survey refuses
   every cycle usvg would not break as `corrupt`.
@@ -368,7 +388,10 @@ would hold, and refuses the document as soon as the count passes the credit:
   - It resolves ids as each kind of link does. Paint, clip path, mask,
     filter, marker, template, `textPath` and `feImage` links take the last
     element with the id that usvg parses in place: a copy a `use` makes
-    drops its ids. A `use` or `tref` takes the first element of the XML.
+    drops its ids. The spans of copied text (`tspan`, `a`, `tref` and
+    `textPath`) keep theirs, and linking them is priced, but no link takes
+    a span, so one could only shadow an element and spare usvg its work. A
+    `use` or `tref` takes the first element of the XML.
     Counting copies had let a copy shadow the element usvg links: a
     template loop the survey missed hung usvg, a 400-rect pattern used
     1,200 times held 155.5 MB against a 17.3 MB credit, and a `textPath`

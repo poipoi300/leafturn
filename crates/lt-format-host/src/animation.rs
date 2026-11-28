@@ -534,9 +534,13 @@ pub struct Player<F, C> {
     store: FrameStore<F>,
     clock: C,
     released: Vec<F>,
-    /// The frame [`Self::frame`] last returned, which is on screen, or the
-    /// one it last failed to decode, which is owed no catch-up.
+    /// The frame [`Self::frame`] last returned, which is on screen.
     shown: Option<usize>,
+    /// The frame [`Self::frame`] last failed to decode since then or since
+    /// a play, which is owed no catch-up.
+    failed: Option<usize>,
+    /// Whether [`Self::frame`] has been asked for a frame.
+    asked: bool,
 }
 
 impl<F: FrameBytes, C: Clock> Player<F, C> {
@@ -559,6 +563,8 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
             clock,
             released: Vec::new(),
             shown: None,
+            failed: None,
+            asked: false,
         }
     }
 
@@ -589,6 +595,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
     ) -> Result<(usize, &F), E> {
         let now = self.clock.now();
         let current = self.timeline.frame(now);
+        self.asked = true;
         let ahead = match self.store.residency() {
             Residency::Indexed => 2,
             Residency::Ring => RING_SLOTS,
@@ -603,7 +610,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
                         decoded.push(index);
                     }
                     Err(error) => {
-                        self.shown = Some(current);
+                        self.failed = Some(current);
                         let dropped = decoded
                             .into_iter()
                             .filter_map(|index| self.store.take(index));
@@ -614,7 +621,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
             }
         }
         self.released.extend(self.store.retain(&wanted));
-        self.shown = Some(current);
+        (self.shown, self.failed) = (Some(current), None);
         let frame = self
             .store
             .get(current)
@@ -626,15 +633,15 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
     /// clock; `None` when no timer is needed. While playing, a frame that
     /// came due since [`Self::frame`] last returned one is due now: one
     /// that came due while it decoded, even the last, and the frame a play
-    /// resumes or starts again on.
+    /// resumes or starts again on, unless its decode failed since.
     #[must_use]
     pub fn next_change(&self) -> Option<Duration> {
         let now = self.clock.now();
-        let playing = self.timeline.playback() == Playback::Playing;
-        if playing
-            && self
-                .shown
-                .is_some_and(|shown| shown != self.timeline.frame(now))
+        let due = Some(self.timeline.frame(now));
+        if self.timeline.playback() == Playback::Playing
+            && self.asked
+            && due != self.shown
+            && due != self.failed
         {
             return Some(now);
         }
@@ -644,6 +651,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
     /// Plays, overriding reduced motion; a still stays still.
     pub fn play(&mut self) {
         self.timeline.play(self.clock.now());
+        self.failed = None;
     }
 
     /// Holds the frame on screen.
@@ -654,6 +662,9 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
     /// Plays when paused and pauses when playing.
     pub fn toggle(&mut self) {
         self.timeline.toggle(self.clock.now());
+        if self.timeline.playback() == Playback::Playing {
+            self.failed = None;
+        }
     }
 
     /// Frames a ring evicted, or a failed [`Self::frame`] dropped, since

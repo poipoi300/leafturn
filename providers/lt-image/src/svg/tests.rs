@@ -1130,7 +1130,12 @@ fn a_copied_element_never_shadows_the_id_usvg_links() {
 /// A resource of kind `kind`, which nothing uses, holding `l0` and `use`
 /// fan-outs of `fans` copies each, `l1` to `ln`.
 fn unused_fan_out(kind: &str, l0: &str, fans: &[usize]) -> String {
-    let mut body = format!(r#"<{kind} id="unused"><g id="l0">{l0}</g>"#);
+    fan_out_within(("", ""), kind, l0, fans)
+}
+
+/// [`unused_fan_out`] with `wrap` around the resource.
+fn fan_out_within(wrap: (&str, &str), kind: &str, l0: &str, fans: &[usize]) -> String {
+    let mut body = format!(r#"{}<{kind} id="unused"><g id="l0">{l0}</g>"#, wrap.0);
     for (level, &copies) in fans.iter().enumerate() {
         body += &format!(
             r#"<g id="l{}">{}</g>"#,
@@ -1138,7 +1143,7 @@ fn unused_fan_out(kind: &str, l0: &str, fans: &[usize]) -> String {
             format!(r##"<use href="#l{level}"/>"##).repeat(copies)
         );
     }
-    body += &format!("</{kind}>");
+    body += &format!("</{kind}>{}", wrap.1);
     svg_of(&body)
 }
 
@@ -1170,4 +1175,94 @@ fn every_use_within_a_resource_is_copied_whether_or_not_it_is_used() {
             "{kind}"
         );
     }
+}
+
+#[test]
+fn every_use_within_a_copied_resource_is_copied_too() {
+    // usvg parses a resource a `use` copies out of `metadata` like one in
+    // place, so the uses in it are copied too: 174.3 MiB held against
+    // 16.1 MiB, and 12.8 s for the erring style.
+    let style = format!(
+        r#"<rect width="1" height="1" style="font-family:{}"/>"#,
+        "a".repeat(8192)
+    );
+    let erring = format!(r#"<g style="a:{}"/>"#, "1 ".repeat(2000));
+    for wrap in [
+        ("<metadata>", r##"</metadata><use href="#unused"/>"##),
+        (
+            r#"<metadata><defs id="d">"#,
+            r##"</defs></metadata><use href="#d"/>"##,
+        ),
+    ] {
+        assert_eq!(
+            within(
+                5.0,
+                fan_out_within(wrap, "pattern", &style, &[10, 10, 10, 20])
+            ),
+            Some(Err(ProviderError::LimitExceeded(Limit::Memory))),
+            "{wrap:?}"
+        );
+        assert_eq!(
+            within(2.0, fan_out_within(wrap, "pattern", &erring, &[10, 10, 10])),
+            Some(Err(ProviderError::LimitExceeded(Limit::Deadline))),
+            "{wrap:?}"
+        );
+    }
+}
+
+#[test]
+fn every_copy_of_text_holds_its_text_nodes() {
+    // 4,000 copies of 64 KiB of text: 321.0 MiB held against 16.5 MiB.
+    let long = format!("<text>{}</text>", "a".repeat(1 << 16));
+    // 400 text nodes split by comments, in 2,000 copies: 60.6 MiB.
+    let split = format!("<text>{}</text>", "a<!-- -->".repeat(400));
+    for (name, l0, fans) in [
+        ("long", &long, &[10, 10, 10, 4][..]),
+        ("split", &split, &[10, 10, 10][..]),
+        ("split", &split, &[10, 10, 10, 2][..]),
+    ] {
+        assert_eq!(
+            within(5.0, unused_fan_out("pattern", l0, fans)),
+            Some(Err(ProviderError::LimitExceeded(Limit::Memory))),
+            "{name} {fans:?}"
+        );
+    }
+}
+
+#[test]
+fn the_id_of_a_copied_span_is_linked_for_every_copy() {
+    // usvg keeps a copied span's id and copies and hashes it into its
+    // links for every copy: 12 GB for 6,000 copies of a 2 MB id ran past
+    // 30 s.
+    let mut body = format!(
+        r#"<pattern id="unused"><text id="l0"><tspan id="{}"/></text>"#,
+        "x".repeat(2_000_000)
+    );
+    for (level, copies) in [10, 10, 10, 6].into_iter().enumerate() {
+        body += &format!(
+            r#"<g id="l{}">{}</g>"#,
+            level + 1,
+            format!(r##"<use href="#l{level}"/>"##).repeat(copies)
+        );
+    }
+    assert_eq!(
+        within(2.0, svg_of(&(body + "</pattern>"))),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_use_searches_everything_its_target_holds_every_time() {
+    // usvg resolves the link of every `use` within a `use`'s target, even
+    // one in an element it drops, to find one that leads back, at every
+    // `use`: 2,000 searches past a 2 MB link took 25.8 s.
+    let svg = svg_of(&format!(
+        r##"<g id="t"><metadata><use href="#{}"/></metadata></g>{}"##,
+        "x".repeat(2_000_000),
+        r##"<use href="#t"/>"##.repeat(2_000)
+    ));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
 }

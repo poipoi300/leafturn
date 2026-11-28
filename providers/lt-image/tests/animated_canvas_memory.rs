@@ -255,3 +255,45 @@ fn growing_gif_frames_within_their_screen_stay_within_the_declaration() {
         "declared {declared}, held {held}"
     );
 }
+
+/// A frame that is no longer interlaced when it decodes needs a plane of
+/// palette indices the size of the frame, not of a row, so the decode
+/// refuses it before the gif crate grows its plane.
+#[test]
+fn a_gif_frame_no_longer_interlaced_is_refused_before_its_plane_grows() {
+    let _turn = serial();
+    let mut file = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut file, 2048, 2048, &[255, 0, 0, 0, 255, 0]).unwrap();
+        for index in 0..2u8 {
+            let mut frame = Frame::from_indexed_pixels(2048, 2048, vec![index; 2048 * 2048], None);
+            frame.interlaced = true;
+            frame.delay = 10;
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    let bytes = Arc::new(Mutex::new(file.clone()));
+    let mut session = AnimatedProvider::default()
+        .open(Box::new(Memory(Arc::clone(&bytes))))
+        .unwrap();
+    // Clear each image descriptor's interlace flag.
+    let mut at = 0;
+    while let Some(found) = file[at..]
+        .windows(10)
+        .position(|bytes| bytes[0] == 0x2c && bytes[5..9] == [0, 8, 0, 8])
+    {
+        at += found;
+        file[at + 9] &= !0x40;
+        at += 10;
+    }
+    *bytes.lock().unwrap() = file;
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let refused = session.decode(&request(0), &mut Discard);
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    println!("no longer interlaced: {refused:?}, held {held}");
+    assert!(
+        matches!(refused, Err(ProviderError::Corrupt(_))),
+        "{refused:?}, held {held}"
+    );
+}

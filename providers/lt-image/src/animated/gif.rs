@@ -244,6 +244,7 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         }
     }
     let staging = plane.peak().saturating_add(extensions);
+    let plane = plane.peak();
     Ok(Some(Animation {
         width,
         height,
@@ -254,14 +255,19 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         },
         orientation: 0,
         staging,
-        layout: Layout::Gif,
+        layout: Layout::Gif(plane),
     }))
 }
 
-/// Decodes frames in stream order.
-pub(super) fn frames(source: &Shared) -> Result<Box<dyn Frames>, ProviderError> {
+/// Decodes frames in stream order, while the plane of palette indices
+/// stays within the `plane` the scan priced.
+pub(super) fn frames(source: &Shared, plane: u64) -> Result<Box<dyn Frames>, ProviderError> {
     let decoder = options().read_info(source.reader()).map_err(gif_error)?;
-    Ok(Box::new(GifFrames(decoder)))
+    Ok(Box::new(GifFrames {
+        decoder,
+        plane: Plane::default(),
+        priced: plane,
+    }))
 }
 
 fn options() -> DecodeOptions {
@@ -273,25 +279,35 @@ fn options() -> DecodeOptions {
     options
 }
 
-struct GifFrames(Decoder<BufReader<SharedReader>>);
+struct GifFrames {
+    decoder: Decoder<BufReader<SharedReader>>,
+    /// The decoder's plane as it grows here, and the most the scan priced.
+    plane: Plane,
+    priced: u64,
+}
 
 impl Frames for GifFrames {
     /// Decodes straight into `out`, which holds the only copy of the frame:
     /// its size was budgeted at open, and the scan checked it then.
     fn next(&mut self, frame: &FrameInfo, out: &mut Vec<u8>) -> Result<usize, ProviderError> {
         let decoded = self
-            .0
+            .decoder
             .next_frame_info()
             .map_err(gif_error)?
             .ok_or(ProviderError::Truncated)?;
-        if (u32::from(decoded.width), u32::from(decoded.height)) != (frame.width, frame.height) {
+        // A frame no longer interlaced needs a whole plane, not a row.
+        self.plane
+            .frame(decoded.width, decoded.height, decoded.interlaced);
+        if (u32::from(decoded.width), u32::from(decoded.height)) != (frame.width, frame.height)
+            || self.plane.peak() > self.priced
+        {
             return Err(ProviderError::Corrupt(
                 "GIF frame changed after open".into(),
             ));
         }
-        super::reserve_frame(out, self.0.buffer_size());
-        out.resize(self.0.buffer_size(), 0);
-        self.0.read_into_buffer(out).map_err(gif_error)?;
+        super::reserve_frame(out, self.decoder.buffer_size());
+        out.resize(self.decoder.buffer_size(), 0);
+        self.decoder.read_into_buffer(out).map_err(gif_error)?;
         Ok(frame.width as usize * 4)
     }
 }

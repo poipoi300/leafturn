@@ -145,6 +145,22 @@ const SCAN_NANOS: u64 = 8;
 /// Nanoseconds usvg and the survey take per byte of a text element's
 /// position lists to parse them, as for a dash list.
 const LIST_TEXT_NANOS: u64 = 16;
+/// What usvg's tree holds for a text node beside its text, which it holds
+/// twice over: a copy of 64 KiB of text held 1.06 times its length, and
+/// one of 1 byte 75 bytes, in a debug build.
+const TEXT_NODE_BYTES: u64 = 128;
+/// Nanoseconds usvg takes per byte of a span's id to copy and hash it into
+/// its links, which it does for every copy of the span: 6,000 copies of a
+/// 2 MB id took 22.2 s in a debug build, 1.8 ns a byte.
+const LINK_NANOS: u64 = 4;
+/// Nanoseconds usvg takes to visit a node of the XML while it searches
+/// what a `use` names: 2,900 uses of 80,000 comments took 3.2 s in a debug
+/// build, 14 ns a node.
+pub(super) const SEARCH_NANOS: u64 = 16;
+/// Nanoseconds usvg takes per byte of the link of a `use` it finds in that
+/// search to resolve it: 5,000 searches past a 2 MB link took 64.5 s in a
+/// debug build, 6.4 ns a byte.
+pub(super) const HREF_NANOS: u64 = 8;
 /// Copies of a span's stroke usvg keeps: the span's, its laid-out span's
 /// and its path's, and two of each of three text decorations' strokes.
 const SPAN_STROKES: u64 = 9;
@@ -738,23 +754,10 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         let name = node.tag_name().name();
         if RESOURCES.contains(&name) {
-            // Kept in usvg's document tree, converted where referenced.
-            let mut bytes = 0u64;
-            for element in node.descendants().filter(Node::is_element) {
-                self.walked += 1;
-                self.style(element)?;
-                let cascade = self.cascade(element)?;
-                self.work(cascade.work)?;
-                bytes = bytes
-                    .saturating_add(parsed(element, &cascade))
-                    .saturating_add(self.tref(element)?);
-                // usvg copies what every `use` it parses names while it
-                // builds its tree, whether or not the resource is used.
-                if element.has_tag_name("use") && self.tree.placed.contains(&element.id()) {
-                    bytes = bytes.saturating_add(self.expanded(element, depth)?);
-                }
-            }
-            return Ok(bytes);
+            // Kept in usvg's document tree, converted where referenced. It
+            // parses the resource as it parses a copy, through what every
+            // `use` in it names, whether or not anything uses it.
+            return self.copied_tree(node, depth);
         }
         self.style(node)?;
         let cascade = self.cascade(node)?;
@@ -800,7 +803,9 @@ impl<'a, 'input> Survey<'a, 'input> {
         bytes = bytes.saturating_add(paints.saturating_mul(copies));
         self.spend(painting.saturating_mul(copies - 1))?;
         if textual {
-            bytes = bytes.saturating_add(self.text(node, &inherited)?);
+            bytes = bytes
+                .saturating_add(self.text(node, &inherited)?)
+                .saturating_add(self.text_nodes(node, name)?);
         }
         match name {
             "use" => {
@@ -844,6 +849,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         else {
             return Ok(0);
         };
+        self.spend(self.tree.search(target))?;
         if let Some(&copy) = self.expansions.get(&target.id()) {
             self.work(copy.work)?;
             self.spend(copy.nanos)?;
@@ -869,19 +875,21 @@ impl<'a, 'input> Survey<'a, 'input> {
         Ok(bytes)
     }
 
-    /// The elements usvg parses within `target` as it copies it.
+    /// What usvg's tree holds for the elements it parses within `target`
+    /// as it copies it, by the rules [`tree`] keeps them by.
     fn copied_tree(
         &mut self,
         target: Node<'a, 'input>,
         depth: usize,
     ) -> Result<u64, ProviderError> {
         let mut bytes = 0u64;
-        let mut stack = vec![target];
-        while let Some(node) = stack.pop() {
+        // Each element with whether it lies within a `text` element.
+        let mut stack = vec![(target, false)];
+        while let Some((node, textual)) = stack.pop() {
             let Some(name) = tree::known(node) else {
                 continue;
             };
-            if name == "style" {
+            if name == "style" || (textual && !tree::span(node, name)) {
                 continue;
             }
             self.walked += 1;
@@ -897,10 +905,41 @@ impl<'a, 'input> Survey<'a, 'input> {
             if name == "use" {
                 bytes = bytes.saturating_add(self.expanded(node, depth + 1)?);
             } else {
-                stack.extend(node.children().filter(Node::is_element));
+                let textual = textual || name == "text";
+                if textual {
+                    bytes = bytes.saturating_add(self.text_nodes(node, name)?);
+                }
+                // usvg reads only the text a `tref` within text copies.
+                if !(textual && name == "tref") {
+                    stack.extend(
+                        node.children()
+                            .filter(Node::is_element)
+                            .map(|child| (child, textual)),
+                    );
+                }
             }
         }
         Ok(bytes)
+    }
+
+    /// What usvg's tree holds for the text nodes of `node`, an element
+    /// named `name` it reads text from, and the time it takes to link a
+    /// span's id, which it keeps and links again in every copy.
+    fn text_nodes(&mut self, node: Node<'a, 'input>, name: &str) -> Result<u64, ProviderError> {
+        if name != "text"
+            && let Some(id) = tree::attribute(node, "id")
+        {
+            self.spend((id.len() as u64).saturating_mul(LINK_NANOS))?;
+        }
+        // A `tref` holds the text it copies instead.
+        if name == "tref" {
+            return Ok(0);
+        }
+        Ok(node
+            .children()
+            .filter_map(|child| child.text().filter(|_| child.is_text()))
+            .map(|text| TEXT_NODE_BYTES.saturating_add((text.len() as u64).saturating_mul(2)))
+            .fold(0, u64::saturating_add))
     }
 
     /// Counts the time simplecss takes to place the errors in `node`'s
@@ -1558,6 +1597,9 @@ impl<'a, 'input> Survey<'a, 'input> {
         let Some(node) = target else {
             return Ok(0);
         };
+        if edge == Edge::Use {
+            self.spend(self.tree.search(node))?;
+        }
         let inherited = match (edge, node.parent_element()) {
             (Edge::Use, _) => inherited,
             (_, Some(parent)) => self.context(parent)?,

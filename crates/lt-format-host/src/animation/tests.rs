@@ -579,3 +579,25 @@ fn a_play_shows_the_frame_it_resumes_or_starts_again_on_at_once() {
     assert_eq!(player.next_change(), Some(clock.now()));
     assert_eq!(player.frame(decode).unwrap().0, 0);
 }
+
+#[test]
+fn a_play_tries_a_frame_whose_decode_failed_again_at_once() {
+    let clock = ManualClock::default();
+    let description = description(&[50, 50, 50], PlayCount::Times(1));
+    let mut player = Player::new(&description, Playback::Playing, &clock);
+    // Frame 0 fails and nothing is on screen; the plays run out unseen.
+    let failed = player.frame(|_| Err::<Frame, _>(ProviderError::Truncated));
+    assert!(failed.is_err());
+    assert_eq!(player.next_change(), Some(ms(50)), "no timer spins");
+    clock.advance(ms(200));
+    // Starting again on frame 0 tries it at once.
+    player.play();
+    assert_eq!(player.next_change(), Some(clock.now()));
+    let mut asked = Vec::new();
+    let shown = player.frame(|index| {
+        asked.push(index);
+        Ok::<_, ProviderError>(solid(index))
+    });
+    assert_eq!(shown.unwrap().0, 0);
+    assert_eq!(asked.first(), Some(&0));
+}

@@ -160,7 +160,8 @@ struct Animation {
 
 /// Where a container's frames come from.
 enum Layout {
-    Gif,
+    /// With the most the gif crate's plane of palette indices holds.
+    Gif(u64),
     Png,
     Webp(Arc<[webp::Bitstream]>),
 }
@@ -203,7 +204,7 @@ impl Animation {
     fn tables(&self) -> u64 {
         let streams = match self.layout {
             Layout::Webp(_) => size_of::<webp::Bitstream>(),
-            Layout::Gif | Layout::Png => 0,
+            Layout::Gif(_) | Layout::Png => 0,
         };
         let entry = 3 * (size_of::<apng::ScanEntry>() + streams)
             + size_of::<FrameInfo>()
@@ -269,7 +270,7 @@ impl AnimatedSession {
         self.canvas.reset();
         self.drawn = 0;
         self.decoder = Some(match &self.layout {
-            Layout::Gif => gif::frames(&self.source)?,
+            &Layout::Gif(plane) => gif::frames(&self.source, plane)?,
             Layout::Png => apng::frames(&self.source, self.canvas.size())?,
             Layout::Webp(streams) => webp::frames(&self.source, Arc::clone(streams)),
         });

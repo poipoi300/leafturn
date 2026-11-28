@@ -206,7 +206,11 @@ fn paints_are_copied_per_shape_and_per_glyph_as_usvg_cascades_them() {
     // A text may copy the paint for every glyph, besides its layout.
     assert_eq!(
         painted(r#"<text fill="url(#p)">abcd</text>"#),
-        Ok(elements(1 + 4 * 3) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_LIST)
+        Ok(elements(1 + 4 * 3)
+            + TEXT_BYTES
+            + 4 * CLUSTER_BYTES
+            + DEFAULT_LIST
+            + text_nodes(&["abcd"]))
     );
     // A gradient copies its stops, or its template's.
     let gradients = r##"<defs><linearGradient id="g"><stop/><stop/></linearGradient>
@@ -422,17 +426,27 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
     let drawn = TEXT_BYTES + cache + SHAPING_BYTES;
     assert_eq!(
         text("<text>abab</text>"),
-        Ok(elements(2) + 4 * CLUSTER_BYTES + DEFAULT_LIST + 2 * (a + b) + drawn)
+        Ok(elements(2)
+            + 4 * CLUSTER_BYTES
+            + DEFAULT_LIST
+            + 2 * (a + b)
+            + drawn
+            + text_nodes(&["abab"]))
     );
     // Each span draws its own characters and keeps its own family list;
     // glyphs are cached once.
     assert_eq!(
         text("<text>ab<tspan>ba</tspan></text>"),
-        Ok(elements(3) + 4 * CLUSTER_BYTES + 2 * DEFAULT_LIST + 2 * (a + b) + drawn)
+        Ok(elements(3)
+            + 4 * CLUSTER_BYTES
+            + 2 * DEFAULT_LIST
+            + 2 * (a + b)
+            + drawn
+            + text_nodes(&["ab", "ba"]))
     );
     assert_eq!(
         text("<text><a>ab</a></text>"),
-        Ok(elements(3) + 2 * CLUSTER_BYTES + DEFAULT_LIST + a + b + drawn)
+        Ok(elements(3) + 2 * CLUSTER_BYTES + DEFAULT_LIST + a + b + drawn + text_nodes(&["ab"]))
     );
     // What no face has is drawn as the family's `.notdef`, a square.
     let notdef = 5 * OUTLINE_SEGMENT_BYTES;
@@ -445,13 +459,14 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
             + notdef
             + GLYPH_BYTES
             + notdef
-            + SHAPING_BYTES)
+            + SHAPING_BYTES
+            + text_nodes(&["z"]))
     );
     // Without fonts nothing is drawn or shaped, though the list is kept;
     // outside `text`, nothing at all.
     assert_eq!(
         price_of("<text>abab</text>"),
-        Ok(elements(2) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_LIST)
+        Ok(elements(2) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_LIST + text_nodes(&["abab"]))
     );
     assert_eq!(text("<tspan>ab</tspan><a>ab</a>"), Ok(elements(3)));
     // A text path holds another copy of the path it follows.
@@ -460,7 +475,14 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
     );
     assert_eq!(
         along,
-        Ok(elements(4) + 2 * 3 * POINT_BYTES + 2 * CLUSTER_BYTES + DEFAULT_LIST + a + b + drawn)
+        Ok(elements(4)
+            + 2 * 3 * POINT_BYTES
+            + 2 * CLUSTER_BYTES
+            + DEFAULT_LIST
+            + a
+            + b
+            + drawn
+            + text_nodes(&["ab"]))
     );
     let runaway = text(
         r##"<defs><clipPath><path id="p" d="M0 0 A1e30 1e30 0 1 1 1e30 0"/></clipPath></defs>
@@ -528,6 +550,14 @@ fn stroked_text_holds_its_glyphs_outlines_where_layout_may_put_them() {
         )
     };
     assert_eq!(clip(r#"stroke="red""#), clip(""));
+}
+
+/// What usvg's tree holds for text nodes of `texts`.
+fn text_nodes(texts: &[&str]) -> u64 {
+    texts
+        .iter()
+        .map(|text| TEXT_NODE_BYTES + 2 * text.len() as u64)
+        .sum()
 }
 
 /// A survey of `document` without fonts or a style sheet.
@@ -856,7 +886,9 @@ fn nesting_and_work_are_bounded_deep() {
         price_of(&chain),
         Err(ProviderError::LimitExceeded(Limit::Memory))
     );
-    // Exponential copies stop as soon as they pass the budget.
+    // Exponential copies stop as soon as they pass a limit: the searches
+    // usvg makes of what each `use` names pass the deadline before the
+    // copies are added up.
     let mut uses = String::from(r#"<g id="l0"><rect/></g>"#);
     for level in 1..=12 {
         uses += &format!(
@@ -866,7 +898,7 @@ fn nesting_and_work_are_bounded_deep() {
     }
     assert_eq!(
         price(&parsed(&document(&uses)), &none(), 64 << 20),
-        Err(ProviderError::LimitExceeded(Limit::Memory))
+        Err(ProviderError::LimitExceeded(Limit::Deadline))
     );
     // So does a long cascade, every element tested against every rule.
     let rules = "rect{fill:red}".repeat(64);
@@ -1057,8 +1089,9 @@ fn properties_and_templates_are_read_from_what_usvg_keeps() {
             r##"<pattern id="t" width="1" height="1"><rect/><rect/><rect/></pattern><pattern id="p" href="#t">{own}</pattern><rect fill="url(#p)"/>"##
         ))
     };
-    // The root and seven in place, and the content the shape copies.
-    assert_eq!(template(foreign), Ok(elements(8 + 3)));
+    // The root and six in place, without the foreign one usvg drops, and
+    // the content the shape copies.
+    assert_eq!(template(foreign), Ok(elements(7 + 3)));
     assert_eq!(template("<rect/>"), Ok(elements(8 + 1)));
     let stops = |own: &str| {
         price_of(&format!(
@@ -1067,7 +1100,7 @@ fn properties_and_templates_are_read_from_what_usvg_keeps() {
     };
     assert_eq!(
         stops(r#"<x:stop xmlns:x="urn:x"/>"#),
-        Ok(elements(7) + 2 * STOP_BYTES)
+        Ok(elements(6) + 2 * STOP_BYTES)
     );
     assert_eq!(stops("<stop/>"), Ok(elements(7) + STOP_BYTES));
 }
@@ -1077,11 +1110,8 @@ fn a_tref_copies_its_text_wherever_usvg_parses_it() {
     let source = r#"<text id="t">ab<tspan>c</tspan></text>"#;
     let with = |inner: &str| price_of(&format!("{source}<text>{inner}</text>")).unwrap();
     // Laid out, the copy holds clusters like the text it copies, and the
-    // copy itself.
-    assert_eq!(
-        with(r##"<tref href="#t"/>"##),
-        with("<tspan>abc</tspan>") + 3 + DECLARATION_BYTES
-    );
+    // copy itself is a text node like the span's.
+    assert_eq!(with(r##"<tref href="#t"/>"##), with("<tspan>abc</tspan>"));
     // Nothing is copied from an element no one has, or one usvg does not
     // know.
     assert_eq!(with(r##"<tref href="#none"/>"##), with("<tspan/>"));
@@ -1095,7 +1125,7 @@ fn a_tref_copies_its_text_wherever_usvg_parses_it() {
     };
     assert_eq!(
         unused(r##"<tref href="#t"/>"##),
-        unused("<tspan/>") + 3 + DECLARATION_BYTES
+        unused("<tspan>abc</tspan>")
     );
     // Outside text, a `tref` copies nothing.
     assert_eq!(
@@ -2039,4 +2069,51 @@ fn a_text_path_follows_the_path_usvg_links_not_a_copy_with_its_id() {
         r##"<defs><path id="p" d="M 0 0 L 1.5e21 0"/></defs><metadata><g id="wrap"><path id="p" d="M 0 0 L 1 0"/></g></metadata><use href="#wrap"/><text font-family="Alpha" font-size="10"><textPath href="#p" startOffset="5e20">a</textPath></text>"##,
     );
     assert!(converting_with(&along, &alpha()).is_err());
+}
+
+#[test]
+fn every_use_searches_all_of_the_xml_within_what_it_names() {
+    // What one more `use` of a group holding `inside` takes.
+    let each = |inside: &str| {
+        let spent = |copies: usize| {
+            let text = document(&format!(
+                r##"<g id="t">{inside}</g>{}"##,
+                r##"<use href="#t"/>"##.repeat(copies)
+            ));
+            let document = parsed(&text);
+            let mut survey = surveying(&document);
+            survey
+                .element(document.root_element(), Inherited::default(), 0)
+                .unwrap();
+            survey.nanos
+        };
+        spent(2) - spent(1)
+    };
+    let plain = each("<metadata/>");
+    // Comments, text and elements usvg drops are visited all the same.
+    assert_eq!(
+        each("<metadata><!----><x/>text</metadata>") - plain,
+        3 * SEARCH_NANOS
+    );
+    // A `use` in there has its link resolved.
+    assert_eq!(
+        each(r##"<metadata><use href="#none"/></metadata>"##) - plain,
+        SEARCH_NANOS + 5 * HREF_NANOS
+    );
+    // So does every `use` within a resource, parsed whether used or not.
+    let unused = |inside: &str| {
+        let text = document(&format!(
+            r##"<pattern id="p"><g id="t">{inside}</g><use href="#t"/></pattern>"##
+        ));
+        let document = parsed(&text);
+        let mut survey = surveying(&document);
+        survey
+            .element(document.root_element(), Inherited::default(), 0)
+            .unwrap();
+        survey.nanos
+    };
+    assert_eq!(
+        unused("<!---->".repeat(10).as_str()) - unused(""),
+        10 * SEARCH_NANOS
+    );
 }

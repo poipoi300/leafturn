@@ -34,7 +34,7 @@ const CHUNK_BUFFER: u64 = 128;
 /// and copies the first chunk into `Info` at its exact length. A later
 /// `eXIf` is refused as a duplicate, but only once it has been buffered.
 /// Growing the buffer holds the old one and the new one together.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Exif {
     buffer: u64,
     copy: Option<u64>,
@@ -114,9 +114,12 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     let mut seen = 0;
     let mut image_data = false;
     let mut complete = false;
-    let mut exif = Exif::new();
-    // The decoder reads no chunk once the last frame's data has ended.
-    let mut last_frame_ended = false;
+    // The decoder reads an `eXIf` chunk only on its way to image data, so
+    // those it passes count once data follows them.
+    let (mut exif, mut passed) = (Exif::new(), Exif::new());
+    // Whether a frame control waits for its data: the decoder keeps only
+    // the last of two in a row.
+    let mut awaiting = false;
     while frames.len() <= MAX_FRAMES {
         let mut header = [0; 8];
         if reader.read_exact(&mut header).is_err() {
@@ -138,16 +141,15 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
                 break;
             }
             b"eXIf" => {
-                if !last_frame_ended {
-                    exif.chunk(length);
-                }
+                passed.chunk(length);
                 0
             }
             kind => {
                 image_data |= kind == b"IDAT";
-                let data = kind == b"IDAT" || kind == b"fdAT";
-                last_frame_ended |=
-                    data && control.is_some_and(|(declared, _)| frames.len() >= declared as usize);
+                if kind == b"IDAT" || kind == b"fdAT" {
+                    exif = passed;
+                    awaiting = false;
+                }
                 0
             }
         };
@@ -174,7 +176,11 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
             // it allowed were kept; the stream is not a valid APNG.
             b"acTL" if !image_data && control.is_some() => return Ok(None),
             b"acTL" if !image_data => control = Some((field(0), field(4))),
+            // The decoder replaces the first, so the frames would no longer
+            // match its own; the stream is not a valid APNG.
+            b"fcTL" if awaiting => return Ok(None),
             b"fcTL" => {
+                awaiting = true;
                 let frame = frame_control(&payload)?;
                 seen += 1;
                 // Only the declared frames are kept, so a table the

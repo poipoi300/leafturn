@@ -10,14 +10,15 @@
 //! XLink or XML one, and reads the first of a name. Most links resolve by
 //! the last kept element with the id; a `use` or `tref` resolves by the
 //! first element of the XML with it, kept or not. What a kept `use` copies
-//! is kept by the same rules, wherever it lies, but without its ids.
+//! is kept by the same rules, wherever it lies, but without its ids, which
+//! only its text's spans keep.
 
 use std::collections::{HashMap, HashSet};
 
 use lt_format_api::ProviderError;
 use resvg::usvg::roxmltree::{Document, Node, NodeId};
 
-use super::{SVG_NS, XLINK_NS, cycle};
+use super::{HREF_NANOS, SEARCH_NANOS, SVG_NS, XLINK_NS, cycle};
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
@@ -100,6 +101,17 @@ pub(super) fn known<'a>(node: Node<'a, '_>) -> Option<&'a str> {
     .then_some(name)
 }
 
+/// Whether usvg reads the element `node`, named `name`, as a span when it
+/// lies within a `text` element: `tspan`, `a`, `tref`, or a `textPath`
+/// directly within the `text`. A span keeps its id even within a copy.
+pub(super) fn span(node: Node, name: &str) -> bool {
+    matches!(name, "tspan" | "a" | "tref")
+        || (name == "textPath"
+            && node
+                .parent()
+                .is_some_and(|parent| parent.tag_name().name() == "text"))
+}
+
 /// The id a link names, read as usvg reads an IRI.
 fn iri(value: &str) -> Option<&str> {
     svgtypes::IRI::from_str(value).ok().map(|iri| iri.0)
@@ -122,8 +134,6 @@ pub(super) fn xml_href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
 pub(super) struct Tree<'a, 'input> {
     /// The elements usvg keeps, in place or as a copy a `use` makes.
     pub kept: HashSet<NodeId>,
-    /// The elements usvg parses in place, which keep their ids.
-    pub placed: HashSet<NodeId>,
     /// The `tref` elements usvg copies text into: those it keeps within a
     /// `text` element.
     pub trefs: HashSet<NodeId>,
@@ -135,23 +145,43 @@ pub(super) struct Tree<'a, 'input> {
     pub ids: HashMap<&'a str, (Node<'a, 'input>, u64)>,
     /// Nodes in the XML, which a search for a missing id visits.
     pub nodes: u64,
+    /// What usvg's search of the XML within an element for a `use` that
+    /// leads back takes, as a running total in document order: see
+    /// [`Self::search`].
+    searched: Vec<u64>,
 }
 
 impl<'a, 'input> Tree<'a, 'input> {
     pub(super) fn of(document: &'a Document<'input>) -> Self {
         let mut ids = HashMap::new();
         let mut nodes = 0u64;
+        let mut searched = vec![0];
+        let mut total = 0u64;
         for node in document.descendants() {
             nodes += 1;
             if let Some(id) = node.attribute("id") {
                 ids.entry(id).or_insert((node, nodes));
             }
+            // usvg visits every node, and reads the link of every `use`.
+            let link = node
+                .has_tag_name("use")
+                .then(|| {
+                    node.attribute((XLINK_NS, "href"))
+                        .or_else(|| node.attribute("href"))
+                })
+                .flatten()
+                .map_or(0, |link| link.len() as u64);
+            total = total
+                .saturating_add(SEARCH_NANOS)
+                .saturating_add(link.saturating_mul(HREF_NANOS));
+            searched.push(total);
         }
         let mut kept = HashSet::new();
         let mut trefs = HashSet::new();
         // Elements a kept `use` copies, which usvg keeps wherever they lie
         // in the XML: within an element it drops, or a `use`'s children.
         let mut copied = HashSet::new();
+        // The elements usvg parses in place, which keep their ids.
         let mut placed = HashSet::new();
         // Each node with whether it lies within a `text` element and
         // whether it is reached through a `use`'s copy.
@@ -160,12 +190,7 @@ impl<'a, 'input> Tree<'a, 'input> {
             let Some(name) = known(node) else {
                 continue;
             };
-            let span = matches!(name, "tspan" | "a" | "tref")
-                || (name == "textPath"
-                    && node
-                        .parent()
-                        .is_some_and(|parent| parent.tag_name().name() == "text"));
-            if name == "style" || (textual && !span) {
+            if name == "style" || (textual && !span(node, name)) {
                 continue;
             }
             kept.insert(node.id());
@@ -199,12 +224,26 @@ impl<'a, 'input> Tree<'a, 'input> {
         }
         Self {
             kept,
-            placed,
             trefs,
             links,
             ids,
             nodes,
+            searched,
         }
+    }
+
+    /// The time usvg takes, at every `use` that names `target`, to search
+    /// all of the XML within it, whatever it drops, and resolve the link
+    /// of every `use` in there, for one that leads back to the `use`.
+    pub(super) fn search(&self, target: Node) -> u64 {
+        let mut last = target;
+        while let Some(child) = last.last_child() {
+            last = child;
+        }
+        // Nodes are numbered in document order, so those within `target`
+        // follow it up to its last descendant.
+        let total = |node: Node| self.searched[node.id().get_usize() + 1];
+        total(last) - total(target)
     }
 
     /// Refuses a gradient, pattern or filter whose `href` templates loop.
