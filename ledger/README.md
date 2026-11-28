@@ -89,8 +89,9 @@ its disposition:
   is P2 and waits for `phase-3`. The Phase 1 behaviour of a later setting is also
   such a row: `mode.PageContent.AnimatedStill`.
 - **Move** the row to the phase that delivers it, with the milestone it waits for
-  and the issue that decides it: the importer's converters are #6, and the runtime
-  that replaces QuickJS is #9.
+  and the issue that decides it. The importer's converters are tracked in #6.
+  [RFC 0009](../docs/rfcs/0009-luau-scripting.md) records the Luau scripting
+  decision from #9.
 - **Decline** a script-only alias or a retired no-op as P3, with the written
   reason in `expected`.
 
