@@ -319,6 +319,10 @@ static NEXT_SPOOL_ID: AtomicU64 = AtomicU64::new(1);
 struct OpenDir {
     path: PathBuf,
     handle: Arc<Dir>,
+    #[cfg(unix)]
+    parent: Dir,
+    #[cfg(unix)]
+    name: String,
 }
 
 /// An opaque name for one file written by [`Spool::write_file`], valid only
@@ -571,6 +575,10 @@ impl Spool {
                     *guard = Some(OpenDir {
                         path: path.clone(),
                         handle: Arc::clone(&handle),
+                        #[cfg(unix)]
+                        parent: base,
+                        #[cfg(unix)]
+                        name,
                     });
                     return Ok((path, handle));
                 }
@@ -703,13 +711,39 @@ impl Drop for Spool {
         for name in &files {
             let _ = open.handle.remove_file(name);
         }
+        #[cfg(unix)]
+        let OpenDir {
+            handle,
+            parent,
+            name,
+            ..
+        } = open;
+        #[cfg(not(unix))]
         let OpenDir { handle, .. } = open;
-        // Remove the opened directory via its handle so a moved directory is
-        // removed at its real location, any replacement at the old path (even
-        // an empty directory) survives, and Windows closes the handle before
-        // calling `remove_dir`.
+        // Prefer handle-based removal (follows renames on Unix, closes the
+        // handle first on Windows). If a Unix parent root is non-listable
+        // (e.g. mode 0300), fall back to removing via the retained parent
+        // handle only when the entry still matches this directory's (dev, ino),
+        // preserving replacement protection.
         if let Some(dir) = Arc::into_inner(handle) {
-            let _ = dir.remove_open_dir();
+            #[cfg(unix)]
+            let dir_id = {
+                use cap_std::fs::MetadataExt as _;
+                dir.dir_metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+            };
+            if dir.remove_open_dir().is_err() {
+                #[cfg(unix)]
+                if let Some((dev, ino)) = dir_id {
+                    use cap_std::fs::MetadataExt as _;
+                    if parent
+                        .symlink_metadata(&name)
+                        .ok()
+                        .is_some_and(|meta| meta.dev() == dev && meta.ino() == ino)
+                    {
+                        let _ = parent.remove_dir(&name);
+                    }
+                }
+            }
         }
     }
 }
@@ -1172,6 +1206,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_spool_under_a_non_listable_root_cleans_up_and_spares_replacements() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root-0300");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&root).is_ok() {
+            // Running with CAP_DAC_OVERRIDE: non-listable mode does not bind.
+            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+            return;
+        }
+
+        // Untouched spool under mode 0300 is removed cleanly on drop.
+        let spool = Spool::new(Some(root.clone()));
+        let file = write(&spool, b"mine");
+        let dir = spool.directory().unwrap();
+        assert!(dir.join(file.file_name()).exists());
+        drop(spool);
+        assert!(!dir.exists());
+
+        // Renamed spool with an empty replacement at the old path spares the
+        // replacement while still unlinking our owned file via the handle.
+        let spool = Spool::new(Some(root.clone()));
+        let file = write(&spool, b"mine");
+        let dir = spool.directory().unwrap();
+        let moved = root.join("moved-away");
+        fs::rename(&dir, &moved).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(moved.join(file.file_name()).exists());
+        drop(spool);
+        assert!(!moved.join(file.file_name()).exists());
+        assert!(dir.is_dir());
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[cfg(unix)]
