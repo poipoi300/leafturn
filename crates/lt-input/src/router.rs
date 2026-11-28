@@ -1061,10 +1061,12 @@ impl InputRouter {
             .ok()
             .and_then(|gesture| self.keymap.gesture(&gesture).copied())
             .map(command);
+        let allow_click = !self.gesture_key.buttons.contains(Button::Left);
         let next = if strokes.len() < crate::gesture::MAX_STROKES {
             self.keymap
                 .gesture_steps(&strokes)
                 .into_iter()
+                .filter(|step| allow_click || step.stroke != crate::gesture::Stroke::Click)
                 .map(|step| GestureNext {
                     stroke: step.stroke,
                     command: step.binding.map(command),

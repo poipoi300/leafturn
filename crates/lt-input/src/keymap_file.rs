@@ -77,6 +77,7 @@ const TAP_GRID: &str = "TapGrid";
 const COLUMN_SPLIT: &str = "column_split";
 const ROW_SPLIT: &str = "row_split";
 const MIRROR_RTL: &str = "mirror_rtl";
+const MIRRORED: &str = "mirrored";
 const CENTER: &str = "center";
 
 const SCHEMES: [(InputScheme, &str); 3] = [
@@ -213,9 +214,6 @@ pub enum EncodeError {
         /// The tap zone.
         zone: TapZone,
     },
-    /// The tap-zone grid could not be canonicalized for saving.
-    #[error("TapGrid: {0}")]
-    TapGrid(#[from] TapZoneGridError),
     /// The overrides do not build a keymap.
     #[error(transparent)]
     Keymap(#[from] KeymapError),
@@ -344,51 +342,36 @@ pub fn encode(overrides: &Overrides) -> Result<String, EncodeError> {
     if !tap_zones.is_empty() {
         document.insert(TAP_ZONES.into(), Value::Table(tap_zones));
     }
-    if let Some(grid) = pruned.tap_grid() {
-        let grid = unmirrored_equivalent(grid)?;
-        if grid != TapZoneGrid::neeview() {
-            let mut tap_grid = Table::new();
-            tap_grid.insert(COLUMN_SPLIT.into(), Value::Float(grid.column()));
-            tap_grid.insert(ROW_SPLIT.into(), Value::Float(grid.row()));
-            tap_grid.insert(MIRROR_RTL.into(), Value::Boolean(grid.mirrors_rtl()));
-            let center = match grid.center() {
-                None => Value::Boolean(false),
-                Some(rect) => Value::Table(Table::from_iter([
-                    ("left".into(), Value::Float(rect.left)),
-                    ("top".into(), Value::Float(rect.top)),
-                    ("right".into(), Value::Float(rect.right)),
-                    ("bottom".into(), Value::Float(rect.bottom)),
-                ])),
-            };
-            tap_grid.insert(CENTER.into(), center);
-            document.insert(TAP_GRID.into(), Value::Table(tap_grid));
+    if let Some(grid) = pruned.tap_grid()
+        && grid != TapZoneGrid::neeview()
+    {
+        let mut tap_grid = Table::new();
+        tap_grid.insert(
+            COLUMN_SPLIT.into(),
+            Value::Float(canonical_zero(grid.column())),
+        );
+        tap_grid.insert(ROW_SPLIT.into(), Value::Float(canonical_zero(grid.row())));
+        tap_grid.insert(MIRROR_RTL.into(), Value::Boolean(grid.mirrors_rtl()));
+        if grid.is_mirrored() {
+            tap_grid.insert(MIRRORED.into(), Value::Boolean(true));
         }
+        let center = match grid.center() {
+            None => Value::Boolean(false),
+            Some(rect) => Value::Table(Table::from_iter([
+                ("left".into(), Value::Float(canonical_zero(rect.left))),
+                ("top".into(), Value::Float(canonical_zero(rect.top))),
+                ("right".into(), Value::Float(canonical_zero(rect.right))),
+                ("bottom".into(), Value::Float(canonical_zero(rect.bottom))),
+            ])),
+        };
+        tap_grid.insert(CENTER.into(), center);
+        document.insert(TAP_GRID.into(), Value::Table(tap_grid));
     }
     Ok(toml::to_string_pretty(&document).expect("a table of strings and finite floats serialises"))
 }
 
 fn canonical_zero(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
-}
-
-/// Converts a runtime-mirrored [`TapZoneGrid`] into the unmirrored grid with
-/// the same effective screen edges so `decode(encode(o))` round-trips cleanly.
-fn unmirrored_equivalent(grid: TapZoneGrid) -> Result<TapZoneGrid, TapZoneGridError> {
-    if !grid.is_mirrored() {
-        return Ok(grid);
-    }
-    let center = grid.center().map(|rect| TapRect {
-        left: canonical_zero(1.0 - rect.right),
-        top: canonical_zero(rect.top),
-        right: canonical_zero(1.0 - rect.left),
-        bottom: canonical_zero(rect.bottom),
-    });
-    TapZoneGrid::new(
-        canonical_zero(1.0 - grid.column()),
-        canonical_zero(grid.row()),
-        center,
-        false,
-    )
 }
 
 fn insert_slot_array(section: &mut Table, slot: Slot, values: Vec<Value>) {
@@ -610,6 +593,7 @@ fn decode_tap_grid(mut table: Table) -> Result<TapZoneGrid, DecodeError> {
     let row =
         optional_float(&mut table, ROW_SPLIT, TAP_GRID)?.unwrap_or_else(|| default_grid.row());
     let mirror_rtl = optional_bool(&mut table, MIRROR_RTL, TAP_GRID)?.unwrap_or(true);
+    let mirrored = optional_bool(&mut table, MIRRORED, TAP_GRID)?.unwrap_or(false);
     let center_path = format!("{TAP_GRID}.{CENTER}");
     let center = match table.remove(CENTER) {
         None => default_grid.center(),
@@ -639,7 +623,8 @@ fn decode_tap_grid(mut table: Table) -> Result<TapZoneGrid, DecodeError> {
     if let Some(key) = table.keys().next() {
         return Err(DecodeError::UnknownKey(format!("{TAP_GRID}.{key}")));
     }
-    Ok(TapZoneGrid::new(column, row, center, mirror_rtl)?)
+    let grid = TapZoneGrid::new(column, row, center, mirror_rtl)?;
+    Ok(if mirrored { grid.mirrored() } else { grid })
 }
 
 fn optional_float(table: &mut Table, key: &str, parent: &str) -> Result<Option<f64>, DecodeError> {
@@ -1392,16 +1377,40 @@ bottom = 0.75
         assert_eq!(after.gesture(&ud).unwrap().slot, first);
         assert_eq!(before.gesture_conflicts(), after.gesture_conflicts());
 
-        // An explicitly mirrored runtime TapZoneGrid encodes to its unmirrored
-        // screen-equivalent geometry so decode(encode(..)) round-trips cleanly.
+        // An explicitly mirrored runtime TapZoneGrid persists `mirrored = true`
+        // alongside its original validated coordinates so encode/decode is
+        // lossless even at extreme f64 precision boundaries (e.g. 1e-20).
         let mirrored_grid = TapZoneGrid::new(0.3, 0.5, None, false).unwrap().mirrored();
         let mut with_mirrored = Overrides::new(preset);
         with_mirrored.set_tap_grid(mirrored_grid);
         let encoded = encode(&with_mirrored).unwrap();
+        assert!(encoded.contains("mirrored = true"), "{encoded}");
         let decoded = decode(&encoded).unwrap();
+        assert_eq!(decoded, with_mirrored);
         assert_eq!(decode(&encode(&decoded).unwrap()).unwrap(), decoded);
         let loaded_grid = decoded.effective_tap_grid();
+        assert!(loaded_grid.is_mirrored());
         assert_eq!(loaded_grid.at(0.6, 0.2), mirrored_grid.at(0.6, 0.2));
         assert_eq!(loaded_grid.at(0.8, 0.2), mirrored_grid.at(0.8, 0.2));
+
+        let extreme = TapZoneGrid::new(
+            1e-20,
+            0.5,
+            Some(TapRect {
+                left: 1e-20,
+                top: 0.0,
+                right: 2e-20,
+                bottom: 0.5,
+            }),
+            false,
+        )
+        .unwrap()
+        .mirrored();
+        let mut with_extreme = Overrides::new(preset);
+        with_extreme.set_tap_grid(extreme);
+        let encoded_extreme = encode(&with_extreme).unwrap();
+        let decoded_extreme = decode(&encoded_extreme).unwrap();
+        assert_eq!(decoded_extreme, with_extreme);
+        assert_eq!(decoded_extreme.tap_grid(), Some(extreme));
     }
 }

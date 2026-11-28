@@ -32,7 +32,7 @@ use gpui_kit::{
 };
 use lt_command::{CommandId, InputScheme, Invocation, PageReadOrder, Preset};
 use lt_input::{
-    Bound, Button, Chord, Explanation, GestureBuilder, Input, KeySequence, MouseAction,
+    Bound, Button, Chord, Explanation, GestureBuilder, Input, KeySequence, Keymap, MouseAction,
     MouseTrigger, Origin, Overrides, Scene, ScopeState, Shadowed, ShadowedBy, TapZone, Trigger,
     Verdict, Wheel,
     gesture::MINIMUM_GESTURE_DISTANCE,
@@ -209,13 +209,29 @@ fn located(overrides: &Overrides, file_text: Option<&str>) -> KeymapLocations {
     }
 }
 
-fn overrides_slot(overrides: &Overrides, slot: lt_input::Slot, input: Input) -> bool {
+fn overrides_binds(overrides: &Overrides, slot: lt_input::Slot, input: Input) -> bool {
     match input {
-        Input::Trigger(_) => overrides.get(slot).is_some(),
-        Input::Gesture(_) => overrides.get_gestures(slot).is_some(),
-        Input::Tap(_) => overrides.get_taps(slot).is_some(),
+        Input::Trigger(trigger) => overrides
+            .get(slot)
+            .is_some_and(|list| list.iter().any(|item| item.trigger == trigger)),
+        Input::Gesture(gesture) => overrides
+            .get_gestures(slot)
+            .is_some_and(|list| list.contains(&gesture)),
+        Input::Tap(zone) => overrides
+            .get_taps(slot)
+            .is_some_and(|list| list.contains(&zone)),
         Input::Sequence(_) => false,
     }
+}
+
+/// Whether `overrides` explicitly binds `(slot, input)` as a change from its
+/// own base preset, even if another active preset (such as a Look Pack's base
+/// preset) happens to share that same default binding.
+fn overrides_own_binding(overrides: &Overrides, slot: lt_input::Slot, input: Input) -> bool {
+    overrides_binds(overrides, slot, input)
+        && Keymap::new(overrides.base, overrides)
+            .ok()
+            .is_some_and(|keymap| keymap.origin(slot, input) == Origin::User)
 }
 
 fn title(id: CommandId) -> &'static str {
@@ -778,45 +794,51 @@ impl ReaderView {
     /// Who made a binding, and for the user's or look pack's change the file
     /// and the line that hold it.
     fn origin_text(&self, bound: &Bound, session: &Session) -> String {
+        let user_changed =
+            overrides_own_binding(&self.look.user_shortcuts, bound.slot, bound.input);
+        let pack_changed = !user_changed
+            && self
+                .look
+                .pack_shortcuts
+                .as_ref()
+                .is_some_and(|pack| overrides_own_binding(pack, bound.slot, bound.input));
+        if user_changed {
+            return Self::personal_origin_text(bound, session);
+        }
         match bound.origin {
             Origin::Preset(preset) => format!("NeeView's preset ({})", preset_name(preset)),
             Origin::Leafturn => "Leafturn's default".to_owned(),
-            Origin::User
-                if !overrides_slot(&self.look.user_shortcuts, bound.slot, bound.input)
-                    && self
-                        .look
-                        .pack_shortcuts
-                        .as_ref()
-                        .is_some_and(|pack| overrides_slot(pack, bound.slot, bound.input)) =>
-            {
-                self.appearance.look_pack().map_or_else(
-                    || "the active look pack".to_owned(),
-                    |pack| {
-                        let line = pack
-                            .keymap(self.look.settings.opt_in)
-                            .and_then(|text| {
-                                keymap_file::locate_all(text).line_for(bound.slot, bound.input)
-                            })
-                            .map_or_else(String::new, |line| format!(", line {line}"));
-                        format!(
-                            "look pack {} ({}{line})",
-                            pack.name(),
-                            pack.root().join("keymap.toml").display()
-                        )
-                    },
-                )
-            }
-            Origin::User => session.file.as_ref().map_or_else(
-                || "your change, not saved to a file".to_owned(),
-                |path| {
-                    let line = session
-                        .lines
-                        .line_for(bound.slot, bound.input)
+            Origin::User if pack_changed => self.appearance.look_pack().map_or_else(
+                || "the active look pack".to_owned(),
+                |pack| {
+                    let line = pack
+                        .keymap(self.look.settings.opt_in)
+                        .and_then(|text| {
+                            keymap_file::locate_all(text).line_for(bound.slot, bound.input)
+                        })
                         .map_or_else(String::new, |line| format!(", line {line}"));
-                    format!("your change in {}{line}", path.display())
+                    format!(
+                        "look pack {} ({}{line})",
+                        pack.name(),
+                        pack.root().join("keymap.toml").display()
+                    )
                 },
             ),
+            Origin::User => Self::personal_origin_text(bound, session),
         }
+    }
+
+    fn personal_origin_text(bound: &Bound, session: &Session) -> String {
+        session.file.as_ref().map_or_else(
+            || "your change, not saved to a file".to_owned(),
+            |path| {
+                let line = session
+                    .lines
+                    .line_for(bound.slot, bound.input)
+                    .map_or_else(String::new, |line| format!(", line {line}"));
+                format!("your change in {}{line}", path.display())
+            },
+        )
     }
 
     fn shadowed_text(&self, shadowed: &Shadowed, session: &Session) -> String {

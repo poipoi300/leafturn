@@ -983,3 +983,105 @@ fn look_pack_shortcuts_gestures_and_taps_report_the_pack_not_personal_keymap() {
         "{origin}"
     );
 }
+
+#[test]
+fn cross_preset_look_pack_preserves_personal_file_provenance() {
+    use std::num::NonZeroUsize;
+
+    use crate::reader::tests::listed;
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    use lt_input::{ShortcutEditor, editor::first_slot, keymap_file};
+    use lt_settings::{
+        keymap::KeymapFile,
+        native::{LookSettings, NativeSettings},
+    };
+    use lt_theme::{Density, OptIn};
+
+    let directory = tempfile::tempdir().unwrap();
+    let pack_root = directory.path().join("paper-ltr");
+    std::fs::create_dir_all(&pack_root).unwrap();
+    std::fs::write(
+        pack_root.join("theme.json"),
+        r##"{
+  "Format": { "Name": "NeeView.Theme", "Version": "1.0.0" },
+  "Colors": { "Window.Background": "#FF1E1E1E", "Window.Foreground": "#FFE6E6E6" }
+}"##,
+    )
+    .unwrap();
+
+    // Look Pack uses LTR preset (where `page.next` defaults to `R`) and
+    // overrides `page.next` to `DR`.
+    let ltr = Preset {
+        scheme: InputScheme::TypeA,
+        order: PageReadOrder::LeftToRight,
+    };
+    let mut pack_overrides = Overrides::new(ltr);
+    pack_overrides.set_gestures(first_slot(CommandId::NextPage), vec!["DR".parse().unwrap()]);
+    let pack_keymap = pack_root.join("keymap.toml");
+    std::fs::write(&pack_keymap, keymap_file::encode(&pack_overrides).unwrap()).unwrap();
+
+    // User's personal keymap uses RTL preset (where `page.next` defaults to `L`)
+    // and explicitly binds `page.next` to `R`. Even though `R` matches the pack's
+    // LTR preset default, the inspector must credit the user's personal file and line.
+    let rtl = Preset {
+        scheme: InputScheme::TypeA,
+        order: PageReadOrder::RightToLeft,
+    };
+    let mut user_overrides = Overrides::new(rtl);
+    user_overrides.set_gestures(first_slot(CommandId::NextPage), vec!["R".parse().unwrap()]);
+    let user_keymap = directory.path().join("keymap.toml");
+    KeymapFile::new(&user_keymap).save(&user_overrides).unwrap();
+
+    let look = LookSettings {
+        density: Density::Comfortable,
+        pack: Some(pack_root),
+        opt_in: OptIn {
+            keymap: true,
+            layout: false,
+        },
+    };
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        let settings = NativeSettings {
+            look: look.clone(),
+            ..NativeSettings::default()
+        };
+        SettingsModel::install(settings, None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Cross-Preset".into(),
+            ReaderOptions {
+                look,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&user_overrides).unwrap();
+            model.use_keymap(editor, Some(user_keymap.clone()), cx);
+        });
+    });
+    settle(&mut app, &mut window);
+    window.simulate_keystrokes("ctrl-k i");
+    settle(&mut app, &mut window);
+
+    type_input(&mut window, "Gesture:R");
+    let inspected = report(&window);
+    assert_eq!(inspected.command, Some(CommandId::NextPage));
+    let origin = inspected.origin.unwrap();
+    let prefix = format!("your change in {}, line ", user_keymap.display());
+    assert!(origin.starts_with(&prefix), "{origin}");
+    let line: usize = origin[prefix.len()..].parse().unwrap();
+    let saved = std::fs::read_to_string(&user_keymap).unwrap();
+    assert!(
+        saved.lines().nth(line - 1).unwrap().contains("page.next"),
+        "line {line} of\n{saved}"
+    );
+}

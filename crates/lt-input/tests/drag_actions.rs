@@ -1349,4 +1349,50 @@ fn gesture_rebound_to_middle_button_or_chord_updates_hud_clicks_and_dispatches_o
         matches!(chord_outcome, Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::NextPage),
         "{chord_outcome:?}"
     );
+
+    // When `Gesture` itself includes `LeftButton` (e.g. `LeftButton+RightButton`),
+    // `Stroke::Click` cannot fire while `LeftButton` is held, so the HUD must not
+    // advertise `C`, and releasing either button first finishes the drawn gesture.
+    let mut multi_overrides = Overrides::default();
+    multi_overrides.set_drag(DragActionId::WindowMove, DragKey::NONE);
+    multi_overrides.set_drag(DragActionId::Gesture, key("LeftButton+RightButton"));
+    multi_overrides.set_gestures(
+        lt_input::Slot {
+            command: CommandId::FirstPage,
+            variant: 0,
+        },
+        vec!["LC".parse().unwrap()],
+    );
+    let mut multi_router = InputRouter::new(InputSettings::default(), &multi_overrides).unwrap();
+    for (first_release, second_release) in
+        [(Button::Left, Button::Right), (Button::Right, Button::Left)]
+    {
+        multi_router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+        multi_router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+        multi_router.pointer_moved(
+            Context::Viewer,
+            at(60.0, 100.0),
+            Modifiers::default(),
+            Some(Button::Right),
+        );
+        let hud = multi_router.gesture_hud(scene()).unwrap();
+        assert_eq!(hud.letters(), "L");
+        assert!(
+            hud.next
+                .iter()
+                .all(|step| step.stroke != lt_input::Stroke::Click),
+            "HUD must not offer Click when LeftButton is part of the armed gesture key: {:?}",
+            hud.next
+        );
+        let first_out = multi_router.release(scene(), first_release, Modifiers::default());
+        assert!(
+            matches!(first_out, Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::NextPage),
+            "release {first_release:?} first: {first_out:?}"
+        );
+        assert_eq!(
+            multi_router.release(scene(), second_release, Modifiers::default()),
+            Outcome::Unbound,
+            "release {second_release:?} second should not click"
+        );
+    }
 }

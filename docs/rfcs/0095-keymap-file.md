@@ -116,13 +116,16 @@ bottom = 0.75
   - `row_split`: finite float strictly in `(0.0, 1.0)`, defaulting to `0.5`
     (`TapZoneGrid::neeview().row()`) when omitted.
   - `mirror_rtl`: boolean, defaulting to `true` when omitted inside `TapGrid`.
+  - `mirrored`: optional boolean, defaulting to `false` when omitted (and
+    omitted by the writer when `false`), preserving an explicitly mirrored grid
+    losslessly alongside its validated coordinates.
   - `center`: either `false` (disables `TouchCenter`) or a `{ left, top, right,
     bottom }` table of finite floats in `[0.0, 1.0]` with `left < right` and
     `top < bottom`, defaulting to NeeView's centre rectangle when omitted.
   When the resulting grid equals `TapZoneGrid::neeview()`, `TapGrid` is
   omitted; otherwise the writer writes `column_split`, `row_split`,
-  `mirror_rtl` and `center` deterministically so saving and reading back
-  always reproduces the pruned overrides.
+  `mirror_rtl`, `center` (and `mirrored = true` when mirrored) deterministically
+  so saving and reading back always reproduces the pruned overrides.
 - An unknown table, key, action name, command ID or upstream name, or a non-finite
   or out-of-bounds `TapGrid` value, fails.
 
