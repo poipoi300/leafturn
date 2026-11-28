@@ -12,7 +12,7 @@
 use lt_command::{CommandId, CommandSpec, RetiredAlias};
 
 use crate::{
-    drag::{DragActionId, DragKey},
+    drag::{DragActionId, DragCategory, DragKey},
     gesture::{Gesture, GestureError, TapZone},
     keymap::{Assignment, Keymap, KeymapError, Overrides, Slot},
     tap_grid::TapZoneGrid,
@@ -60,30 +60,9 @@ impl Shortcut {
     /// occurs in the title, the command ID, an upstream or retired name, or
     /// a trigger's spelling.
     fn matches_text(&self, query: &str) -> bool {
-        let spec = self.spec();
-        // A slot of a command with several upstream names answers to its
-        // own name and the retired names it succeeds, not its siblings'.
-        let aliases: Vec<&str> = match self.upstream {
-            Some(name) => std::iter::once(name)
-                .chain(
-                    RetiredAlias::ALL
-                        .iter()
-                        .filter(|alias| alias.successor == Some(name))
-                        .map(|alias| alias.name),
-                )
-                .collect(),
-            None => spec.aliases().collect(),
-        };
-        let haystack: Vec<String> = [spec.title, spec.id.as_str()]
-            .into_iter()
-            .chain(aliases)
-            .map(str::to_lowercase)
-            .chain(self.triggers.iter().map(|t| t.to_string().to_lowercase()))
-            .collect();
-        query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .all(|term| haystack.iter().any(|text| text.contains(&term)))
+        let mut haystack = slot_names(self.spec(), self.upstream);
+        haystack.extend(self.triggers.iter().map(|t| t.to_string().to_lowercase()));
+        all_terms_found(query, &haystack)
     }
 }
 
@@ -100,6 +79,68 @@ pub struct DragBinding {
     pub changed: bool,
     /// Other actions that list the same non-empty [`DragKey`], in table order.
     pub conflicts: Vec<DragActionId>,
+}
+
+impl DragBinding {
+    /// The action's name in plain words.
+    #[must_use]
+    pub const fn title(&self) -> &'static str {
+        drag_title(self.action)
+    }
+
+    /// The label of the action's NeeView category.
+    #[must_use]
+    pub const fn category(&self) -> &'static str {
+        category_name(self.action.category())
+    }
+
+    /// Whether every whitespace-separated term of `query`, ignoring case,
+    /// occurs in the action's name, title, category or the spelling of its
+    /// current key.
+    fn matches_text(&self, query: &str) -> bool {
+        let haystack = [
+            self.action.name().to_lowercase(),
+            self.title().to_lowercase(),
+            self.category().to_lowercase(),
+            self.key.to_string().to_lowercase(),
+        ];
+        query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .all(|term| haystack.iter().any(|text| text.contains(&term)))
+    }
+}
+
+/// A drag action's name in plain words.
+#[must_use]
+pub const fn drag_title(action: DragActionId) -> &'static str {
+    match action {
+        DragActionId::Angle => "Rotate",
+        DragActionId::AngleSlider => "Rotate by sideways movement",
+        DragActionId::Scale => "Zoom",
+        DragActionId::ScaleSlider => "Zoom by sideways movement",
+        DragActionId::BaseScale => "Zoom the book's base scale",
+        DragActionId::BaseScaleSlider => "Zoom the base scale by sideways movement",
+        DragActionId::FlipHorizontal => "Flip left to right",
+        DragActionId::FlipVertical => "Flip top to bottom",
+        DragActionId::Move => "Move the page",
+        DragActionId::MoveScale => "Move the page, faster the larger it is",
+        DragActionId::MarqueeZoom => "Zoom to a region",
+        DragActionId::WindowMove => "Move the window",
+        DragActionId::Gesture => "Draw a mouse gesture",
+    }
+}
+
+/// The label of a drag category, as the editor groups actions.
+#[must_use]
+pub const fn category_name(category: DragCategory) -> &'static str {
+    match category {
+        DragCategory::None => "Other",
+        DragCategory::Scale => "Scale",
+        DragCategory::Angle => "Angle",
+        DragCategory::Flip => "Flip",
+        DragCategory::Point => "Point",
+    }
 }
 
 /// What binding a [`DragKey`] to a drag action would do.
@@ -179,6 +220,61 @@ impl TapBinding {
     pub fn title(&self) -> String {
         slot_title(self.spec(), self.upstream)
     }
+}
+
+impl GestureBinding {
+    /// Whether every whitespace-separated term of `query`, ignoring case,
+    /// occurs in the title, the command ID, an upstream or retired name, or a
+    /// gesture's letters (`UD`) or `Gesture:` spelling.
+    fn matches_text(&self, query: &str) -> bool {
+        let mut haystack = slot_names(self.spec(), self.upstream);
+        for gesture in &self.gestures {
+            haystack.push(gesture.to_string().to_lowercase());
+            haystack.push(format!("gesture:{gesture}").to_lowercase());
+        }
+        all_terms_found(query, &haystack)
+    }
+}
+
+impl TapBinding {
+    /// Whether every whitespace-separated term of `query`, ignoring case,
+    /// occurs in the title, the command ID, an upstream or retired name, or
+    /// the name of a bound tap zone.
+    fn matches_text(&self, query: &str) -> bool {
+        let mut haystack = slot_names(self.spec(), self.upstream);
+        haystack.extend(self.zones.iter().map(|zone| zone.name().to_lowercase()));
+        all_terms_found(query, &haystack)
+    }
+}
+
+/// The lower-case names a slot answers to: its title, command ID, and the
+/// upstream and retired names that belong to the slot.
+fn slot_names(spec: &'static CommandSpec, upstream: Option<&'static str>) -> Vec<String> {
+    // A slot of a command with several upstream names answers to its own name
+    // and the retired names it succeeds, not its siblings'.
+    let aliases: Vec<&str> = match upstream {
+        Some(name) => std::iter::once(name)
+            .chain(
+                RetiredAlias::ALL
+                    .iter()
+                    .filter(|alias| alias.successor == Some(name))
+                    .map(|alias| alias.name),
+            )
+            .collect(),
+        None => spec.aliases().collect(),
+    };
+    [spec.title, spec.id.as_str()]
+        .into_iter()
+        .chain(aliases)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn all_terms_found(query: &str, haystack: &[String]) -> bool {
+    query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .all(|term| haystack.iter().any(|text| text.contains(&term)))
 }
 
 fn slot_title(spec: &'static CommandSpec, upstream: Option<&str>) -> String {
@@ -516,6 +612,24 @@ impl ShortcutEditor {
         self.replace(&Overrides::new(self.overrides.base))
     }
 
+    /// Whether any drag action differs from NeeView's default key.
+    #[must_use]
+    pub fn has_drag_changes(&self) -> bool {
+        self.overrides.drag_overrides().next().is_some()
+    }
+
+    /// Whether the user changed any slot's mouse gestures.
+    #[must_use]
+    pub fn has_gesture_changes(&self) -> bool {
+        self.overrides.gesture_overrides().next().is_some()
+    }
+
+    /// Whether the user changed any slot's tap zones.
+    #[must_use]
+    pub fn has_tap_changes(&self) -> bool {
+        self.overrides.tap_overrides().next().is_some()
+    }
+
     /// The drag-action row for `action`.
     #[must_use]
     pub fn drag_action(&self, action: DragActionId) -> DragBinding {
@@ -545,6 +659,17 @@ impl ShortcutEditor {
         DragActionId::ALL
             .into_iter()
             .map(|action| self.drag_action(action))
+            .collect()
+    }
+
+    /// The drag actions that answer `query`, in [`DragActionId::ALL`] order: those
+    /// whose name, title, category or key spelling holds every term. An empty
+    /// query answers every action.
+    #[must_use]
+    pub fn find_drag_actions(&self, query: &str) -> Vec<DragBinding> {
+        self.drag_actions()
+            .into_iter()
+            .filter(|row| row.matches_text(query))
             .collect()
     }
 
@@ -666,6 +791,17 @@ impl ShortcutEditor {
         self.keymap
             .slots()
             .map(|slot| self.gesture_binding(slot))
+            .collect()
+    }
+
+    /// The mouse-gesture rows that answer `query`, in roster order: those whose
+    /// title, command ID, upstream names or gesture letters hold every term.
+    /// An empty query answers every row.
+    #[must_use]
+    pub fn find_gestures(&self, query: &str) -> Vec<GestureBinding> {
+        self.gesture_bindings()
+            .into_iter()
+            .filter(|row| row.matches_text(query))
             .collect()
     }
 
@@ -803,6 +939,17 @@ impl ShortcutEditor {
         self.keymap
             .slots()
             .map(|slot| self.tap_binding(slot))
+            .collect()
+    }
+
+    /// The tap-zone rows that answer `query`, in roster order: those whose title,
+    /// command ID, upstream names or bound zone names hold every term. An empty
+    /// query answers every row.
+    #[must_use]
+    pub fn find_taps(&self, query: &str) -> Vec<TapBinding> {
+        self.tap_bindings()
+            .into_iter()
+            .filter(|row| row.matches_text(query))
             .collect()
     }
 
@@ -1336,6 +1483,143 @@ mod tests {
         assert_eq!(editor.gestures_for(rotate), [uc, rlc, ul]);
         assert_eq!(editor.taps_for(first), [TapZone::Center]);
         assert_eq!(editor.tap_grid(), &grid);
+    }
+
+    #[test]
+    fn change_flags_and_per_domain_resets_touch_only_their_own_section() {
+        let mut editor = editor();
+        let rotate = first_slot(CommandId::RotateRight);
+        let first = first_slot(CommandId::FirstPage);
+        assert!(!editor.has_drag_changes());
+        assert!(!editor.has_gesture_changes());
+        assert!(!editor.has_tap_changes());
+
+        editor
+            .bind_drag(
+                DragActionId::Scale,
+                "MiddleButton".parse().unwrap(),
+                Resolution::Refuse,
+            )
+            .unwrap();
+        assert!(editor.has_drag_changes());
+        assert!(!editor.has_gesture_changes());
+        assert!(!editor.has_tap_changes());
+        assert!(!editor.has_shortcut_changes());
+
+        editor
+            .bind_gesture(rotate, "DU".parse().unwrap(), Resolution::Refuse)
+            .unwrap();
+        editor
+            .bind_tap(first, TapZone::Center, Resolution::Refuse)
+            .unwrap();
+        assert!(editor.has_gesture_changes() && editor.has_tap_changes());
+
+        assert!(editor.reset_all_gestures().unwrap());
+        assert!(!editor.has_gesture_changes());
+        assert!(editor.has_drag_changes() && editor.has_tap_changes());
+        assert!(editor.reset_all_taps().unwrap());
+        assert!(!editor.has_tap_changes());
+        assert!(editor.has_drag_changes());
+        assert!(editor.reset_all_drags().unwrap());
+        assert!(!editor.has_changes());
+    }
+
+    #[test]
+    fn find_drag_actions_matches_names_titles_categories_and_keys() {
+        let mut editor = editor();
+        let names = |rows: Vec<DragBinding>| -> Vec<DragActionId> {
+            rows.iter().map(|row| row.action).collect()
+        };
+        assert_eq!(names(editor.find_drag_actions("  ")), DragActionId::ALL);
+        // The action's name, in any case.
+        assert_eq!(
+            names(editor.find_drag_actions("scale")),
+            [
+                DragActionId::Scale,
+                DragActionId::ScaleSlider,
+                DragActionId::BaseScale,
+                DragActionId::BaseScaleSlider,
+                DragActionId::MoveScale,
+                DragActionId::MarqueeZoom,
+            ]
+        );
+        // Its plain-words title, and every term of the query.
+        assert_eq!(
+            names(editor.find_drag_actions("zoom region")),
+            [DragActionId::MarqueeZoom]
+        );
+        // A category holds its actions, by the label the editor shows.
+        assert_eq!(
+            names(editor.find_drag_actions("flip")),
+            [DragActionId::FlipHorizontal, DragActionId::FlipVertical]
+        );
+        assert_eq!(drag_title(DragActionId::Gesture), "Draw a mouse gesture");
+        // A key's spelling finds the actions that hold it now.
+        assert_eq!(
+            names(editor.find_drag_actions("Ctrl+LeftButton")),
+            [DragActionId::ScaleSlider]
+        );
+        assert_eq!(
+            names(editor.find_drag_actions("leftbutton+rightbutton")),
+            [DragActionId::WindowMove]
+        );
+        editor
+            .bind_drag(
+                DragActionId::Scale,
+                "Ctrl+LeftButton".parse().unwrap(),
+                Resolution::Reassign,
+            )
+            .unwrap();
+        assert_eq!(
+            names(editor.find_drag_actions("Ctrl+LeftButton")),
+            [DragActionId::Scale]
+        );
+        assert!(editor.find_drag_actions("no such action").is_empty());
+        let row = editor.drag_action(DragActionId::Scale);
+        assert_eq!((row.title(), row.category()), ("Zoom", "Scale"));
+    }
+
+    #[test]
+    fn find_gestures_and_find_taps_match_commands_and_their_inputs() {
+        let mut editor = editor();
+        let rotate = first_slot(CommandId::RotateRight);
+        let reload = first_slot(CommandId::ReloadBook);
+        let slots =
+            |rows: Vec<GestureBinding>| -> Vec<Slot> { rows.iter().map(|row| row.slot).collect() };
+        assert_eq!(editor.find_gestures("").len(), editor.shortcuts().len());
+        // Command ID, title and upstream names.
+        assert_eq!(slots(editor.find_gestures("view.rotate.right")), [rotate]);
+        assert!(slots(editor.find_gestures("rotate right")).contains(&rotate));
+        // A gesture's letters or its Gesture: spelling find its holder.
+        assert!(slots(editor.find_gestures("UD")).contains(&reload));
+        assert!(slots(editor.find_gestures("Gesture:UD")).contains(&reload));
+        assert!(!slots(editor.find_gestures("Gesture:UD")).contains(&rotate));
+
+        let first = first_slot(CommandId::FirstPage);
+        let next = first_slot(CommandId::NextPage);
+        let taps: Vec<Slot> = editor
+            .find_taps("TouchL1")
+            .iter()
+            .map(|row| row.slot)
+            .collect();
+        assert_eq!(taps, [next]);
+        assert!(editor.find_taps("center").is_empty());
+        editor
+            .bind_tap(first, TapZone::Center, Resolution::Refuse)
+            .unwrap();
+        let taps: Vec<Slot> = editor
+            .find_taps("center")
+            .iter()
+            .map(|row| row.slot)
+            .collect();
+        assert_eq!(taps, [first]);
+        assert_eq!(editor.find_taps("").len(), editor.shortcuts().len());
+        let by_id: Vec<Slot> = editor
+            .find_taps("page.first")
+            .iter()
+            .map(|row| row.slot)
+            .collect();
+        assert_eq!(by_id, [first]);
     }
 
     #[test]

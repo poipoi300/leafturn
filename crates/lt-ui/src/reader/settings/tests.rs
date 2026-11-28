@@ -17,6 +17,7 @@ use lt_settings::native::{
 use lt_theme::{BackgroundMode, ColorToken, ThemeType};
 use toml::Table;
 
+use super::shortcuts::{Edge, ZONE_ALTERNATE_FILL, ZONE_FILL, preview_zones};
 use super::*;
 use crate::reader::settings::SettingsModel;
 use crate::reader::{
@@ -2750,4 +2751,1083 @@ fn found_after_language_switch() {
     window.simulate_keystroke("enter");
     window.draw();
     assert!(editing(&mut window, "Background.BlackColor"));
+}
+
+// Shortcuts sub-tabs: drag actions, mouse gestures, tap zones and the grid.
+
+fn mouse_down(
+    button: MouseButton,
+    modifiers: gpui_kit::Modifiers,
+    x: f32,
+    y: f32,
+) -> gpui_kit::MouseDownEvent {
+    gpui_kit::MouseDownEvent {
+        button,
+        position: point(px(x), px(y)),
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    }
+}
+
+fn mouse_up(button: MouseButton, x: f32, y: f32) -> gpui_kit::MouseUpEvent {
+    gpui_kit::MouseUpEvent {
+        button,
+        position: point(px(x), px(y)),
+        modifiers: gpui_kit::Modifiers::default(),
+        click_count: 1,
+    }
+}
+
+fn mouse_move(button: MouseButton, x: f32, y: f32) -> gpui_kit::MouseMoveEvent {
+    gpui_kit::MouseMoveEvent {
+        position: point(px(x), px(y)),
+        pressed_button: Some(button),
+        modifiers: gpui_kit::Modifiers::default(),
+    }
+}
+
+fn plain() -> gpui_kit::Modifiers {
+    gpui_kit::Modifiers::default()
+}
+
+/// A reader and a settings window on the Shortcuts page, with `keymap.toml`
+/// saved in a directory that lives as long as the returned guard.
+fn shortcuts_window(
+    app: &mut TestApp,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    TestAppWindow<ReaderView>,
+    TestAppWindow<SettingsWindow>,
+) {
+    use lt_input::{Overrides, ShortcutEditor};
+    let directory = tempfile::tempdir().unwrap();
+    let keymap = directory.path().join("keymap.toml");
+    let (reader, mut window) = open(app, NativeSettings::default(), None);
+    let model = app.read(|cx| SettingsModel::global(cx).unwrap());
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&Overrides::new(lt_command::Preset::default()));
+            model.use_keymap(editor.unwrap(), Some(keymap.clone()), cx);
+        });
+    });
+    window.update(|view, window, cx| view.select_page(Section::Shortcuts, window, cx));
+    window.draw();
+    (directory, keymap, reader, window)
+}
+
+/// Changes the editor behind the window as another part of the app would.
+fn edit_shortcuts(
+    app: &mut TestApp,
+    change: impl FnOnce(&mut lt_input::ShortcutEditor) -> Result<bool, lt_input::EditError>,
+) {
+    let model = app.read(|cx| SettingsModel::global(cx).unwrap());
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model.edit_shortcuts(change, cx).unwrap();
+        });
+    });
+    app.run_until_parked();
+}
+
+fn current(window: &TestAppWindow<SettingsWindow>) -> lt_input::ShortcutEditor {
+    window.read(|view, cx| view.model.read(cx).shortcuts().clone())
+}
+
+fn show(window: &mut TestAppWindow<SettingsWindow>, tab: SubTab) {
+    window.update(|view, window, cx| view.select_shortcut_tab(tab, window, cx));
+    window.draw();
+}
+
+/// A command's title, as its rows show it.
+fn title(window: &TestAppWindow<SettingsWindow>, slot: lt_input::Slot) -> String {
+    current(window).gesture_binding(slot).title()
+}
+
+/// Asks the search for `query` in one go, as pasting it would, so that the
+/// page does not follow the words typed on the way.
+fn ask(window: &mut TestAppWindow<SettingsWindow>, query: &str) {
+    window.update(|view, window, cx| view.set_query(query, window, cx));
+    window.draw();
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn notice(window: &TestAppWindow<SettingsWindow>) -> Option<String> {
+    window.read(|view, _| view.shortcut_notice().map(str::to_owned))
+}
+
+#[test]
+fn shortcut_sub_tabs_switch_by_pointer_and_keyboard_and_drop_recordings() {
+    use lt_input::{DragActionId, TapZone, editor::first_slot};
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    window.read(|view, _| {
+        assert_eq!(view.page(), Section::Shortcuts);
+        assert_eq!(view.shortcut_tab(), SubTab::Keys);
+    });
+    window.update(|view, window, cx| {
+        let palette = Palette::new(&view.theme);
+        assert_eq!(
+            node(view.shortcut_tabs(palette, window, cx)),
+            named(Role::TabList, "Kinds of shortcut")
+        );
+    });
+    assert_eq!(
+        SubTab::ALL.map(SubTab::title),
+        [
+            "Keys & Clicks",
+            "Drag Actions",
+            "Mouse Gestures",
+            "Tap Zones"
+        ]
+    );
+
+    // Right on the page tab enters the kinds, which Left, Right, Home and
+    // End move through; Up returns to the page tab.
+    window.update(|view, window, cx| view.tabs[Section::Shortcuts.index()].focus(window, cx));
+    window.simulate_keystroke("right");
+    window.update(|view, window, _| assert!(view.shortcuts.sub_tabs[0].is_focused(window)));
+    for (key, tab) in [
+        ("right", SubTab::Drags),
+        ("right", SubTab::Gestures),
+        ("end", SubTab::Taps),
+        ("right", SubTab::Keys),
+        ("left", SubTab::Taps),
+        ("home", SubTab::Keys),
+    ] {
+        window.simulate_keystroke(key);
+        window.read(|view, _| assert_eq!(view.shortcut_tab(), tab, "{key}"));
+        window.update(|view, window, _| {
+            assert!(
+                view.shortcuts.sub_tabs[tab.index()].is_focused(window),
+                "{key}"
+            );
+        });
+    }
+    window.simulate_keystroke("up");
+    window.update(|view, window, _| {
+        assert!(view.tabs[Section::Shortcuts.index()].is_focused(window));
+    });
+    // Tab from a kind goes into the page, Shift+Tab to the page tab.
+    window.update(|view, window, cx| view.shortcuts.sub_tabs[0].focus(window, cx));
+    window.simulate_keystroke("shift-tab");
+    window.update(|view, window, _| {
+        assert!(view.tabs[Section::Shortcuts.index()].is_focused(window));
+    });
+    window.update(|view, window, cx| view.shortcuts.sub_tabs[0].focus(window, cx));
+    window.simulate_keystroke("tab");
+    window.update(|view, window, _| assert!(!view.sub_tab_focused(window)));
+
+    // A click shows a kind and drops the notice of the one left.
+    window.update(|view, window, cx| {
+        view.shortcuts.notice = Some("old".into());
+        view.select_shortcut_tab(SubTab::Drags, window, cx);
+        assert_eq!(view.shortcut_notice(), None);
+        assert_eq!(view.shortcut_tab(), SubTab::Drags);
+    });
+
+    // Every kind's recording ends when the kind or the page changes.
+    let rotate = first_slot(CommandId::RotateRight);
+    window.update(|view, window, cx| {
+        view.select_shortcut_tab(SubTab::Keys, window, cx);
+        view.record(rotate, window, cx);
+        assert_eq!(view.shortcuts.recording(), Some(rotate));
+        view.select_shortcut_tab(SubTab::Drags, window, cx);
+        assert_eq!(view.shortcuts.recording(), None);
+        view.record_drag(DragActionId::Scale, window, cx);
+        assert_eq!(view.shortcuts.drags.recording(), Some(DragActionId::Scale));
+        view.select_shortcut_tab(SubTab::Gestures, window, cx);
+        assert_eq!(view.shortcuts.drags.recording(), None);
+        view.record_gesture(rotate, window, cx);
+        assert_eq!(view.shortcuts.gestures.recording(), Some(rotate));
+        view.select_shortcut_tab(SubTab::Taps, window, cx);
+        assert_eq!(view.shortcuts.gestures.recording(), None);
+        view.record_tap(rotate, window, cx);
+        assert_eq!(view.shortcuts.taps.recording(), Some(rotate));
+        view.select_page(Section::Settings(Page::View), window, cx);
+        assert_eq!(view.shortcuts.taps.recording(), None);
+        view.select_page(Section::Shortcuts, window, cx);
+        // The kind stays across pages.
+        assert_eq!(view.shortcut_tab(), SubTab::Taps);
+        view.record_tap(rotate, window, cx);
+        view.record_gesture(rotate, window, cx);
+        view.select_page(Section::Settings(Page::View), window, cx);
+        assert_eq!(view.shortcuts.gestures.recording(), None);
+        assert_eq!(view.shortcuts.taps.recording(), None);
+    });
+    let _ = TapZone::L1;
+}
+
+#[test]
+fn drag_actions_record_resolve_clear_reset_and_reach_readers_and_the_file() {
+    use lt_input::{DragActionId, DragKey, TapZone, TapZoneGrid, editor::first_slot};
+    let mut app = TestApp::new();
+    let (_directory, keymap, reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Drags);
+    let shown = |window: &TestAppWindow<SettingsWindow>| -> Vec<DragActionId> {
+        window.read(|view, cx| {
+            view.visible_drags(cx)
+                .iter()
+                .map(|row| row.action)
+                .collect()
+        })
+    };
+    let key = |text: &str| -> DragKey { text.parse().unwrap() };
+    assert_eq!(shown(&window), DragActionId::ALL);
+
+    // The search answers by name, title, category and key spelling.
+    search(&mut window, "scale");
+    assert_eq!(
+        shown(&window),
+        [
+            DragActionId::Scale,
+            DragActionId::ScaleSlider,
+            DragActionId::BaseScale,
+            DragActionId::BaseScaleSlider,
+            DragActionId::MoveScale,
+            DragActionId::MarqueeZoom
+        ]
+    );
+    window.read(|view, _| assert_eq!(view.shortcut_tab(), SubTab::Drags));
+    search(&mut window, "Ctrl+LeftButton");
+    assert_eq!(shown(&window), [DragActionId::ScaleSlider]);
+    window.read(|view, cx| assert_eq!(view.status(cx), "1 match"));
+    search(&mut window, "zoom to a region");
+    assert_eq!(shown(&window), [DragActionId::MarqueeZoom]);
+    ask(&mut window, "no such drag");
+    assert!(shown(&window).is_empty());
+    window.update(|view, window, cx| view.clear_search(window, cx));
+    assert_eq!(shown(&window), DragActionId::ALL);
+    window.update(|view, window, cx| {
+        let palette = Palette::new(&view.theme);
+        let row = view
+            .model
+            .read(cx)
+            .shortcuts()
+            .drag_action(DragActionId::Scale);
+        assert_eq!(
+            node(view.drag_row(&row, false, palette, window, cx)),
+            named(Role::Group, "Zoom")
+        );
+    });
+
+    // One button: a middle-button drag starts Zoom.
+    let middle = key("MiddleButton");
+    window.update(|view, window, cx| view.record_drag(DragActionId::Scale, window, cx));
+    window.draw();
+    window.update(|view, window, _| assert!(view.shortcuts.drags.pad.is_focused(window)));
+    window.update(|view, window, cx| {
+        view.drag_pad_pressed(
+            &mouse_down(MouseButton::Middle, plain(), 5.0, 5.0),
+            window,
+            cx,
+        );
+        // Nothing binds while a button is down.
+        assert_eq!(view.shortcuts.drags.recording(), Some(DragActionId::Scale));
+        view.drag_pad_released(&mouse_up(MouseButton::Middle, 5.0, 5.0), window, cx);
+    });
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("MiddleButton now starts Zoom.")
+    );
+    assert_eq!(
+        current(&window).drag_action(DragActionId::Scale).key,
+        middle
+    );
+    app.run_until_parked();
+    reader.read(|view, _| {
+        assert_eq!(view.input().drag_keymap().key(DragActionId::Scale), middle);
+    });
+    let saved = written_keymap(&keymap);
+    assert!(
+        saved.contains("[DragActions]") && saved.contains("MiddleButton"),
+        "{saved}"
+    );
+
+    // Two buttons, pressed before the first is released, with modifiers: the
+    // key commits when the last comes up.
+    let chord = key("Ctrl+LeftButton+RightButton");
+    let control = gpui_kit::Modifiers {
+        control: true,
+        ..plain()
+    };
+    window.update(|view, window, cx| {
+        view.record_drag(DragActionId::BaseScale, window, cx);
+        view.drag_pad_pressed(
+            &mouse_down(MouseButton::Left, control, 5.0, 5.0),
+            window,
+            cx,
+        );
+        view.drag_pad_pressed(
+            &mouse_down(MouseButton::Right, control, 5.0, 5.0),
+            window,
+            cx,
+        );
+        view.drag_pad_released(&mouse_up(MouseButton::Left, 5.0, 5.0), window, cx);
+        assert_eq!(
+            view.shortcuts.drags.recording(),
+            Some(DragActionId::BaseScale)
+        );
+        view.drag_pad_released(&mouse_up(MouseButton::Right, 5.0, 5.0), window, cx);
+        assert_eq!(view.shortcuts.drags.recording(), None);
+    });
+    assert_eq!(
+        current(&window).drag_action(DragActionId::BaseScale).key,
+        chord
+    );
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Ctrl+LeftButton+RightButton now starts Zoom the book's base scale.")
+    );
+
+    // Escape cancels and the window stays open. The row is searched up so
+    // that the recorder is on screen.
+    search(&mut window, "flip top");
+    window.update(|view, window, cx| view.record_drag(DragActionId::FlipVertical, window, cx));
+    window.draw();
+    window.simulate_keystroke("escape");
+    window.read(|view, _| assert_eq!(view.shortcuts.drags.recording(), None));
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Nothing changed for Flip top to bottom.")
+    );
+    assert!(app.windows().contains(&window.handle().into()));
+    assert!(
+        !current(&window)
+            .drag_action(DragActionId::FlipVertical)
+            .changed
+    );
+
+    // Shift+LeftButton belongs to Rotate. Cancel keeps it there, and Reassign
+    // takes it, naming both actions.
+    let shift = gpui_kit::Modifiers {
+        shift: true,
+        ..plain()
+    };
+    let record_shift_left = |window: &mut TestAppWindow<SettingsWindow>| {
+        window.update(|view, window, cx| {
+            view.record_drag(DragActionId::MarqueeZoom, window, cx);
+            view.drag_pad_pressed(&mouse_down(MouseButton::Left, shift, 5.0, 5.0), window, cx);
+            view.drag_pad_released(&mouse_up(MouseButton::Left, 5.0, 5.0), window, cx);
+        });
+        window.draw();
+    };
+    search(&mut window, "zoom to a region");
+    record_shift_left(&mut window);
+    window.read(|view, _| {
+        assert_eq!(
+            view.drag_conflict(),
+            Some((key("Shift+LeftButton"), vec![DragActionId::Angle]))
+        );
+    });
+    window.update(|view, window, _| assert!(view.shortcuts.drags.reassign.is_focused(window)));
+    // While a conflict waits, buttons on the pad do nothing.
+    window.update(|view, window, cx| {
+        view.drag_pad_pressed(
+            &mouse_down(MouseButton::Middle, plain(), 5.0, 5.0),
+            window,
+            cx,
+        );
+        view.drag_pad_released(&mouse_up(MouseButton::Middle, 5.0, 5.0), window, cx);
+        assert!(view.drag_conflict().is_some());
+        view.resolve_drag(false, window, cx);
+    });
+    assert_eq!(
+        current(&window).drag_action(DragActionId::Angle).key,
+        key("Shift+LeftButton")
+    );
+    assert_eq!(
+        current(&window).drag_action(DragActionId::MarqueeZoom).key,
+        DragKey::NONE
+    );
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Nothing changed for Zoom to a region.")
+    );
+    record_shift_left(&mut window);
+    activate_focused(&mut window);
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Shift+LeftButton now starts Zoom to a region and no longer starts Rotate.")
+    );
+    let editor = current(&window);
+    assert_eq!(editor.drag_action(DragActionId::Angle).key, DragKey::NONE);
+    assert!(editor.drag_action(DragActionId::Angle).changed);
+    assert_eq!(
+        editor.drag_action(DragActionId::MarqueeZoom).key,
+        key("Shift+LeftButton")
+    );
+    app.run_until_parked();
+    reader.read(|view, _| {
+        let keys = view.input().drag_keymap();
+        assert_eq!(keys.key(DragActionId::Angle), DragKey::NONE);
+        assert_eq!(keys.key(DragActionId::MarqueeZoom), key("Shift+LeftButton"));
+    });
+
+    // Clear and Reset, one row at a time, by keyboard.
+    window.update(|view, window, cx| view.clear_search(window, cx));
+    window.draw();
+    window.update(|view, window, cx| {
+        view.shortcuts.drags.clear[DragActionId::ALL
+            .iter()
+            .position(|action| *action == DragActionId::Scale)
+            .unwrap()]
+        .focus(window, cx);
+    });
+    activate_focused(&mut window);
+    assert_eq!(notice(&window).as_deref(), Some("Zoom has no drag key."));
+    assert_eq!(
+        current(&window).drag_action(DragActionId::Scale).key,
+        DragKey::NONE
+    );
+    window.update(|view, window, cx| view.reset_drag(DragActionId::Angle, window, cx));
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Rotate starts with Shift+LeftButton again.")
+    );
+    window.update(|view, window, cx| view.reset_drag(DragActionId::Scale, window, cx));
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Zoom starts with no drag key again.")
+    );
+
+    // Reset all drag actions leaves shortcuts, gestures, tap zones and the
+    // grid alone, in readers and in the file.
+    let rotate = first_slot(CommandId::RotateRight);
+    let first = first_slot(CommandId::FirstPage);
+    let grid = TapZoneGrid::new(0.35, 0.5, None, true).unwrap();
+    edit_shortcuts(&mut app, |editor| {
+        editor.bind(rotate, trigger("Shift+Q"), lt_input::Resolution::Refuse)?;
+        editor.bind_gesture(rotate, "DU".parse().unwrap(), lt_input::Resolution::Refuse)?;
+        editor.bind_tap(first, TapZone::Center, lt_input::Resolution::Refuse)?;
+        Ok(editor.set_tap_grid(grid)?)
+    });
+    window.draw();
+    assert!(current(&window).has_drag_changes());
+    window.update(|view, window, cx| view.shortcuts.drags.reset_all.focus(window, cx));
+    activate_focused(&mut window);
+    app.run_until_parked();
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Every drag action has NeeView's key again.")
+    );
+    let editor = current(&window);
+    assert!(!editor.has_drag_changes());
+    assert!(editor.has_shortcut_changes());
+    assert_eq!(editor.gestures_for(rotate), ["DU".parse().unwrap()]);
+    assert_eq!(editor.taps_for(first), [TapZone::Center]);
+    assert_eq!(editor.tap_grid(), &grid);
+    reader.read(|view, _| {
+        assert_eq!(
+            view.input().drag_keymap().key(DragActionId::BaseScale),
+            DragKey::NONE
+        );
+        assert_eq!(view.input().tap_grid(), &grid);
+    });
+    let saved = written_keymap(&keymap);
+    assert!(!saved.contains("[DragActions]"), "{saved}");
+    for section in ["[Shortcuts]", "[Gestures]", "[TapZones]", "[TapGrid]"] {
+        assert!(saved.contains(section), "{section}: {saved}");
+    }
+    // With nothing changed, there is no Reset all to press.
+    window.update(|view, window, cx| {
+        let editor = view.model.read(cx).shortcuts();
+        assert!(!editor.has_drag_changes());
+        let _ = window;
+    });
+}
+
+#[test]
+fn mouse_gestures_are_typed_or_drawn_checked_resolved_removed_and_reset() {
+    use lt_input::{Gesture, Stroke, TapZone, TapZoneGrid, editor::first_slot};
+    let mut app = TestApp::new();
+    let (_directory, keymap, reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Gestures);
+    let rotate = first_slot(CommandId::RotateRight);
+    let reload = first_slot(CommandId::ReloadBook);
+    let first = first_slot(CommandId::FirstPage);
+    let last = first_slot(CommandId::LastPage);
+    let gesture = |text: &str| -> Gesture { text.parse().unwrap() };
+    let shown = |window: &TestAppWindow<SettingsWindow>| -> Vec<lt_input::Slot> {
+        window.read(|view, cx| {
+            view.visible_gestures(cx)
+                .iter()
+                .map(|row| row.slot)
+                .collect()
+        })
+    };
+    let every = current(&window).shortcuts().len();
+    assert_eq!(shown(&window).len(), every);
+
+    // The search answers by command, ID, and by gesture letters.
+    search(&mut window, "view.rotate.right");
+    assert_eq!(shown(&window), [rotate]);
+    search(&mut window, "UD");
+    assert!(shown(&window).contains(&reload));
+    assert!(!shown(&window).contains(&rotate));
+    search(&mut window, "Gesture:UD");
+    assert!(shown(&window).contains(&reload));
+    ask(&mut window, "zzz-nothing");
+    assert!(shown(&window).is_empty());
+    search(&mut window, "view.rotate.right");
+
+    // Typed strokes: Backspace takes one away, Enter confirms.
+    window.update(|view, window, cx| view.record_gesture(rotate, window, cx));
+    window.draw();
+    window.update(|view, window, _| assert!(view.shortcuts.gestures.pad.is_focused(window)));
+    let strokes = |window: &TestAppWindow<SettingsWindow>| -> Vec<Stroke> {
+        window.read(|view, _| view.shortcuts.gestures.strokes().unwrap().to_vec())
+    };
+    window.simulate_keystrokes("d u u");
+    assert_eq!(strokes(&window), [Stroke::Down, Stroke::Up, Stroke::Up]);
+    // UU cannot be drawn: the pad says so and stays open.
+    window.simulate_keystroke("enter");
+    window.read(|view, _| {
+        let error = view.error.as_deref().unwrap();
+        assert!(error.contains("repeat U"), "{error}");
+        assert_eq!(view.shortcuts.gestures.recording(), Some(rotate));
+    });
+    window.simulate_keystroke("backspace");
+    assert_eq!(strokes(&window), [Stroke::Down, Stroke::Up]);
+    window.read(|view, _| assert_eq!(view.error, None));
+    window.simulate_keystroke("enter");
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Gesture:DU now runs Rotate right.")
+    );
+    assert_eq!(current(&window).gestures_for(rotate), [gesture("DU")]);
+    app.run_until_parked();
+    reader.read(|view, _| {
+        assert_eq!(
+            view.input().keymap().gesture(&gesture("DU")).unwrap().slot,
+            rotate
+        );
+    });
+    assert!(written_keymap(&keymap).contains("[Gestures]"));
+
+    // C alone, a stroke after C, and an empty gesture are refused with their
+    // reasons.
+    search(&mut window, "page.first");
+    let preset_first = current(&window).gestures_for(first).to_vec();
+    for (typed, reason) in [
+        ("c", "cannot start with C"),
+        ("u c d", "ends on C"),
+        ("", "needs a stroke"),
+    ] {
+        window.update(|view, window, cx| view.record_gesture(first, window, cx));
+        window.draw();
+        if !typed.is_empty() {
+            window.simulate_keystrokes(typed);
+        }
+        window.simulate_keystroke("enter");
+        window.read(|view, _| {
+            let error = view.error.as_deref().unwrap();
+            assert!(error.contains(reason), "{typed}: {error}");
+            assert_eq!(view.shortcuts.gestures.recording(), Some(first), "{typed}");
+        });
+        assert_eq!(current(&window).gestures_for(first), preset_first);
+    }
+    // Escape cancels.
+    window.simulate_keystroke("escape");
+    window.read(|view, _| {
+        assert_eq!(view.shortcuts.gestures.recording(), None);
+        assert_eq!(view.error, None);
+    });
+    assert!(app.windows().contains(&window.handle().into()));
+
+    // Drawing with the pointer: down, then right.
+    search(&mut window, "page.first");
+    window.update(|view, window, cx| view.record_gesture(first, window, cx));
+    window.draw();
+    window.update(|view, window, cx| {
+        view.gesture_pad_pressed(
+            &mouse_down(MouseButton::Right, plain(), 100.0, 100.0),
+            window,
+            cx,
+        );
+        view.gesture_pad_moved(&mouse_move(MouseButton::Right, 100.0, 140.0), window, cx);
+        view.gesture_pad_moved(&mouse_move(MouseButton::Right, 160.0, 140.0), window, cx);
+        let live = view.shortcuts.gestures.strokes().unwrap();
+        assert_eq!(live, [Stroke::Down, Stroke::Right]);
+        view.gesture_pad_released(&mouse_up(MouseButton::Right, 160.0, 140.0), window, cx);
+    });
+    assert!(
+        current(&window)
+            .gestures_for(first)
+            .contains(&gesture("DR"))
+    );
+    assert_eq!(
+        notice(&window),
+        Some(format!("Gesture:DR now runs {}.", title(&window, first)))
+    );
+    // A second button's click ends it with C.
+    window.update(|view, window, cx| {
+        view.record_gesture(last, window, cx);
+        view.gesture_pad_pressed(
+            &mouse_down(MouseButton::Right, plain(), 100.0, 100.0),
+            window,
+            cx,
+        );
+        view.gesture_pad_moved(&mouse_move(MouseButton::Right, 100.0, 140.0), window, cx);
+        view.gesture_pad_pressed(
+            &mouse_down(MouseButton::Left, plain(), 100.0, 140.0),
+            window,
+            cx,
+        );
+        view.gesture_pad_released(&mouse_up(MouseButton::Left, 100.0, 140.0), window, cx);
+        assert_eq!(view.shortcuts.gestures.recording(), Some(last));
+        view.gesture_pad_released(&mouse_up(MouseButton::Right, 100.0, 140.0), window, cx);
+    });
+    assert!(current(&window).gestures_for(last).contains(&gesture("DC")));
+    // A press that draws nothing records nothing.
+    window.update(|view, window, cx| {
+        view.record_gesture(first, window, cx);
+        view.gesture_pad_pressed(
+            &mouse_down(MouseButton::Right, plain(), 10.0, 10.0),
+            window,
+            cx,
+        );
+        view.gesture_pad_released(&mouse_up(MouseButton::Right, 10.0, 10.0), window, cx);
+        assert_eq!(view.shortcuts.gestures.recording(), Some(first));
+        view.cancel_gesture_recording(window, cx);
+    });
+
+    // UD belongs to Reload. Cancel keeps it there; Reassign takes it.
+    search(&mut window, "view.rotate.right");
+    let type_ud = |window: &mut TestAppWindow<SettingsWindow>| {
+        window.update(|view, window, cx| view.record_gesture(rotate, window, cx));
+        window.draw();
+        window.simulate_keystrokes("u d enter");
+        window.draw();
+    };
+    type_ud(&mut window);
+    window.read(|view, _| {
+        assert_eq!(view.gesture_conflict(), Some((gesture("UD"), vec![reload])));
+    });
+    window.update(|view, window, _| assert!(view.shortcuts.gestures.reassign.is_focused(window)));
+    window.simulate_keystroke("escape");
+    assert_eq!(current(&window).gestures_for(rotate), [gesture("DU")]);
+    assert!(!current(&window).gesture_binding(reload).modified);
+    type_ud(&mut window);
+    activate_focused(&mut window);
+    assert_eq!(
+        notice(&window),
+        Some(format!(
+            "Gesture:UD now runs {} and no longer runs {}.",
+            title(&window, rotate),
+            title(&window, reload)
+        ))
+    );
+    let editor = current(&window);
+    assert_eq!(editor.gestures_for(rotate), [gesture("DU"), gesture("UD")]);
+    assert!(editor.gesture_binding(reload).gestures.is_empty());
+    assert!(editor.gesture_binding(reload).modified);
+    app.run_until_parked();
+    reader.read(|view, _| {
+        assert_eq!(
+            view.input().keymap().gesture(&gesture("UD")).unwrap().slot,
+            rotate
+        );
+    });
+
+    // A chip removes its gesture, Reset returns a row to the preset.
+    window.update(|view, window, cx| {
+        view.shortcuts.gestures.remove[&(rotate, gesture("UD"))].focus(window, cx);
+    });
+    window.draw();
+    activate_focused(&mut window);
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Gesture:UD no longer runs Rotate right.")
+    );
+    assert_eq!(current(&window).gestures_for(rotate), [gesture("DU")]);
+    window.update(|view, window, cx| view.reset_gesture(reload, window, cx));
+    assert_eq!(
+        notice(&window),
+        Some(format!(
+            "{} has the preset's gestures again.",
+            title(&window, reload)
+        ))
+    );
+    assert!(!current(&window).gesture_binding(reload).modified);
+
+    // Reset all gestures leaves the other sections alone.
+    let grid = TapZoneGrid::new(0.35, 0.5, None, true).unwrap();
+    edit_shortcuts(&mut app, |editor| {
+        editor.bind(rotate, trigger("Shift+Q"), lt_input::Resolution::Refuse)?;
+        editor.bind_drag(
+            lt_input::DragActionId::Scale,
+            "MiddleButton".parse().unwrap(),
+            lt_input::Resolution::Refuse,
+        )?;
+        editor.bind_tap(first, TapZone::Center, lt_input::Resolution::Refuse)?;
+        Ok(editor.set_tap_grid(grid)?)
+    });
+    window.draw();
+    window.update(|view, window, cx| view.shortcuts.gestures.reset_all.focus(window, cx));
+    activate_focused(&mut window);
+    app.run_until_parked();
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Every mouse gesture follows the preset again.")
+    );
+    let editor = current(&window);
+    assert!(!editor.has_gesture_changes());
+    assert!(editor.has_shortcut_changes() && editor.has_drag_changes() && editor.has_tap_changes());
+    assert_eq!(editor.tap_grid(), &grid);
+    let saved = written_keymap(&keymap);
+    assert!(!saved.contains("[Gestures]"), "{saved}");
+    for section in ["[Shortcuts]", "[DragActions]", "[TapZones]", "[TapGrid]"] {
+        assert!(saved.contains(section), "{section}: {saved}");
+    }
+    reader.read(|view, _| {
+        assert!(view.input().keymap().gesture(&gesture("DU")).is_none());
+    });
+}
+
+#[test]
+fn tap_zone_grid_edits_apply_to_readers_save_and_preview_both_directions() {
+    use lt_input::{TapRect, TapZone, TapZoneGrid};
+    let mut app = TestApp::new();
+    let (_directory, keymap, reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Taps);
+    let grid = |window: &TestAppWindow<SettingsWindow>| *current(window).tap_grid();
+    assert_eq!(grid(&window), TapZoneGrid::neeview());
+    window.update(|view, window, cx| {
+        let palette = Palette::new(&view.theme);
+        assert_eq!(
+            node(view.tap_grid_card(palette, window, cx)),
+            named(Role::Group, "Tap-zone grid")
+        );
+    });
+    // Nothing to reset yet: no Reset grid button to focus.
+    let step = |window: &mut TestAppWindow<SettingsWindow>, edge: Edge, steps: i32| {
+        window.update(|view, _, cx| view.step_tap_grid(edge, steps, cx));
+        window.draw();
+    };
+
+    // The column split steps by 5%, from the keyboard and by the buttons.
+    window.update(|view, window, cx| view.shortcuts.taps.grid.column.focus(window, cx));
+    window.simulate_keystroke("right");
+    assert!(close(grid(&window).column(), 0.55));
+    assert_eq!(notice(&window).as_deref(), Some("Column split is now 55%."));
+    window.simulate_keystroke("left");
+    window.simulate_keystroke("left");
+    assert!(close(grid(&window).column(), 0.45));
+    window.simulate_keystroke("down");
+    assert!(close(grid(&window).column(), 0.40));
+    app.run_until_parked();
+    reader.read(|view, _| {
+        assert!(close(view.input().tap_grid().column(), 0.40));
+        // 45% is now in the right-hand zones.
+        assert_eq!(view.input().tap_grid().at(0.45, 0.9), TapZone::R2);
+    });
+    let saved = written_keymap(&keymap);
+    assert!(saved.contains("[TapGrid]"), "{saved}");
+
+    // The split stops short of the view's edges.
+    for _ in 0..12 {
+        step(&mut window, Edge::Column, -1);
+    }
+    assert!(close(grid(&window).column(), 0.05));
+    assert!(notice(&window).unwrap().contains("cannot go further"));
+    step(&mut window, Edge::Row, 1);
+    assert!(close(grid(&window).row(), 0.55));
+    for _ in 0..12 {
+        step(&mut window, Edge::Row, 1);
+    }
+    assert!(close(grid(&window).row(), 0.95));
+
+    // Reset grid returns NeeView's, and with it the button.
+    window.draw();
+    window.update(|view, window, cx| view.shortcuts.taps.grid.reset.focus(window, cx));
+    activate_focused(&mut window);
+    assert_eq!(grid(&window), TapZoneGrid::neeview());
+    assert!(!current(&window).has_changes());
+    assert!(!written_keymap(&keymap).contains("[TapGrid]"));
+
+    // Mirroring for right-to-left books, from the keyboard.
+    window.update(|view, window, cx| view.shortcuts.taps.grid.mirror.focus(window, cx));
+    activate_focused(&mut window);
+    assert!(grid(&window).mirrors_rtl());
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Right-to-left books mirror the grid.")
+    );
+    app.run_until_parked();
+    reader.read(|view, _| assert!(view.input().tap_grid().mirrors_rtl()));
+
+    // The centre zone goes off and comes back as NeeView has it.
+    window.update(|view, window, cx| view.shortcuts.taps.grid.center.focus(window, cx));
+    activate_focused(&mut window);
+    assert_eq!(grid(&window).center(), None);
+    assert!(grid(&window).mirrors_rtl());
+    app.run_until_parked();
+    reader.read(|view, _| assert_eq!(view.input().tap_grid().center(), None));
+    window.draw();
+    window.update(|view, window, cx| view.shortcuts.taps.grid.center.focus(window, cx));
+    activate_focused(&mut window);
+    assert_eq!(grid(&window).center(), TapZoneGrid::neeview().center());
+
+    // The centre's edges step too, and stop short of crossing.
+    step(&mut window, Edge::Left, 1);
+    assert!(close(grid(&window).center().unwrap().left, 0.35));
+    step(&mut window, Edge::Right, -1);
+    assert!(close(grid(&window).center().unwrap().right, 0.65));
+    step(&mut window, Edge::Top, 1);
+    assert!(close(grid(&window).center().unwrap().top, 0.05));
+    step(&mut window, Edge::Bottom, 1);
+    assert!(close(grid(&window).center().unwrap().bottom, 0.80));
+    for _ in 0..5 {
+        step(&mut window, Edge::Left, 1);
+    }
+    let rect = grid(&window).center().unwrap();
+    assert!(close(rect.left, 0.60), "{rect:?}");
+    window.read(|view, _| assert_eq!(view.error, None));
+    step(&mut window, Edge::Left, 1);
+    window.read(|view, _| {
+        let error = view.error.as_deref().unwrap();
+        assert!(error.starts_with("Center left:"), "{error}");
+    });
+    assert!(close(grid(&window).center().unwrap().left, 0.60));
+    step(&mut window, Edge::Top, 1);
+    window.read(|view, _| assert_eq!(view.error, None));
+    window.read(|view, cx| {
+        assert_eq!(
+            view.model
+                .read(cx)
+                .shortcuts()
+                .tap_grid()
+                .center()
+                .map(|r| r.top),
+            Some(0.10)
+        );
+    });
+    app.run_until_parked();
+    reader.read(|view, _| assert_eq!(view.input().tap_grid(), &grid(&window)));
+
+    // The preview shows a right-to-left book mirrored, only when the grid asks.
+    let sample = TapZoneGrid::new(
+        0.3,
+        0.5,
+        Some(TapRect {
+            left: 0.2,
+            top: 0.0,
+            right: 0.6,
+            bottom: 0.75,
+        }),
+        true,
+    )
+    .unwrap();
+    let ltr = preview_zones(&sample, false);
+    assert_eq!(ltr.quarters[0], (TapZone::L1, [0.0, 0.0, 0.3, 0.5]));
+    assert_eq!(ltr.quarters[3], (TapZone::R2, [0.3, 0.5, 0.7, 0.5]));
+    let center = ltr.center.unwrap();
+    for (got, want) in center.into_iter().zip([0.2, 0.0, 0.4, 0.75]) {
+        assert!(close(got, want), "{center:?}");
+    }
+    let rtl = preview_zones(&sample, true);
+    assert!(close(rtl.quarters[0].1[2], 0.7));
+    assert!(close(rtl.center.unwrap()[0], 0.4));
+    assert!(close(rtl.center.unwrap()[2], 0.4));
+    assert_eq!(
+        preview_zones(&TapZoneGrid::new(0.3, 0.5, None, false).unwrap(), true),
+        preview_zones(&TapZoneGrid::new(0.3, 0.5, None, false).unwrap(), false)
+    );
+    window.update(|view, window, cx| view.shortcuts.taps.grid.rtl.focus(window, cx));
+    activate_focused(&mut window);
+    window.read(|view, _| assert!(view.shortcuts.taps.rtl_preview));
+    window.update(|view, window, cx| view.shortcuts.taps.grid.ltr.focus(window, cx));
+    activate_focused(&mut window);
+    window.read(|view, _| assert!(!view.shortcuts.taps.rtl_preview));
+}
+
+#[test]
+fn tap_zone_bindings_add_resolve_remove_reset_and_follow_the_search() {
+    use lt_input::{Resolution, TapZone, TapZoneGrid, editor::first_slot};
+    let mut app = TestApp::new();
+    let (_directory, keymap, reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Taps);
+    let first = first_slot(CommandId::FirstPage);
+    let next = first_slot(CommandId::NextPage);
+    let rotate = first_slot(CommandId::RotateRight);
+    let shown = |window: &TestAppWindow<SettingsWindow>| -> Vec<lt_input::Slot> {
+        window.read(|view, cx| view.visible_taps(cx).iter().map(|row| row.slot).collect())
+    };
+    assert_eq!(shown(&window).len(), current(&window).shortcuts().len());
+
+    // The search answers by command and zone, with the grid still on show.
+    search(&mut window, "page.first");
+    assert_eq!(shown(&window), [first]);
+    search(&mut window, "TouchL1");
+    assert_eq!(shown(&window), [next]);
+    ask(&mut window, "zzz-nothing");
+    assert!(shown(&window).is_empty());
+    window.draw();
+    window.update(|view, window, cx| {
+        let palette = Palette::new(&view.theme);
+        assert_eq!(
+            node(view.tap_grid_card(palette, window, cx)),
+            named(Role::Group, "Tap-zone grid")
+        );
+    });
+    search(&mut window, "page.first");
+
+    // Zones are chosen with buttons: L1 is Next page's, so the choice waits.
+    let add = |window: &mut TestAppWindow<SettingsWindow>| {
+        window.update(|view, window, cx| {
+            view.shortcuts.taps.add[view.shortcuts.position(first)].focus(window, cx)
+        });
+        activate_focused(window);
+        window.draw();
+    };
+    add(&mut window);
+    window.read(|view, _| assert_eq!(view.shortcuts.taps.recording(), Some(first)));
+    window.update(|view, window, _| assert!(view.shortcuts.taps.zones[0].is_focused(window)));
+    activate_focused(&mut window);
+    window.read(|view, _| {
+        assert_eq!(view.tap_conflict(), Some((TapZone::L1, vec![next])));
+    });
+    window.update(|view, window, _| assert!(view.shortcuts.taps.reassign.is_focused(window)));
+    window.update(|view, window, cx| view.resolve_tap(false, window, cx));
+    assert!(current(&window).taps_for(first).is_empty());
+    assert_eq!(
+        notice(&window),
+        Some(format!("Nothing changed for {}.", title(&window, first)))
+    );
+    add(&mut window);
+    window.update(|view, window, cx| view.shortcuts.taps.zones[0].focus(window, cx));
+    activate_focused(&mut window);
+    activate_focused(&mut window);
+    assert_eq!(
+        notice(&window),
+        Some(format!(
+            "TouchL1 now runs {} and no longer runs {}.",
+            title(&window, first),
+            title(&window, next)
+        ))
+    );
+    assert_eq!(current(&window).taps_for(first), [TapZone::L1]);
+    assert_eq!(current(&window).taps_for(next), [TapZone::L2]);
+    app.run_until_parked();
+    reader.read(|view, _| {
+        assert_eq!(view.input().keymap().tap(TapZone::L1).unwrap().slot, first);
+    });
+    assert!(written_keymap(&keymap).contains("[TapZones]"));
+
+    // A free zone binds at once; the zone it already has says so.
+    window.update(|view, window, cx| {
+        view.record_tap(first, window, cx);
+        view.choose_tap_zone(TapZone::Center, window, cx);
+    });
+    assert_eq!(
+        notice(&window),
+        Some(format!("TouchCenter now runs {}.", title(&window, first)))
+    );
+    window.update(|view, window, cx| {
+        view.record_tap(first, window, cx);
+        view.choose_tap_zone(TapZone::Center, window, cx);
+    });
+    assert_eq!(
+        notice(&window),
+        Some(format!(
+            "TouchCenter already runs {}.",
+            title(&window, first)
+        ))
+    );
+    // Escape cancels the choice and the window stays open.
+    window.update(|view, window, cx| view.record_tap(first, window, cx));
+    window.draw();
+    window.simulate_keystroke("escape");
+    window.read(|view, _| assert_eq!(view.shortcuts.taps.recording(), None));
+    assert!(app.windows().contains(&window.handle().into()));
+
+    // A chip removes its zone; Reset returns the row to the preset.
+    window.update(|view, window, cx| {
+        view.shortcuts.taps.remove[&(first, TapZone::Center)].focus(window, cx);
+    });
+    window.draw();
+    activate_focused(&mut window);
+    assert_eq!(
+        notice(&window),
+        Some(format!(
+            "TouchCenter no longer runs {}.",
+            title(&window, first)
+        ))
+    );
+    assert_eq!(current(&window).taps_for(first), [TapZone::L1]);
+    window.update(|view, window, cx| view.reset_tap(first, window, cx));
+    assert_eq!(
+        notice(&window),
+        Some(format!(
+            "{} has the preset's tap zones again.",
+            title(&window, first)
+        ))
+    );
+    assert!(current(&window).taps_for(first).is_empty());
+    // Next page lost L1 to First page, and Reset does not give it back.
+    assert_eq!(current(&window).taps_for(next), [TapZone::L2]);
+    window.update(|view, window, cx| view.reset_tap(next, window, cx));
+    assert_eq!(current(&window).taps_for(next), [TapZone::L1, TapZone::L2]);
+
+    // Reset all tap zones leaves the rest alone.
+    let grid = TapZoneGrid::new(0.35, 0.5, None, true).unwrap();
+    edit_shortcuts(&mut app, |editor| {
+        editor.bind(rotate, trigger("Shift+Q"), Resolution::Refuse)?;
+        editor.bind_drag(
+            lt_input::DragActionId::Scale,
+            "MiddleButton".parse().unwrap(),
+            Resolution::Refuse,
+        )?;
+        editor.bind_gesture(rotate, "DU".parse().unwrap(), Resolution::Refuse)?;
+        editor.bind_tap(first, TapZone::Center, Resolution::Refuse)?;
+        Ok(editor.set_tap_grid(grid)?)
+    });
+    window.draw();
+    window.update(|view, window, cx| view.shortcuts.taps.reset_all.focus(window, cx));
+    activate_focused(&mut window);
+    app.run_until_parked();
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Every tap zone follows the preset again.")
+    );
+    let editor = current(&window);
+    assert!(!editor.has_tap_changes());
+    assert!(
+        editor.has_shortcut_changes() && editor.has_drag_changes() && editor.has_gesture_changes()
+    );
+    assert_eq!(editor.tap_grid(), &grid);
+    let saved = written_keymap(&keymap);
+    assert!(!saved.contains("[TapZones]"), "{saved}");
+    for section in ["[Shortcuts]", "[DragActions]", "[Gestures]", "[TapGrid]"] {
+        assert!(saved.contains(section), "{section}: {saved}");
+    }
+    reader.read(|view, _| assert_eq!(view.input().tap_grid(), &grid));
+}
+
+#[test]
+fn shortcut_sub_tab_rows_and_the_grid_preview_meet_wcag_on_every_theme() {
+    for (name, choice) in BUILT_INS {
+        let theme = theme(choice);
+        let ink = theme.color(ColorToken::OsdForeground);
+        let surface = over(theme.osd_background(BackgroundMode::Themed), 1.0, [0.0; 3]);
+        let current = over(theme.color(ColorToken::ListCurrentBackground), 1.0, surface);
+        for (fill, base) in [
+            ("quarter", over(ink, ZONE_FILL, surface)),
+            ("alternate quarter", over(ink, ZONE_ALTERNATE_FILL, surface)),
+            ("center", current),
+        ] {
+            let label = contrast(over(ink, 1.0, base), base);
+            assert!(label >= 4.5, "{name}: label on the {fill} is {label:.2}:1");
+            let outline = contrast(over(ink, alpha::HOVER_BORDER, base), base);
+            assert!(
+                outline >= 3.0,
+                "{name}: outline on the {fill} is {outline:.2}:1"
+            );
+        }
+    }
 }
