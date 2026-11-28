@@ -170,6 +170,9 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
                 return Err(ProviderError::Corrupt("a second PNG IHDR".into()));
             }
             b"IHDR" => canvas = Some((field(0), field(4))),
+            // A second one could lower the frame count after the controls
+            // it allowed were kept; the stream is not a valid APNG.
+            b"acTL" if !image_data && control.is_some() => return Ok(None),
             b"acTL" if !image_data => control = Some((field(0), field(4))),
             b"fcTL" => {
                 let frame = frame_control(&payload)?;

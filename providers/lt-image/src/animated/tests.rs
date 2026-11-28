@@ -387,6 +387,23 @@ fn apngs_past_the_frame_cap_open_as_stills() {
     assert_eq!(frames(cut[..cut.len() - 12].to_vec()), Ok(2));
     let cut = apng_of(3, 3);
     assert_eq!(frames(cut[..cut.len() - 12].to_vec()), Ok(2));
+    // A second `acTL` before the image data, which could lower the count
+    // after the controls it allowed were kept, leaves the file a still.
+    let file = apng_of(5, 5);
+    let actl = file
+        .windows(4)
+        .position(|window| window == b"acTL")
+        .unwrap()
+        - 4;
+    let second = [
+        &[0, 0, 0, 8][..],
+        b"acTL",
+        &[0, 0, 0, 2, 0, 0, 0, 0],
+        &[0; 4],
+    ]
+    .concat();
+    let doubled = [&file[..actl + 20], &second, &file[actl + 20..]].concat();
+    assert_eq!(frames(doubled), Err(ProviderError::Unsupported));
 }
 
 #[test]
@@ -547,7 +564,8 @@ fn tables(frames: u64, streams: u64) -> u64 {
 fn working_sets_count_frames_past_the_screen_and_each_codec_s_buffers() {
     let rgba = |frame: &Frame| u64::from(frame.width * frame.height * 4);
     // A GIF frame may be declared larger than its screen: its pixels and
-    // its plane of palette indices count, not the screen's.
+    // its plane of palette indices count, not the screen's, with the
+    // 8-byte plane of the first frame that the second outgrows.
     let frames = [
         Frame::solid(0, 0, 2, 2, RED, 10),
         Frame::solid(0, 0, 64, 64, BLUE, 10),
@@ -556,7 +574,7 @@ fn working_sets_count_frames_past_the_screen_and_each_codec_s_buffers() {
     let description = open(gif.clone()).unwrap().describe().unwrap();
     assert_eq!(
         description.peak_working_set,
-        2 * 16 + 64 * 64 * 4 + 64 * 64 + tables(2, 0) + (1 << 20)
+        2 * 16 + 64 * 64 * 4 + 8 + 64 * 64 + tables(2, 0) + (1 << 20)
     );
     // Declared 6000 by 6000, that frame needs more than the host allows,
     // so the GIF opens as a still.

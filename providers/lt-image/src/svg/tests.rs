@@ -1082,3 +1082,92 @@ fn text_within_text_is_never_laid_out() {
     assert_eq!(opened, Ok(()));
     assert!(took.as_secs_f64() < 1.0, "took {took:?}");
 }
+
+/// Opens `svg` on a thread, giving up after `seconds`: `None` when it is
+/// still running.
+fn within(seconds: f64, svg: String) -> Option<Result<(), ProviderError>> {
+    let start = std::time::Instant::now();
+    let opening = std::thread::spawn(move || open(&svg).map(|_| ()));
+    while !opening.is_finished() {
+        if start.elapsed().as_secs_f64() > seconds {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Some(
+        opening
+            .join()
+            .unwrap_or(Err(ProviderError::Corrupt("panicked".into()))),
+    )
+}
+
+#[test]
+fn a_copied_element_never_shadows_the_id_usvg_links() {
+    // usvg drops the ids of what a `use` copies, so `p2` links to the
+    // pattern in `defs`, whose templates loop: usvg's walk never ended.
+    let looped = svg_of(
+        r##"<defs><pattern id="p1" xlink:href="#p2"/><pattern id="p2" xlink:href="#p3"/><pattern id="p3" xlink:href="#p2" width="2" height="2"><rect width="1" height="1"/></pattern></defs><metadata><g id="wrap"><pattern id="p2" width="1" height="1"/></g></metadata><use href="#wrap"/><rect width="5" height="5" fill="url(#p1)"/>"##,
+    );
+    assert_eq!(
+        within(2.0, looped),
+        Some(Err(ProviderError::Corrupt(
+            "SVG references form a cycle".into()
+        )))
+    );
+    // A pattern of 400 squares filling 1,200 shapes, shadowed by an empty
+    // copy: 148.4 MiB held against a 16.6 MiB credit.
+    let shadowed = svg_of(&format!(
+        r##"<defs><pattern id="p" width="1" height="1">{}</pattern></defs><metadata><g id="wrap"><pattern id="p"/></g></metadata><use href="#wrap"/>{}"##,
+        r#"<rect width="1" height="1"/>"#.repeat(400),
+        r#"<rect width="5" height="5" fill="url(#p)"/>"#.repeat(1200)
+    ));
+    assert_eq!(
+        within(5.0, shadowed),
+        Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+    );
+}
+
+/// A resource of kind `kind`, which nothing uses, holding `l0` and `use`
+/// fan-outs of `fans` copies each, `l1` to `ln`.
+fn unused_fan_out(kind: &str, l0: &str, fans: &[usize]) -> String {
+    let mut body = format!(r#"<{kind} id="unused"><g id="l0">{l0}</g>"#);
+    for (level, &copies) in fans.iter().enumerate() {
+        body += &format!(
+            r#"<g id="l{}">{}</g>"#,
+            level + 1,
+            format!(r##"<use href="#l{level}"/>"##).repeat(copies)
+        );
+    }
+    body += &format!("</{kind}>");
+    svg_of(&body)
+}
+
+#[test]
+fn every_use_within_a_resource_is_copied_whether_or_not_it_is_used() {
+    // 20,000 copies of an 8 KiB style: 174.3 MiB held against 16.1 MiB.
+    let style = format!(
+        r#"<rect width="1" height="1" style="font-family:{}"/>"#,
+        "a".repeat(8192)
+    );
+    assert_eq!(
+        within(5.0, unused_fan_out("pattern", &style, &[10, 10, 10, 20])),
+        Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+    );
+    // 1,000 copies of a style that errs at each of 2,000 values, parsed
+    // again for each copy: it ran past 30 s.
+    let erring = format!(r#"<g style="a:{}"/>"#, "1 ".repeat(2000));
+    for kind in [
+        "pattern",
+        "mask",
+        "clipPath",
+        "filter",
+        "marker",
+        "linearGradient",
+    ] {
+        assert_eq!(
+            within(2.0, unused_fan_out(kind, &erring, &[10, 10, 10])),
+            Some(Err(ProviderError::LimitExceeded(Limit::Deadline))),
+            "{kind}"
+        );
+    }
+}

@@ -534,9 +534,8 @@ pub struct Player<F, C> {
     store: FrameStore<F>,
     clock: C,
     released: Vec<F>,
-    /// The frame [`Self::frame`] last returned while playing, which is on
-    /// screen; `None` after a failed decode or a pause, when no catch-up
-    /// is owed.
+    /// The frame [`Self::frame`] last returned, which is on screen, or the
+    /// one it last failed to decode, which is owed no catch-up.
     shown: Option<usize>,
 }
 
@@ -604,7 +603,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
                         decoded.push(index);
                     }
                     Err(error) => {
-                        self.shown = None;
+                        self.shown = Some(current);
                         let dropped = decoded
                             .into_iter()
                             .filter_map(|index| self.store.take(index));
@@ -624,14 +623,18 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
     }
 
     /// When the frame on screen gives way to another, on the player's
-    /// clock; `None` when no timer is needed. A frame that came due while
-    /// [`Self::frame`] decoded is due now, even when it is the last one.
+    /// clock; `None` when no timer is needed. While playing, a frame that
+    /// came due since [`Self::frame`] last returned one is due now: one
+    /// that came due while it decoded, even the last, and the frame a play
+    /// resumes or starts again on.
     #[must_use]
     pub fn next_change(&self) -> Option<Duration> {
         let now = self.clock.now();
-        if self
-            .shown
-            .is_some_and(|shown| shown != self.timeline.frame(now))
+        let playing = self.timeline.playback() == Playback::Playing;
+        if playing
+            && self
+                .shown
+                .is_some_and(|shown| shown != self.timeline.frame(now))
         {
             return Some(now);
         }
@@ -646,15 +649,11 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
     /// Holds the frame on screen.
     pub fn pause(&mut self) {
         self.timeline.pause(self.clock.now());
-        self.shown = None;
     }
 
     /// Plays when paused and pauses when playing.
     pub fn toggle(&mut self) {
         self.timeline.toggle(self.clock.now());
-        if self.timeline.playback() != Playback::Playing {
-            self.shown = None;
-        }
     }
 
     /// Frames a ring evicted, or a failed [`Self::frame`] dropped, since

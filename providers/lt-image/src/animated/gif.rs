@@ -148,6 +148,43 @@ impl Extensions {
     }
 }
 
+/// The plane of palette indices RGBA output decodes through. The gif crate
+/// keeps it for the decoder's life and grows it with `Vec::resize`, never
+/// shrinking it: a byte a pixel for a frame, a row's for an interlaced one,
+/// which it decodes a row at a time. Growing past its capacity holds the
+/// old block beside one at least twice as large.
+#[derive(Debug, Default)]
+pub(super) struct Plane {
+    len: u64,
+    capacity: u64,
+    peak: u64,
+}
+
+impl Plane {
+    /// Grows the plane as decoding the next frame does.
+    pub(super) fn frame(&mut self, width: u16, height: u16, interlaced: bool) {
+        let need = if interlaced {
+            u64::from(width)
+        } else {
+            u64::from(width) * u64::from(height)
+        };
+        if need <= self.len {
+            return;
+        }
+        self.len = need;
+        if need > self.capacity {
+            let grown = (self.capacity * 2).max(need).max(8);
+            self.peak = self.peak.max(self.capacity + grown);
+            self.capacity = grown;
+        }
+    }
+
+    /// The most the plane holds at once.
+    pub(super) const fn peak(&self) -> u64 {
+        self.peak
+    }
+}
+
 fn byte(reader: &mut impl Read) -> Option<u8> {
     let mut byte = [0];
     reader.read_exact(&mut byte).ok()?;
@@ -174,22 +211,26 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         return Ok(None);
     }
     let mut frames = Vec::new();
+    let mut plane = Plane::default();
     loop {
         match decoder.next_frame_info() {
-            Ok(Some(frame)) => frames.push(FrameInfo {
-                x: u32::from(frame.left),
-                y: u32::from(frame.top),
-                width: u32::from(frame.width),
-                height: u32::from(frame.height),
-                timing: FrameTiming {
-                    delay_ms: u32::from(frame.delay) * 10,
-                    disposal: match frame.dispose {
-                        DisposalMethod::Any | DisposalMethod::Keep => Disposal::None,
-                        DisposalMethod::Background => Disposal::Background,
-                        DisposalMethod::Previous => Disposal::Previous,
+            Ok(Some(frame)) => frames.push({
+                plane.frame(frame.width, frame.height, frame.interlaced);
+                FrameInfo {
+                    x: u32::from(frame.left),
+                    y: u32::from(frame.top),
+                    width: u32::from(frame.width),
+                    height: u32::from(frame.height),
+                    timing: FrameTiming {
+                        delay_ms: u32::from(frame.delay) * 10,
+                        disposal: match frame.dispose {
+                            DisposalMethod::Any | DisposalMethod::Keep => Disposal::None,
+                            DisposalMethod::Background => Disposal::Background,
+                            DisposalMethod::Previous => Disposal::Previous,
+                        },
+                        blend: Blend::Over,
                     },
-                    blend: Blend::Over,
-                },
+                }
             }),
             Ok(None) => break,
             // The frame being skipped when the stream broke is incomplete.
@@ -202,13 +243,7 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
             break;
         }
     }
-    // RGBA output decodes through a plane of palette indices, a byte a pixel.
-    let plane = frames
-        .iter()
-        .map(|frame| u64::from(frame.width) * u64::from(frame.height))
-        .max()
-        .unwrap_or(0);
-    let staging = plane.saturating_add(extensions);
+    let staging = plane.peak().saturating_add(extensions);
     Ok(Some(Animation {
         width,
         height,

@@ -56,12 +56,18 @@ description and the copy `describe` returns: at the 65,536-frame cap, 1 by
 1 sessions with unpriced tables had held 2.6 MB (GIF), 3.5 MB (APNG) and
 9.0 MB (WebP) against about 1 MB declared. An APNG keeps only the
 controls its `acTL` declares: a 1 by 1 file declaring 2 of 65,536 had
-held 2.8 MB against 1.05 MB. The scan stops
+held 2.8 MB against 1.05 MB. A second `acTL` before the image data could
+lower that count after the controls the first allowed were kept, so such a
+file is not a valid APNG and opens as a still. The scan stops
 at the frame past the cap and answers `unsupported`, rather than reading
 the stop as a cut stream. A GIF frame may be larger
 than its screen, so its largest frame counts, with the plane of palette
 indices it decodes through; the frame decodes straight into the session's
-buffer. The png crate expands each APNG frame into a buffer the size of the
+buffer. The gif crate grows that plane, a byte a pixel or a row for an
+interlaced frame, by doubling, holding the old one beside the new while it
+copies, so the scan follows its growth frame by frame and prices its peak.
+Frames that each needed a little more than the last had held 132.1 MiB
+against 109.0 MiB declared; such a file now opens as a still. The png crate expands each APNG frame into a buffer the size of the
 whole image, sized from the first `IHDR`, so a second `IHDR` is `corrupt`
 and the decoder's header must give the priced canvas before it allocates
 any rows. Every container's frame buffer, and the area a
@@ -186,9 +192,13 @@ working set answers `unsupported`.
   handed back, so its atlas copy can be released, and so is each frame a
   failed lookahead decoded, so the ring never passes its slots. `release`
   empties the store when the page is left or the book closes.
-- **Late frames.** A frame that comes due while `Player::frame` decodes,
-  even a finite animation's last, makes `next_change` due at once. A
-  failed decode or a pause owes no such update, so no timer spins.
+- **Late frames.** While playing, a frame other than the one on screen
+  that is due makes `next_change` due at once: one that came due while
+  `Player::frame` decoded, even a finite animation's last, the frame a play
+  resumes on, and frame 0 when a played-out animation starts again. A pause
+  keeps the frame on screen, so resuming had waited out the next frame's
+  delay instead. Nothing is owed while paused, nor for a frame whose decode
+  failed, so no timer spins.
 - **Settings.** `Image.Standard.IsAnimatedGifEnabled`,
   `IsAnimatedPngEnabled` and `IsAnimatedWebpEnabled` choose
   `Playback::Still` for their container, sniffed from the file's signature:
@@ -335,7 +345,11 @@ would hold, and refuses the document as soon as the count passes the credit:
   A `tref` within text copies every text node of the first element
   of the XML with its id. usvg parses that copy wherever the `tref` lies, even
   in a resource no one names, and searches the XML from its start to find
-  it at every parse. The survey prices the copy, counts the search as cascade
+  it at every parse. So does a `use`: usvg expands every one it parses, so
+  the survey copies, and prices the style sheet on, what each `use` in a
+  pattern, mask, clip path, filter, marker or gradient names even when
+  nothing names the resource. Fan-outs in an unused pattern had held
+  182.7 MB against a 16.9 MB credit. The survey prices the copy, counts the search as cascade
   work, and lays the copy out like the text it copies.
 - **References.** usvg breaks only reference cycles of one or two links, so a
   longer cycle would recurse until the stack overflowed. The survey refuses
@@ -353,8 +367,12 @@ would hold, and refuses the document as soon as the count passes the credit:
     XML), and the first of a name stands.
   - It resolves ids as each kind of link does. Paint, clip path, mask,
     filter, marker, template, `textPath` and `feImage` links take the last
-    kept element with the id. A `use` or `tref` takes the first element of
-    the XML.
+    element with the id that usvg parses in place: a copy a `use` makes
+    drops its ids. A `use` or `tref` takes the first element of the XML.
+    Counting copies had let a copy shadow the element usvg links: a
+    template loop the survey missed hung usvg, a 400-rect pattern used
+    1,200 times held 155.5 MB against a 17.3 MB credit, and a `textPath`
+    reached kurbo's arc-length panic.
   - What a kept `use` copies is kept by the same rules wherever the XML
     holds it, within an element usvg drops, another `use`'s children or a
     tag it does not know. Text copied out of `metadata` had escaped every

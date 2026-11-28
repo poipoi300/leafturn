@@ -10,7 +10,7 @@
 //! XLink or XML one, and reads the first of a name. Most links resolve by
 //! the last kept element with the id; a `use` or `tref` resolves by the
 //! first element of the XML with it, kept or not. What a kept `use` copies
-//! is kept by the same rules, wherever it lies.
+//! is kept by the same rules, wherever it lies, but without its ids.
 
 use std::collections::{HashMap, HashSet};
 
@@ -122,10 +122,13 @@ pub(super) fn xml_href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
 pub(super) struct Tree<'a, 'input> {
     /// The elements usvg keeps, in place or as a copy a `use` makes.
     pub kept: HashSet<NodeId>,
+    /// The elements usvg parses in place, which keep their ids.
+    pub placed: HashSet<NodeId>,
     /// The `tref` elements usvg copies text into: those it keeps within a
     /// `text` element.
     pub trefs: HashSet<NodeId>,
-    /// usvg's links: each id to the last kept element with it.
+    /// usvg's links: each id to the last element with it that usvg parses
+    /// in place.
     pub links: HashMap<&'a str, Node<'a, 'input>>,
     /// The first element of the XML with each id, which a `use` or `tref`
     /// names, and the nodes usvg's search for it visits.
@@ -149,9 +152,11 @@ impl<'a, 'input> Tree<'a, 'input> {
         // Elements a kept `use` copies, which usvg keeps wherever they lie
         // in the XML: within an element it drops, or a `use`'s children.
         let mut copied = HashSet::new();
-        // Each node with whether it lies within a `text` element.
-        let mut stack = vec![(document.root_element(), false)];
-        while let Some((node, textual)) = stack.pop() {
+        let mut placed = HashSet::new();
+        // Each node with whether it lies within a `text` element and
+        // whether it is reached through a `use`'s copy.
+        let mut stack = vec![(document.root_element(), false, false)];
+        while let Some((node, textual, copy)) = stack.pop() {
             let Some(name) = known(node) else {
                 continue;
             };
@@ -164,22 +169,29 @@ impl<'a, 'input> Tree<'a, 'input> {
                 continue;
             }
             kept.insert(node.id());
+            if !copy {
+                placed.insert(node.id());
+            }
             if textual && name == "tref" {
                 trefs.insert(node.id());
             } else if name == "use" {
                 if let Some(&(target, _)) = xml_href(node).and_then(|id| ids.get(id))
                     && copied.insert(target.id())
                 {
-                    stack.push((target, false));
+                    stack.push((target, false, true));
                 }
             } else {
                 let textual = textual || name == "text";
-                stack.extend(node.children().map(|child| (child, textual)));
+                stack.extend(node.children().map(|child| (child, textual, copy)));
             }
         }
+        // usvg drops the ids of what a `use` copies, so only elements it
+        // parses in place link, the last of an id in document order. The
+        // spans of copied text keep theirs, but no link can use a span, so
+        // a span could only shadow an element and spare usvg its work.
         let mut links = HashMap::new();
         for node in document.descendants() {
-            if kept.contains(&node.id())
+            if placed.contains(&node.id())
                 && let Some(id) = attribute(node, "id")
             {
                 links.insert(id, node);
@@ -187,6 +199,7 @@ impl<'a, 'input> Tree<'a, 'input> {
         }
         Self {
             kept,
+            placed,
             trefs,
             links,
             ids,

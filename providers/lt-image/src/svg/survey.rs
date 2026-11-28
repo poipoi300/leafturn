@@ -672,6 +672,8 @@ struct Survey<'a, 'input> {
     nanos: u64,
     /// Bytes simplecss scans to place the errors in each element's `style`.
     styles: HashMap<NodeId, u64>,
+    /// What usvg's tree holds for a copy of each element a `use` names.
+    expansions: HashMap<NodeId, Instance>,
     budget: u64,
 }
 
@@ -716,6 +718,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             max_matches: MAX_MATCHES,
             nanos: 0,
             styles: HashMap::new(),
+            expansions: HashMap::new(),
             budget,
         }
     }
@@ -745,6 +748,11 @@ impl<'a, 'input> Survey<'a, 'input> {
                 bytes = bytes
                     .saturating_add(parsed(element, &cascade))
                     .saturating_add(self.tref(element)?);
+                // usvg copies what every `use` it parses names while it
+                // builds its tree, whether or not the resource is used.
+                if element.has_tag_name("use") && self.tree.placed.contains(&element.id()) {
+                    bytes = bytes.saturating_add(self.expanded(element, depth)?);
+                }
             }
             return Ok(bytes);
         }
@@ -811,6 +819,86 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         for child in node.children().filter(Node::is_element) {
             bytes = bytes.saturating_add(self.element(child, inherited, depth + 1)?);
+        }
+        Ok(bytes)
+    }
+
+    /// What usvg's tree holds for the copy a `use` makes, and the work
+    /// building it takes: every element it parses within what the `use`
+    /// names, through the `use` elements in there too. Each copy is built
+    /// again; each target is surveyed once.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::element`], and [`ProviderError::Corrupt`] for copies
+    /// that contain themselves.
+    fn expanded(
+        &mut self,
+        reference: Node<'a, 'input>,
+        depth: usize,
+    ) -> Result<u64, ProviderError> {
+        let Some(target) = tree::xml_href(reference)
+            .and_then(|id| self.tree.ids.get(id))
+            .map(|&(node, _)| node)
+            .filter(|&node| tree::known(node).is_some())
+        else {
+            return Ok(0);
+        };
+        if let Some(&copy) = self.expansions.get(&target.id()) {
+            self.work(copy.work)?;
+            self.spend(copy.nanos)?;
+            return Ok(copy.bytes);
+        }
+        if depth > MAX_DEPTH {
+            return Err(too_big());
+        }
+        if self.open.iter().any(|&(open, _)| open == target.id()) {
+            return Err(cycle());
+        }
+        let (matches, nanos) = (self.matches, self.nanos);
+        self.open.push((target.id(), Edge::Use));
+        let bytes = self.copied_tree(target, depth);
+        self.open.pop();
+        let bytes = bytes?;
+        let copy = Instance {
+            bytes,
+            work: self.matches - matches,
+            nanos: self.nanos - nanos,
+        };
+        self.expansions.insert(target.id(), copy);
+        Ok(bytes)
+    }
+
+    /// The elements usvg parses within `target` as it copies it.
+    fn copied_tree(
+        &mut self,
+        target: Node<'a, 'input>,
+        depth: usize,
+    ) -> Result<u64, ProviderError> {
+        let mut bytes = 0u64;
+        let mut stack = vec![target];
+        while let Some(node) = stack.pop() {
+            let Some(name) = tree::known(node) else {
+                continue;
+            };
+            if name == "style" {
+                continue;
+            }
+            self.walked += 1;
+            if self.walked.saturating_mul(ELEMENT_BYTES) > self.budget {
+                return Err(too_big());
+            }
+            self.style(node)?;
+            let cascade = self.cascade(node)?;
+            self.work(cascade.work)?;
+            bytes = bytes
+                .saturating_add(parsed(node, &cascade))
+                .saturating_add(self.tref(node)?);
+            if name == "use" {
+                bytes = bytes.saturating_add(self.expanded(node, depth + 1)?);
+            } else {
+                stack.extend(node.children().filter(Node::is_element));
+            }
         }
         Ok(bytes)
     }

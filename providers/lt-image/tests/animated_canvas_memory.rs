@@ -202,3 +202,56 @@ fn a_changed_apng_canvas_is_refused_before_its_rows_are_allocated() {
     println!("refused 2 wide: {narrow}, 16,384 wide: {wide}");
     assert!(wide < narrow + (16 << 10), "{narrow} then {wide}");
 }
+
+/// A GIF on a `screen` of frames of the given sizes, each restoring what
+/// was under it.
+fn growing_gif(screen: (u16, u16), frames: &[(u16, u16)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let palette = [255, 0, 0, 0, 255, 0];
+        let mut encoder = Encoder::new(&mut out, screen.0, screen.1, &palette).unwrap();
+        encoder.set_repeat(Repeat::Infinite).unwrap();
+        for (index, &(width, height)) in frames.iter().enumerate() {
+            let pixels = usize::from(width) * usize::from(height);
+            let mut frame = Frame::from_indexed_pixels(
+                width,
+                height,
+                vec![u8::from(index % 2 == 1); pixels],
+                None,
+            );
+            frame.dispose = DisposalMethod::Previous;
+            frame.delay = 10;
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    out
+}
+
+/// The gif crate grows its plane of palette indices by doubling, so frames
+/// that each need a little more than the last hold the old plane beside
+/// one twice its size.
+#[test]
+fn growing_gif_frames_past_the_limit_open_as_stills() {
+    let _turn = serial();
+    // Frames hanging off their screen: 132.1 MiB held against 109.0 MiB
+    // declared, past the host's limit, so it opens as a still now.
+    let hanging = growing_gif((2048, 3072), &[(4096, 3071), (4096, 3072)]);
+    let source: Box<dyn ByteSource> = Box::new(Memory(Arc::new(Mutex::new(hanging))));
+    let refused = AnimatedProvider::default().open(source).map(|_| ());
+    assert_eq!(refused, Err(ProviderError::Unsupported));
+}
+
+#[test]
+fn growing_gif_frames_within_their_screen_stay_within_the_declaration() {
+    let _turn = serial();
+    // 84.0 MB held against 82.8 MB declared.
+    let (declared, held) = measure(growing_gif(
+        (2048, 3072),
+        &[(2048, 2048), (2048, 2049), (2048, 3072)],
+    ));
+    println!("in the screen: declared {declared}, held {held}");
+    assert!(
+        held <= declared && declared <= WORKING_SET,
+        "declared {declared}, held {held}"
+    );
+}

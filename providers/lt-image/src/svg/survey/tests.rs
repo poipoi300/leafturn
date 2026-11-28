@@ -2030,3 +2030,13 @@ fn text_a_use_copies_is_priced_wherever_it_lies() {
     );
     assert!(converting_with(&along, &fonts).is_err());
 }
+
+#[test]
+fn a_text_path_follows_the_path_usvg_links_not_a_copy_with_its_id() {
+    // usvg follows the path in `defs`, too long to measure; the copy of a
+    // short one shares its id but not its link.
+    let along = document(
+        r##"<defs><path id="p" d="M 0 0 L 1.5e21 0"/></defs><metadata><g id="wrap"><path id="p" d="M 0 0 L 1 0"/></g></metadata><use href="#wrap"/><text font-family="Alpha" font-size="10"><textPath href="#p" startOffset="5e20">a</textPath></text>"##,
+    );
+    assert!(converting_with(&along, &alpha()).is_err());
+}

@@ -541,3 +541,41 @@ fn a_failed_catch_up_or_a_pause_owes_no_update() {
         assert_eq!(player.timeline().playback(), Playback::Playing);
     }
 }
+
+#[test]
+fn a_play_shows_the_frame_it_resumes_or_starts_again_on_at_once() {
+    let clock = ManualClock::default();
+    let description = description(&[50, 50, 50], PlayCount::Times(1));
+    let decode = |index| Ok::<_, ProviderError>(solid(index));
+    // Paused as frame 1 came due, the frame on screen is still 0: playing
+    // shows frame 1 at once instead of waiting for frame 2.
+    for toggle in [false, true] {
+        let mut player = Player::new(&description, Playback::Playing, &clock);
+        player.frame(decode).unwrap();
+        clock.advance(ms(50));
+        if toggle {
+            player.toggle();
+        } else {
+            player.pause();
+        }
+        assert_eq!(player.next_change(), None, "paused, toggle {toggle}");
+        if toggle {
+            player.toggle();
+        } else {
+            player.play();
+        }
+        assert_eq!(player.next_change(), Some(clock.now()), "toggle {toggle}");
+        assert_eq!(player.frame(decode).unwrap().0, 1);
+    }
+    // Played out on frame 2, a pause and a play start again on frame 0,
+    // which shows at once.
+    let mut player = Player::new(&description, Playback::Playing, &clock);
+    player.frame(decode).unwrap();
+    clock.advance(ms(150));
+    assert_eq!(player.frame(decode).unwrap().0, 2);
+    assert_eq!(player.next_change(), None);
+    player.pause();
+    player.play();
+    assert_eq!(player.next_change(), Some(clock.now()));
+    assert_eq!(player.frame(decode).unwrap().0, 0);
+}
