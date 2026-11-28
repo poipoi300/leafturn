@@ -1361,7 +1361,7 @@ fn gesture_rebound_to_middle_button_or_chord_updates_hud_clicks_and_dispatches_o
             command: CommandId::FirstPage,
             variant: 0,
         },
-        vec!["LC".parse().unwrap()],
+        vec!["LC".parse().unwrap(), "LRUC".parse().unwrap()],
     );
     let mut multi_router = InputRouter::new(InputSettings::default(), &multi_overrides).unwrap();
     for (first_release, second_release) in
@@ -1395,4 +1395,33 @@ fn gesture_rebound_to_middle_button_or_chord_updates_hud_clicks_and_dispatches_o
             "release {second_release:?} second should not click"
         );
     }
+
+    // Longer click-ending gestures (`LRUC`) must also be excluded before grouping
+    // so drawing `LR` does not advertise `U` as leading to an unreachable gesture.
+    multi_router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+    multi_router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    multi_router.pointer_moved(
+        Context::Viewer,
+        at(60.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Right),
+    );
+    multi_router.pointer_moved(
+        Context::Viewer,
+        at(100.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Right),
+    );
+    let lr_hud = multi_router.gesture_hud(scene()).unwrap();
+    assert_eq!(lr_hud.letters(), "LR");
+    assert!(
+        lr_hud
+            .next
+            .iter()
+            .all(|step| step.stroke != lt_input::Stroke::Up),
+        "HUD must not advertise Up when its only continuation ends with Click: {:?}",
+        lr_hud.next
+    );
+    let _ = multi_router.release(scene(), Button::Left, Modifiers::default());
+    let _ = multi_router.release(scene(), Button::Right, Modifiers::default());
 }

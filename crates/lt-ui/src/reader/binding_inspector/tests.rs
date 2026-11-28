@@ -1002,21 +1002,26 @@ fn cross_preset_look_pack_preserves_personal_file_provenance() {
     std::fs::create_dir_all(&pack_root).unwrap();
     std::fs::write(
         pack_root.join("theme.json"),
-        r##"{
-  "Format": { "Name": "NeeView.Theme", "Version": "1.0.0" },
-  "Colors": { "Window.Background": "#FF1E1E1E", "Window.Foreground": "#FFE6E6E6" }
-}"##,
+        r##"{"name": "Paper LTR", "themes": [
+            {"name": "Paper LTR dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
     )
     .unwrap();
 
     // Look Pack uses LTR preset (where `page.next` defaults to `R`) and
-    // overrides `page.next` to `DR`.
+    // overrides `page.next` to `DR` (plus `view.rotate.right` to `DU` so we
+    // also prove the pack's keymap loaded).
     let ltr = Preset {
         scheme: InputScheme::TypeA,
         order: PageReadOrder::LeftToRight,
     };
     let mut pack_overrides = Overrides::new(ltr);
     pack_overrides.set_gestures(first_slot(CommandId::NextPage), vec!["DR".parse().unwrap()]);
+    pack_overrides.set_gestures(
+        first_slot(CommandId::RotateRight),
+        vec!["DU".parse().unwrap()],
+    );
     let pack_keymap = pack_root.join("keymap.toml");
     std::fs::write(&pack_keymap, keymap_file::encode(&pack_overrides).unwrap()).unwrap();
 
@@ -1069,8 +1074,24 @@ fn cross_preset_look_pack_preserves_personal_file_provenance() {
         });
     });
     settle(&mut app, &mut window);
+    window.update(|view, _, _| {
+        view.transforms.book.read_order = lt_core::book_setting::ReadOrder::LeftToRight;
+    });
     window.simulate_keystrokes("ctrl-k i");
     settle(&mut app, &mut window);
+
+    // Confirm the LTR pack's own keymap is active.
+    type_input(&mut window, "Gesture:DU");
+    let pack_inspected = report(&window);
+    assert_eq!(pack_inspected.command, Some(CommandId::RotateRight));
+    assert!(
+        pack_inspected
+            .origin
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("look pack Paper LTR (")),
+        "{:?}",
+        pack_inspected.origin
+    );
 
     type_input(&mut window, "Gesture:R");
     let inspected = report(&window);
@@ -1083,5 +1104,102 @@ fn cross_preset_look_pack_preserves_personal_file_provenance() {
     assert!(
         saved.lines().nth(line - 1).unwrap().contains("page.next"),
         "line {line} of\n{saved}"
+    );
+}
+
+#[test]
+fn surviving_look_pack_binding_keeps_pack_provenance_when_trimmed_to_preset() {
+    use std::num::NonZeroUsize;
+
+    use crate::reader::tests::listed;
+    use lt_command::Preset;
+    use lt_input::{ShortcutEditor, editor::first_slot, keymap_file};
+    use lt_settings::{
+        keymap::KeymapFile,
+        native::{LookSettings, NativeSettings},
+    };
+    use lt_theme::{Density, OptIn};
+
+    let directory = tempfile::tempdir().unwrap();
+    let pack_root = directory.path().join("paper-trim");
+    std::fs::create_dir_all(&pack_root).unwrap();
+    std::fs::write(
+        pack_root.join("theme.json"),
+        r##"{"name": "Paper Trim", "themes": [
+            {"name": "Paper Trim dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+
+    // Pack overrides NextPage to `[L, DR]` (default is `[L]`). User claims `DR`
+    // for RotateRight, trimming pack's NextPage down to `[L]`. The surviving `L`
+    // must still cite the Look Pack's `keymap.toml` and line.
+    let preset = Preset::default();
+    let mut pack_overrides = Overrides::new(preset);
+    pack_overrides.set_gestures(
+        first_slot(CommandId::NextPage),
+        vec!["L".parse().unwrap(), "DR".parse().unwrap()],
+    );
+    let pack_keymap = pack_root.join("keymap.toml");
+    std::fs::write(&pack_keymap, keymap_file::encode(&pack_overrides).unwrap()).unwrap();
+
+    let mut user_overrides = Overrides::new(preset);
+    user_overrides.set_gestures(
+        first_slot(CommandId::RotateRight),
+        vec!["DR".parse().unwrap()],
+    );
+    let user_keymap = directory.path().join("keymap.toml");
+    KeymapFile::new(&user_keymap).save(&user_overrides).unwrap();
+
+    let look = LookSettings {
+        density: Density::Comfortable,
+        pack: Some(pack_root),
+        opt_in: OptIn {
+            keymap: true,
+            layout: false,
+        },
+    };
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        let settings = NativeSettings {
+            look: look.clone(),
+            ..NativeSettings::default()
+        };
+        SettingsModel::install(settings, None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Trimmed Pack".into(),
+            ReaderOptions {
+                look,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&user_overrides).unwrap();
+            model.use_keymap(editor, Some(user_keymap.clone()), cx);
+        });
+    });
+    settle(&mut app, &mut window);
+    window.simulate_keystrokes("ctrl-k i");
+    settle(&mut app, &mut window);
+
+    type_input(&mut window, "Gesture:L");
+    let inspected = report(&window);
+    assert_eq!(inspected.command, Some(CommandId::NextPage));
+    let origin = inspected.origin.unwrap();
+    assert!(
+        origin.starts_with("look pack Paper Trim (")
+            && origin.contains(&pack_keymap.display().to_string())
+            && origin.contains(", line "),
+        "{origin}"
     );
 }

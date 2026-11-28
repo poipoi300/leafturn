@@ -1020,10 +1020,21 @@ impl Keymap {
     /// longer gestures go on from it. An empty `prefix` lists the first
     /// strokes.
     pub fn gesture_steps(&self, prefix: &[Stroke]) -> Vec<GestureStep> {
+        self.gesture_steps_filtered(prefix, true)
+    }
+
+    pub(crate) fn gesture_steps_filtered(
+        &self,
+        prefix: &[Stroke],
+        allow_click: bool,
+    ) -> Vec<GestureStep> {
         let mut steps: BTreeMap<Stroke, GestureStep> = BTreeMap::new();
         for (gesture, binding) in &self.gestures {
             let strokes = gesture.strokes();
-            if strokes.len() <= prefix.len() || !strokes.starts_with(prefix) {
+            if strokes.len() <= prefix.len()
+                || !strokes.starts_with(prefix)
+                || (!allow_click && strokes.contains(&Stroke::Click))
+            {
                 continue;
             }
             let stroke = strokes[prefix.len()];

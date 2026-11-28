@@ -805,27 +805,33 @@ impl ReaderView {
         if user_changed {
             return Self::personal_origin_text(bound, session);
         }
+        if pack_changed {
+            return self.pack_origin_text(bound);
+        }
         match bound.origin {
             Origin::Preset(preset) => format!("NeeView's preset ({})", preset_name(preset)),
             Origin::Leafturn => "Leafturn's default".to_owned(),
-            Origin::User if pack_changed => self.appearance.look_pack().map_or_else(
-                || "the active look pack".to_owned(),
-                |pack| {
-                    let line = pack
-                        .keymap(self.look.settings.opt_in)
-                        .and_then(|text| {
-                            keymap_file::locate_all(text).line_for(bound.slot, bound.input)
-                        })
-                        .map_or_else(String::new, |line| format!(", line {line}"));
-                    format!(
-                        "look pack {} ({}{line})",
-                        pack.name(),
-                        pack.root().join("keymap.toml").display()
-                    )
-                },
-            ),
             Origin::User => Self::personal_origin_text(bound, session),
         }
+    }
+
+    fn pack_origin_text(&self, bound: &Bound) -> String {
+        self.appearance.look_pack().map_or_else(
+            || "the active look pack".to_owned(),
+            |pack| {
+                let line = pack
+                    .keymap(self.look.settings.opt_in)
+                    .and_then(|text| {
+                        keymap_file::locate_all(text).line_for(bound.slot, bound.input)
+                    })
+                    .map_or_else(String::new, |line| format!(", line {line}"));
+                format!(
+                    "look pack {} ({}{line})",
+                    pack.name(),
+                    pack.root().join("keymap.toml").display()
+                )
+            },
+        )
     }
 
     fn personal_origin_text(bound: &Bound, session: &Session) -> String {
