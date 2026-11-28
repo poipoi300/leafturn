@@ -8,6 +8,7 @@
 
 mod drags;
 mod gestures;
+pub(super) mod reveal;
 mod taps;
 
 #[cfg(test)]
@@ -36,6 +37,13 @@ use crate::reader::{
     input::{button as mouse_button, modifiers, point, tilt_units, wheel_units},
     theme::alpha,
 };
+
+/// How tall the status line may grow: two lines.
+const STATUS_HEIGHT: f32 = 36.0;
+
+/// How many children of the panel come before the first row: the page's
+/// summary. Rows scroll to `LEAD + rank`.
+pub(super) const LEAD: usize = 1;
 
 /// How long a recorded click waits for a second press that would make it a
 /// double click. Windows' default double-click time.
@@ -209,6 +217,11 @@ impl SettingsWindow {
 
     /// Scrolls the row that holds the focused control into view.
     pub(super) fn reveal_shortcut_focus(&self, window: &Window, cx: &App) {
+        // Whatever has the keyboard is brought into view once it is laid out;
+        // the rows scroll to their top meanwhile.
+        if let Some(focused) = window.focused(cx) {
+            reveal::request(&focused);
+        }
         match self.shortcuts.tab {
             SubTab::Keys => self.reveal_key_focus(window, cx),
             SubTab::Drags => self.reveal_drag_focus(window, cx),
@@ -371,8 +384,8 @@ impl SettingsWindow {
             .aria_label("Kinds of shortcut")
             .flex()
             .flex_wrap()
-            .gap_1()
-            .py_1();
+            .gap_0p5()
+            .py_0p5();
         for (position, tab) in SubTab::ALL.into_iter().enumerate() {
             let selected = tab == self.shortcuts.tab;
             let focus = &self.shortcuts.sub_tabs[position];
@@ -385,8 +398,9 @@ impl SettingsWindow {
                 .aria_position_in_set(position + 1)
                 .aria_size_of_set(SubTab::ALL.len())
                 .cursor(CursorStyle::PointingHand)
-                .h(px(30.0))
-                .px_3()
+                .h(px(26.0))
+                .px_2()
+                .text_size(px(12.0))
                 .flex()
                 .items_center()
                 .rounded_md()
@@ -434,29 +448,18 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> Frame {
         let mut heading = div().flex().items_start().gap_3().child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Shortcuts"),
-                )
-                .child(
-                    div()
-                        .text_color(palette.muted())
-                        .child(SharedString::from(summary.to_owned())),
-                ),
+            div().flex_1().min_w_0().flex().flex_col().gap_1().child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Shortcuts"),
+            ),
         );
         if let Some(reset_all) = reset_all {
             heading = heading.child(reset_all);
         }
-        let notice = self.shortcuts.notice.clone().unwrap_or_default();
-        let header = div().flex().flex_col().gap_1().px_4().pt_4().child(
+        reveal::follow(&self.scroll);
+        let header = div().flex().flex_col().gap_1().px_4().pt_3().child(
             div()
                 .flex()
                 .flex_col()
@@ -465,13 +468,7 @@ impl SettingsWindow {
                 .pb_2()
                 .child(heading)
                 .child(self.shortcut_tabs(palette, window, cx))
-                .child(
-                    div()
-                        .id("shortcuts-status")
-                        .role(Role::Status)
-                        .aria_label(notice.clone())
-                        .child(notice),
-                ),
+                .child(self.status_line()),
         );
         // The tab list names the kinds; the panel is the one shown.
         let panel = div()
@@ -487,8 +484,32 @@ impl SettingsWindow {
             .flex_col()
             .gap_1()
             .px_4()
-            .pb_4();
+            .pb_4()
+            // What the page is for scrolls with the rows, so that the
+            // heading, the tabs and the status stay small: LEAD children
+            // come before the first row.
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_color(palette.muted())
+                    .child(SharedString::from(summary.to_owned())),
+            );
         Frame { header, panel }
+    }
+
+    /// What the last change did, in a line that never grows past two: the
+    /// whole of a long notice, such as every slot a trigger was taken from,
+    /// scrolls inside it and is what assistive technology reads.
+    pub(super) fn status_line(&self) -> Stateful<Div> {
+        let notice = self.shortcuts.notice.clone().unwrap_or_default();
+        div()
+            .id("shortcuts-status")
+            .role(Role::Status)
+            .aria_label(notice.clone())
+            .max_h(px(STATUS_HEIGHT))
+            .overflow_y_scroll()
+            .child(notice)
     }
 
     /// The page: the sub-tab shown.
@@ -523,7 +544,7 @@ impl SettingsWindow {
                 })
         });
         if let Some(row) = focused {
-            self.scroll.scroll_to_item(row);
+            self.scroll.scroll_to_item(LEAD + row);
         }
     }
 
@@ -538,6 +559,13 @@ impl SettingsWindow {
 
     /// Focuses the first row the search shows.
     pub(super) fn go_to_found_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The kind the counts say answers the search is the one Enter goes to,
+        // however the page was left.
+        let route = self.routed_tab(cx);
+        if route != self.shortcuts.tab {
+            self.shortcuts.drop_recording();
+            self.shortcuts.tab = route;
+        }
         match self.shortcuts.tab {
             SubTab::Keys => self.go_to_found_key(window, cx),
             SubTab::Drags => self.go_to_found_drag(window, cx),
@@ -561,8 +589,12 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        self.shortcuts.add[self.shortcuts.position(first)].focus(window, cx);
-        self.scroll.scroll_to_item(rank);
+        reveal::focus(
+            &self.shortcuts.add[self.shortcuts.position(first)],
+            window,
+            cx,
+        );
+        self.scroll.scroll_to_item(LEAD + rank);
         cx.notify();
     }
 
@@ -576,13 +608,13 @@ impl SettingsWindow {
         });
         self.shortcuts.notice = None;
         self.error = None;
-        self.shortcuts.pad.focus(window, cx);
+        reveal::focus(&self.shortcuts.pad, window, cx);
         if let Some(rank) = self
             .visible_shortcuts(cx)
             .iter()
             .position(|row| row.slot == slot)
         {
-            self.scroll.scroll_to_item(rank);
+            self.scroll.scroll_to_item(LEAD + rank);
         }
         cx.notify();
     }
@@ -805,7 +837,7 @@ impl SettingsWindow {
                 if let Some(recording) = &mut self.shortcuts.recording {
                     recording.conflict = Some((trigger, holders));
                 }
-                self.shortcuts.reassign.focus(window, cx);
+                reveal::focus(&self.shortcuts.reassign, window, cx);
                 cx.notify();
             }
             Proposal::Unchanged => {
@@ -957,7 +989,11 @@ impl SettingsWindow {
             self.go_to_found_shortcut(window, cx);
             return;
         }
-        self.shortcuts.add[self.shortcuts.position(slot)].focus(window, cx);
+        reveal::focus(
+            &self.shortcuts.add[self.shortcuts.position(slot)],
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -1181,7 +1217,8 @@ impl SettingsWindow {
                 palette.boundary()
             })
             .on_scroll(cx.listener(Self::pad_wheel))
-            .child("Press a key, click or turn the wheel here… Esc cancels.");
+            .child("Press a key, click or turn the wheel here… Esc cancels.")
+            .child(reveal::probe(focus));
         for pressed in [
             MouseButton::Left,
             MouseButton::Right,
@@ -1300,6 +1337,7 @@ fn button(
         .hover(move |style| style.border_color(ink))
         .focus_visible(move |style| style.border_color(ink))
         .child(SharedString::from(label.to_owned()))
+        .child(reveal::probe(focus))
 }
 
 /// One trigger of a row, which removes itself when activated.
@@ -1356,6 +1394,7 @@ fn removable_chip(
                 .child(label)
                 .child(div().text_color(palette.muted()).child("×")),
         )
+        .child(reveal::probe(focus))
 }
 
 /// A recorded input that other rows hold, with the choice to take it from

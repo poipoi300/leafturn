@@ -10,7 +10,7 @@ use gpui_kit::{
 use lt_core::book_setting::ReadOrder;
 use lt_input::{EditError, TapRect, TapZone, TapZoneGrid, TapZoneGridError};
 
-use super::{Palette, RING, SettingsWindow, button, zone_label};
+use super::{Palette, RING, SettingsWindow, button, reveal, zone_label};
 
 /// How far a stepper moves a split or an edge.
 const STEP: f64 = 0.05;
@@ -353,6 +353,7 @@ fn switch(
                 .text_color(palette.muted())
                 .child(if on { "On" } else { "Off" }),
         )
+        .child(reveal::probe(focus))
 }
 
 impl SettingsWindow {
@@ -439,7 +440,7 @@ impl SettingsWindow {
             self.shortcuts.notice = Some("The tap-zone grid is NeeView's again.".into());
             // The button leaves with the custom grid; the keyboard stays in
             // the card, on its first stepper.
-            self.shortcuts.taps.grid.column.focus(window, cx);
+            reveal::focus(&self.shortcuts.taps.grid.column, window, cx);
         }
         cx.notify();
     }
@@ -654,6 +655,7 @@ impl SettingsWindow {
                         view.set_tap_preview(rtl, cx);
                     }))
                     .child(label)
+                    .child(reveal::probe(focus))
             };
         div()
             .flex()
@@ -754,7 +756,8 @@ impl SettingsWindow {
                             .font_weight(FontWeight::MEDIUM)
                             .child(percent(value)),
                     )
-                    .child(step("+", 1, format!("Increase {}", edge.label()))),
+                    .child(step("+", 1, format!("Increase {}", edge.label())))
+                    .child(reveal::probe(focus)),
             )
     }
 

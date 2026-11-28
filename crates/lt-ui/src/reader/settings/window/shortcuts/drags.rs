@@ -12,7 +12,7 @@ use lt_input::{
     editor::drag_title,
 };
 
-use super::{Palette, RING, SettingsWindow, button, conflict_card, indicator};
+use super::{LEAD, Palette, RING, SettingsWindow, button, conflict_card, indicator, reveal};
 use crate::reader::input::{button as mouse_button, modifiers};
 
 /// The page's focusable controls and the drag key being recorded.
@@ -118,7 +118,7 @@ impl SettingsWindow {
                 || (in_recorder && recording == Some(row.action))
         });
         if let Some(row) = focused {
-            self.scroll.scroll_to_item(row);
+            self.scroll.scroll_to_item(LEAD + row);
         }
     }
 
@@ -141,8 +141,8 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        self.shortcuts.drags.record[position(first)].focus(window, cx);
-        self.scroll.scroll_to_item(0);
+        reveal::focus(&self.shortcuts.drags.record[position(first)], window, cx);
+        self.scroll.scroll_to_item(LEAD);
         cx.notify();
     }
 
@@ -161,13 +161,13 @@ impl SettingsWindow {
         });
         self.shortcuts.notice = None;
         self.error = None;
-        self.shortcuts.drags.pad.focus(window, cx);
+        reveal::focus(&self.shortcuts.drags.pad, window, cx);
         if let Some(rank) = self
             .visible_drags(cx)
             .iter()
             .position(|row| row.action == action)
         {
-            self.scroll.scroll_to_item(rank);
+            self.scroll.scroll_to_item(LEAD + rank);
         }
         cx.notify();
     }
@@ -281,7 +281,7 @@ impl SettingsWindow {
                 if let Some(recording) = &mut self.shortcuts.drags.recording {
                     recording.conflict = Some((key, holders));
                 }
-                self.shortcuts.drags.reassign.focus(window, cx);
+                reveal::focus(&self.shortcuts.drags.reassign, window, cx);
                 cx.notify();
             }
             DragProposal::Unchanged => {
@@ -393,7 +393,7 @@ impl SettingsWindow {
             self.go_to_found_drag(window, cx);
             return;
         }
-        self.shortcuts.drags.record[position(action)].focus(window, cx);
+        reveal::focus(&self.shortcuts.drags.record[position(action)], window, cx);
         cx.notify();
     }
 
@@ -632,7 +632,8 @@ impl SettingsWindow {
             } else {
                 palette.boundary()
             })
-            .child(SharedString::from(held));
+            .child(SharedString::from(held))
+            .child(reveal::probe(focus));
         for pressed in [
             MouseButton::Left,
             MouseButton::Right,

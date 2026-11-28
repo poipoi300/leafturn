@@ -16,7 +16,8 @@ use lt_input::{
 };
 
 use super::{
-    Palette, RING, SettingsWindow, button, conflict_card, indicator, removable_chip, spelled_with,
+    LEAD, Palette, RING, SettingsWindow, button, conflict_card, indicator, removable_chip, reveal,
+    spelled_with,
 };
 use crate::reader::input::{button as mouse_button, point};
 
@@ -139,7 +140,7 @@ impl SettingsWindow {
                 })
         });
         if let Some(row) = focused {
-            self.scroll.scroll_to_item(row);
+            self.scroll.scroll_to_item(LEAD + row);
         }
     }
 
@@ -168,8 +169,12 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        self.shortcuts.gestures.add[self.shortcuts.position(first)].focus(window, cx);
-        self.scroll.scroll_to_item(rank);
+        reveal::focus(
+            &self.shortcuts.gestures.add[self.shortcuts.position(first)],
+            window,
+            cx,
+        );
+        self.scroll.scroll_to_item(LEAD + rank);
         cx.notify();
     }
 
@@ -183,13 +188,13 @@ impl SettingsWindow {
         });
         self.shortcuts.notice = None;
         self.error = None;
-        self.shortcuts.gestures.pad.focus(window, cx);
+        reveal::focus(&self.shortcuts.gestures.pad, window, cx);
         if let Some(rank) = self
             .visible_gestures(cx)
             .iter()
             .position(|row| row.slot == slot)
         {
-            self.scroll.scroll_to_item(rank);
+            self.scroll.scroll_to_item(LEAD + rank);
         }
         cx.notify();
     }
@@ -294,10 +299,13 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// A press on the pad that starts a stroke. Presses while a stroke is
+    /// drawn are [`Self::gesture_secondary_pressed`]'s, which hears them
+    /// wherever the pointer is.
     pub(in super::super) fn gesture_pad_pressed(
         &mut self,
         event: &MouseDownEvent,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(pressed) = mouse_button(event.button) else {
@@ -307,39 +315,66 @@ impl SettingsWindow {
             return;
         };
         cx.stop_propagation();
-        match &mut recording.drawing {
-            // Another button pressed inside the gesture is its click, which
-            // ends it, as it does in the reader.
-            Some((button, builder)) if *button != pressed => {
-                let drawn = builder.strokes().len();
-                if drawn == 0 {
-                    self.error = Some("Draw a direction before clicking.".to_owned());
-                    cx.notify();
-                } else if drawn >= MAX_STROKES {
-                    self.error = Some(format!(
-                        "A mouse gesture holds at most {MAX_STROKES} strokes."
-                    ));
-                    cx.notify();
-                } else {
-                    builder.click();
-                    recording.strokes = builder.strokes().to_vec();
-                    recording.drawing = None;
-                    self.error = None;
-                    self.commit_gesture(window, cx);
-                }
-                return;
-            }
-            Some(_) => {}
-            None => {
-                recording.strokes.clear();
-                recording.drawing = Some((
-                    pressed,
-                    GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, point(event.position)),
-                ));
-            }
+        if recording.drawing.is_none() {
+            recording.strokes.clear();
+            recording.drawing = Some((
+                pressed,
+                GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, point(event.position)),
+            ));
+            self.error = None;
+            cx.notify();
         }
-        self.error = None;
-        cx.notify();
+    }
+
+    /// Another button pressed while a stroke is drawn, wherever the pointer
+    /// is, as the reader hears it. The left button, when it is not the one
+    /// drawing, clicks: it ends the gesture with `C`. Any other button
+    /// cancels the stroke, which leaves the pad open and empty. A press
+    /// before any direction is ignored. Returns whether it was used.
+    pub(in super::super) fn gesture_secondary_pressed(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pressed) = mouse_button(event.button) else {
+            return false;
+        };
+        let Some(recording) = self.drawing() else {
+            return false;
+        };
+        let Some((drawing, builder)) = &mut recording.drawing else {
+            return false;
+        };
+        if *drawing == pressed {
+            return false;
+        }
+        cx.stop_propagation();
+        let drawn = builder.strokes().len();
+        if drawn == 0 {
+            if pressed == Button::Left {
+                self.error = Some("Draw a direction before clicking.".to_owned());
+                cx.notify();
+            }
+        } else if pressed != Button::Left {
+            recording.drawing = None;
+            recording.strokes.clear();
+            self.error = None;
+            self.shortcuts.notice = Some("The stroke was cancelled.".to_owned());
+            cx.notify();
+        } else if drawn >= MAX_STROKES {
+            self.error = Some(format!(
+                "A mouse gesture holds at most {MAX_STROKES} strokes."
+            ));
+            cx.notify();
+        } else {
+            builder.click();
+            recording.strokes = builder.strokes().to_vec();
+            recording.drawing = None;
+            self.error = None;
+            self.commit_gesture(window, cx);
+        }
+        true
     }
 
     pub(in super::super) fn gesture_pad_moved(
@@ -426,7 +461,7 @@ impl SettingsWindow {
                 if let Some(recording) = &mut self.shortcuts.gestures.recording {
                     recording.conflict = Some((gesture, holders));
                 }
-                self.shortcuts.gestures.reassign.focus(window, cx);
+                reveal::focus(&self.shortcuts.gestures.reassign, window, cx);
                 cx.notify();
             }
             Proposal::Unchanged => {
@@ -531,7 +566,11 @@ impl SettingsWindow {
             self.go_to_found_gesture(window, cx);
             return;
         }
-        self.shortcuts.gestures.add[self.shortcuts.position(slot)].focus(window, cx);
+        reveal::focus(
+            &self.shortcuts.gestures.add[self.shortcuts.position(slot)],
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -777,7 +816,8 @@ impl SettingsWindow {
             } else {
                 palette.boundary()
             })
-            .child(SharedString::from(drawn));
+            .child(SharedString::from(drawn))
+            .child(reveal::probe(focus));
         for pressed in [
             MouseButton::Left,
             MouseButton::Right,
@@ -798,10 +838,18 @@ impl SettingsWindow {
             |_, _, _| (),
             move |_, (), window, _| {
                 let pad_view = pad_view.clone();
+                let pressed = pad_view.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = pad_view.update(cx, |view, cx| {
                             view.gesture_pad_moved(event, window, cx);
+                        });
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = pressed.update(cx, |view, cx| {
+                            view.gesture_secondary_pressed(event, window, cx);
                         });
                     }
                 });

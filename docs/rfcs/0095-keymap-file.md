@@ -152,10 +152,14 @@ and End move between them, Right on the page's own tab enters them, and Tab
 leaves for the rows. They share the window's search, the status line and the
 rule that nothing changes without a visible choice; each has a Reset all that
 touches only its own section. The heading, the sub-tabs and the status line stay
-in view; the rows scroll in a tab panel named for the kind shown. A search that
+in view, with the status held to two lines that scroll when a notice is longer;
+the page's summary and the rows scroll in a tab panel named for the kind shown.
+Whatever has the keyboard is scrolled into view once laid out, down to the
+smallest window. A search that
 matches only another kind opens that kind: the one shown keeps the search while
 it has a match, then the kind the query names (`Gesture:`, `Touch`), then the
-first with a match, and the tab count, the status line and Enter agree on it.
+first with a match, and the tab count, the status line and Enter agree on it,
+even after another kind was shown by hand.
 Switching sub-tab, or leaving the page, ends any recording in progress. The sections below describe Keys & Clicks; the others
 follow after them.
 
@@ -244,10 +248,12 @@ names, or stroke letters (`UD`, `Gesture:L`).
 
 Add gesture opens a pad that takes strokes two ways. Press a button and move
 to draw `U`, `D`, `L` and `R` with the reader's own recogniser; the pointer is
-followed across the whole window, so a stroke may leave the pad. A click of a
-second button ends the gesture with `C` at once, as it does in the reader,
-so nothing can follow the `C`; a click before any direction, or past sixteen
-strokes, is refused. The gesture is recorded when the drawing button is
+followed across the whole window, so a stroke may leave the pad, and so are
+the other buttons pressed while it is drawn. The left mouse button, when it is
+not the one drawing, ends the gesture with `C` at once, as it does in the
+reader, so nothing can follow the `C`; a click before any direction, or past
+sixteen strokes, is refused. Any other button cancels the stroke and leaves
+the pad open and empty, with no stray `C`. The gesture is recorded when the drawing button is
 released or the click ends it. Or type `U`, `D`, `L`, `R` and `C`, Backspace
 to take one away and Enter to confirm, so the keyboard alone can bind a
 gesture. A gesture the reader cannot draw (`UU`, `C`, `UCD`) is refused with

@@ -16,7 +16,8 @@ use lt_input::{EditError, Proposal, Resolution, Slot, TapBinding, TapZone};
 use grid::GridControls;
 
 use super::{
-    Palette, RING, SettingsWindow, button, conflict_card, indicator, removable_chip, spelled_with,
+    LEAD, Palette, RING, SettingsWindow, button, conflict_card, indicator, removable_chip, reveal,
+    spelled_with,
 };
 
 /// The page's focusable controls and the zone being chosen.
@@ -116,7 +117,7 @@ impl SettingsWindow {
         let state = &self.shortcuts;
         // The grid card is the panel's first child.
         if state.taps.grid.any_focused(window) {
-            self.scroll.scroll_to_item(0);
+            self.scroll.scroll_to_item(LEAD);
             return;
         }
         let recording = state.taps.recording();
@@ -136,7 +137,7 @@ impl SettingsWindow {
         });
         if let Some(row) = focused {
             // The grid card comes first.
-            self.scroll.scroll_to_item(row + 1);
+            self.scroll.scroll_to_item(LEAD + 1 + row);
         }
     }
 
@@ -165,8 +166,12 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        self.shortcuts.taps.add[self.shortcuts.position(first)].focus(window, cx);
-        self.scroll.scroll_to_item(rank + 1);
+        reveal::focus(
+            &self.shortcuts.taps.add[self.shortcuts.position(first)],
+            window,
+            cx,
+        );
+        self.scroll.scroll_to_item(LEAD + 1 + rank);
         cx.notify();
     }
 
@@ -182,14 +187,14 @@ impl SettingsWindow {
         });
         self.shortcuts.notice = None;
         self.error = None;
-        self.shortcuts.taps.zones[0].focus(window, cx);
+        reveal::focus(&self.shortcuts.taps.zones[0], window, cx);
         if let Some(rank) = self
             .visible_taps(cx)
             .iter()
             .position(|row| row.slot == slot)
         {
             // The grid card comes first.
-            self.scroll.scroll_to_item(rank + 1);
+            self.scroll.scroll_to_item(LEAD + 1 + rank);
         }
         cx.notify();
     }
@@ -247,7 +252,7 @@ impl SettingsWindow {
                 if let Some(recording) = &mut self.shortcuts.taps.recording {
                     recording.conflict = Some((zone, holders));
                 }
-                self.shortcuts.taps.reassign.focus(window, cx);
+                reveal::focus(&self.shortcuts.taps.reassign, window, cx);
                 cx.notify();
             }
             Proposal::Unchanged => {
@@ -349,7 +354,11 @@ impl SettingsWindow {
             self.go_to_found_tap(window, cx);
             return;
         }
-        self.shortcuts.taps.add[self.shortcuts.position(slot)].focus(window, cx);
+        reveal::focus(
+            &self.shortcuts.taps.add[self.shortcuts.position(slot)],
+            window,
+            cx,
+        );
         cx.notify();
     }
 
