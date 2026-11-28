@@ -29,7 +29,7 @@ use lt_input::{DragActionId, DragCancel, DragEvent, DragPhase, mouse::Point as L
 use lt_theme::ColorToken;
 
 use super::{
-    Command, Navigation, ReaderView,
+    BaseScaleChanged, Command, Navigation, ReaderView,
     theme::{alpha, paint},
     transforms::Transforms,
 };
@@ -94,7 +94,8 @@ impl DragSensitivity {
 /// window, so the reader reaches the real call through this seam.
 pub(super) trait WindowMover {
     /// Hands the window to the platform to move until the button comes up.
-    fn start(&mut self, window: &Window);
+    /// Returns whether it took it.
+    fn start(&mut self, window: &Window) -> bool;
 }
 
 /// The platform's window move, which the compositor or window server carries
@@ -103,13 +104,17 @@ pub(super) trait WindowMover {
 struct NativeMover;
 
 impl WindowMover for NativeMover {
-    fn start(&mut self, window: &Window) {
+    fn start(&mut self, window: &Window) -> bool {
         #[cfg(windows)]
-        if let Some(hwnd) = win32_handle(window) {
-            lt_platform::window_move::start(hwnd);
-            return;
+        {
+            // GPUI's own call does nothing here, or panics in its test window.
+            win32_handle(window).is_some_and(lt_platform::window_move::start)
         }
-        window.start_window_move();
+        #[cfg(not(windows))]
+        {
+            window.start_window_move();
+            true
+        }
     }
 }
 
@@ -585,17 +590,18 @@ impl ReaderView {
     /// `WindowMove`: NeeView moves a normal window, not a fullscreen or
     /// maximized one, while the buttons are held. Here the platform takes
     /// over the pointer for the move and may never report the release, so the
-    /// drag ends as it begins and the router forgets the held buttons. The
-    /// page is not touched and no session starts. Returns false, which spends
-    /// the click.
+    /// drag ends as it begins and the router forgets the held buttons. When
+    /// the platform declines, the buttons are still down, so only the click is
+    /// spent. The page is not touched and no session starts. Returns false
+    /// either way, so the router ends the drag.
     fn begin_window_move(&mut self, event: &DragEvent, window: &Window) -> bool {
         let scale = f64::from(window.scale_factor());
         let pointer = Point::new(event.origin.x * scale, event.origin.y * scale);
         if !window.is_fullscreen()
             && !self.maximized(window)
             && within(&self.viewport_rect(window), pointer)
+            && self.drag_actions.mover.start(window)
         {
-            self.drag_actions.mover.start(window);
             // The platform now owns the pointer and may swallow every
             // release, so the buttons are forgotten rather than left to turn
             // the next plain click into a chord with them.
@@ -724,21 +730,25 @@ impl ReaderView {
         }
     }
 
-    /// Tells the loader, and through it the book's remembered settings, the
-    /// base scale a finished drag settled on. A drag that put it back never
-    /// told anyone, so there is nothing to undo.
-    fn commit_base_scale(&self, session: &Session) {
+    /// Tells the host and the loader the base scale a finished drag settled
+    /// on. The host hears first, in this update, and so before anything can
+    /// reopen the book; the loader's copy follows in its turn, which keeps its
+    /// own later reports right. A drag that put it back never told anyone, so
+    /// there is nothing to undo.
+    fn commit_base_scale(&self, session: &Session, cx: &mut Context<Self>) {
         if !matches!(
             session.action,
             DragActionId::BaseScale | DragActionId::BaseScaleSlider
         ) {
             return;
         }
+        let base_scale = self.transforms.book.base_scale;
         // Sending fails only once the loader has stopped.
         let _ = self.commands.try_send(Navigation {
             intent: self.intent,
-            command: Command::BaseScale(self.transforms.book.base_scale),
+            command: Command::BaseScale(base_scale),
         });
+        cx.emit(BaseScaleChanged(base_scale));
     }
 
     /// Sets the book's base scale to `target` about the drag's scale centre,
@@ -786,7 +796,7 @@ impl ReaderView {
             return;
         };
         self.drag_pan_remainder = Point::default();
-        self.commit_base_scale(&session);
+        self.commit_base_scale(&session, cx);
         // The release decides where the band ends, not the last move.
         let scale = f64::from(window.scale_factor());
         if session.action == DragActionId::MarqueeZoom
@@ -844,7 +854,7 @@ impl ReaderView {
             return;
         };
         if !reason.restores() {
-            self.commit_base_scale(&session);
+            self.commit_base_scale(&session, cx);
         }
         if reason.restores() {
             match session.action {

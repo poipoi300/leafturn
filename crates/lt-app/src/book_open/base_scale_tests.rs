@@ -1,0 +1,145 @@
+//! A base scale a drag settled on is what the library remembers of the book,
+//! even when the book is reopened before the outgoing reader's loader has
+//! heard of it. The loader is a task that runs only when the app parks, so a
+//! test that does not park between the drag and the reopening is the case of
+//! a loader that is slow.
+
+use std::time::Duration;
+
+use gpui_kit::{
+    AppContext as _, InputEvent as _, Modifiers, MouseButton, TestAppContext, VisualTestContext,
+    point, px,
+};
+use lt_core::book_setting::SelectMode;
+use lt_input::{DragActionId, DragKeymap};
+use lt_ui::reader::ReaderView;
+
+use super::ReaderLaunch;
+
+fn alt() -> Modifiers {
+    Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    }
+}
+
+fn wait_for(
+    app: &mut TestAppContext,
+    window: gpui_kit::WindowHandle<ReaderView>,
+    mut until: impl FnMut() -> bool,
+) {
+    for _ in 0..10_000 {
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        if until() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the reader did not settle");
+}
+
+/// Drags the base scale from 1 to 2 in a book opened under `RestoreOrDefault`
+/// while its loader is held up, reopens the book at once, and returns the base
+/// scale it opens at. `escape` puts the drag back instead of finishing it.
+fn reopened_after_a_drag(escape: bool) -> f64 {
+    let directory = tempfile::tempdir().unwrap();
+    let library = directory.path().join("library.sqlite3");
+    let book = directory.path().join("sample.cbz");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/kill-test/sample.cbz"),
+        &book,
+    )
+    .unwrap();
+    let args = crate::arguments()
+        .try_get_matches_from([
+            "lt-app".as_ref(),
+            "--library".as_ref(),
+            library.as_os_str(),
+            book.as_os_str(),
+        ])
+        .unwrap();
+    let launch = ReaderLaunch::from_args(&args).unwrap();
+    assert_eq!(
+        launch.settings.book_policy.base_scale,
+        SelectMode::RestoreOrDefault
+    );
+    let books = launch.library().unwrap();
+    let root = book.canonicalize().unwrap();
+    let mut app = TestAppContext::single();
+    let window = app.update(|cx| {
+        launch.bind_open(cx);
+        crate::open_window(book.clone(), launch.clone(), cx).unwrap()
+    });
+    app.update_window(window.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    let mut keys = DragKeymap::new();
+    keys.bind(
+        DragActionId::BaseScaleSlider,
+        "Alt+MiddleButton".parse().unwrap(),
+    );
+    window
+        .update(&mut app, |reader, window, cx| {
+            reader.set_drag_keymap(keys, window, cx)
+        })
+        .unwrap();
+    // The first frame settled, so the loader has reported where it stands.
+    wait_for(&mut app, window, || books.recall(&root).is_some());
+    assert_eq!(books.recall(&root).unwrap().setting.base_scale, 1.0);
+
+    let mut visual = VisualTestContext::from_window(window.into(), &app);
+    let from = point(px(300.0), px(300.0));
+    visual.simulate_mouse_down(from, MouseButton::Middle, alt());
+    visual.simulate_mouse_move(point(px(400.0), px(300.0)), MouseButton::Middle, alt());
+    let dragged = window
+        .update(&mut app, |reader, _, _| reader.book_setting().base_scale)
+        .unwrap();
+    assert_eq!(dragged, 2.0, "the drag is under way");
+    if escape {
+        app.simulate_keystrokes(window.into(), "escape");
+    }
+    // The release is delivered without parking the app. The loader is a
+    // task that runs only when the app parks, so it has not heard of the
+    // drag when the window is asked to reopen the book, as when it is slow.
+    let release = gpui_kit::MouseUpEvent {
+        position: point(px(400.0), px(300.0)),
+        button: MouseButton::Middle,
+        modifiers: alt(),
+        click_count: 1,
+    };
+    app.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(release.to_platform_input(), cx);
+    })
+    .unwrap();
+    let recalled = books.recall(&root).unwrap().setting.base_scale;
+    assert_eq!(
+        recalled,
+        if escape { 1.0 } else { 2.0 },
+        "the library has it before the loader can say"
+    );
+    app.update(|cx| launch.clone().replace(book.clone(), window, cx).unwrap());
+    wait_for(&mut app, window, || {
+        visual
+            .window_title()
+            .is_some_and(|title| title.contains(" — page "))
+    });
+    let opened = window
+        .update(&mut app, |reader, _, _| reader.book_setting().base_scale)
+        .unwrap();
+    app.update(|cx| cx.shutdown());
+    opened
+}
+
+#[test]
+fn a_finished_base_scale_drag_is_recalled_by_an_immediate_reopen() {
+    assert_eq!(reopened_after_a_drag(false), 2.0);
+}
+
+#[test]
+fn a_base_scale_drag_that_escape_put_back_is_not() {
+    assert_eq!(reopened_after_a_drag(true), 1.0);
+}

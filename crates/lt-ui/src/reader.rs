@@ -2597,6 +2597,16 @@ pub struct SpreadShiftChanged(pub bool);
 
 impl gpui_kit::EventEmitter<SpreadShiftChanged> for ReaderView {}
 
+/// Reports the base scale a drag settled on, once it is final: the button came
+/// up, or a command or another action took the drag and kept its work. A drag
+/// that Escape, a lost focus or a second button put back reports nothing.
+/// The host records it before anything else can reopen the book, since the
+/// reader's own loader hears of it only in its turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BaseScaleChanged(pub f64);
+
+impl gpui_kit::EventEmitter<BaseScaleChanged> for ReaderView {}
+
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_maximize(window);

@@ -2116,8 +2116,19 @@ fn move_scale_follows_sensitivity_and_never_goes_below_the_pointer() {
 struct Recorder(Rc<Cell<usize>>);
 
 impl WindowMover for Recorder {
-    fn start(&mut self, _: &Window) {
+    fn start(&mut self, _: &Window) -> bool {
         self.0.set(self.0.get() + 1);
+        true
+    }
+}
+
+/// A platform that refuses to move the window.
+struct Refuser(Rc<Cell<usize>>);
+
+impl WindowMover for Refuser {
+    fn start(&mut self, _: &Window) -> bool {
+        self.0.set(self.0.get() + 1);
+        false
     }
 }
 
@@ -2188,6 +2199,30 @@ fn a_right_then_left_press_in_place_waits_for_the_distance() {
     assert_eq!(moves.get(), 0, "within the distance");
     held(&mut window, by(from, 30.0, 0.0), MouseButton::Left);
     assert_eq!(moves.get(), 1);
+}
+
+#[test]
+fn a_platform_that_refuses_the_move_leaves_the_buttons_held() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, DragKeymap::new());
+    let asked = Rc::new(Cell::new(0));
+    let refuser = Rc::clone(&asked);
+    window.update(move |view, _, _| view.set_window_mover(Box::new(Refuser(refuser))));
+    let from = centre();
+    down(&mut window, from, MouseButton::Right, NONE);
+    down(&mut window, from, MouseButton::Left, NONE);
+    held(&mut window, by(from, 30.0, 0.0), MouseButton::Left);
+    assert_eq!(asked.get(), 1);
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    // Both buttons are still down as far as the reader knows, and the click
+    // is spent: releasing them turns no page and fires no chord.
+    assert!(window.read(|view, _| view.input.held().iter().count() == 2));
+    held(&mut window, by(from, 60.0, 0.0), MouseButton::Left);
+    assert_eq!(asked.get(), 1, "one ask per press");
+    up(&mut window, by(from, 60.0, 0.0), MouseButton::Left);
+    up(&mut window, by(from, 60.0, 0.0), MouseButton::Right);
+    assert_spent(&mut app, &mut window);
+    assert!(window.read(|view, _| view.input.held().is_empty()));
 }
 
 #[test]
@@ -2362,13 +2397,22 @@ fn journalled(journal: &Journal) -> Vec<(usize, f64)> {
 }
 
 #[test]
-fn a_committed_base_scale_is_what_the_book_remembers_and_recalls() {
+fn a_committed_base_scale_is_told_to_the_host_and_the_loader() {
     let mut app = TestApp::new();
     let (mut window, journal) = open_journalled(&mut app, None);
+    // The host hears in the update that ends the drag, not in the loader's turn.
+    let told = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let hearer = Rc::clone(&told);
+    window.update(move |_, _, cx| {
+        cx.subscribe_self(move |_, super::BaseScaleChanged(base), _| {
+            hearer.borrow_mut().push(*base);
+        })
+        .detach();
+    });
     assert_eq!(journalled(&journal).last(), Some(&(0, 1.0)));
     let from = view_centre(&mut window);
 
-    // A drag that Escape puts back is never told to the book.
+    // A drag that Escape puts back is never told to anyone.
     down(&mut window, from, MouseButton::Middle, alt());
     drag(
         &mut window,
@@ -2381,9 +2425,11 @@ fn a_committed_base_scale_is_what_the_book_remembers_and_recalls() {
     up(&mut window, by(from, 100.0, 0.0), MouseButton::Middle);
     settle(&mut app, &mut window);
     assert_eq!(base_scale(&window), 1.0);
+    assert_eq!(*told.borrow(), [] as [f64; 0]);
     assert!(journalled(&journal).iter().all(|&(_, base)| base == 1.0));
 
-    // One that finishes is, for the page it is on.
+    // One that finishes is, at once, and the loader's book hears of it for
+    // the page it is on.
     down(&mut window, from, MouseButton::Middle, alt());
     drag(
         &mut window,
@@ -2392,10 +2438,11 @@ fn a_committed_base_scale_is_what_the_book_remembers_and_recalls() {
         alt(),
     );
     up(&mut window, by(from, 100.0, 0.0), MouseButton::Middle);
+    assert_eq!(*told.borrow(), [2.0]);
     settle(&mut app, &mut window);
     assert_eq!(journalled(&journal).last(), Some(&(0, 2.0)));
 
-    // It stays with the book across a turn, and in what it remembers.
+    // It stays with the book across a turn.
     window.simulate_keystroke("pagedown");
     settle(&mut app, &mut window);
     let last = *journalled(&journal).last().unwrap();
@@ -2403,26 +2450,28 @@ fn a_committed_base_scale_is_what_the_book_remembers_and_recalls() {
     assert_eq!(last.1, 2.0);
     assert_eq!(base_scale(&window), 2.0);
 
-    // A command that ends a drag keeps its work, and so the book does.
+    // A command that ends a drag keeps the drag's work, and tells it. The
+    // value is none the book has had, so nothing else can be mistaken for it.
     down(&mut window, from, MouseButton::Middle, alt());
     drag(
         &mut window,
-        by(from, -100.0, 0.0),
+        by(from, -50.0, 0.0),
         MouseButton::Middle,
         alt(),
     );
+    let dragged = base_scale(&window);
+    assert!(dragged != 1.0 && dragged != 2.0, "{dragged}");
     run(&mut window, CommandId::ToggleStripMode);
+    assert_eq!(*told.borrow(), [2.0, dragged]);
     settle(&mut app, &mut window);
     assert!(
-        journalled(&journal).iter().any(|&(_, base)| base == 1.0),
-        "the drag's result was told: {:?}",
+        journalled(&journal)
+            .iter()
+            .any(|&(_, base)| base == dragged),
+        "the drag's result reached the book: {:?}",
         journalled(&journal)
     );
     up(&mut window, from, MouseButton::Middle);
-
-    // Reopening the book recalls what it remembered.
-    let (reopened, _) = open_journalled(&mut app, Some(2.0));
-    assert_eq!(base_scale(&reopened), 2.0);
 }
 
 fn handover_keys() -> DragKeymap {
