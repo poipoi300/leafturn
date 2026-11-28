@@ -2,6 +2,7 @@
 //! are metadata and member data is returned through the worker arena.
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
 
 use lt_format_api::{
     AccessClass, ByteSource, DecodeRequest, Description, Entry, EntryKind, FormatProvider,
@@ -12,6 +13,7 @@ use sevenz_rust2::{Archive, Block, BlockDecoder, EncoderMethod, Error, Password}
 
 use super::stream::MAX_HEADERS;
 
+mod cursor;
 mod member_codec;
 
 const SIGNATURE: &[u8] = b"7z\xbc\xaf\x27\x1c";
@@ -25,8 +27,8 @@ const DECODER_MEMORY_KIB: usize = 96 << 10;
 // lzma-rust2 0.25 uses four 256 KiB buffers plus fixed decoder state.
 const BCJ2_MEMORY_KIB: usize = 2 << 10;
 const MAX_MEMBER_BYTES: u64 = 32 << 20;
-// Each request can restart its block. Charge the entire block conservatively,
-// including predecessors that have to be decoded before reaching the target.
+// Charge the entire block conservatively, including predecessors that have to
+// be decoded before reaching the target.
 const MAX_BLOCK_WORK_BYTES: u64 = 64 << 20;
 const MAX_NAME_BYTES: usize = u16::MAX as usize;
 const MAX_PAGE_NAMES_BYTES: usize = 2 << 20;
@@ -95,10 +97,7 @@ impl Read for ArchiveSource<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reader.read(buf).inspect_err(|error| {
             if self.first_error.is_none() {
-                self.first_error = error
-                    .get_ref()
-                    .and_then(|source| source.downcast_ref())
-                    .cloned();
+                self.first_error = source_error(error).cloned();
             }
         })
     }
@@ -111,9 +110,12 @@ impl Seek for ArchiveSource<'_> {
 }
 
 struct SevenzSession {
-    source: Box<dyn ByteSource>,
+    source: SharedSource,
     archive: Archive,
+    cursor: Option<cursor::BlockCursor>,
 }
+
+type SharedSource = Arc<Mutex<Box<dyn ByteSource>>>;
 
 impl SevenzSession {
     fn open(source: Box<dyn ByteSource>) -> Result<Self, ProviderError> {
@@ -135,7 +137,11 @@ impl SevenzSession {
         {
             return Err(ProviderError::LimitExceeded(Limit::Memory));
         }
-        Ok(Self { source, archive })
+        Ok(Self {
+            source: Arc::new(Mutex::new(source)),
+            archive,
+            cursor: None,
+        })
     }
 }
 
@@ -194,6 +200,20 @@ impl Session for SevenzSession {
     }
 
     fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        let result = self.read_indexed_member(token, max_bytes);
+        if result.is_err() {
+            self.cursor = None;
+        }
+        result
+    }
+}
+
+impl SevenzSession {
+    fn read_indexed_member(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+    ) -> Result<Vec<u8>, ProviderError> {
         let index = usize::try_from(token).map_err(|_| unknown_member())?;
         let file = self
             .archive
@@ -207,11 +227,13 @@ impl Session for SevenzSession {
         if file.size() > u64::from(max_bytes).min(MAX_MEMBER_BYTES) {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
         }
+        let block = self.archive.stream_map.file_block_index[index];
         if !file.has_stream() {
+            self.cursor.take_if(|cursor| !cursor.can_read(block, index));
             return Ok(Vec::new());
         }
         let size = usize::try_from(file.size()).expect("member size is bounded");
-        let block = self.archive.stream_map.file_block_index[index]
+        let block = block
             .ok_or_else(|| ProviderError::Corrupt("member has no compression block".into()))?;
         self.read_block_member(
             block,
@@ -221,29 +243,52 @@ impl Session for SevenzSession {
             MAX_MEMBER_READ_BYTES,
         )
     }
-}
-
-impl SevenzSession {
     fn read_block_member(
-        &self,
+        &mut self,
         block: usize,
         index: usize,
         size: usize,
         work_bytes: u64,
         read_bytes: u64,
     ) -> Result<Vec<u8>, ProviderError> {
+        let cursor = self.cursor.take();
         let folder = &self.archive.blocks[block];
+        if let Some(codec) = cursor::Codec::for_block(&self.archive, block) {
+            let memory_kib = block_decoder_limit(folder, work_bytes)?;
+            let mut cursor = match cursor.filter(|cursor| cursor.can_read(Some(block), index)) {
+                Some(cursor) => {
+                    cursor.check_source()?;
+                    cursor
+                }
+                None => cursor::BlockCursor::new(
+                    Arc::clone(&self.source),
+                    &self.archive,
+                    block,
+                    codec,
+                    memory_kib,
+                    read_bytes,
+                )?,
+            };
+            let output = cursor.read_member(&self.archive, index, size)?;
+            if self.archive.stream_map.file_block_index.get(index + 1) == Some(&Some(block)) {
+                self.cursor = Some(cursor);
+            }
+            return Ok(output);
+        }
+        // Release a cursor before starting any other decoder for this session.
+        drop(cursor);
+        let source = self.source.lock().expect("archive source lock poisoned");
         if let Some(codec) = member_codec::Codec::for_block(folder) {
             if folder.get_unpack_size() > work_bytes {
                 return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
             }
-            let mut reader = ArchiveSource::new(&*self.source, read_bytes);
+            let mut reader = ArchiveSource::new(&**source, read_bytes);
             let decoded = codec.read_member(&mut reader, &self.archive, block, index, size);
             return reader.finish(decoded);
         }
 
         let memory_kib = block_decoder_limit(folder, work_bytes)?;
-        let mut reader = ArchiveSource::new(&*self.source, read_bytes);
+        let mut reader = ArchiveSource::new(&**source, read_bytes);
         let password = Password::empty();
         let decoder = BlockDecoder::new_with_memory_limit(
             1,
@@ -331,6 +376,10 @@ fn unknown_member() -> ProviderError {
     ProviderError::OutputRejected("unknown archive member".into())
 }
 
+fn source_error(error: &io::Error) -> Option<&ReadError> {
+    error.get_ref()?.downcast_ref()
+}
+
 fn map_error(error: Error) -> ProviderError {
     match error {
         Error::PasswordRequired | Error::MaybeBadPassword(_) => ProviderError::PasswordRequired,
@@ -361,17 +410,23 @@ fn map_error(error: Error) -> ProviderError {
             ProviderError::Unsupported
         }
         Error::MaxMemLimited { .. } => ProviderError::LimitExceeded(Limit::Memory),
-        Error::Io(io, _) | Error::FileOpen(io, _) => match io.kind() {
-            io::ErrorKind::UnexpectedEof => ProviderError::Truncated,
-            io::ErrorKind::OutOfMemory => ProviderError::LimitExceeded(Limit::Memory),
-            _ => ProviderError::Corrupt(io.to_string()),
-        },
+        Error::Io(io, _) | Error::FileOpen(io, _) => {
+            if let Some(error) = source_error(&io) {
+                return error.clone().into();
+            }
+            match io.kind() {
+                io::ErrorKind::UnexpectedEof => ProviderError::Truncated,
+                io::ErrorKind::OutOfMemory => ProviderError::LimitExceeded(Limit::Memory),
+                _ => ProviderError::Corrupt(io.to_string()),
+            }
+        }
         _ => ProviderError::Corrupt(error.to_string()),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -380,6 +435,8 @@ mod tests {
     use super::*;
 
     const SOLID: &[u8] = include_bytes!("../tests/fixtures/solid.cb7");
+    const LZMA2: &[u8] = include_bytes!("../tests/fixtures/lzma2-solid-blocks.7z");
+    const COPY: &[u8] = include_bytes!("../tests/fixtures/copy-solid.7z");
     const BCJ2: &[u8] = include_bytes!("../tests/fixtures/bcj2-lzma.7z");
     const PPMD: &[u8] = include_bytes!("../tests/fixtures/ppmd.7z");
     const BZIP2: &[u8] = include_bytes!("../tests/fixtures/bzip2-solid.7z");
@@ -389,7 +446,7 @@ mod tests {
         include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
 
     struct CountedSource {
-        bytes: &'static [u8],
+        bytes: Cow<'static, [u8]>,
         len: Option<u64>,
         bytes_read: Arc<AtomicU64>,
     }
@@ -397,7 +454,7 @@ mod tests {
     impl CountedSource {
         fn new(bytes: &'static [u8]) -> Self {
             Self {
-                bytes,
+                bytes: Cow::Borrowed(bytes),
                 len: Some(bytes.len() as u64),
                 bytes_read: Arc::new(AtomicU64::new(0)),
             }
@@ -419,6 +476,57 @@ mod tests {
         }
     }
 
+    fn lzma2_member(index: u64) -> Vec<u8> {
+        format!("Leafturn solid member {index}.\n")
+            .repeat(100)
+            .into_bytes()
+    }
+
+    const MULTICHUNK_MEMBER_BYTES: u32 = 40 << 10;
+
+    fn multichunk_copy_archive() -> CountedSource {
+        let member = MULTICHUNK_MEMBER_BYTES;
+        let solid = member * 3;
+        let size = |size: u32| {
+            // These sizes use the 7z integer form with two extra bytes.
+            let [low, middle, high, _] = size.to_le_bytes();
+            [0xc0 | high, low, middle]
+        };
+        // PackInfo and UnpackInfo for two Copy blocks, with one stream each.
+        let mut header = vec![1, 4, 6, 0, 2, 9];
+        header.extend(size(solid));
+        header.extend([1, 0, 7, 11, 2, 0, 1, 1, 0, 1, 1, 0, 12]);
+        header.extend(size(solid));
+        // SubStreamsInfo: the first block has three members, the second has one.
+        header.extend([1, 0, 8, 13, 3, 1, 9]);
+        header.extend(size(member));
+        header.extend(size(member));
+        // FilesInfo: five files, with an empty file at ordinal 1 inside the solid block.
+        header.extend([0, 0, 5, 5, 14, 1, 0x40, 15, 1, 0x80, 17, 21, 0]);
+        for name in b"abcde" {
+            header.extend([*name, 0, 0, 0]);
+        }
+        header.extend([0, 0]);
+
+        let mut start = Vec::new();
+        start.extend((u64::from(solid) + 1).to_le_bytes());
+        start.extend((header.len() as u64).to_le_bytes());
+        start.extend(crc32fast::hash(&header).to_le_bytes());
+        let mut bytes = b"7z\xbc\xaf\x27\x1c\0\x04".to_vec();
+        bytes.extend(crc32fast::hash(&start).to_le_bytes());
+        bytes.extend(start);
+        for fill in b"abc" {
+            bytes.resize(bytes.len() + member as usize, *fill);
+        }
+        bytes.push(b'd');
+        bytes.extend(header);
+        CountedSource {
+            len: Some(bytes.len() as u64),
+            bytes: Cow::Owned(bytes),
+            ..CountedSource::new(&[])
+        }
+    }
+
     #[test]
     fn archive_length_is_checked_before_reading() {
         for (len, expected) in [
@@ -430,7 +538,7 @@ mod tests {
         ] {
             let bytes_read = Arc::new(AtomicU64::new(0));
             let source = CountedSource {
-                bytes: SOLID,
+                bytes: Cow::Borrowed(SOLID),
                 len,
                 bytes_read: Arc::clone(&bytes_read),
             };
@@ -447,7 +555,7 @@ mod tests {
             (b"ordinary text".as_slice(), ProviderError::Unsupported),
         ] {
             let source = CountedSource {
-                bytes,
+                bytes: Cow::Borrowed(bytes),
                 len: Some(bytes.len() as u64),
                 bytes_read: Arc::new(AtomicU64::new(0)),
             };
@@ -536,11 +644,11 @@ mod tests {
     fn solid_decode_preserves_the_midstream_read_limit() {
         let bytes_read = Arc::new(AtomicU64::new(0));
         let source = CountedSource {
-            bytes: SOLID,
+            bytes: Cow::Borrowed(SOLID),
             len: Some(SOLID.len() as u64),
             bytes_read: Arc::clone(&bytes_read),
         };
-        let session = SevenzSession::open(Box::new(source)).unwrap();
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
         let open_read_bytes = bytes_read.load(Ordering::Relaxed);
         let read_budget = 100;
         let result =
@@ -553,10 +661,227 @@ mod tests {
     }
 
     #[test]
+    fn ascending_solid_reads_fetch_the_same_bytes_as_the_last_member_alone() {
+        let lzma2 = [lzma2_member(0), lzma2_member(2)];
+        for (archive, members, expected) in [
+            (SOLID, [2, 3], [FIRST, SECOND]),
+            (LZMA2, [0, 2], [lzma2[0].as_slice(), lzma2[1].as_slice()]),
+            (
+                COPY,
+                [0, 2],
+                [b"page-0\n".as_slice(), b"page-2\n".as_slice()],
+            ),
+        ] {
+            let read = |requests: &[usize]| {
+                let source = CountedSource::new(archive);
+                let bytes_read = Arc::clone(&source.bytes_read);
+                let mut session = SevenzSession::open(Box::new(source)).unwrap();
+                let before = bytes_read.load(Ordering::Relaxed);
+                for &request in requests {
+                    assert_eq!(
+                        session.read_member(members[request], READ_CHUNK).unwrap(),
+                        expected[request]
+                    );
+                }
+                assert!(session.cursor.is_none());
+                bytes_read.load(Ordering::Relaxed) - before
+            };
+            let one_pass = read(&[1]);
+            assert!(one_pass > 0);
+            assert_eq!(read(&[0, 1]), one_pass);
+            assert_eq!(read(&[0, 1, 0, 1]), 2 * one_pass);
+            assert_eq!(read(&[0, 0, 1]), 2 * one_pass);
+        }
+    }
+
+    #[test]
+    fn switching_solid_blocks_releases_the_previous_cursor() {
+        let source = CountedSource::new(LZMA2);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        let [first_pack, second_pack] = session.archive.pack_sizes() else {
+            panic!("expected two packed streams");
+        };
+        let (first_pack, second_pack) = (*first_pack, *second_pack);
+        let mut total = bytes_read.load(Ordering::Relaxed);
+        for (token, fetched) in [(0, first_pack), (3, second_pack), (1, first_pack), (2, 0)] {
+            assert_eq!(
+                session.read_member(token, READ_CHUNK).unwrap(),
+                lzma2_member(token)
+            );
+            total += fetched;
+            assert_eq!(bytes_read.load(Ordering::Relaxed), total);
+        }
+    }
+
+    #[test]
+    fn forward_copy_reads_cross_source_chunks_and_skip_empty_files() {
+        let read = |forward| {
+            let source = multichunk_copy_archive();
+            let bytes_read = Arc::clone(&source.bytes_read);
+            let mut session = SevenzSession::open(Box::new(source)).unwrap();
+            assert_eq!(session.archive.stream_map.file_block_index[1], Some(0));
+            assert!(!session.archive.files[1].has_stream());
+            let before = bytes_read.load(Ordering::Relaxed);
+            let size = MULTICHUNK_MEMBER_BYTES as usize;
+            if forward {
+                assert_eq!(
+                    session.read_member(0, READ_CHUNK).unwrap(),
+                    vec![b'a'; size]
+                );
+                assert_eq!(
+                    bytes_read.load(Ordering::Relaxed) - before,
+                    u64::from(READ_CHUNK)
+                );
+                assert!(session.read_member(1, READ_CHUNK).unwrap().is_empty());
+                assert!(session.cursor.is_some());
+                assert_eq!(
+                    bytes_read.load(Ordering::Relaxed) - before,
+                    u64::from(READ_CHUNK)
+                );
+            }
+            assert_eq!(
+                session.read_member(3, READ_CHUNK).unwrap(),
+                vec![b'c'; size]
+            );
+            assert!(session.cursor.is_none());
+            bytes_read.load(Ordering::Relaxed) - before
+        };
+        let one_pass = read(false);
+        assert_eq!(one_pass, 3 * u64::from(MULTICHUNK_MEMBER_BYTES));
+        assert_eq!(read(true), one_pass);
+    }
+
+    #[test]
+    fn reading_a_streamless_member_outside_the_block_releases_the_cursor() {
+        let mut session = SevenzSession::open(Box::new(CountedSource::new(SOLID))).unwrap();
+        assert_eq!(session.read_member(2, READ_CHUNK).unwrap(), FIRST);
+        assert!(session.cursor.is_some());
+        assert!(session.read_member(1, READ_CHUNK).unwrap().is_empty());
+        assert!(session.cursor.is_none());
+    }
+
+    #[test]
+    fn switching_to_a_single_member_block_releases_the_cursor() {
+        let mut session = SevenzSession::open(Box::new(multichunk_copy_archive())).unwrap();
+        assert_eq!(
+            session.read_member(0, READ_CHUNK).unwrap(),
+            vec![b'a'; MULTICHUNK_MEMBER_BYTES as usize]
+        );
+        assert!(session.cursor.is_some());
+        assert_eq!(session.read_member(4, READ_CHUNK).unwrap(), b"d");
+        assert!(session.cursor.is_none());
+    }
+
+    #[test]
+    fn retained_cursor_shares_its_read_budget_and_recovers_after_a_partial_failure() {
+        let source = CountedSource::new(SOLID);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        let before = bytes_read.load(Ordering::Relaxed);
+        let read_budget = 900;
+        assert_eq!(
+            session
+                .read_block_member(0, 2, FIRST.len(), MAX_BLOCK_WORK_BYTES, read_budget)
+                .unwrap(),
+            FIRST
+        );
+        assert_eq!(
+            session.read_block_member(0, 3, SECOND.len(), MAX_BLOCK_WORK_BYTES, read_budget),
+            Err(ProviderError::LimitExceeded(Limit::ReadBytes))
+        );
+        assert_eq!(bytes_read.load(Ordering::Relaxed), before + read_budget);
+        assert!(session.cursor.is_none());
+        assert_eq!(session.read_member(3, READ_CHUNK).unwrap(), SECOND);
+    }
+
+    #[test]
+    fn resumed_reads_verify_skipped_members_and_the_entire_block_crc() {
+        let mut session = SevenzSession::open(Box::new(CountedSource::new(COPY))).unwrap();
+        assert!(session.archive.blocks[0].has_crc);
+        assert_eq!(session.read_member(0, READ_CHUNK).unwrap(), b"page-0\n");
+        assert_eq!(session.read_member(2, READ_CHUNK).unwrap(), b"page-2\n");
+
+        for corrupt_block in [false, true] {
+            if corrupt_block {
+                session.archive.blocks[0].crc ^= 1;
+            } else {
+                session.archive.files[1].crc ^= 1;
+            }
+            assert_eq!(session.read_member(0, READ_CHUNK).unwrap(), b"page-0\n");
+            assert!(matches!(
+                session.read_member(2, READ_CHUNK),
+                Err(ProviderError::Corrupt(ref error)) if error.contains("Checksum")
+            ));
+            assert!(session.cursor.is_none());
+            if !corrupt_block {
+                session.archive.files[1].crc ^= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn solid_cursor_rejects_members_that_do_not_fill_the_block() {
+        let mut session = SevenzSession::open(Box::new(CountedSource::new(COPY))).unwrap();
+        assert_eq!(session.read_member(0, READ_CHUNK).unwrap(), b"page-0\n");
+        session.archive.files[2].has_crc = false;
+        session.archive.files[2].size -= 1;
+        assert!(matches!(
+            session.read_member(2, READ_CHUNK),
+            Err(ProviderError::Corrupt(ref error))
+                if error.contains("decoded block size does not match its declared size")
+        ));
+        assert!(session.cursor.is_none());
+    }
+
+    #[test]
+    fn truncated_lzma2_block_reports_a_terminal_error_after_a_valid_prefix() {
+        let mut bytes = LZMA2.to_vec();
+        let end_marker = 32 + 78 - 1;
+        assert_eq!(bytes[end_marker], 0);
+        bytes[end_marker] = 2; // Advertise another raw chunk without its header.
+        let source = CountedSource {
+            bytes: Cow::Owned(bytes),
+            ..CountedSource::new(LZMA2)
+        };
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        assert_eq!(session.read_member(0, READ_CHUNK).unwrap(), lzma2_member(0));
+        assert_eq!(
+            session.read_member(2, READ_CHUNK),
+            Err(ProviderError::Truncated)
+        );
+        assert!(session.cursor.is_none());
+        assert_eq!(session.read_member(3, READ_CHUNK).unwrap(), lzma2_member(3));
+    }
+
+    #[test]
+    fn rejected_output_releases_the_cursor_without_exposing_partial_data() {
+        let mut session = SevenzSession::open(Box::new(CountedSource::new(SOLID))).unwrap();
+        assert_eq!(session.read_member(2, READ_CHUNK).unwrap(), FIRST);
+        assert_eq!(
+            session.read_member(3, 1),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+        assert!(session.cursor.is_none());
+        assert_eq!(session.read_member(3, READ_CHUNK).unwrap(), SECOND);
+    }
+
+    #[test]
+    fn closing_a_partial_cursor_releases_its_source() {
+        let source = CountedSource::new(SOLID);
+        let reads = Arc::downgrade(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        assert_eq!(session.read_member(2, READ_CHUNK).unwrap(), FIRST);
+        assert!(session.cursor.is_some());
+        drop(session);
+        assert!(reads.upgrade().is_none());
+    }
+
+    #[test]
     fn a_solid_read_accounts_for_the_block_and_bounds_source_reads() {
         let bytes_read = Arc::new(AtomicU64::new(0));
         let source = CountedSource {
-            bytes: SOLID,
+            bytes: Cow::Borrowed(SOLID),
             len: Some(SOLID.len() as u64),
             bytes_read: Arc::clone(&bytes_read),
         };
@@ -592,7 +917,7 @@ mod tests {
         ] {
             let source = CountedSource::new(bytes);
             let bytes_read = Arc::clone(&source.bytes_read);
-            let session = SevenzSession::open(Box::new(source)).unwrap();
+            let mut session = SevenzSession::open(Box::new(source)).unwrap();
             let open_read_bytes = bytes_read.load(Ordering::Relaxed);
             assert!((1..=MAX_OPEN_READ_BYTES).contains(&open_read_bytes));
             assert_eq!(
@@ -698,7 +1023,7 @@ mod tests {
     fn bcj2_charges_all_coder_outputs_and_preserves_read_errors() {
         let source = CountedSource::new(BCJ2);
         let bytes_read = Arc::clone(&source.bytes_read);
-        let session = SevenzSession::open(Box::new(source)).unwrap();
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
         let open_read_bytes = bytes_read.load(Ordering::Relaxed);
         let output_bytes = 384;
         // Three LZMA outputs plus the reconstructed output. The range stream is stored.
@@ -748,7 +1073,7 @@ mod tests {
             }
         }
 
-        for (bytes, index) in [(BCJ2, 0), (PPMD, 3), (BZIP2, 3)] {
+        for (bytes, index) in [(BCJ2, 0), (PPMD, 3), (BZIP2, 3), (SOLID, 3), (LZMA2, 2)] {
             let cancelled = Arc::new(AtomicBool::new(false));
             let source = CancellableSource {
                 inner: CountedSource::new(bytes),
@@ -761,6 +1086,22 @@ mod tests {
                 Err(ProviderError::Cancelled)
             );
         }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let source = CancellableSource {
+            inner: CountedSource::new(SOLID),
+            cancelled: Arc::clone(&cancelled),
+        };
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        assert_eq!(session.read_member(2, READ_CHUNK).unwrap(), FIRST);
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            session.read_member(3, READ_CHUNK),
+            Err(ProviderError::Cancelled)
+        );
+        assert!(session.cursor.is_none());
+        cancelled.store(false, Ordering::Relaxed);
+        assert_eq!(session.read_member(3, READ_CHUNK).unwrap(), SECOND);
     }
 
     #[test]

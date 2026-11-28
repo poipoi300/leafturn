@@ -4,11 +4,12 @@
 //! applies to the final stream.
 
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::ops::Range;
 
 use bzip2::{Decompress, Status};
 use crc32fast::Hasher;
 use ppmd_rust::Ppmd7Decoder;
-use sevenz_rust2::{Archive, Block, EncoderMethod, Error};
+use sevenz_rust2::{Archive, ArchiveEntry, Block, EncoderMethod, Error};
 
 use super::{ArchiveSource, DECODER_MEMORY_KIB, MAX_SOURCE_BYTES, read_member_bytes};
 
@@ -41,16 +42,9 @@ impl<'a> Codec<'a> {
         size: usize,
     ) -> Result<Vec<u8>, Error> {
         let map = &archive.stream_map;
-        let pack_indices = map.block_first_pack_stream_index();
-        let first_pack = pack_indices[block];
-        let end_pack = pack_indices
-            .get(block + 1)
-            .copied()
-            .unwrap_or(archive.pack_sizes().len());
-        let offset = packed_offset(
-            archive.pack_pos(),
-            &map.pack_stream_offsets()[first_pack..end_pack],
-        )?;
+        let packs = pack_streams(archive, block);
+        let first_pack = packs.start;
+        let offset = packed_offset(archive.pack_pos(), &map.pack_stream_offsets()[packs])?;
         source.seek(SeekFrom::Start(offset))?;
         let packed = source.take(archive.pack_sizes()[first_pack]);
 
@@ -73,23 +67,12 @@ impl<'a> Codec<'a> {
 
         let mut remaining = output_size;
         let mut block_crc = Hasher::new();
-        let mut scratch = [0; BUFFER_BYTES];
         for file in archive.files[start..index]
             .iter()
             .filter(|file| file.has_stream())
         {
             remaining = charge(remaining, file.size())?;
-            let mut crc = Hasher::new();
-            let mut unread = file.size();
-            while unread != 0 {
-                let chunk = unread.min(scratch.len() as u64);
-                let bytes = &mut scratch[..usize::try_from(chunk).expect("fits in scratch buffer")];
-                decoder.read_exact(bytes)?;
-                crc.update(bytes);
-                block_crc.update(bytes);
-                unread -= chunk;
-            }
-            verify_crc(file.has_crc, file.crc, crc.finalize())?;
+            drain_member(&mut *decoder, file, &mut block_crc)?;
         }
         let file = &archive.files[index];
         remaining = charge(remaining, size as u64)?;
@@ -109,7 +92,16 @@ impl<'a> Codec<'a> {
     }
 }
 
-fn packed_offset(pack_pos: u64, offsets: &[u64]) -> Result<u64, Error> {
+pub(super) fn pack_streams(archive: &Archive, block: usize) -> Range<usize> {
+    let indices = archive.stream_map.block_first_pack_stream_index();
+    let end = indices
+        .get(block + 1)
+        .copied()
+        .unwrap_or(archive.pack_sizes().len());
+    indices[block]..end
+}
+
+pub(super) fn packed_offset(pack_pos: u64, offsets: &[u64]) -> Result<u64, Error> {
     // With one output and no bind pairs, each packed stream supplies one input.
     let &[stream_offset] = offsets else {
         return Err(Error::Unsupported(
@@ -123,13 +115,32 @@ fn packed_offset(pack_pos: u64, offsets: &[u64]) -> Result<u64, Error> {
         .ok_or_else(|| Error::Other("block offset out of range".into()))
 }
 
-fn charge(remaining: u64, bytes: u64) -> Result<u64, Error> {
+pub(super) fn charge(remaining: u64, bytes: u64) -> Result<u64, Error> {
     remaining
         .checked_sub(bytes)
         .ok_or_else(|| Error::Other("member sizes exceed their declared block size".into()))
 }
 
-fn verify_crc(has_crc: bool, expected: u64, actual: u32) -> Result<(), Error> {
+pub(super) fn drain_member(
+    decoder: &mut dyn Read,
+    file: &ArchiveEntry,
+    block_crc: &mut Hasher,
+) -> Result<(), Error> {
+    let mut scratch = [0; BUFFER_BYTES];
+    let mut crc = Hasher::new();
+    let mut unread = file.size();
+    while unread != 0 {
+        let chunk = unread.min(scratch.len() as u64);
+        let bytes = &mut scratch[..usize::try_from(chunk).expect("fits in scratch buffer")];
+        decoder.read_exact(bytes)?;
+        crc.update(bytes);
+        block_crc.update(bytes);
+        unread -= chunk;
+    }
+    verify_crc(file.has_crc, file.crc, crc.finalize())
+}
+
+pub(super) fn verify_crc(has_crc: bool, expected: u64, actual: u32) -> Result<(), Error> {
     if has_crc && expected != u64::from(actual) {
         return Err(Error::ChecksumVerificationFailed);
     }
