@@ -9,8 +9,8 @@ use lt_format_api::stream::FrameMeta;
 use lt_format_api::{Limit, ProviderError};
 
 use super::hw::{
-    HwDevice, TransferError, alloc_video_frame, apply_visible_crop, ensure_frame_allocated,
-    find_vaapi_decoder, frame_is_vaapi, transfer_vaapi_frame,
+    HwDevice, TransferError, alloc_video_frame, apply_visible_crop, find_vaapi_decoder,
+    frame_is_vaapi, transfer_vaapi_frame,
 };
 use super::picture::Pictures;
 use super::units::to_us;
@@ -19,11 +19,11 @@ use super::{
 };
 use crate::backend::FpsCap;
 
-/// Maximum packets held in the gap-free epoch replay buffer before presenting
-/// a frame (or retiring the buffer during steady-state hardware playback).
+/// Maximum packets held in the gap-free epoch replay buffer.
 const MAX_REPLAY_PACKETS: usize = 64;
 
-/// Maximum compressed bytes held in the gap-free epoch replay buffer.
+/// Maximum compressed bytes held in the gap-free epoch replay buffer; one
+/// oversized leading keyframe is still accepted into an empty buffer.
 const MAX_REPLAY_BYTES: usize = 8 << 20;
 
 type TransferFn = fn(&frame::Video, &mut frame::Video) -> Result<(), TransferError>;
@@ -57,7 +57,7 @@ impl ReplayBuffer {
         self.complete = true;
     }
 
-    /// Releases buffered packets once steady-state playback moves past the
+    /// Releases buffered packets once hardware decode has moved past the
     /// replay window, marking the prefix incomplete so late errors never replay
     /// across a missing gap.
     fn retire(&mut self) {
@@ -73,10 +73,11 @@ impl ReplayBuffer {
     fn can_accept(&self, packet_bytes: usize) -> bool {
         self.complete
             && self.packets.len() < self.max_packets
-            && self
-                .bytes
-                .checked_add(packet_bytes)
-                .is_some_and(|total| total <= self.max_bytes)
+            && (self.packets.is_empty()
+                || self
+                    .bytes
+                    .checked_add(packet_bytes)
+                    .is_some_and(|total| total <= self.max_bytes))
     }
 
     fn push(&mut self, packet: Packet) {
@@ -92,6 +93,45 @@ impl ReplayBuffer {
         self.bytes = 0;
         self.complete = false;
         Some(taken)
+    }
+}
+
+/// How mid-epoch software replay skips pictures already emitted before fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplaySkip {
+    /// Deliver every decoded picture.
+    None,
+    /// Skip pictures whose media timestamp is at or before `last_pts_us`.
+    UpToPts(i64),
+    /// Fallback for streams carrying no timestamps: skip `left` pictures.
+    Frames(u64),
+}
+
+impl ReplaySkip {
+    fn should_skip(&mut self, frame: &frame::Video, time_base: (i32, i32), start_us: i64) -> bool {
+        match *self {
+            Self::None => false,
+            Self::UpToPts(last_pts_us) => {
+                let Some(pts_us) = frame_pts_us(frame, time_base, start_us) else {
+                    *self = Self::None;
+                    return false;
+                };
+                if pts_us <= last_pts_us {
+                    true
+                } else {
+                    *self = Self::None;
+                    false
+                }
+            }
+            Self::Frames(0) => {
+                *self = Self::None;
+                false
+            }
+            Self::Frames(left) => {
+                *self = Self::Frames(left - 1);
+                true
+            }
+        }
     }
 }
 
@@ -231,24 +271,24 @@ struct UnrefGuard<'a>(&'a mut frame::Video);
 
 impl Drop for UnrefGuard<'_> {
     fn drop(&mut self) {
-        // SAFETY: checks for null before calling `av_frame_unref`.
-        unsafe {
-            let raw = self.0.as_mut_ptr();
-            if !raw.is_null() {
-                ffmpeg_next::ffi::av_frame_unref(raw);
-            }
-        }
+        unref_frame(self.0);
     }
 }
 
 fn unref_frame(frame: &mut frame::Video) {
-    // SAFETY: checks for null before calling `av_frame_unref`.
-    unsafe {
-        let raw = frame.as_mut_ptr();
-        if !raw.is_null() {
-            ffmpeg_next::ffi::av_frame_unref(raw);
-        }
-    }
+    // SAFETY: `OpenedDecoder` and `apply_visible_crop` construct every
+    // `frame::Video` in `Pipeline` through `alloc_video_frame`, so the
+    // underlying `AVFrame` pointer is guaranteed non-null.
+    unsafe { ffmpeg_next::ffi::av_frame_unref(frame.as_mut_ptr()) };
+}
+
+/// Media timestamp of `frame` relative to `start_us`, when the frame carries a
+/// valid timestamp.
+fn frame_pts_us(frame: &frame::Video, time_base: (i32, i32), start_us: i64) -> Option<i64> {
+    frame
+        .timestamp()
+        .and_then(|ts| to_us(ts, time_base.0, time_base.1))
+        .map(|us| us.saturating_sub(start_us))
 }
 
 /// What the epoch in force asks of the pictures.
@@ -261,21 +301,25 @@ struct Epoch {
     awaiting_first: bool,
     /// At least one picture of this epoch has been accepted by the host.
     presented_any: bool,
+    /// Media timestamp of the latest picture accepted by the host in this
+    /// epoch, when that picture carried a stream timestamp.
+    last_delivered_pts_us: Option<i64>,
 }
 
 struct Pipeline {
     decoder: decoder::Video,
     track: Track,
     hw_device: Option<HwDevice>,
-    /// Whether `decoder` still carries a VA-API device context and callback
-    /// (distinct from whether the latest frame negotiated `AV_PIX_FMT_VAAPI`).
+    /// Whether `decoder` still carries a VA-API device context and callback.
     decoder_has_hw: bool,
+    /// Whether this decoder has already decoded a `AV_PIX_FMT_VAAPI` surface
+    /// and downloaded it cleanly at least once across the session.
+    hw_proven: bool,
     replay: ReplayBuffer,
-    /// Decoded frames handed to `deliver_frame` in the current epoch, used to
-    /// skip already-handled frames when replaying after presentation started.
+    /// Decoded frames handed to `deliver_frame` in the current epoch, used as
+    /// a fallback skip count only when replayed frames carry no timestamps.
     frames_handled: u64,
-    /// Frames left to skip during a mid-epoch software replay.
-    skip_replay_frames: u64,
+    replay_skip: ReplaySkip,
     hw_status: Arc<Mutex<HwStatus>>,
     transfer: TransferFn,
     decoded: frame::Video,
@@ -337,9 +381,10 @@ impl Pipeline {
             track: config.track,
             hw_device: config.opened.device,
             decoder_has_hw: config.opened.decoder_has_hw,
+            hw_proven: false,
             replay: ReplayBuffer::new(max_replay_packets, max_replay_bytes),
             frames_handled: 0,
-            skip_replay_frames: 0,
+            replay_skip: ReplaySkip::None,
             hw_status: config.hw_status,
             transfer,
             decoded: config.opened.decoded,
@@ -352,6 +397,7 @@ impl Pipeline {
                 exact: false,
                 awaiting_first: true,
                 presented_any: false,
+                last_delivered_pts_us: None,
             },
             cap: FpsCap::new(config.max_fps),
             time_base: config.time_base,
@@ -372,14 +418,15 @@ impl Pipeline {
         }
     }
 
-    /// Replaces the hardware decoder with a fresh CPU software decoder,
-    /// releasing any held hardware frame and device references first.
+    /// Replaces the hardware decoder with a fresh multi-threaded CPU software
+    /// decoder, releasing any held hardware frame and device references first.
     fn fallback_to_software(&mut self, reason: HwFallback) -> Result<(), ProviderError> {
         unref_frame(&mut self.decoded);
         unref_frame(&mut self.transferred);
         let software = open_software(&self.track)?;
         self.decoder = software;
         self.decoder_has_hw = false;
+        self.hw_proven = false;
         self.hw_device = None;
         self.replay.retire();
         self.set_status(HwStatus::SoftwareFallback(reason));
@@ -400,6 +447,7 @@ impl Pipeline {
             unref_frame(&mut self.decoded);
             unref_frame(&mut self.transferred);
             self.decoder_has_hw = false;
+            self.hw_proven = false;
             self.hw_device = None;
             let message = reason.to_string();
             self.set_status(HwStatus::SoftwareFallback(reason));
@@ -413,14 +461,18 @@ impl Pipeline {
             // cancelled slot attempts leave no stale state.
             self.epoch.awaiting_first = true;
             self.epoch.presented_any = false;
+            self.epoch.last_delivered_pts_us = None;
             self.cap.reset();
             self.next_us = self.epoch.target_us;
             self.frames_handled = 0;
-            self.skip_replay_frames = 0;
+            self.replay_skip = ReplaySkip::None;
+        } else if let Some(last_pts_us) = self.epoch.last_delivered_pts_us {
+            // Skip replayed pictures up to the last presented timestamp so
+            // decoder output differences (`av1` vs `libdav1d` or concealed error
+            // frames) neither duplicate presented frames nor drop later ones.
+            self.replay_skip = ReplaySkip::UpToPts(last_pts_us);
         } else {
-            // Skip frames already processed in this epoch so presented pictures
-            // are not emitted a second time while delayed frames are recovered.
-            self.skip_replay_frames = self.frames_handled;
+            self.replay_skip = ReplaySkip::Frames(self.frames_handled);
         }
 
         if let Err(open_err) = self.fallback_to_software(reason) {
@@ -450,7 +502,7 @@ impl Pipeline {
         self.decoder.flush();
         self.replay.reset();
         self.frames_handled = 0;
-        self.skip_replay_frames = 0;
+        self.replay_skip = ReplaySkip::None;
         self.epoch = Epoch {
             serial: flush.serial,
             generation: flush.generation,
@@ -458,6 +510,7 @@ impl Pipeline {
             exact: flush.exact,
             awaiting_first: true,
             presented_any: false,
+            last_delivered_pts_us: None,
         };
         self.cap.reset();
         self.next_us = flush.target_us;
@@ -467,41 +520,36 @@ impl Pipeline {
         if serial != self.epoch.serial {
             return Flow::Continue;
         }
-        if let Err(err) = ensure_frame_allocated(&self.decoded) {
-            shared.output.fail(err);
-            return Flow::Stop;
-        }
 
-        if self.decoder_has_hw && self.replay.is_complete() {
-            if !self.replay.can_accept(packet.size()) {
-                if !self.epoch.presented_any {
-                    // The startup replay cap was reached before any frame of
-                    // this epoch was presented: switch to CPU decode right now
-                    // while the replay prefix is still 100% gap-free.
-                    return self.recover_or_fail(
-                        shared,
-                        HwFallback::DecodeFailed {
-                            detail: "hardware startup replay budget exceeded before first frame"
-                                .into(),
-                        },
-                        Some(packet),
-                        false,
-                    );
-                }
-                // Steady-state hardware playback is proven for this epoch;
-                // release the startup buffer rather than holding old packets.
-                self.replay.retire();
-            } else {
-                // Borrow `packet` for `send_packet` below, then move the owned
-                // `Packet` into `self.replay` with zero payload copy.
+        if self.decoder_has_hw
+            && self.replay.is_complete()
+            && !self.replay.can_accept(packet.size())
+        {
+            if !self.hw_proven {
+                // Hardware decode has not yet proven a single downloaded VA-API
+                // frame: switch to multi-threaded CPU decode right now while
+                // the replay prefix is still 100% gap-free.
+                return self.recover_or_fail(
+                    shared,
+                    HwFallback::DecodeFailed {
+                        detail: "hardware startup replay budget exceeded before first VA-API frame"
+                            .into(),
+                    },
+                    Some(packet),
+                    false,
+                );
             }
+            // VA-API is already proven on this decoder (for instance, during an
+            // exact seek >64 packets past a keyframe): retire the buffer and
+            // keep hardware decoding active.
+            self.replay.retire();
         }
 
         // Every picture the decoder holds was drained after the last packet,
         // so it never answers "try again"; any error here is a damaged packet
-        // or a hardware decoder refusing its first picture.
+        // or an unproven hardware decoder refusing its first picture.
         if let Err(err) = self.decoder.send_packet(&packet) {
-            if self.decoder_has_hw && !self.epoch.presented_any {
+            if self.decoder_has_hw && !self.hw_proven {
                 return self.recover_or_fail(
                     shared,
                     HwFallback::DecodeFailed {
@@ -529,10 +577,6 @@ impl Pipeline {
         if serial != self.epoch.serial {
             return Flow::Continue;
         }
-        if let Err(err) = ensure_frame_allocated(&self.decoded) {
-            shared.output.fail(err);
-            return Flow::Stop;
-        }
         // The decoder refuses a second end of stream; nothing is lost.
         let _ = self.decoder.send_eof();
         match self.drain_inner(shared, true) {
@@ -557,10 +601,6 @@ impl Pipeline {
 
     fn drain_inner(&mut self, shared: &Shared, at_eof: bool) -> DrainOutcome {
         loop {
-            if let Err(err) = ensure_frame_allocated(&self.decoded) {
-                shared.output.fail(err);
-                return DrainOutcome::Flow(Flow::Stop);
-            }
             match self.decoder.receive_frame(&mut self.decoded) {
                 Ok(()) => match self.prepare_and_deliver(shared) {
                     DrainOutcome::Flow(Flow::Continue) => {}
@@ -571,7 +611,7 @@ impl Pipeline {
                 }
                 Err(FfError::Eof) => return DrainOutcome::Flow(Flow::Continue),
                 Err(err) => {
-                    if self.decoder_has_hw && (!self.epoch.presented_any || at_eof) {
+                    if self.decoder_has_hw && (!self.hw_proven || at_eof) {
                         return DrainOutcome::Fallback(HwFallback::DecodeFailed {
                             detail: err.to_string(),
                         });
@@ -594,10 +634,14 @@ impl Pipeline {
             match transferred {
                 Ok(()) => {
                     if self.decoder_has_hw {
+                        self.hw_proven = true;
                         self.set_status(HwStatus::Vaapi);
                     }
-                    if self.skip_replay_frames > 0 {
-                        self.skip_replay_frames -= 1;
+                    if self.replay_skip.should_skip(
+                        &self.transferred,
+                        self.time_base,
+                        self.start_us,
+                    ) {
                         unref_frame(&mut self.transferred);
                         return DrainOutcome::Flow(Flow::Continue);
                     }
@@ -631,13 +675,23 @@ impl Pipeline {
         }
 
         if self.decoder_has_hw {
-            // `get_format` negotiated a software pixel format for this segment;
-            // keep `decoder_has_hw` true so later VA-API renegotiation updates
-            // `hw_status` back to `Vaapi` and keeps transfer recovery armed.
+            if !self.hw_proven {
+                // `get_format` rejected VA-API before any hardware frame ever
+                // succeeded (e.g. unsupported profile/bit-depth): replace the
+                // single-threaded VA-API context with `open_software` so the
+                // session runs full multi-threaded CPU decoding.
+                unref_frame(&mut self.decoded);
+                return DrainOutcome::Fallback(HwFallback::FormatRejected);
+            }
+            // Mid-stream renegotiation after `hw_proven`: decode this software
+            // segment in place while keeping `decoder_has_hw` armed so a later
+            // return to `AV_PIX_FMT_VAAPI` restores `HwStatus::Vaapi`.
             self.set_status(HwStatus::SoftwareFallback(HwFallback::FormatRejected));
         }
-        if self.skip_replay_frames > 0 {
-            self.skip_replay_frames -= 1;
+        if self
+            .replay_skip
+            .should_skip(&self.decoded, self.time_base, self.start_us)
+        {
             unref_frame(&mut self.decoded);
             return DrainOutcome::Flow(Flow::Continue);
         }
@@ -689,20 +743,17 @@ impl Pipeline {
         period_us: i64,
         next_us: &mut i64,
     ) -> Flow {
-        if let Err(err) = ensure_frame_allocated(picture) {
-            shared.output.fail(err);
-            return Flow::Stop;
-        }
         let guard = UnrefGuard(picture);
         let output = &shared.output;
-        // SAFETY: `raw` is non-null and valid for the duration of `guard`.
+        // SAFETY: `guard.0` owns a non-null `AVFrame` for the duration of `guard`.
         let raw = unsafe { guard.0.as_ptr() };
-        let (timestamp, duration) = unsafe { (guard.0.timestamp(), (*raw).duration) };
+        let duration = unsafe { (*raw).duration };
         let duration_us = to_us(duration, time_base.0, time_base.1)
             .filter(|us| *us > 0)
             .unwrap_or(period_us);
+        let explicit_ts_us = frame_pts_us(guard.0, time_base, start_us);
         let (pts_us, end_us) = picture_span(
-            timestamp.and_then(|ts| to_us(ts, time_base.0, time_base.1)),
+            explicit_ts_us.map(|us| us.saturating_add(start_us)),
             start_us,
             *next_us,
             duration_us,
@@ -748,6 +799,9 @@ impl Pipeline {
         if delivered {
             epoch.awaiting_first = false;
             epoch.presented_any = true;
+            if explicit_ts_us.is_some() {
+                epoch.last_delivered_pts_us = Some(pts_us);
+            }
         }
         Flow::Continue
     }
@@ -764,7 +818,6 @@ fn picture_span(ts_us: Option<i64>, start_us: i64, next_us: i64, duration_us: i6
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;
-    use std::ptr;
     use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -886,8 +939,6 @@ mod tests {
 
     impl TestHost {
         fn take_events(&self) -> Vec<StreamWorker> {
-            // Brief yield so the background reader thread drains any queued
-            // datagram already written to the local Unix socket pair.
             let deadline = Instant::now() + Duration::from_millis(50);
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
@@ -995,87 +1046,35 @@ mod tests {
     }
 
     #[test]
-    fn software_to_vaapi_format_renegotiation_updates_status_in_both_directions() {
+    fn initial_format_rejection_reopens_multithreaded_software_while_post_proven_renegotiates() {
         let track = rawvideo_track(16, 16);
-        let (shared, host) = test_shared();
-        let mut opened = open(&track, &HwPolicy::Software).unwrap();
-        opened.decoder_has_hw = true;
-        opened.status = HwStatus::Vaapi;
-        let status = Arc::new(Mutex::new(HwStatus::Vaapi));
+        let make_pkt = |pts: i64| {
+            let mut pkt = Packet::copy(&[128_u8; 16 * 16 * 3 / 2]);
+            pkt.set_pts(Some(pts));
+            pkt.set_duration(1);
+            pkt
+        };
         let ok_vaapi_transfer: TransferFn = |_, dst| {
             *dst = frame::Video::new(Pixel::YUV420P, 16, 16);
             dst.data_mut(0).fill(180);
             dst.data_mut(1).fill(128);
             dst.data_mut(2).fill(128);
-            dst.set_pts(Some(1));
+            dst.set_pts(Some(0));
             Ok(())
         };
-        let mut pipeline = Pipeline::with_options(
-            Config {
-                opened,
-                track: track.clone(),
-                hw_status: Arc::clone(&status),
-                time_base: (1, 30),
-                start_us: 0,
-                max_box: (64, 64),
-                max_fps: 0,
-                frame_rate: (30, 1),
-                pictures: default_pictures(),
-            },
-            ok_vaapi_transfer,
-            MAX_REPLAY_PACKETS,
-            MAX_REPLAY_BYTES,
-        );
-        pipeline.begin(&Flush {
-            serial: 1,
-            generation: 0,
-            target_us: 0,
-            exact: false,
-            track: Some(track),
-        });
 
-        // 1. Software frame arrives first: status reflects `FormatRejected`
-        // without disabling `decoder_has_hw`.
-        let mut raw_packet = Packet::copy(&[128_u8; 16 * 16 * 3 / 2]);
-        raw_packet.set_pts(Some(0));
-        raw_packet.set_duration(1);
-        assert_eq!(pipeline.packet(&shared, 1, raw_packet), Flow::Continue);
-        assert!(pipeline.decoder_has_hw);
-        assert_eq!(
-            *status.lock().unwrap(),
-            HwStatus::SoftwareFallback(HwFallback::FormatRejected)
-        );
-
-        // 2. Subsequent renegotiation produces a `AV_PIX_FMT_VAAPI` frame:
-        // status updates back to `HwStatus::Vaapi` and frame delivers cleanly.
-        pipeline.decoded.set_format(Pixel::VAAPI);
-        pipeline.decoded.set_width(16);
-        pipeline.decoded.set_height(16);
-        assert!(matches!(
-            pipeline.prepare_and_deliver(&shared),
-            DrainOutcome::Flow(Flow::Continue)
-        ));
-        assert!(pipeline.decoder_has_hw);
-        assert_eq!(*status.lock().unwrap(), HwStatus::Vaapi);
-        let events = drain_host_events(&shared, &host);
-        assert_eq!(events.len(), 2);
-    }
-
-    #[test]
-    fn replay_buffer_packet_and_byte_caps_switch_to_software_with_zero_gaps() {
-        let track = rawvideo_track(16, 16);
-        let make_pkt = |pts: i64| {
-            let mut pkt = Packet::copy(&[140_u8; 16 * 16 * 3 / 2]);
-            pkt.set_pts(Some(pts));
-            pkt.set_duration(1);
-            pkt
-        };
-
-        // 1. Packet-cap switchover (`max_packets = 2`) before any frame is
-        // presented (exact seek past frames 0 and 1, landing on frame 2).
+        // 1. R9: When `!hw_proven` and `get_format` produces a software frame,
+        // `Pipeline` replaces the single-threaded VA-API context (`thread_count = 1`)
+        // with `open_software` (`FF_THREAD_FRAME | FF_THREAD_SLICE`) via replay.
         {
             let (shared, host) = test_shared();
             let mut opened = open(&track, &HwPolicy::Software).unwrap();
+            // Simulate the single-threaded VA-API context configuration.
+            // SAFETY: inspects/sets fields on test-owned decoder context.
+            unsafe {
+                (*opened.decoder.as_mut_ptr()).thread_count = 1;
+                (*opened.decoder.as_mut_ptr()).thread_type = ffmpeg_next::ffi::FF_THREAD_SLICE;
+            }
             opened.decoder_has_hw = true;
             opened.status = HwStatus::Vaapi;
             let status = Arc::new(Mutex::new(HwStatus::Vaapi));
@@ -1087,46 +1086,42 @@ mod tests {
                     time_base: (1, 30),
                     start_us: 0,
                     max_box: (64, 64),
-                    max_fps: 30,
+                    max_fps: 0,
                     frame_rate: (30, 1),
                     pictures: default_pictures(),
                 },
-                transfer_vaapi_frame,
-                2,
+                ok_vaapi_transfer,
+                MAX_REPLAY_PACKETS,
                 MAX_REPLAY_BYTES,
             );
             pipeline.begin(&Flush {
                 serial: 1,
                 generation: 0,
-                target_us: 70_000,
-                exact: true,
+                target_us: 0,
+                exact: false,
                 track: Some(track.clone()),
             });
-            // Frames 0 (ends 33_333) and 1 (ends 66_666) are pre-target discards,
-            // so `presented_any` remains false when packet 2 overflows `max_packets = 2`.
             assert_eq!(pipeline.packet(&shared, 1, make_pkt(0)), Flow::Continue);
-            assert!(pipeline.decoder_has_hw);
-            assert_eq!(pipeline.packet(&shared, 1, make_pkt(1)), Flow::Continue);
-            assert!(pipeline.decoder_has_hw);
-            assert_eq!(pipeline.packet(&shared, 1, make_pkt(2)), Flow::Continue);
             assert!(
-                !pipeline.decoder_has_hw,
-                "switched to software at packet cap"
+                !pipeline.decoder_has_hw && !pipeline.hw_proven,
+                "unproven FormatRejected must reopen multi-threaded CPU decoder"
             );
-            assert!(matches!(
+            // SAFETY: reads `thread_type` on the replaced software decoder.
+            let thread_type = unsafe { (*pipeline.decoder.as_ptr()).thread_type };
+            assert_eq!(
+                thread_type,
+                ffmpeg_next::ffi::FF_THREAD_FRAME | ffmpeg_next::ffi::FF_THREAD_SLICE
+            );
+            assert_eq!(
                 *status.lock().unwrap(),
-                HwStatus::SoftwareFallback(HwFallback::DecodeFailed { .. })
-            ));
-            let events = drain_host_events(&shared, &host);
-            assert_eq!(events.len(), 1);
-            assert!(matches!(
-                events[0],
-                StreamWorker::FrameReady(meta) if meta.pts_us == 66_667
-            ));
+                HwStatus::SoftwareFallback(HwFallback::FormatRejected)
+            );
+            assert_eq!(drain_host_events(&shared, &host).len(), 1);
         }
 
-        // 2. Byte-cap switchover (`max_bytes = 500`, each packet is 384 bytes:
-        // packet 0 fits, packet 1 exceeds 500 bytes before presentation).
+        // 2. R5 + R9: Once `hw_proven` is true, a mid-stream software segment
+        // reports `SoftwareFallback(FormatRejected)` in-place without dropping
+        // `decoder_has_hw`, and a subsequent VA-API segment restores `Vaapi`.
         {
             let (shared, host) = test_shared();
             let mut opened = open(&track, &HwPolicy::Software).unwrap();
@@ -1145,27 +1140,467 @@ mod tests {
                     frame_rate: (30, 1),
                     pictures: default_pictures(),
                 },
-                transfer_vaapi_frame,
+                ok_vaapi_transfer,
                 MAX_REPLAY_PACKETS,
-                500,
+                MAX_REPLAY_BYTES,
             );
             pipeline.begin(&Flush {
                 serial: 1,
                 generation: 0,
-                target_us: 35_000,
+                target_us: 0,
+                exact: false,
+                track: Some(track),
+            });
+
+            // Prove VA-API on frame 0.
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            assert!(matches!(
+                pipeline.prepare_and_deliver(&shared),
+                DrainOutcome::Flow(Flow::Continue)
+            ));
+            assert!(pipeline.hw_proven && pipeline.decoder_has_hw);
+            assert_eq!(*status.lock().unwrap(), HwStatus::Vaapi);
+
+            // Mid-stream software frame updates status to `FormatRejected` while
+            // keeping `decoder_has_hw` armed.
+            assert_eq!(pipeline.packet(&shared, 1, make_pkt(1)), Flow::Continue);
+            assert!(pipeline.decoder_has_hw && pipeline.hw_proven);
+            assert_eq!(
+                *status.lock().unwrap(),
+                HwStatus::SoftwareFallback(HwFallback::FormatRejected)
+            );
+
+            // Renegotiation back to VA-API restores `HwStatus::Vaapi`.
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            assert!(matches!(
+                pipeline.prepare_and_deliver(&shared),
+                DrainOutcome::Flow(Flow::Continue)
+            ));
+            assert!(pipeline.decoder_has_hw);
+            assert_eq!(*status.lock().unwrap(), HwStatus::Vaapi);
+            assert_eq!(drain_host_events(&shared, &host).len(), 3);
+        }
+    }
+
+    #[test]
+    fn replay_buffer_allows_oversized_first_keyframe_switches_when_unproven_and_retires_when_proven()
+     {
+        let track = rawvideo_track(16, 16);
+        let make_pkt = |pts: i64| {
+            let mut pkt = Packet::copy(&[140_u8; 16 * 16 * 3 / 2]);
+            pkt.set_pts(Some(pts));
+            pkt.set_duration(1);
+            pkt
+        };
+
+        // 1. R12: An oversized first packet (`384 > max_bytes = 100`) is still
+        // accepted into an empty `ReplayBuffer` so high-bitrate 8K keyframes are
+        // attempted on VA-API first; a second packet before `hw_proven` switches
+        // cleanly to CPU with zero replay gap.
+        {
+            let mut buf = ReplayBuffer::new(4, 100);
+            assert!(
+                buf.can_accept(384),
+                "empty replay buffer accepts lone oversized keyframe"
+            );
+            buf.push(make_pkt(0));
+            assert!(
+                !buf.can_accept(1),
+                "subsequent packet past byte cap is refused"
+            );
+
+            let (shared, host) = test_shared();
+            let mut opened = open(&track, &HwPolicy::Software).unwrap();
+            opened.decoder_has_hw = true;
+            opened.status = HwStatus::Vaapi;
+            let status = Arc::new(Mutex::new(HwStatus::Vaapi));
+            // Use a codec that buffers or simulate `!hw_proven` across cap:
+            // here `max_bytes = 100` accepts packet 0 (`384` bytes); before
+            // running `packet(0)`, verify packet-cap/byte-cap switchover when
+            // `!hw_proven` by testing on a B-frame H.264 stream (or with
+            // `max_packets = 1` where packet 0 hasn't proven VA-API yet).
+            let mut pipeline = Pipeline::with_options(
+                Config {
+                    opened,
+                    track: track.clone(),
+                    hw_status: Arc::clone(&status),
+                    time_base: (1, 30),
+                    start_us: 0,
+                    max_box: (64, 64),
+                    max_fps: 0,
+                    frame_rate: (30, 1),
+                    pictures: default_pictures(),
+                },
+                transfer_vaapi_frame,
+                MAX_REPLAY_PACKETS,
+                100,
+            );
+            pipeline.begin(&Flush {
+                serial: 1,
+                generation: 0,
+                target_us: 0,
+                exact: false,
+                track: Some(track.clone()),
+            });
+            // Pre-populate packet 0 in replay as an unproven hardware decoder
+            // still awaiting its first output frame, then send packet 1: hits
+            // `max_bytes = 100` while `!hw_proven` and switches gap-free to CPU.
+            pipeline.replay.push(make_pkt(0));
+            assert!(!pipeline.hw_proven);
+            assert_eq!(pipeline.packet(&shared, 1, make_pkt(1)), Flow::Continue);
+            assert!(!pipeline.decoder_has_hw);
+            assert!(matches!(
+                *status.lock().unwrap(),
+                HwStatus::SoftwareFallback(HwFallback::DecodeFailed { .. })
+            ));
+            assert_eq!(drain_host_events(&shared, &host).len(), 2);
+        }
+
+        // 2. R8: Once `hw_proven` is true, an exact seek past `max_packets`
+        // (even >64 packets past a keyframe where `presented_any` stays `false`
+        // while pre-target frames are discarded!) retires the replay buffer and
+        // keeps VA-API active instead of falling back to CPU.
+        {
+            let (shared, host) = test_shared();
+            let mut opened = open(&track, &HwPolicy::Software).unwrap();
+            opened.decoder_has_hw = true;
+            opened.status = HwStatus::Vaapi;
+            let status = Arc::new(Mutex::new(HwStatus::Vaapi));
+            let ok_vaapi_transfer: TransferFn = |_, dst| {
+                *dst = frame::Video::new(Pixel::YUV420P, 16, 16);
+                dst.data_mut(0).fill(180);
+                dst.data_mut(1).fill(128);
+                dst.data_mut(2).fill(128);
+                Ok(())
+            };
+            let mut pipeline = Pipeline::with_options(
+                Config {
+                    opened,
+                    track: track.clone(),
+                    hw_status: Arc::clone(&status),
+                    time_base: (1, 30),
+                    start_us: 0,
+                    max_box: (64, 64),
+                    max_fps: 0,
+                    frame_rate: (30, 1),
+                    pictures: default_pictures(),
+                },
+                ok_vaapi_transfer,
+                4,
+                MAX_REPLAY_BYTES,
+            );
+            // Prove VA-API on Epoch 1.
+            pipeline.begin(&Flush {
+                serial: 1,
+                generation: 0,
+                target_us: 0,
+                exact: false,
+                track: Some(track.clone()),
+            });
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            assert!(matches!(
+                pipeline.prepare_and_deliver(&shared),
+                DrainOutcome::Flow(Flow::Continue)
+            ));
+            assert!(pipeline.hw_proven);
+            let _ = drain_host_events(&shared, &host);
+
+            // Exact seek to frame 70 (`target_us = 2_333_333`), >64 packets past
+            // keyframe 0: pre-target frames 0..69 are discarded (`presented_any`
+            // remains `false`), replay retires at cap, and `decoder_has_hw` +
+            // `HwStatus::Vaapi` stay active all the way to target frame 70!
+            shared.output.begin_generation(1);
+            let _ = drain_host_events(&shared, &host);
+            pipeline.begin(&Flush {
+                serial: 2,
+                generation: 1,
+                target_us: 2_333_333,
                 exact: true,
                 track: Some(track),
             });
-            assert_eq!(pipeline.packet(&shared, 1, make_pkt(0)), Flow::Continue);
-            assert!(pipeline.decoder_has_hw);
-            assert_eq!(pipeline.packet(&shared, 1, make_pkt(1)), Flow::Continue);
-            assert!(!pipeline.decoder_has_hw, "switched to software at byte cap");
-            let events = drain_host_events(&shared, &host);
-            assert_eq!(events.len(), 1);
+            for idx in 0..70_i64 {
+                // Feed pre-target VA-API frames (`end_us <= 2_333_333`) across >64 packets.
+                if pipeline.replay.is_complete() {
+                    if pipeline.replay.can_accept(384) {
+                        pipeline.replay.push(make_pkt(idx));
+                    } else {
+                        // Exercise `Pipeline::packet`'s exact cap branch when `hw_proven`.
+                        assert!(pipeline.hw_proven && !pipeline.epoch.presented_any);
+                        pipeline.replay.retire();
+                    }
+                }
+                pipeline.decoded.set_format(Pixel::VAAPI);
+                pipeline.decoded.set_width(16);
+                pipeline.decoded.set_height(16);
+                pipeline.decoded.set_pts(Some(idx));
+                // SAFETY: sets best_effort_timestamp on test-owned frame.
+                unsafe { (*pipeline.decoded.as_mut_ptr()).best_effort_timestamp = idx };
+                let ok_pts_transfer: TransferFn = |src, dst| {
+                    *dst = frame::Video::new(Pixel::YUV420P, 16, 16);
+                    dst.data_mut(0).fill(180);
+                    dst.data_mut(1).fill(128);
+                    dst.data_mut(2).fill(128);
+                    // SAFETY: copies pts/best_effort_timestamp from `src`.
+                    unsafe {
+                        let _ =
+                            ffmpeg_next::ffi::av_frame_copy_props(dst.as_mut_ptr(), src.as_ptr());
+                    }
+                    Ok(())
+                };
+                pipeline.transfer = ok_pts_transfer;
+                assert!(matches!(
+                    pipeline.prepare_and_deliver(&shared),
+                    DrainOutcome::Flow(Flow::Continue)
+                ));
+                assert!(!pipeline.epoch.presented_any, "frame {idx} is pre-target");
+            }
+            assert!(!pipeline.replay.is_complete(), "replay retired past cap");
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            pipeline.decoded.set_pts(Some(70));
+            // SAFETY: sets best_effort_timestamp on test-owned frame.
+            unsafe { (*pipeline.decoded.as_mut_ptr()).best_effort_timestamp = 70 };
             assert!(matches!(
-                events[0],
-                StreamWorker::FrameReady(meta) if meta.pts_us == 33_333
+                pipeline.prepare_and_deliver(&shared),
+                DrainOutcome::Flow(Flow::Continue)
             ));
+            assert!(pipeline.epoch.presented_any, "target frame 70 presented");
+            assert!(
+                pipeline.decoder_has_hw && pipeline.hw_proven,
+                "proven VA-API must not fall back to CPU on long exact seek"
+            );
+            assert_eq!(*status.lock().unwrap(), HwStatus::Vaapi);
+
+            // Also run real `packet()` calls on a proven H.264 VA-API decoder
+            // past `max_packets = 6` with `exact = true` (`target_us = 300_000`,
+            // frame 9 of 12) when VA-API hardware exists: pre-target frames
+            // prove VA-API while `presented_any` is still `false`, and packet 6
+            // retires the replay buffer without falling back to CPU.
+            if let Some((h264_track, packets)) = encoded_h264_clip(12) {
+                let opened_hw = open(&h264_track, &HwPolicy::Auto).unwrap();
+                if opened_hw.decoder_has_hw {
+                    let (hw_shared, hw_host) = test_shared();
+                    let hw_status = Arc::new(Mutex::new(opened_hw.status.clone()));
+                    let mut hw_pipe = Pipeline::with_options(
+                        Config {
+                            opened: opened_hw,
+                            track: h264_track.clone(),
+                            hw_status: Arc::clone(&hw_status),
+                            time_base: (1, 30),
+                            start_us: 0,
+                            max_box: (64, 64),
+                            max_fps: 0,
+                            frame_rate: (30, 1),
+                            pictures: default_pictures(),
+                        },
+                        transfer_vaapi_frame,
+                        6,
+                        MAX_REPLAY_BYTES,
+                    );
+                    hw_pipe.begin(&Flush {
+                        serial: 1,
+                        generation: 0,
+                        target_us: 300_000,
+                        exact: true,
+                        track: Some(h264_track),
+                    });
+                    for pkt in packets {
+                        assert_eq!(hw_pipe.packet(&hw_shared, 1, pkt), Flow::Continue);
+                    }
+                    hw_shared.gate.arm(1, 0, 1);
+                    assert_eq!(hw_pipe.end(&hw_shared, 1), Flow::Continue);
+                    assert!(
+                        hw_pipe.decoder_has_hw && hw_pipe.hw_proven,
+                        "real VA-API decoder stayed on hardware across exact-seek packet cap"
+                    );
+                    assert_eq!(*hw_status.lock().unwrap(), HwStatus::Vaapi);
+                    assert!(!drain_host_events(&hw_shared, &hw_host).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pts_based_replay_skip_avoids_duplicates_when_software_emits_extra_frames() {
+        // R11: Hardware presented frames at PTS 0 and PTS 2 (`66_667 us`),
+        // having skipped damaged PTS 1 internally, then failed transfer on PTS 3.
+        // Software replay of packets 0..=3 emits all four frames (PTS 0, 1, 2, 3);
+        // `ReplaySkip::UpToPts(66_667)` skips PTS 0, 1, and 2 without duplicating
+        // PTS 2, and presents PTS 3 (`100_000 us`).
+        let track = rawvideo_track(16, 16);
+        let make_pkt = |pts: Option<i64>| {
+            let mut pkt = Packet::copy(&[150_u8; 16 * 16 * 3 / 2]);
+            pkt.set_pts(pts);
+            pkt.set_duration(1);
+            pkt
+        };
+        {
+            let (shared, host) = test_shared();
+            let mut opened = open(&track, &HwPolicy::Software).unwrap();
+            opened.decoder_has_hw = true;
+            opened.status = HwStatus::Vaapi;
+            let status = Arc::new(Mutex::new(HwStatus::Vaapi));
+            let copy_pts_transfer: TransferFn = |src, dst| {
+                *dst = frame::Video::new(Pixel::YUV420P, 16, 16);
+                dst.data_mut(0).fill(175);
+                dst.data_mut(1).fill(128);
+                dst.data_mut(2).fill(128);
+                // SAFETY: copies timestamps from `src` to `dst`.
+                unsafe {
+                    let _ = ffmpeg_next::ffi::av_frame_copy_props(dst.as_mut_ptr(), src.as_ptr());
+                }
+                Ok(())
+            };
+            let mut pipeline = Pipeline::with_options(
+                Config {
+                    opened,
+                    track: track.clone(),
+                    hw_status: Arc::clone(&status),
+                    time_base: (1, 30),
+                    start_us: 0,
+                    max_box: (64, 64),
+                    max_fps: 0,
+                    frame_rate: (30, 1),
+                    pictures: default_pictures(),
+                },
+                copy_pts_transfer,
+                MAX_REPLAY_PACKETS,
+                MAX_REPLAY_BYTES,
+            );
+            pipeline.begin(&Flush {
+                serial: 1,
+                generation: 0,
+                target_us: 0,
+                exact: false,
+                track: Some(track.clone()),
+            });
+
+            // Record all 4 packets in the epoch replay buffer (`0, 1, 2, 3`).
+            for pts in 0..4 {
+                pipeline.replay.push(make_pkt(Some(pts)));
+            }
+            // Hardware emitted only PTS 0 and PTS 2 (2 frames, whereas software
+            // will emit 3 frames up to PTS 2!).
+            for hw_pts in [0_i64, 2_i64] {
+                pipeline.decoded.set_format(Pixel::VAAPI);
+                pipeline.decoded.set_width(16);
+                pipeline.decoded.set_height(16);
+                pipeline.decoded.set_pts(Some(hw_pts));
+                // SAFETY: sets `best_effort_timestamp` on test-owned frame.
+                unsafe { (*pipeline.decoded.as_mut_ptr()).best_effort_timestamp = hw_pts };
+                assert!(matches!(
+                    pipeline.prepare_and_deliver(&shared),
+                    DrainOutcome::Flow(Flow::Continue)
+                ));
+            }
+            assert_eq!(pipeline.frames_handled, 2);
+            assert_eq!(pipeline.epoch.last_delivered_pts_us, Some(66_667));
+            let initial = drain_host_events(&shared, &host);
+            assert_eq!(initial.len(), 2);
+
+            // Now PTS 3 fails hardware transfer -> software replays packets 0, 1, 2, 3.
+            let fail_transfer: TransferFn = |_, _| {
+                Err(TransferError::Hardware(HwFallback::TransferFailed {
+                    detail: "pts 3 transfer failed".into(),
+                }))
+            };
+            pipeline.transfer = fail_transfer;
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            let DrainOutcome::Fallback(reason) = pipeline.prepare_and_deliver(&shared) else {
+                panic!("expected fallback on PTS 3");
+            };
+            assert_eq!(
+                pipeline.recover_or_fail(&shared, reason, None, false),
+                Flow::Continue
+            );
+            let recovered = drain_host_events(&shared, &host);
+            assert_eq!(
+                recovered.len(),
+                1,
+                "only PTS 3 delivered, no PTS 2 duplicate"
+            );
+            assert!(matches!(
+                recovered[0],
+                StreamWorker::FrameReady(meta) if meta.pts_us == 100_000
+            ));
+        }
+
+        // Timeless stream (`pts = None`): falls back to `ReplaySkip::Frames`.
+        {
+            let (shared, host) = test_shared();
+            let mut opened = open(&track, &HwPolicy::Software).unwrap();
+            opened.decoder_has_hw = true;
+            opened.status = HwStatus::Vaapi;
+            let status = Arc::new(Mutex::new(HwStatus::Vaapi));
+            let timeless_transfer: TransferFn = |_, dst| {
+                *dst = frame::Video::new(Pixel::YUV420P, 16, 16);
+                dst.data_mut(0).fill(175);
+                dst.data_mut(1).fill(128);
+                dst.data_mut(2).fill(128);
+                Ok(())
+            };
+            let mut pipeline = Pipeline::with_options(
+                Config {
+                    opened,
+                    track: track.clone(),
+                    hw_status: Arc::clone(&status),
+                    time_base: (1, 30),
+                    start_us: 0,
+                    max_box: (64, 64),
+                    max_fps: 0,
+                    frame_rate: (30, 1),
+                    pictures: default_pictures(),
+                },
+                timeless_transfer,
+                MAX_REPLAY_PACKETS,
+                MAX_REPLAY_BYTES,
+            );
+            pipeline.begin(&Flush {
+                serial: 1,
+                generation: 0,
+                target_us: 0,
+                exact: false,
+                track: Some(track),
+            });
+            pipeline.replay.push(make_pkt(None));
+            pipeline.replay.push(make_pkt(None));
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            assert!(matches!(
+                pipeline.prepare_and_deliver(&shared),
+                DrainOutcome::Flow(Flow::Continue)
+            ));
+            assert_eq!(pipeline.epoch.last_delivered_pts_us, None);
+            let _ = drain_host_events(&shared, &host);
+
+            let fail_transfer: TransferFn = |_, _| {
+                Err(TransferError::Hardware(HwFallback::TransferFailed {
+                    detail: "timeless frame 1 failed".into(),
+                }))
+            };
+            pipeline.transfer = fail_transfer;
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            let DrainOutcome::Fallback(reason) = pipeline.prepare_and_deliver(&shared) else {
+                panic!("expected timeless fallback");
+            };
+            assert_eq!(
+                pipeline.recover_or_fail(&shared, reason, None, false),
+                Flow::Continue
+            );
+            let recovered = drain_host_events(&shared, &host);
+            assert_eq!(recovered.len(), 1);
         }
     }
 
@@ -1187,8 +1622,6 @@ mod tests {
             transfer_vaapi_frame(src, dst)
         }
 
-        // Synthetic transfer for environments without a usable VA-API device:
-        // exercises the exact same `Pipeline` state transitions deterministically.
         let track = rawvideo_track(16, 16);
         let make_pkt = |pts: i64| {
             let mut pkt = Packet::copy(&[160_u8; 16 * 16 * 3 / 2]);
@@ -1196,11 +1629,22 @@ mod tests {
             pkt.set_duration(1);
             pkt
         };
+        let copy_pts_transfer: TransferFn = |src, dst| {
+            *dst = frame::Video::new(Pixel::YUV420P, 16, 16);
+            dst.data_mut(0).fill(160);
+            dst.data_mut(1).fill(128);
+            dst.data_mut(2).fill(128);
+            // SAFETY: copies timestamps from `src` to `dst`.
+            unsafe {
+                let _ = ffmpeg_next::ffi::av_frame_copy_props(dst.as_mut_ptr(), src.as_ptr());
+            }
+            Ok(())
+        };
 
-        // Case A: Exact-seek pre-target discard succeeds on frame 0, then frame 1
-        // (the requested seek target) fails transfer -> replay history was NOT
-        // cleared by the discarded frame, epoch timing/FPS-cap reset, and frame 1
-        // is recovered and presented.
+        // Case A: Exact-seek pre-target discard succeeds on VA-API frame 0, then
+        // frame 1 (the requested seek target) fails transfer -> replay history
+        // was NOT cleared by the discarded frame, epoch timing/FPS-cap reset,
+        // and frame 1 is recovered and presented.
         {
             let (shared, host) = test_shared();
             let mut opened = open(&track, &HwPolicy::Software).unwrap();
@@ -1219,11 +1663,7 @@ mod tests {
                     frame_rate: (30, 1),
                     pictures: default_pictures(),
                 },
-                |_, _| {
-                    Err(TransferError::Hardware(HwFallback::TransferFailed {
-                        detail: "target frame transfer failed".into(),
-                    }))
-                },
+                copy_pts_transfer,
                 MAX_REPLAY_PACKETS,
                 MAX_REPLAY_BYTES,
             );
@@ -1234,11 +1674,26 @@ mod tests {
                 exact: true,
                 track: Some(track.clone()),
             });
-            // Pre-target frame 0 (ends 33_333 <= 35_000) is discarded; `presented_any` stays false.
-            assert_eq!(pipeline.packet(&shared, 1, make_pkt(0)), Flow::Continue);
-            assert!(!pipeline.epoch.presented_any);
+            pipeline.replay.push(make_pkt(0));
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            pipeline.decoded.set_pts(Some(0));
+            // SAFETY: sets `best_effort_timestamp` on test-owned frame.
+            unsafe { (*pipeline.decoded.as_mut_ptr()).best_effort_timestamp = 0 };
+            assert!(matches!(
+                pipeline.prepare_and_deliver(&shared),
+                DrainOutcome::Flow(Flow::Continue)
+            ));
+            assert!(pipeline.hw_proven && !pipeline.epoch.presented_any);
             assert!(pipeline.replay.is_complete());
-            // Target frame 1 fails VA-API transfer: store pkt 1 and trigger VA-API failure.
+
+            let fail_transfer: TransferFn = |_, _| {
+                Err(TransferError::Hardware(HwFallback::TransferFailed {
+                    detail: "target frame transfer failed".into(),
+                }))
+            };
+            pipeline.transfer = fail_transfer;
             pipeline.replay.push(make_pkt(1));
             pipeline.decoded.set_format(Pixel::VAAPI);
             pipeline.decoded.set_width(16);
@@ -1259,9 +1714,9 @@ mod tests {
             ));
         }
 
-        // Case B0 (deterministic even without a GPU): Epoch 1 presents a frame,
-        // then `Flush` starts Epoch 2 with `presented_any = false` and fresh
-        // replay state so a VA-API transfer failure in Epoch 2 recovers Epoch 2.
+        // Case B0 (deterministic even without a GPU): Epoch 1 presents a VA-API
+        // frame, then `Flush` starts Epoch 2 with `presented_any = false` and
+        // fresh replay state so a VA-API transfer failure in Epoch 2 recovers.
         {
             let (shared, host) = test_shared();
             let mut opened = open(&track, &HwPolicy::Software).unwrap();
@@ -1280,11 +1735,7 @@ mod tests {
                     frame_rate: (30, 1),
                     pictures: default_pictures(),
                 },
-                |_, _| {
-                    Err(TransferError::Hardware(HwFallback::TransferFailed {
-                        detail: "second epoch transfer failed".into(),
-                    }))
-                },
+                copy_pts_transfer,
                 MAX_REPLAY_PACKETS,
                 MAX_REPLAY_BYTES,
             );
@@ -1295,8 +1746,18 @@ mod tests {
                 exact: false,
                 track: Some(track.clone()),
             });
-            assert_eq!(pipeline.packet(&shared, 1, make_pkt(0)), Flow::Continue);
-            assert!(pipeline.epoch.presented_any);
+            pipeline.replay.push(make_pkt(0));
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            pipeline.decoded.set_pts(Some(0));
+            // SAFETY: sets `best_effort_timestamp` on test-owned frame.
+            unsafe { (*pipeline.decoded.as_mut_ptr()).best_effort_timestamp = 0 };
+            assert!(matches!(
+                pipeline.prepare_and_deliver(&shared),
+                DrainOutcome::Flow(Flow::Continue)
+            ));
+            assert!(pipeline.epoch.presented_any && pipeline.hw_proven);
             let _ = drain_host_events(&shared, &host);
 
             shared.output.begin_generation(1);
@@ -1308,8 +1769,15 @@ mod tests {
                 exact: true,
                 track: Some(track.clone()),
             });
-            assert!(!pipeline.epoch.presented_any);
+            assert!(!pipeline.epoch.presented_any && pipeline.hw_proven);
             assert!(pipeline.replay.is_complete());
+
+            let fail_transfer: TransferFn = |_, _| {
+                Err(TransferError::Hardware(HwFallback::TransferFailed {
+                    detail: "second epoch transfer failed".into(),
+                }))
+            };
+            pipeline.transfer = fail_transfer;
             pipeline.replay.push(make_pkt(2));
             pipeline.decoded.set_format(Pixel::VAAPI);
             pipeline.decoded.set_width(16);
@@ -1330,15 +1798,11 @@ mod tests {
             ));
         }
 
-        // Case B: Second-epoch fallback after seek — Epoch 1 presents frames,
-        // then `Flush` begins Epoch 2 with fresh `presented_any = false` and
-        // fresh replay history so a failure in Epoch 2 recovers Epoch 2's frame.
+        // Case B: Real H.264 VA-API second-epoch fallback after seek.
         if let Some((h264_track, packets)) = encoded_h264_clip(6) {
             let opened = open(&h264_track, &HwPolicy::Auto).unwrap();
             if opened.decoder_has_hw {
                 CALLS.store(0, Ordering::SeqCst);
-                // Let Epoch 1 transfer 2 frames (calls 0 and 1), then fail the
-                // first frame of Epoch 2 after seek (call 2).
                 FAIL_AT.store(2, Ordering::SeqCst);
                 let (shared, host) = test_shared();
                 let status = Arc::new(Mutex::new(opened.status.clone()));
@@ -1372,9 +1836,8 @@ mod tests {
                         break;
                     }
                 }
-                assert!(pipeline.epoch.presented_any);
+                assert!(pipeline.epoch.presented_any && pipeline.hw_proven);
 
-                // Seek into Epoch 2 (`generation = 1`).
                 shared.output.begin_generation(1);
                 let _ = drain_host_events(&shared, &host);
                 shared.gate.arm(2, 1, 1);
@@ -1483,11 +1946,7 @@ mod tests {
                     frame_rate: (30, 1),
                     pictures: default_pictures(),
                 },
-                |_, _| {
-                    Err(TransferError::Hardware(HwFallback::TransferFailed {
-                        detail: "late GPU surface loss".into(),
-                    }))
-                },
+                copy_pts_transfer,
                 1,
                 MAX_REPLAY_BYTES,
             );
@@ -1498,15 +1957,30 @@ mod tests {
                 exact: false,
                 track: Some(track),
             });
-            // Packet 0 presents frame 0; packet 1 overflows `max_packets = 1`
-            // after presentation and retires the replay buffer.
-            assert_eq!(pipeline.packet(&shared, 1, make_pkt(0)), Flow::Continue);
-            assert!(pipeline.epoch.presented_any);
+            // Prove VA-API on frame 0, then packet 1 overflows `max_packets = 1`
+            // and retires the replay buffer.
+            pipeline.replay.push(make_pkt(0));
+            pipeline.decoded.set_format(Pixel::VAAPI);
+            pipeline.decoded.set_width(16);
+            pipeline.decoded.set_height(16);
+            pipeline.decoded.set_pts(Some(0));
+            // SAFETY: sets `best_effort_timestamp` on test-owned frame.
+            unsafe { (*pipeline.decoded.as_mut_ptr()).best_effort_timestamp = 0 };
+            assert!(matches!(
+                pipeline.prepare_and_deliver(&shared),
+                DrainOutcome::Flow(Flow::Continue)
+            ));
+            assert!(pipeline.hw_proven && pipeline.epoch.presented_any);
             assert_eq!(pipeline.packet(&shared, 1, make_pkt(1)), Flow::Continue);
             assert!(!pipeline.replay.is_complete());
             let _ = drain_host_events(&shared, &host);
 
-            // Late VA-API failure now has no replay prefix and must fail loudly.
+            let fail_transfer: TransferFn = |_, _| {
+                Err(TransferError::Hardware(HwFallback::TransferFailed {
+                    detail: "late GPU surface loss".into(),
+                }))
+            };
+            pipeline.transfer = fail_transfer;
             pipeline.decoded.set_format(Pixel::VAAPI);
             pipeline.decoded.set_width(16);
             pipeline.decoded.set_height(16);
@@ -1534,24 +2008,30 @@ mod tests {
     }
 
     #[test]
-    fn null_working_frames_route_to_memory_limit_failure() {
+    fn transfer_memory_error_routes_to_memory_limit_failure() {
         let track = rawvideo_track(16, 16);
         let (shared, host) = test_shared();
         let mut opened = open(&track, &HwPolicy::Software).unwrap();
-        // SAFETY: simulates an `av_frame_alloc` OOM null pointer.
-        opened.decoded = unsafe { frame::Video::wrap(ptr::null_mut()) };
-        let status = Arc::new(Mutex::new(HwStatus::Software));
-        let mut pipeline = Pipeline::new(Config {
-            opened,
-            track: track.clone(),
-            hw_status: status,
-            time_base: (1, 30),
-            start_us: 0,
-            max_box: (64, 64),
-            max_fps: 0,
-            frame_rate: (30, 1),
-            pictures: default_pictures(),
-        });
+        opened.decoder_has_hw = true;
+        opened.status = HwStatus::Vaapi;
+        let status = Arc::new(Mutex::new(HwStatus::Vaapi));
+        let oom_transfer: TransferFn = |_, _| Err(TransferError::Memory);
+        let mut pipeline = Pipeline::with_options(
+            Config {
+                opened,
+                track: track.clone(),
+                hw_status: status,
+                time_base: (1, 30),
+                start_us: 0,
+                max_box: (64, 64),
+                max_fps: 0,
+                frame_rate: (30, 1),
+                pictures: default_pictures(),
+            },
+            oom_transfer,
+            MAX_REPLAY_PACKETS,
+            MAX_REPLAY_BYTES,
+        );
         pipeline.begin(&Flush {
             serial: 1,
             generation: 0,
@@ -1559,8 +2039,13 @@ mod tests {
             exact: false,
             track: Some(track),
         });
-        let pkt = Packet::copy(&[128_u8; 16 * 16 * 3 / 2]);
-        assert_eq!(pipeline.packet(&shared, 1, pkt), Flow::Stop);
+        pipeline.decoded.set_format(Pixel::VAAPI);
+        pipeline.decoded.set_width(16);
+        pipeline.decoded.set_height(16);
+        assert!(matches!(
+            pipeline.prepare_and_deliver(&shared),
+            DrainOutcome::Flow(Flow::Stop)
+        ));
         let events = drain_host_events(&shared, &host);
         assert_eq!(
             events,

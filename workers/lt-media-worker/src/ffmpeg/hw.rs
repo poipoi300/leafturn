@@ -27,7 +27,7 @@ pub(super) enum TransferError {
 }
 
 /// Checks that `frame` owns a non-null `AVFrame` allocation.
-pub(super) fn ensure_frame_allocated(frame: &frame::Video) -> Result<(), ProviderError> {
+fn ensure_frame_allocated(frame: &frame::Video) -> Result<(), ProviderError> {
     // SAFETY: `as_ptr` reads the wrapper's raw pointer without dereferencing it.
     if unsafe { frame.as_ptr() }.is_null() {
         Err(ProviderError::LimitExceeded(Limit::Memory))

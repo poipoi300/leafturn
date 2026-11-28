@@ -849,6 +849,7 @@ fn hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames
         let (idx_60, frame_60, status_60) = capture_frame_at(&h264_clip, policy.clone(), 2_000_000);
         assert_eq!(idx_60, 60, "{policy:?} ({status_60:?})");
         assert!(mean_abs_diff(&frame_60, &sw_60) < 2.5);
+        assert_eq!(status_60, status_0);
 
         // Also play continuously to EOF under `policy` to exercise multiple packets
         // and clean teardown with zero leaked surfaces or descriptors.
@@ -860,6 +861,24 @@ fn hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames
         worker.join().unwrap();
         assert!(observed.lock().unwrap().is_some());
     }
+
+    // Exact seek >64 packets past a distant keyframe (`gop = 250`, seeking to
+    // frame 150 at 5.0 s): once VA-API is proven on pre-target frame 0, hitting
+    // the 64-packet replay cap retires the buffer and keeps `HwStatus::Vaapi`
+    // rather than falling back to CPU.
+    let long_gop = sparse_keyframes(dir.path(), 8, 250);
+    let (_, _, gop_status_0) = capture_frame_at(&long_gop, HwPolicy::Auto, 0);
+    let (gop_idx_150, gop_frame_150, gop_status_150) =
+        capture_frame_at(&long_gop, HwPolicy::Auto, 5_000_000);
+    let (sw_gop_idx_150, sw_gop_frame_150, _) =
+        capture_frame_at(&long_gop, HwPolicy::Software, 5_000_000);
+    assert_eq!(gop_idx_150, 150);
+    assert_eq!(gop_idx_150, sw_gop_idx_150);
+    assert_eq!(
+        gop_status_150, gop_status_0,
+        "exact seek >64 packets past keyframe must not lose VA-API status"
+    );
+    assert!(mean_abs_diff(&gop_frame_150, &sw_gop_frame_150) < 2.5);
 
     // `HwPolicy::Auto` on a software-only codec (`ffv1`) deterministically
     // falls back to software on every machine, even when VA-API hardware is present.
