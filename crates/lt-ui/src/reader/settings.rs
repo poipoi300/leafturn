@@ -69,6 +69,9 @@ pub struct SettingsModel {
     keymap_save_error: Option<String>,
     /// Takes the keymap writer's results back onto the UI thread.
     keymap_results: Option<Task<()>>,
+    /// The keymap of the look pack the readers follow, as they parsed it, while
+    /// the settings opt in to it.
+    pack_keymap: Option<Overrides>,
 }
 
 impl EventEmitter<SettingEdited> for SettingsModel {}
@@ -103,6 +106,7 @@ impl SettingsModel {
             keymap_writer: None,
             keymap_save_error: None,
             keymap_results: None,
+            pack_keymap: None,
         });
         cx.set_global(Installed(model.clone()));
         model
@@ -131,6 +135,21 @@ impl SettingsModel {
     #[must_use]
     pub fn shortcuts(&self) -> &ShortcutEditor {
         &self.shortcuts
+    }
+
+    /// The look pack's keymap the readers follow, if one applies.
+    #[must_use]
+    pub fn pack_keymap(&self) -> Option<&Overrides> {
+        self.pack_keymap.as_ref()
+    }
+
+    /// Records the look pack keymap a reader follows, or that none applies,
+    /// so that the settings window sees what the readers see.
+    pub fn publish_pack_keymap(&mut self, keymap: Option<Overrides>, cx: &mut Context<Self>) {
+        if self.pack_keymap != keymap {
+            self.pack_keymap = keymap;
+            cx.notify();
+        }
     }
 
     /// Why the last write of the shortcuts failed, until a write succeeds.

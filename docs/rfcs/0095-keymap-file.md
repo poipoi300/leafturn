@@ -228,18 +228,21 @@ reverses with the book. The editor checks that what it holds can be written
 before it takes the switch. Everything else is kept as saved: drag actions,
 tap-zone grid geometry, and the tap zones and gestures the user changed.
 
-*What a reading order changes.* The reading order a preset assumes trades the
-keys, wheel directions and mouse-gesture defaults that the preset gives to the
-two commands of a pair, the directional ones: Left and Right on the page turns,
-Type A's wheel and clicks, and the side keys of Leafturn's schemes. Keys that
-name a place or a step stay with their commands, among them the native
-Page Up and Page Down and the non-directional Space and Shift+Space. A saved
-gesture change that equals the other order's default is dropped as redundant,
-as a key is. Tap-zone defaults stay with their commands in both orders; tap
-assignments and the grid's geometry stay as saved. A zone bound to a reversible
-command, `page.next` for one, runs the opposite page command on a book that
-reads the other way when reversal is on, from the book's order at the time of
-the tap, as every reversible key does.
+*What a reading order changes.* The reading order a preset assumes gives each
+command of a pair the other's directional keys, clicks and mouse-gesture
+defaults: the left and right clicks, Ctrl+Left and Ctrl+Right, and the side
+keys of Leafturn's schemes (Shift+Left and Shift+Right, Shift+H and Shift+L).
+Plain Left and Right stay on `page.left` and `page.right`, and Type A's plain
+wheel bindings stay with their commands, because the swap of the pair and the
+swap of the wheel's direction cancel. Keys that name a place or a step stay
+with their commands too, among them the native Page Up and Page Down and the
+non-directional Space and Shift+Space. A saved gesture change that equals the
+other order's default is dropped as redundant, as a key is. Tap-zone defaults
+stay with their commands in both orders; tap assignments and the grid's
+geometry stay as saved. A zone bound to a reversible command, `page.next` for
+one, runs the opposite page command on a book that reads the other way when
+reversal is on, from the book's order at the time of the tap, as every
+reversible key does.
 
 *A look pack's keymap.* While a look pack's keymap is on (RFC 0170's
 `Look.ApplyKeymap`), readers build their keymap on one preset: the pack's
@@ -251,16 +254,24 @@ never takes a trigger from a slot the pack's keymap or the user lists. The
 binding inspector credits a scheme's key to the preset, never to a file. The
 Settings page says so while the pack's keymap is on.
 
-*A choice the pack would take back.* A user entry for a slot that the pack's
-keymap also lists is kept when a preset switch makes it equal to the new
-preset's keys, as an entry of its own in `[Shortcuts]`, because dropping it
-would hand the slot to the pack. A `[Shortcuts]` slot a file lists stays as
-listed when it is read and written, even when it equals the preset's keys;
-`[DragActions]`, `[Gestures]`, `[TapZones]` and `[TapGrid]` still leave out
-what matches the defaults. Editing or switching drops an entry that equals the
-preset's keys and that no pack shadows, and Reset or Reset all removes it, which
-gives the slot to the pack. The binding inspector credits a listed slot's keys
-to the user's `keymap.toml` and the line that lists them.
+*A choice the pack would take back.* A user entry that a preset switch makes
+equal to the new preset's keys is kept, as an entry of its own in
+`[Shortcuts]`, when dropping it would change what readers run for it: the
+pack's keymap lists the slot, or lists one of the entry's triggers for another
+command, or the pack's reading order gives the preset other keys. Dropping
+would hand the slot, or the trigger, to the pack. The settings window decides
+this against the pack keymap the readers parsed, not the file on disk. A
+`[Shortcuts]` slot a file lists stays as listed when it is read and written,
+even when it equals the preset's keys, and a reader opened afterwards starts
+with it; `[DragActions]`, `[Gestures]`, `[TapZones]` and `[TapGrid]` still
+leave out what matches the defaults. Among the slots a keymap lists, those
+that list the preset's own keys rank with the others when two claim a trigger,
+by roster order, and the binding inspector still calls such keys the preset's.
+Editing or switching drops an entry that equals the preset's keys when nothing
+shadows it, and Reset or Reset all removes a kept entry, which gives the slot
+to the pack. The row says "Saved, matches the preset (kept over a look pack)",
+not "Changed from the preset", and the binding inspector credits the listed
+slot's keys to the user's `keymap.toml` and the line that lists them.
 
 *Saving.* A write of `keymap.toml` that fails is reported in the footer, which
 then says "Not saved to" the file and why, instead of "Saved to". Choosing the

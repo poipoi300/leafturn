@@ -1454,7 +1454,11 @@ impl ReaderView {
             spread_shift_dirty: false,
         };
         // A look pack's keymap goes beneath the user's own changes.
-        view.look.user_shortcuts = look::user_overrides(options.input.keymap());
+        let saved = settings::SettingsModel::global(cx);
+        view.look.user_shortcuts = look::startup_overrides(
+            options.input.keymap(),
+            saved.as_ref().map(|model| model.read(cx).shortcuts()),
+        );
         view.set_look(&options.look, window, cx);
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);

@@ -675,7 +675,11 @@ impl Keymap {
 
         let mut index = HashMap::new();
         let mut conflicts = Vec::new();
-        let changed = |slot: &Slot| overridden.contains(slot);
+        // A slot an override lists claims its triggers first, even when it
+        // lists the preset's own keys: a file that says so means it, and a
+        // preset change must not move the slot behind the others that
+        // say so too. Origin still calls such keys the preset's.
+        let changed = |slot: &Slot| overrides.slots.contains_key(slot);
         // The user's slots claim their triggers first.
         let order = effective
             .keys()
@@ -1865,7 +1869,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_matching_entries_in_overrides_never_steal_priority_or_user_origin() {
+    fn preset_matching_gestures_and_taps_never_steal_priority_and_no_entry_takes_user_origin() {
         let preset = Preset::default();
         let defaults = Keymap::preset(preset).unwrap();
         let mut overrides = Overrides::new(preset);
@@ -1885,7 +1889,8 @@ mod tests {
         overrides.set_taps(slot(CommandId::RotateRight), vec![TapZone::L1]);
 
         // NextPage comes before RotateRight in the roster; NextPage's preset
-        // triggers listed identically do not steal LeftClick from RotateRight.
+        // triggers listed identically are still listed, so NextPage keeps
+        // LeftClick. They are the preset's, though, for origin.
         overrides.set(
             slot(CommandId::NextPage),
             defaults
@@ -1919,7 +1924,7 @@ mod tests {
             keymap.origin(slot(CommandId::NextPage), "TouchL1".parse().unwrap()),
             Origin::Preset(preset)
         );
-        assert_eq!(runs(&keymap, "LeftClick"), Some(CommandId::RotateRight));
+        assert_eq!(runs(&keymap, "LeftClick"), Some(CommandId::NextPage));
         assert!(!keymap.is_overridden(slot(CommandId::NextPage)));
         assert_eq!(
             keymap.origin(slot(CommandId::NextPage), "LeftClick".parse().unwrap()),

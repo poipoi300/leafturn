@@ -43,6 +43,10 @@ pub struct Shortcut {
     /// has no default, such as the page number of `page.jump`, cannot be
     /// bound until a binding can carry a parameter.
     pub bindable: bool,
+    /// Whether the slot is listed as the user's although it lists what the
+    /// preset gives it, which a look pack's keymap would otherwise take
+    /// back. It is [`Self::modified`] too, so Reset applies.
+    pub kept: bool,
 }
 
 impl Shortcut {
@@ -449,6 +453,7 @@ impl ShortcutEditor {
                 .map(|assignment| assignment.trigger)
                 .collect(),
             modified: self.overrides.get(slot).is_some(),
+            kept: self.is_kept(slot),
             shadowed,
             bindable: slot
                 .command
@@ -633,9 +638,10 @@ impl ShortcutEditor {
     }
 
     /// [`Self::set_preset`] for a user whose readers also follow a look pack's
-    /// keymap, `pack`. A change to a slot that the pack changes too stays even
-    /// when it equals what the new preset gives, because dropping it would let
-    /// the pack take the slot back from a key the user chose. It is kept as an
+    /// keymap, `pack`. A change that the new preset makes redundant stays when
+    /// dropping it would change what the readers run for it: the pack lists
+    /// the slot, or lists one of its triggers for another command, or the
+    /// pack's reading order gives the preset other keys. It is kept as an
     /// entry of its own, which `keymap.toml` lists and Reset removes.
     ///
     /// # Errors
@@ -650,25 +656,39 @@ impl ShortcutEditor {
             return Ok(false);
         }
         let defaults = Keymap::preset(preset)?;
-        let shadowed = |slot: Slot, mine: &[Assignment]| {
-            pack.and_then(|pack| pack.get(slot)).is_some_and(|theirs| {
-                theirs.len() != mine.len()
-                    || theirs
-                        .iter()
-                        .any(|other| mine.iter().all(|own| own.trigger != other.trigger))
-            })
-        };
-        let kept: BTreeSet<Slot> = self
+        let rebased = self.overrides.clone().rebased(preset);
+        let mut kept: BTreeSet<Slot> = self
             .overrides
             .iter()
-            .filter(|(slot, mine)| self.is_kept(*slot) || shadowed(*slot, mine))
+            .filter(|(slot, _)| self.is_kept(*slot))
             .map(|(slot, _)| slot)
             .collect();
-        let overrides = self
-            .overrides
-            .clone()
-            .rebased(preset)
-            .pruned_keeping(&defaults, |slot| kept.contains(&slot));
+        let mut overrides = rebased.pruned_keeping(&defaults, |slot| kept.contains(&slot));
+        if let Some(pack) = pack {
+            // What the readers would run with the redundant entries dropped,
+            // against with them: any trigger of an entry that moves, or
+            // slot that changes, is a choice the pack would take back.
+            let readers = |user: &Overrides| {
+                let layered = crate::layer::layered(pack, user);
+                Keymap::new(layered.base, &layered)
+            };
+            let (with, without) = (readers(&rebased)?, readers(&overrides)?);
+            for (slot, mine) in rebased.iter() {
+                let moved = with.assignments(slot) != without.assignments(slot)
+                    || mine.iter().any(|assignment| {
+                        let runner = |keymap: &Keymap| {
+                            keymap
+                                .lookup(&assignment.trigger)
+                                .map(|binding| binding.slot)
+                        };
+                        runner(&with) != runner(&without)
+                    });
+                if moved {
+                    kept.insert(slot);
+                }
+            }
+            overrides = rebased.pruned_keeping(&defaults, |slot| kept.contains(&slot));
+        }
         let keymap = Keymap::new(preset, &overrides)?;
         // What the editor holds is what `keymap.toml` must be able to say.
         keymap_file::encode(&overrides)
@@ -1787,6 +1807,52 @@ mod tests {
         // So does Reset all.
         assert!(editor.reset_all().unwrap());
         assert!(!editor.has_shortcut_changes());
+    }
+
+    #[test]
+    fn a_change_a_pack_would_take_through_another_slot_stays() {
+        let zoom = first_slot(CommandId::ZoomIn);
+        let flip = first_slot(CommandId::FlipHorizontal);
+        let modern = preset(InputScheme::Modern, PageReadOrder::RightToLeft);
+        // The pack gives Ctrl+WheelUp to another command, not to zooming in.
+        let mut pack = Overrides::new(Preset::default());
+        pack.set(
+            flip,
+            vec![Assignment {
+                trigger: trigger("Ctrl+WheelUp"),
+                argument: None,
+            }],
+        );
+        let mut editor = editor();
+        editor
+            .bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+            .unwrap();
+        editor.set_preset_preserving(modern, Some(&pack)).unwrap();
+        assert!(editor.shortcut(zoom).modified, "{:?}", editor.overrides());
+        assert_saves(&editor, "through another slot");
+    }
+
+    #[test]
+    fn a_change_the_packs_reading_order_would_move_stays() {
+        let next = first_slot(CommandId::NextPage);
+        let right_to_left = preset(InputScheme::TypeA, PageReadOrder::RightToLeft);
+        let pack = Overrides::new(preset(InputScheme::TypeA, PageReadOrder::LeftToRight));
+        // The user lists Type A's right-to-left keys for the next page, under
+        // Modern, where they are a change.
+        let mut user = Overrides::new(preset(InputScheme::Modern, PageReadOrder::RightToLeft));
+        user.set(
+            next,
+            Keymap::preset(right_to_left)
+                .unwrap()
+                .default_assignments(next)
+                .to_vec(),
+        );
+        for (pack, kept) in [(Some(&pack), true), (None, false)] {
+            let mut editor = ShortcutEditor::new(&user).unwrap();
+            assert!(editor.shortcut(next).modified);
+            editor.set_preset_preserving(right_to_left, pack).unwrap();
+            assert_eq!(editor.shortcut(next).modified, kept);
+        }
     }
 
     #[test]

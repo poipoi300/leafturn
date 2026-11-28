@@ -811,3 +811,31 @@ fn an_unbound_shift_arrow_stays_unbound_under_a_type_a_pack() {
         );
     }
 }
+
+#[test]
+fn two_pack_entries_keep_their_order_when_a_scheme_makes_one_equal_to_its_keys() {
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::editor::first_slot;
+    let key = |text: &str| Assignment {
+        trigger: text.parse().unwrap(),
+        argument: None,
+    };
+    // Both entries list H. Under Type A the left turn comes first in the
+    // roster and keeps it, and Vim's own keys for it are the same list.
+    let mut pack = Overrides::new(Preset::default());
+    pack.set(first_slot(CommandId::PageLeft), vec![key("Left"), key("H")]);
+    pack.set(
+        first_slot(CommandId::ToggleHistory),
+        vec![key("H"), key("F9")],
+    );
+    let mut app = TestApp::new();
+    let type_a = layer(&mut app, pack.clone(), Overrides::new(Preset::default()));
+    assert_eq!(runs(&type_a, "H"), Some(CommandId::PageLeft));
+    let vim = Preset {
+        scheme: InputScheme::Vim,
+        order: PageReadOrder::RightToLeft,
+    };
+    let vim = layer(&mut app, pack, Overrides::new(vim));
+    assert_eq!(runs(&vim, "H"), Some(CommandId::PageLeft));
+    assert_eq!(runs(&vim, "F9"), Some(CommandId::ToggleHistory));
+}

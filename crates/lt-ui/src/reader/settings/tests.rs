@@ -5253,6 +5253,12 @@ fn a_key_a_pack_would_take_back_survives_a_preset_switch_a_save_and_a_reload() {
     assert_eq!(runs(&reader, "F9"), Some(CommandId::ZoomIn));
     assert_eq!(runs(&reader, "Ctrl+WheelUp"), None);
 
+    // The pack's file changes on disk afterwards, or goes: the settings
+    // follow what the readers loaded.
+    let pack_keymap = pack.path().join("keymap.toml");
+    let pack_text = std::fs::read_to_string(&pack_keymap).unwrap();
+    std::fs::remove_file(&pack_keymap).unwrap();
+
     // The user adds Ctrl+WheelUp, then moves to Modern, which gives it too.
     edit_shortcuts(&mut app, |editor| {
         editor.bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
@@ -5267,7 +5273,15 @@ fn a_key_a_pack_would_take_back_survives_a_preset_switch_a_save_and_a_reload() {
     assert_eq!(runs(&reader, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
     assert_eq!(runs(&reader, "Space"), Some(CommandId::NextPage));
     assert_eq!(current(&window).preset(), modern);
-    assert!(current(&window).shortcut(zoom).modified);
+    let row = current(&window).shortcut(zoom);
+    assert!(row.modified && row.kept);
+    // The row does not call it a change from the preset, which it matches.
+    let note = super::shortcuts::row_note(&row);
+    assert!(note.contains("matches the preset"), "{note}");
+    assert!(!note.contains("Changed from the preset"), "{note}");
+    assert!(current(&window).has_changes());
+    let plain = current(&window).shortcut(first_slot(CommandId::NextPage));
+    assert!(!plain.kept && super::shortcuts::row_note(&plain).ends_with("· Preset"));
     let text = written_keymap(&keymap);
     assert!(text.contains("PresetInputScheme = \"Modern\""), "{text}");
     assert!(text.contains("view.zoom.in"), "{text}");
@@ -5285,6 +5299,33 @@ fn a_key_a_pack_would_take_back_survives_a_preset_switch_a_save_and_a_reload() {
     });
     app.run_until_parked();
     assert_eq!(runs(&reader, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+
+    // A reader opened afterwards, as the application opens one from the saved
+    // file, starts with the entry too.
+    std::fs::write(&pack_keymap, pack_text).unwrap();
+    let look = app.read(|cx| model.read(cx).settings().look.clone());
+    let fresh = reader_with(
+        &mut app,
+        ReaderOptions {
+            look,
+            input: lt_input::InputRouter::new(
+                lt_command::InputSettings {
+                    preset: loaded.base,
+                    ..lt_command::InputSettings::default()
+                },
+                &loaded,
+            )
+            .unwrap(),
+            ..ReaderOptions::default()
+        },
+    );
+    app.run_until_parked();
+    assert_eq!(runs(&fresh, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    assert_eq!(
+        runs(&fresh, "F9"),
+        None,
+        "the user's list replaced the pack's"
+    );
 
     // Reset gives the slot back to the pack.
     window.update(|view, window, cx| view.reset_shortcut(zoom, window, cx));
@@ -5366,4 +5407,101 @@ fn an_arrow_in_a_preset_group_brings_it_back_into_view() {
             );
         }
     }
+}
+
+#[test]
+fn a_key_a_pack_gives_to_another_command_stays_the_users_after_a_switch() {
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    use lt_input::{Resolution, ShortcutEditor, editor::first_slot, keymap_file};
+    use lt_settings::native::LookSettings;
+    use lt_theme::{Density, OptIn};
+
+    let pack = tempfile::tempdir().unwrap();
+    std::fs::write(
+        pack.path().join("theme.json"),
+        r##"{"name": "Paper", "themes": [
+            {"name": "Paper dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+    // The pack flips on Ctrl+WheelUp, a key Modern gives to zooming in.
+    std::fs::write(
+        pack.path().join("keymap.toml"),
+        "schema_version = 1\n[Shortcuts]\n\"view.flip.horizontal\" = [\"Ctrl+WheelUp\"]\n",
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let keymap = directory.path().join("keymap.toml");
+    let settings = NativeSettings {
+        look: LookSettings {
+            density: Density::Comfortable,
+            pack: Some(pack.path().to_path_buf()),
+            opt_in: OptIn {
+                keymap: true,
+                layout: false,
+            },
+        },
+        ..NativeSettings::default()
+    };
+    let mut app = TestApp::new();
+    let (reader, mut window) = open(&mut app, settings, None);
+    let model = app.read(|cx| SettingsModel::global(cx).unwrap());
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&lt_input::Overrides::default()).unwrap();
+            model.use_keymap(editor, Some(keymap.clone()), cx);
+        });
+    });
+    window.update(|view, window, cx| view.select_page(Section::Shortcuts, window, cx));
+    app.run_until_parked();
+    let zoom = first_slot(CommandId::ZoomIn);
+    let runs = |reader: &TestAppWindow<ReaderView>, text: &str| {
+        let wanted = trigger(text);
+        reader.read(|view, _| {
+            view.input()
+                .keymap()
+                .lookup(&wanted)
+                .map(|binding| binding.slot.command)
+        })
+    };
+    assert_eq!(
+        runs(&reader, "Ctrl+WheelUp"),
+        Some(CommandId::FlipHorizontal)
+    );
+    edit_shortcuts(&mut app, |editor| {
+        editor.bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Reassign)
+    });
+    assert_eq!(runs(&reader, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+
+    let modern = Preset {
+        scheme: InputScheme::Modern,
+        order: PageReadOrder::RightToLeft,
+    };
+    window.update(|view, _, cx| view.set_preset(modern, cx));
+    app.run_until_parked();
+    assert_eq!(runs(&reader, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    let text = written_keymap(&keymap);
+    assert!(text.contains("view.zoom.in"), "{text}");
+
+    // A reader opened from the saved file zooms too.
+    let loaded = keymap_file::decode(&text).unwrap();
+    let look = app.read(|cx| model.read(cx).settings().look.clone());
+    let fresh = reader_with(
+        &mut app,
+        ReaderOptions {
+            look,
+            input: lt_input::InputRouter::new(
+                lt_command::InputSettings {
+                    preset: loaded.base,
+                    ..lt_command::InputSettings::default()
+                },
+                &loaded,
+            )
+            .unwrap(),
+            ..ReaderOptions::default()
+        },
+    );
+    app.run_until_parked();
+    assert_eq!(runs(&fresh, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
 }

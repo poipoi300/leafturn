@@ -10,8 +10,8 @@ use std::{
 };
 
 use gpui_kit::{App, AppContext as _, Context, Global, Task, Window};
-use lt_command::{Argument, CommandId, InputScheme, InputSettings, Preset, ToggleMode};
-use lt_input::{Keymap, Overrides, keymap_file};
+use lt_command::{Argument, CommandId, InputSettings, ToggleMode};
+use lt_input::{Keymap, Overrides, ShortcutEditor, keymap_file, layered};
 use lt_settings::native::LookSettings;
 use lt_theme::{Density, FontFile, Layout, LookPack, OptIn};
 
@@ -96,102 +96,29 @@ pub(super) fn user_overrides(keymap: &Keymap) -> Overrides {
     overrides
 }
 
-/// The preset a pack's keymap and the user's changes are layered on. The pack's
-/// keymap is the base, so its preset sets the reading order. It sets the scheme
-/// too, unless the user moved off Type A, the scheme a file without a choice
-/// has: that is a scheme chosen on purpose, and it gives its keys wherever the
-/// pack's keymap names nothing, as the preset the reader's keymap is built from.
-fn effective_preset(pack: &Overrides, user: &Overrides) -> Preset {
-    let scheme = if user.base.scheme == InputScheme::default() {
-        pack.base.scheme
-    } else {
-        user.base.scheme
+/// The user's changes a reader starts with: those the settings model holds,
+/// as saved, when the reader's keymap is the keymap they make, else the
+/// changes `keymap` differs from its defaults by. The model's own list keeps
+/// an entry that equals the preset's keys, which a look pack's keymap would
+/// otherwise take back, and a difference from the defaults cannot show it.
+pub(super) fn startup_overrides(keymap: &Keymap, saved: Option<&ShortcutEditor>) -> Overrides {
+    let same = |other: &Keymap| {
+        keymap.base() == other.base()
+            && keymap.slots().all(|slot| {
+                keymap.assignments(slot) == other.assignments(slot)
+                    && keymap.gestures_for(slot) == other.gestures_for(slot)
+                    && keymap.taps_for(slot) == other.taps_for(slot)
+            })
+            && keymap
+                .drag_keymap()
+                .overrides()
+                .eq(other.drag_keymap().overrides())
+            && keymap.tap_grid() == other.tap_grid()
     };
-    Preset {
-        scheme,
-        order: pack.base.order,
+    match saved {
+        Some(editor) if same(editor.keymap()) => editor.overrides().clone(),
+        _ => user_overrides(keymap),
     }
-}
-
-/// A pack's keymap with the user's own changes on top, over the preset that
-/// [`effective_preset`] names. Precedence runs from the user's changes to the
-/// pack's, then to the preset's own keys. Any trigger, drag key, mouse
-/// gesture or tap zone the user bound leaves every pack entry that held it,
-/// so the user's binding wins regardless of roster or table order.
-pub(super) fn layered(pack: &Overrides, user: &Overrides) -> Overrides {
-    let preset = effective_preset(pack, user);
-    // Each entry's parameter is the one the preset gives that trigger.
-    let pack = &pack.clone().rebased(preset);
-    let user = &user.clone().rebased(preset);
-    let taken_triggers: Vec<_> = user
-        .iter()
-        .flat_map(|(_, assignments)| assignments.iter().map(|assignment| assignment.trigger))
-        .collect();
-    let taken_gestures: Vec<_> = user
-        .gesture_overrides()
-        .flat_map(|(_, gestures)| gestures.iter().copied())
-        .collect();
-    let taken_taps: Vec<_> = user
-        .tap_overrides()
-        .flat_map(|(_, zones)| zones.iter().copied())
-        .collect();
-    let taken_drags: Vec<_> = user
-        .drag_overrides()
-        .filter_map(|(_, key)| key.is_valid().then_some(key))
-        .collect();
-
-    let mut layered = Overrides::new(preset);
-    for (slot, assignments) in pack.iter() {
-        let kept = assignments
-            .iter()
-            .filter(|assignment| !taken_triggers.contains(&assignment.trigger))
-            .copied()
-            .collect();
-        layered.set(slot, kept);
-    }
-    for (slot, assignments) in user.iter() {
-        layered.set(slot, assignments.to_vec());
-    }
-
-    for (action, key) in pack.drag_overrides() {
-        if key.is_valid() && taken_drags.contains(&key) {
-            layered.unbind_drag(action);
-        } else {
-            layered.set_drag(action, key);
-        }
-    }
-    for (action, key) in user.drag_overrides() {
-        layered.set_drag(action, key);
-    }
-
-    for (slot, gestures) in pack.gesture_overrides() {
-        let kept = gestures
-            .iter()
-            .filter(|gesture| !taken_gestures.contains(gesture))
-            .copied()
-            .collect();
-        layered.set_gestures(slot, kept);
-    }
-    for (slot, gestures) in user.gesture_overrides() {
-        layered.set_gestures(slot, gestures.to_vec());
-    }
-
-    for (slot, zones) in pack.tap_overrides() {
-        let kept = zones
-            .iter()
-            .filter(|zone| !taken_taps.contains(zone))
-            .copied()
-            .collect();
-        layered.set_taps(slot, kept);
-    }
-    for (slot, zones) in user.tap_overrides() {
-        layered.set_taps(slot, zones.to_vec());
-    }
-
-    if let Some(grid) = user.tap_grid().or_else(|| pack.tap_grid()) {
-        layered.set_tap_grid(grid);
-    }
-    layered
 }
 
 impl ReaderView {
@@ -283,6 +210,11 @@ impl ReaderView {
                 }
             }
         });
+        // The settings window decides a preset change against the same keymap.
+        if let Some(model) = super::settings::SettingsModel::global(cx) {
+            let keymap = self.look.pack_shortcuts.clone();
+            model.update(cx, |model, cx| model.publish_pack_keymap(keymap, cx));
+        }
         self.apply_shortcuts(window, cx);
         // An open palette shows the shortcuts as they are now.
         self.restate_palette(window, cx);

@@ -90,6 +90,19 @@ impl SubTab {
     }
 }
 
+/// A row's line under its title: its command ID, and whether the user changed
+/// it, kept it as it is over a look pack, or left it to the preset.
+pub(super) fn row_note(row: &Shortcut) -> String {
+    let id = row.slot.command.as_str();
+    if row.kept {
+        format!("{id} · Saved, matches the preset (kept over a look pack)")
+    } else if row.modified {
+        format!("{id} · Changed from the preset")
+    } else {
+        format!("{id} · Preset")
+    }
+}
+
 /// The two parts of a preset the switcher chooses.
 #[derive(Clone, Copy)]
 enum PresetPart {
@@ -1034,13 +1047,10 @@ impl SettingsWindow {
         (scheme, order)
     }
 
-    /// The keymap of the look pack the settings opt in to, if one applies and
-    /// reads: what a change of preset must not let take back a key the user
-    /// chose.
+    /// The keymap of the look pack the readers follow, as they parsed it: what
+    /// a change of preset must not let take back a key the user chose.
     fn look_pack_keymap(&self, cx: &App) -> Option<Overrides> {
-        let look = &self.model.read(cx).settings().look;
-        let pack = lt_theme::LookPack::open(look.pack.as_deref()?).ok()?;
-        lt_input::keymap_file::decode(pack.keymap(look.opt_in)?).ok()
+        self.model.read(cx).pack_keymap().cloned()
     }
 
     /// What to tell the user while a look pack's keymap is on, which decides
@@ -1410,28 +1420,30 @@ impl SettingsWindow {
         let position = self.shortcuts.position(slot);
         let title = row.title();
         let id = slot.command.as_str();
-        let state = if row.modified { "changed" } else { "preset" };
+        let state = match (row.kept, row.modified) {
+            (true, _) => "kept",
+            (false, true) => "changed",
+            (false, false) => "preset",
+        };
         let mut description = format!("{id}, {state}.");
-        let mut text =
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title.clone()),
-                )
-                .child(div().text_size(px(12.0)).text_color(palette.muted()).child(
-                    if row.modified {
-                        format!("{id} · Changed from the preset")
-                    } else {
-                        format!("{id} · Preset")
-                    },
-                ));
+        let mut text = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(palette.muted())
+                    .child(row_note(row)),
+            );
         for (trigger, runner) in &row.shadowed {
             let note = format!("{trigger} runs {} instead.", self.title(*runner, cx));
             description.push(' ');
