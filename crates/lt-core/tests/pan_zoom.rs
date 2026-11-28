@@ -69,6 +69,20 @@ impl Rig {
             .pan(context, &mut self.transform, direction, 0.25, cross)
     }
 
+    fn drag(&mut self, delta: Point, remainder: &mut Point) -> bool {
+        let geometry = self.geometry();
+        self.state.drag(
+            ViewContext {
+                preferences: &self.preferences,
+                order: self.order,
+                geometry,
+            },
+            &mut self.transform,
+            delta,
+            remainder,
+        )
+    }
+
     fn zoom(&mut self, pointer: Point, zoom_in: bool) -> bool {
         let preferences = self.preferences;
         let context = ViewContext {
@@ -118,6 +132,33 @@ fn preferences(origin: ViewOrigin, movement: MovementConstraint) -> TransformPre
         view_origin_center_ratio: origin.center_ratio,
         movement,
         ..TransformPreferences::default()
+    }
+}
+
+#[test]
+fn drag_keeps_the_frame_anchored_when_locked_and_discards_snapped_motion() {
+    let mut remainder = Point::default();
+    let mut fitted = Rig::new(
+        TransformPreferences::default(),
+        ReadOrder::LeftToRight,
+        (200.0, 100.0),
+    );
+    assert!(!fitted.drag(Point::new(1.75, 0.75), &mut remainder));
+    assert!(fitted.state.anchored());
+    assert_eq!(remainder, Point::default());
+
+    let mut snapped = Rig::new(
+        preferences(ViewOrigin::default(), MovementConstraint::Snap),
+        ReadOrder::LeftToRight,
+        (100.0, 50.0),
+    );
+    assert!(snapped.zoom(VIEW.center(), true));
+    assert_eq!(snapped.state.lock().locked(), (false, false));
+    let before = snapped.transform.offset();
+    for delta in [Point::new(0.75, -0.75), Point::new(2.75, -2.75)] {
+        assert!(!snapped.drag(delta, &mut remainder));
+        assert_eq!(snapped.transform.offset(), before);
+        assert_eq!(remainder, Point::default());
     }
 }
 

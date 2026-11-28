@@ -3,10 +3,9 @@
 //! The window system's events arrive already reduced to chords, buttons and
 //! rotation units. The router applies the keymap, the reading-order reversal,
 //! key repeat, access keys and the wheel rules, and answers with what the
-//! reader should do. It owns the state those rules need: the buttons held, the
-//! click in progress, the two wheel counters and the chords of a key sequence
-//! that is waiting for its next chord. It holds no clock, window or focus: the
-//! caller says where focus is and what time it is.
+//! reader should do. It tracks the buttons held, the click or drag in progress,
+//! the two wheel counters and the key sequence waiting for its next chord. It
+//! holds no clock, window or focus: the caller supplies the context and time.
 //!
 //! [`InputRouter::explain`] answers what any input would do, with the same
 //! rules and without changing that state, for the binding inspector.
@@ -363,23 +362,51 @@ impl InputRouter {
         self.mouse.release_elsewhere(button);
     }
 
-    /// The pointer moved.
-    pub fn moved(&mut self, at: Point) {
-        self.mouse.moved(at);
+    /// The pointer moved. Returns the delta for NeeView's default Move drag,
+    /// the unmodified left button in the normal viewer. A move without a
+    /// pressed button clears stale pointer state while leaving keys alone.
+    pub fn moved(
+        &mut self,
+        context: Context,
+        at: Point,
+        modifiers: Modifiers,
+        pressed: Option<Button>,
+    ) -> Option<Point> {
+        if pressed.is_none() {
+            self.mouse.reset();
+            return None;
+        }
+        let delta = self.mouse.moved(at)?;
+        let held = self.mouse.held();
+        if context == Context::Viewer
+            && modifiers == Modifiers::default()
+            && pressed == Some(Button::Left)
+            && held.contains(Button::Left)
+            && held.without(Button::Left).is_empty()
+        {
+            Some(delta)
+        } else {
+            self.mouse.cancel();
+            None
+        }
     }
 
-    /// The window lost focus, or the page was replaced: no button is down,
-    /// and no key sequence waits.
+    /// The window lost focus: no button is down, and no key sequence waits.
     pub fn reset(&mut self) {
         self.mouse.reset();
         self.pending = None;
         self.spent = None;
     }
 
-    /// Disarms any pending click without forgetting held buttons, such as when
-    /// a long-press timer activates hold-to-zoom loupe mode.
+    /// Spends the current pointer gesture without forgetting held buttons,
+    /// such as when a long-press timer activates hold-to-zoom loupe mode.
     pub const fn cancel_click(&mut self) {
         self.mouse.cancel();
+    }
+
+    /// Stops a drag when the reader replaces the frame it was moving.
+    pub fn cancel_drag(&mut self) {
+        self.mouse.cancel_drag();
     }
 
     /// The buttons that are down, for the reader's own chords.

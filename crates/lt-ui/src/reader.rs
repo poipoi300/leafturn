@@ -14,7 +14,7 @@ use lt_core::{
     atlas_budget::AtlasLimits,
     book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder},
     frame::View,
-    geom::{Affine, Rect},
+    geom::{Affine, Point, Rect},
     notice::ShowMessageStyle,
     page_order::{PageListing, PageRequest},
     reading::{PageEndAction, Turn},
@@ -974,6 +974,8 @@ pub struct ReaderView {
     settings_focus: FocusHandle,
     /// What keys, clicks and the wheel mean.
     input: InputRouter,
+    /// The device-pixel fraction remaining from this pointer drag.
+    drag_pan_remainder: Point,
     /// Text fields in this window. While one has focus, no viewer binding runs.
     text_inputs: Vec<FocusHandle>,
     /// The command palette, closed until `app.palette` opens it.
@@ -1293,6 +1295,7 @@ impl ReaderView {
         cx.observe_window_activation(window, |view: &mut Self, window, cx| {
             if !window.is_window_active() {
                 view.input.reset();
+                view.drag_pan_remainder = Point::default();
                 view.loupe.cancel_hold();
                 if view.loupe.is_hold() {
                     view.exit_loupe(window, cx);
@@ -1394,6 +1397,7 @@ impl ReaderView {
             settings: None,
             settings_focus: cx.focus_handle().tab_stop(true),
             input: options.input.clone(),
+            drag_pan_remainder: Point::default(),
             text_inputs: Vec::new(),
             palette: palette::Palette::new(),
             quick_open: quick_open::QuickOpen::new(),
@@ -1994,6 +1998,8 @@ impl ReaderView {
         let mut title = format!("{} — {}", self.title, self.progress);
         let changed = self.transforms.apply_frame(&loaded, window);
         if changed {
+            self.input.cancel_drag();
+            self.drag_pan_remainder = Point::default();
             self.clear_overlap_cue();
         }
         let mut previous = std::mem::take(&mut self.visible);
@@ -2625,6 +2631,7 @@ impl Render for ReaderView {
             }))
             .on_key_down(cx.listener(Self::key_down))
             .child(self.slider_pointer_tracker(cx))
+            .child(self.reader_pointer_tracker(cx))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::slider_released))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::slider_released))
             .on_drop(cx.listener(|_, dropped: &gpui_kit::ExternalPaths, _, cx| {
@@ -2642,7 +2649,7 @@ impl Render for ReaderView {
             .size_full()
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::scroll_wheel))
-            .on_mouse_move(cx.listener(Self::pointer_moved))
+            .on_mouse_move(cx.listener(Self::viewport_pointer_moved))
             .role(Role::Image)
             .aria_label(
                 self.viewport_name

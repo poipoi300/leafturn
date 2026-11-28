@@ -504,9 +504,13 @@ fn wheel_turns_respect_axis_reverse_limits_and_focused_text() {
         id(click(&mut input, at, Button::Right)),
         CommandId::PreviousPage
     );
-    // A drag is not a click.
+    // Dragging runs the default move and spends the click.
     input.press(at, Button::Left, ORIGIN, none(), 1);
-    input.moved(Point { x: 80.0, y: 50.0 });
+    let far = Point { x: 80.0, y: 50.0 };
+    assert_eq!(
+        input.moved(at.context, far, none(), Some(Button::Left)),
+        Some(Point { x: 30.0, y: 0.0 })
+    );
     assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
     // Left button and wheel is the stretch cycle, and also spends the click.
     input.press(at, Button::Left, ORIGIN, none(), 1);
@@ -678,6 +682,111 @@ fn wheel_turns_respect_axis_reverse_limits_and_focused_text() {
     );
     let mut open = router(Preset::default());
     assert_eq!(open.key(scene(RTL, 0), alt("x"), false), Outcome::Unbound);
+}
+
+#[test]
+fn drag_pan_replays_only_for_the_plain_left_button_in_the_viewer() {
+    let at = scene(RTL, 0);
+    let mut input = router(Preset::default());
+    let origin = Point::default();
+    let shift = Modifiers {
+        shift: true,
+        ..none()
+    };
+    let loupe = Context::ViewerLoupe {
+        wheel_scaling: true,
+    };
+    let threshold = Point { x: 5.0, y: -5.0 };
+    let first = Point { x: 4.0, y: -6.0 };
+    let second = Point { x: 2.0, y: -7.0 };
+
+    input.press(at, Button::Left, origin, none(), 1);
+    assert_eq!(
+        input.moved(at.context, threshold, none(), Some(Button::Left)),
+        None
+    );
+    assert_eq!(
+        input.moved(at.context, first, none(), Some(Button::Left)),
+        Some(first)
+    );
+    assert_eq!(
+        input.moved(at.context, second, none(), Some(Button::Left)),
+        Some(Point { x: -2.0, y: -1.0 }),
+    );
+    assert_eq!(
+        id(input.wheel(at, none(), false, -NOTCH)),
+        CommandId::CycleStretch
+    );
+    assert_eq!(
+        input.moved(at.context, first, none(), Some(Button::Left)),
+        None
+    );
+    assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
+
+    // Replacing a frame ends a drag while keeping the button held.
+    input.press(at, Button::Left, origin, none(), 1);
+    assert_eq!(
+        input.moved(at.context, first, none(), Some(Button::Left)),
+        Some(first)
+    );
+    input.cancel_drag();
+    assert!(input.held().contains(Button::Left));
+    assert_eq!(
+        input.moved(at.context, second, none(), Some(Button::Left)),
+        None
+    );
+    assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
+
+    for (context, modifiers, pressed, other_held) in [
+        (loupe, none(), Some(Button::Left), false),
+        (Context::TextInput, none(), Some(Button::Left), false),
+        (at.context, shift, Some(Button::Left), false),
+        (at.context, none(), None, false),
+        (at.context, none(), Some(Button::Left), true),
+    ] {
+        input.press(at, Button::Left, origin, none(), 1);
+        if other_held {
+            input.press(at, Button::Right, origin, none(), 1);
+        }
+        assert_eq!(input.moved(context, first, modifiers, pressed), None);
+        assert_eq!(
+            input.moved(at.context, second, none(), Some(Button::Left)),
+            None
+        );
+        assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
+        input.reset();
+    }
+
+    input.press(at, Button::Right, origin, none(), 1);
+    assert_eq!(
+        input.moved(at.context, first, none(), Some(Button::Right)),
+        None
+    );
+    assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
+}
+
+#[test]
+fn a_move_with_no_button_ends_a_stale_press_and_preserves_a_waiting_key_sequence() {
+    let at = scene(RTL, 0);
+    let mut input = router(Preset::default());
+    input.press(at, Button::Left, ORIGIN, none(), 1);
+    assert!(matches!(
+        input.key(at, chord("Ctrl+K"), false),
+        Outcome::Pending(_)
+    ));
+    let pending = input.pending();
+
+    assert_eq!(input.moved(at.context, ORIGIN, none(), None), None);
+    assert_eq!(input.pending(), pending);
+    assert!(
+        input.held().is_empty(),
+        "the platform reports no button held"
+    );
+    assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
+    assert_eq!(
+        id(input.wheel(at, none(), false, -NOTCH)),
+        CommandId::NextScrollPage
+    );
 }
 
 #[test]
