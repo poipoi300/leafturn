@@ -761,7 +761,7 @@ fn command(segments: &[Segment], access: Access) -> Port {
         },
         Some(Segment::Name("Patch")) => Port::missing(
             3,
-            "Patch has no replacement yet: Execute takes a scalar parameter, and structured parameters keep their defaults",
+            "Port Patch by passing the accepted scalar or complete parameter table to :Execute(...). The SDK definitions list each command's supported parameters.",
         ),
         Some(Segment::Name("Parameter")) => Port::missing(
             3,
