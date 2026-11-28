@@ -399,6 +399,29 @@ fn bands_are_as_tall_as_the_windows_of_filtered_and_nested_layers_need() {
 }
 
 #[test]
+fn a_lit_layer_rounding_beneath_a_move_needs_a_lone_band_or_is_refused() {
+    let lit = |at: &str, opacity: &str| {
+        format!(
+            r#"<filter id="l" filterUnits="userSpaceOnUse" x="-{at}" y="-{at}" width="10" height="10"><feDiffuseLighting><feDistantLight/></feDiffuseLighting></filter>
+            <g opacity="{opacity}"><g transform="translate({at} {at})" filter="url(#l)"><rect width="10" height="10"/></g></g>"#
+        )
+    };
+    // At 0.3 the region's corner lands a ULP from row 0, which a band's
+    // move may round either way; at 0.5 every term is exact.
+    let plan = planned(&lit("0.3", "1"), 1.0).unwrap();
+    assert!(plan.windows.lone);
+    assert!(plan.windows.spares(100, 1));
+    assert!(!plan.windows.spares(100, 2));
+    assert!(!planned(&lit("0.5", "1"), 1.0).unwrap().windows.lone);
+    // Within a translucent layer its move rounds the corner too.
+    assert_eq!(
+        planned(&lit("0.3", "0.5"), 1.0).map(|_| ()),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+    assert!(planned(&lit("0.5", "0.5"), 1.0).is_ok());
+}
+
+#[test]
 fn windows_spare_layers_that_straddle_no_window_edge() {
     let windows = Windows {
         rows: 0,

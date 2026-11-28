@@ -431,7 +431,7 @@ would hold, and refuses the document as soon as the count passes the credit:
   With no faces usvg keeps only the chunks. 500 glyphs placed one by one
   in a marker, painting with the marked shape's pattern, had held 194.9 MB
   against 16.9 MB, and 100 placed glyphs filled and stroked with a pattern
-  under three decorations 32.1 MB against 16.8 MB. Each laid-out span
+  under three decorations 32.1 MB against 16.8 MB. Each span
   also holds its own copy of the baseline shifts of every span above it
   within its text element, at 8 bytes a shift in a list that grows by
   doubling from four.
@@ -486,7 +486,11 @@ would hold, and refuses the document as soon as the count passes the credit:
   cubics, 49 MiB. A nested `svg`
   10^28 % wide, a symbol a `use` made 10^27 wide and an `svg` 10^7 em
   wide at a font size of 10^20 had each made 20 rounded rects arcs usvg
-  took 220 ms to convert, past what the renderer then refused.
+  took 220 ms to convert, past what the renderer then refused. Where a
+  length must not round to nothing, a percentage resolves against the
+  least viewport it may lie in instead: the smaller side of each view box
+  or size, none within a resource drawn in its caller's units or a
+  viewport whose size a `use` gives.
 - **Strokes.** usvg strokes every stroked path to measure it, and strokes it
   again in absolute coordinates when its transform rotates or skews. The
   survey counts the outline by stroking the same geometry a segment at a time
@@ -1017,7 +1021,15 @@ pixels outside the band, but three cuts change the image:
   gradient it drew 980 rows higher than the plan priced them had run
   past 15 s. resvg rounds that corner after moving the layer to its
   fitted corner, in `f32`, which the plan follows: at 10,000.3 pixels a
-  corner 0.3 left of it rounds one column further left.
+  corner 0.3 left of it rounds one column further left. Its region's
+  columns and rows are the moved region's too: unmoved, a region at
+  8,193.3 had rounded a column wider. Each layer around rounds the same
+  move again, and a band's move rounds it once more, which the plan does
+  not follow: a layer that asserts its input's size, within an `feImage`
+  whose region or subregion, or in a filter whose region, lands within
+  that drift of a whole pixel is refused, unless only the band moves it
+  and a lone band draws the image. A lit layer in an `feImage` 0.3 left
+  of a corner a translucent group moved 40 pixels had panicked.
 - A layer two deep is fitted to a window that starts at its parent's cut
   origin, not the band's. Cut twice, its content drifts out of the band and
   is lost. A layer two or more deep must lie in its parent's window.
@@ -1062,20 +1074,36 @@ admits only regions usvg builds from an exact box, or that cover a box it
 bounds within `f32`: a rect at 10^6 with a region 0.001 wide had
 panicked. It bounds the box through groups, copies, nested `svg` elements
 and the `symbol` a `use` sizes, each with its view box and position,
-markers placed at their shape's vertices, images, whose raster no format
-writes past 2^31 a side, and text, as its layout is bounded; a line joins
+the percentages each viewport resolves and the size a `use` gives every
+`svg` within it, a copied `symbol`'s own filter and mask too, markers
+placed at their shape's vertices, images, whose raster is kept only
+within 16,384 pixels a side, so that a side an image does not give, or
+its raster sliced over it, reaches at most 16,384 times the other, and
+text, as its layout is bounded, a copy's from the font and viewport the
+copy gives it; a line joins
 its group's box though it has no area. A box it cannot bound admits no
 such region. A mask's region in units of the bounding box, and of each
 mask it names in turn, is checked the same way, and a pattern's tile
-around the box of the shape, text or copy that paints with it, where a
-tile not covering a box the survey only bounds must be wide enough that
-no box 2^-7 units wide absorbs it. A filter's template resolves its
+around the box of the shape, text or copy that paints with it. A tile
+not covering a box the survey only bounds from above is admitted only
+around a rect, circle or ellipse whose least box, its lengths against the
+least viewport, keeps each side of the tile past the least normal `f32`
+and past 2^-22 of its farthest corner: tiles on a rect 0.001 % or 1 em of
+0.0001 wide at 1,000, and on text 10^-4 high, had panicked. Text, copies
+and other paths are bounded only from above, and admit only a covering
+tile. A filter's template resolves its
 lengths in `em` against its own font size. usvg also unwraps or asserts
 on values it narrows to `f32`: a morphology radius, alone or times the
-box, a turbulence frequency, a saturation, a stop's offset, and a
-marker's size, its width and height times the stroke's width, which may
-pass any `f32` or round to nothing even for a shape it does not stroke;
-each is refused for memory. An `feImage` fits the layers within it to its region, however
+box, a turbulence frequency, a saturation, a stop's offset, a miter
+limit by attribute, rule or `style`, and a marker's size, its width and
+height in the marker's own font times the stroke's width, which may
+pass any `f32` against the largest viewport and stroke or round to
+nothing against the least, even for a shape it does not stroke; each is
+refused for memory. usvg fits an image's raster, and a `data:` raster an
+`feImage` draws over its subregion, to its viewport by its aspect in
+`f32`, unwrapping the result: slicing it over 10^38 overflows, meeting
+it within 10^-43 rounds it to nothing, and a raster met 10^8 from the
+origin is absorbed into its position. Each is refused for memory. An `feImage` fits the layers within it to its region, however
 wide, not to five targets, from the corner of its subregion, and a
 pattern within it to the same region: 50 translucent groups in a region
 1,000 pixels square on a canvas of one had held 194.56 MiB against

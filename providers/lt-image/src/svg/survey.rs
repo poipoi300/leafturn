@@ -581,6 +581,10 @@ struct Inherited<'a> {
     /// nested `svg` and `symbol` elements above it, sized as usvg sizes
     /// them, and of what converts a resource for it.
     percent: u32,
+    /// The least a percentage may resolve against within it, as bits: the
+    /// smaller side of the innermost viewport whose size is known from
+    /// below, zero where none is.
+    least: u32,
     /// The values of the dash list of the stroke `context-stroke` stands
     /// for, which every state usvg clones for what it converts within
     /// holds a copy of.
@@ -656,6 +660,7 @@ impl Default for Inherited<'_> {
             size: [0; 2],
             sizing: Sizing::default(),
             percent: 0,
+            least: 0,
             context_dashes: 0,
             dash_em: 0,
             letter: 0,
@@ -1272,6 +1277,20 @@ fn narrowed_offsets(stops: &[Node]) -> bool {
     })
 }
 
+/// Refuses a `stroke-miterlimit` of `value` that narrows past `f32`, which
+/// usvg 0.46 asserts is finite.
+///
+/// # Errors
+///
+/// [`Limit::Memory`](lt_format_api::Limit::Memory) for such a limit.
+fn limited(name: &str, value: &str) -> Result<(), ProviderError> {
+    #[expect(clippy::cast_possible_truncation, reason = "usvg narrows so")]
+    let finite = name != "stroke-miterlimit"
+        || svgtypes::Number::from_str(value.trim())
+            .map_or(true, |number| (number.0 as f32).is_finite());
+    if finite { Ok(()) } else { Err(too_big()) }
+}
+
 fn too_big() -> ProviderError {
     ProviderError::LimitExceeded(Limit::Memory)
 }
@@ -1670,6 +1689,9 @@ impl<'a, 'input> Survey<'a, 'input> {
         } else {
             inherited
         };
+        if name == "image" {
+            self.imaged(node, &inherited)?;
+        }
         let mut bytes = parsed(node, &cascade)
             .saturating_add(self.tref(node)?)
             .saturating_add(if name == "use" {
@@ -1789,7 +1811,7 @@ impl<'a, 'input> Survey<'a, 'input> {
                     {
                         // What it copies paints with it in its box.
                         if let Some(server) = self.link(id.0) {
-                            self.patterned(node, &inherited, server)?;
+                            self.patterned(node, &owning, server)?;
                         }
                         let callers = self.callers();
                         let converted = self.reference(id.0, node, edge, depth)?;
@@ -2818,7 +2840,9 @@ impl<'a, 'input> Survey<'a, 'input> {
                 continue;
             };
             if let Some(marker) = self.link(id.0).filter(|link| link.has_tag_name("marker")) {
-                sized_marker(marker, inherited, self.percent_of(inherited))?;
+                // usvg resolves its lengths against its own font size.
+                let font = f32::from_bits(self.context(marker)?.font);
+                sized_marker(marker, inherited, self.percent_of(inherited), font)?;
             }
             // usvg converts the marker with the shape's fill and stroke
             // standing for the context's, in a state it clones.
@@ -2894,7 +2918,8 @@ impl<'a, 'input> Survey<'a, 'input> {
         shape: &Shape,
         depth: usize,
     ) -> Result<(), ProviderError> {
-        let font = f32::from_bits(inherited.font);
+        // usvg resolves its lengths against its own font size.
+        let font = f32::from_bits(self.context(marker)?.font);
         let percent = self.percent_of(inherited);
         let length = |name: &str, default: f32| {
             tree::attribute(marker, name)
@@ -3694,6 +3719,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         for attribute in node.attributes() {
             if tree::copied(attribute.namespace()) {
                 add(&mut walks, walks_of(attribute.value()));
+                limited(attribute.name(), attribute.value())?;
                 declare(
                     &mut declarations,
                     attribute.name(),
@@ -3720,6 +3746,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             if matched {
                 add(&mut walks, rule_walks);
                 for declaration in &rule.declarations {
+                    limited(declaration.name, declaration.value)?;
                     declare(
                         &mut declarations,
                         declaration.name,
@@ -3734,6 +3761,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         if let Some(style) = node.attribute("style") {
             for declaration in DeclarationTokenizer::from(style) {
                 add(&mut walks, walks_of(declaration.value));
+                limited(declaration.name, declaration.value)?;
                 declare(
                     &mut declarations,
                     declaration.name,
@@ -4318,6 +4346,40 @@ fn placed<'a>(
             };
             let views = view_box.map_or((0.0, 0.0), |view_box| (view_box.w, view_box.h));
             let (width, height) = (side(0, "width", views.0), side(1, "height", views.1));
+            // Percentages within resolve against the view box, or the size,
+            // which a `use` may give from above only.
+            let least = f32::from_bits(inherited.least);
+            let least_side = |index: usize, name: &str| {
+                let given = if symbol { given[index] } else { sizing[index] };
+                if given > 0.0 {
+                    return 0.0;
+                }
+                match tree::attribute(node, name)
+                    .and_then(|value| Length::from_str(value.trim()).ok())
+                {
+                    Some(own) if own.unit == LengthUnit::Percent => {
+                        let view = if root {
+                            if view_box.is_some() {
+                                narrow(views.0.min(views.1))
+                            } else {
+                                100.0
+                            }
+                        } else {
+                            least
+                        };
+                        narrow(f64::from(view) * own.number / 100.0)
+                    }
+                    Some(own) if own.number > 0.0 => resolve(own, font, percent),
+                    Some(_) => 0.0,
+                    None if root => 100.0,
+                    None => least,
+                }
+            };
+            inherited.least = match view_box {
+                Some(view_box) => narrow(view_box.w.min(view_box.h).max(0.0)),
+                None => least_side(0, "width").min(least_side(1, "height")),
+            }
+            .to_bits();
             // What a viewport resolves percentages against: its view box, or
             // its size, sized as usvg sizes it, the root's in its own `em`.
             let view = narrow(views.0.abs().max(views.1.abs()));
@@ -4399,43 +4461,77 @@ fn viewport_scale(width: f32, height: f32, view_box: &ViewBox) -> f32 {
 }
 
 /// Refuses `marker`, on a shape inheriting `inherited`, whose view box
-/// usvg 0.46 would fit into a size it unwraps: its width and height times
-/// the stroke's width in `f32`, which may pass any `f32` or round to
-/// nothing, even for a shape it does not stroke. The survey's lengths
-/// bound usvg's from above, a percentage at the largest viewport, so the
-/// sizes it admits lie well within either end.
+/// usvg 0.46 would fit into a size it unwraps: its width and height,
+/// resolved against the marker's own font size and the shape's viewport,
+/// times the stroke's width in `f32`, which may pass any `f32` or round to
+/// nothing, even for a shape it does not stroke. Its sizes from above, a
+/// percentage at the largest viewport, must lie below the top of
+/// [`MARKER_SIZES`], and from below, at the least, above its bottom.
 ///
 /// # Errors
 ///
 /// [`Limit::Memory`](lt_format_api::Limit::Memory) for such a marker.
-fn sized_marker(marker: Node, inherited: &Inherited, percent: f32) -> Result<(), ProviderError> {
+fn sized_marker(
+    marker: Node,
+    inherited: &Inherited,
+    percent: f32,
+    font: f32,
+) -> Result<(), ProviderError> {
     if !tree::attribute(marker, "viewBox")
         .and_then(|value| ViewBox::from_str(value).ok())
         .is_some_and(|view_box| view_box.w > 0.0 && view_box.h > 0.0)
     {
         return Ok(());
     }
-    let font = f32::from_bits(inherited.font);
-    let side = |name: &str| {
+    let least = least_percent(inherited);
+    let three = Length::new_number(3.0);
+    let read = |name: &str| {
         tree::attribute(marker, name)
-            .and_then(|value| length(value, font, percent))
-            .unwrap_or(3.0)
+            .and_then(|value| Length::from_str(value.trim()).ok())
+            .unwrap_or(three)
     };
-    let units = if tree::attribute(marker, "markerUnits") == Some("userSpaceOnUse") {
-        1.0
+    let (units, least_units) = if tree::attribute(marker, "markerUnits") == Some("userSpaceOnUse") {
+        (1.0, 1.0)
     } else {
-        f64::from(f32::from_bits(inherited.width))
+        let width = f32::from_bits(inherited.width);
+        let least_width = match inherited.raw[1]
+            .and_then(|text| Length::from_str(text.0.trim()).ok())
+        {
+            Some(length) if length.unit == LengthUnit::Percent => least_length(length, font, least),
+            _ => width,
+        };
+        (f64::from(width), f64::from(least_width))
     };
     // usvg draws no marker of a side or stroke width that is not positive.
-    let sides = [side("markerWidth"), side("markerHeight")];
-    if units == 0.0 || sides.contains(&0.0) {
+    let sides = [read("markerWidth"), read("markerHeight")];
+    if units == 0.0 || sides.iter().any(|side| side.number <= 0.0) {
         return Ok(());
     }
     let sized = sides.iter().all(|&side| {
-        let size = f64::from(side) * units;
-        (MARKER_SIZES.0..=MARKER_SIZES.1).contains(&size)
+        f64::from(resolve(side, font, percent)) * units <= MARKER_SIZES.1
+            && f64::from(least_length(side, font, least)) * least_units >= MARKER_SIZES.0
     });
     if sized { Ok(()) } else { Err(too_big()) }
+}
+
+/// The least a percentage may resolve against within `inherited`: none
+/// where usvg may scale it beyond what the survey bounds.
+fn least_percent(inherited: &Inherited) -> f32 {
+    if inherited.unbounded {
+        0.0
+    } else {
+        f32::from_bits(inherited.least)
+    }
+}
+
+/// `length` as small as usvg could resolve it: a percentage against the
+/// least viewport `least`, anything else as [`resolve`] does.
+fn least_length(length: Length, font: f32, least: f32) -> f32 {
+    if length.unit == LengthUnit::Percent {
+        narrow((length.number * f64::from(least) / 100.0).abs())
+    } else {
+        resolve(length, font, least)
+    }
 }
 
 /// How far a `transform-origin` may lie from the origin: its lengths, and

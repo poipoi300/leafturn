@@ -27,19 +27,21 @@ use lt_format_api::ProviderError;
 use resvg::tiny_skia::{NonZeroRect, Rect};
 use resvg::usvg::roxmltree::{Node, NodeId};
 use svgtypes::{
-    FilterValue, FilterValueListParser, FuncIRI, Length, LengthListParser, LengthUnit,
-    Transform as Matrix, ViewBox,
+    Align, AspectRatio, FilterValue, FilterValueListParser, FuncIRI, Length, LengthListParser,
+    LengthUnit, Transform as Matrix, ViewBox,
 };
 
 use super::{
-    ADVANCE_REACH, BASELINE_SLOT, Bound, Inherited, MARKER_END, MARKER_MID, MARKER_START,
-    MAX_DEPTH, PRIMITIVES, Spelled, Survey, TRANSFORM, baseline_shift, length, morphology_radii,
-    origin, resolve, shapes, too_big, tree, viewport_scale,
+    ADVANCE_REACH, BASELINE_SLOT, Bound, Inherited, MARKER_END, MARKER_MID, MARKER_SIZES,
+    MARKER_START, MAX_DEPTH, PRIMITIVES, Spelled, Survey, TRANSFORM, baseline_shift, data_url,
+    least_length, least_percent, length, morphology_radii, origin, resolve, shapes, too_big, tree,
+    viewport_scale,
 };
 
-/// How far from the origin each element's box may lie, by element and the
-/// bits of the font size and viewport it resolves lengths against.
-pub(super) type Reaches = HashMap<(NodeId, u32, u32), Option<f32>>;
+/// How far from the origin each element's box may lie, by element, the
+/// bits of the font size and viewport it resolves lengths against, and of
+/// the sizes a `use` gives a `symbol` or `svg` within.
+pub(super) type Reaches = HashMap<(NodeId, u32, u32, [u32; 2], [u32; 2]), Option<f32>>;
 /// The tight bounds of each shape's path, by the same key.
 pub(super) type Bounds = HashMap<(NodeId, u32, u32), Option<Rect>>;
 
@@ -57,13 +59,12 @@ const DRAWN: [&str; 14] = [
     "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "g", "a", "switch", "use",
     "image", "text", "svg",
 ];
-/// The farthest an image's raster may reach when the image does not give
-/// its size: twice the largest side any raster format writes, 2^31.
-const RASTER_REACH: f32 = 4_294_967_296.0;
-/// The narrowest box the survey takes a pattern's tile to be a fraction
-/// of, in user units: 2^16 times its distance from the origin, over the
-/// tile's fraction, may stand in `f32` beside it.
-const PATTERN_ABSORBED: f64 = 65_536.0;
+/// The longest side of a raster usvg keeps, which bounds how far an image
+/// fits it beyond the side the image gives.
+const RASTER_EDGE: f32 = super::super::MAX_EDGE as f32;
+/// A side that stands beside a position in `f32`: at least 2^-22 of it,
+/// two steps of its last place.
+const STEPS: f64 = 2.384_185_791_015_625e-7;
 /// usvg's resolution, for lengths in physical units.
 const DPI: f32 = 96.0;
 
@@ -122,6 +123,24 @@ pub(super) struct Spec {
     /// The largest morphology radius among them, which usvg multiplies by
     /// the box's sides and unwraps, in units of the bounding box.
     radius: f32,
+    /// Its `feImage` elements drawing a `data:` raster, which usvg fits to
+    /// their subregion's size.
+    images: Vec<ImageFit>,
+}
+
+/// A side of the subregion an `feImage` fits a raster to: from above and
+/// below in user units, a fraction of the box's, or not known.
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    User(f32, f32),
+    Boxed(f32),
+    Unknown,
+}
+
+/// The subregion's sides an `feImage` fits a raster to, and how.
+struct ImageFit {
+    sides: [Side; 2],
+    aspect: AspectRatio,
 }
 
 impl Spec {
@@ -145,6 +164,28 @@ impl Spec {
         };
         if !scaled {
             return Err(too_big());
+        }
+        'images: for image in &self.images {
+            let mut up = [0.0; 2];
+            let mut low = [0.0; 2];
+            for (index, side) in image.sides.iter().enumerate() {
+                (up[index], low[index]) = match (*side, object) {
+                    (Side::User(most, least), _) => (most, least),
+                    // usvg builds no filter in units of a box it lacks.
+                    (Side::Boxed(_), Boxed::Empty) => continue 'images,
+                    (Side::Boxed(fraction), Boxed::Exact(bounds)) => {
+                        let size = fraction * [bounds.width(), bounds.height()][index];
+                        (size.abs(), size.abs())
+                    }
+                    _ => return Err(too_big()),
+                };
+            }
+            raster_fits(
+                (0.0, 0.0),
+                ((up[0], up[1]), (low[0], low[1])),
+                image.aspect,
+                false,
+            )?;
         }
         let region = match self.region {
             Some(region) if self.bounded => fit(region, object)?,
@@ -265,7 +306,8 @@ impl<'a, 'input> Survey<'a, 'input> {
     /// a pattern whose tile usvg would build in units of the bounding box
     /// past what `NonZeroRect` holds: the box of the text a span lies in,
     /// of a copy whose content paints with it as its context, or of the
-    /// shape's own path.
+    /// shape's own path, a basic shape's no smaller than its sides at the
+    /// least viewport.
     ///
     /// # Errors
     ///
@@ -282,18 +324,80 @@ impl<'a, 'input> Survey<'a, 'input> {
         let Some(tile) = self.pattern_area(server)? else {
             return Ok(());
         };
-        let object = if let Some(text) = node
+        let (object, least) = if node
             .ancestors()
-            .find(|ancestor| ancestor.has_tag_name("text"))
+            .any(|ancestor| ancestor.has_tag_name("text"))
         {
-            let own = self.context(text)?;
-            Boxed::within(self.text_reach(text, own)?)
+            // The text's box, as its layout bounds it where it is laid out.
+            if !inherited.text {
+                return Ok(());
+            }
+            (Boxed::within(Some(f32::from_bits(inherited.reach))), None)
         } else if node.has_tag_name("use") {
-            self.object_box(node, inherited, 0)?
+            (self.object_box(node, inherited, 0)?, None)
         } else {
-            self.path_box(node, inherited)
+            (self.path_box(node, inherited)?, least_box(node, inherited))
         };
-        fit_tile(tile, object)
+        fit_tile(tile, object, least)
+    }
+
+    /// Refuses the `image` element `node`, which inherits `inherited`,
+    /// whose `data:` raster usvg would fit to its viewport past `f32`: a
+    /// side it does not give scaled as the raster's aspect, or both the
+    /// raster's own.
+    ///
+    /// # Errors
+    ///
+    /// [`Limit::Memory`](lt_format_api::Limit::Memory) for such an image.
+    pub(super) fn imaged(
+        &self,
+        node: Node<'a, 'input>,
+        inherited: &Inherited<'a>,
+    ) -> Result<(), ProviderError> {
+        if inherited.clipped || data_url(node).is_none() {
+            return Ok(());
+        }
+        let font = f32::from_bits(inherited.font);
+        let percent = self.percent_of(inherited);
+        let least = least_percent(inherited);
+        let read = |name: &str| {
+            tree::attribute(node, name).and_then(|value| Length::from_str(value.trim()).ok())
+        };
+        let (width, height) = (read("width"), read("height"));
+        // usvg draws no image of a side that is not positive.
+        if [width, height]
+            .iter()
+            .flatten()
+            .any(|side| side.number <= 0.0)
+        {
+            return Ok(());
+        }
+        let sides = |length: Length| {
+            (
+                resolve(length, font, percent),
+                least_length(length, font, least),
+            )
+        };
+        let (up, low) = match (width.map(sides), height.map(sides)) {
+            (Some(width), Some(height)) => ((width.0, height.0), (width.1, height.1)),
+            (Some(width), None) => (
+                (width.0, width.0 * RASTER_EDGE),
+                (width.1, width.1 / RASTER_EDGE),
+            ),
+            (None, Some(height)) => (
+                (height.0 * RASTER_EDGE, height.0),
+                (height.1 / RASTER_EDGE, height.1),
+            ),
+            (None, None) => ((RASTER_EDGE, RASTER_EDGE), (1.0, 1.0)),
+        };
+        let position = |name: &str| read(name).map_or(0.0, |side| resolve(side, font, percent));
+        let shaped = width.is_none() || height.is_none();
+        raster_fits(
+            (position("x"), position("y")),
+            (up, low),
+            aspect(node),
+            shaped,
+        )
     }
 
     /// What `list` asks of the box, read once per list.
@@ -398,13 +502,62 @@ impl<'a, 'input> Survey<'a, 'input> {
                 });
             }
         }
-        self.remember((size_of::<(NodeId, Rc<Spec>, Spec)>() + size_of_val(&*subs)) as u64)?;
+        let mut images = Vec::new();
+        if !dropped && let Some(holder) = self.primitives_of(filter) {
+            let boxed = self.units(filter, "primitiveUnits", false);
+            for primitive in holder.children() {
+                if tree::known(primitive) != Some("feImage") || data_url(primitive).is_none() {
+                    continue;
+                }
+                let aspect = aspect(primitive);
+                if aspect.align == Align::None {
+                    continue;
+                }
+                let font = f32::from_bits(self.context(primitive)?.font);
+                let sides = [(0, "width"), (1, "height")].map(|(index, name)| {
+                    let given = tree::attribute(primitive, name)
+                        .and_then(|text| Length::from_str(text.trim()).ok());
+                    if boxed {
+                        return match given {
+                            Some(length) => {
+                                fraction(length, true, font).map_or(Side::Unknown, Side::Boxed)
+                            }
+                            None => Side::Boxed(1.0),
+                        };
+                    }
+                    match given {
+                        Some(length) if length.unit == LengthUnit::Percent => Side::Unknown,
+                        Some(length) => {
+                            let size = resolve(length, font, 0.0);
+                            Side::User(size, size)
+                        }
+                        None => match region {
+                            Some(region) => {
+                                let size = [region.width(), region.height()][index];
+                                if bounded {
+                                    Side::Boxed(size)
+                                } else {
+                                    Side::User(size, size)
+                                }
+                            }
+                            None => Side::Unknown,
+                        },
+                    }
+                });
+                images.push(ImageFit { sides, aspect });
+            }
+        }
+        self.remember(
+            (size_of::<(NodeId, Rc<Spec>, Spec)>() + size_of_val(&*subs) + size_of_val(&*images))
+                as u64,
+        )?;
         let spec = Rc::new(Spec {
             bounded,
             region,
             dropped,
             subs,
             radius,
+            images,
         });
         self.filter_specs.insert(filter.id(), Rc::clone(&spec));
         Ok(spec)
@@ -565,21 +718,26 @@ impl<'a, 'input> Survey<'a, 'input> {
         if name == "image" {
             return Ok(Boxed::within(Some(image_reach(node, font, percent))));
         }
+        let sized = handed.sizing.size.map(f32::from_bits);
         if SHAPES.contains(&name) {
             if !self.marks(node, handed) {
-                return Ok(self.path_box(node, handed));
+                return self.path_box(node, handed);
             }
-            let path = self.shape_reach(node, handed);
+            let path = self.shape_reach(node, handed)?;
             return Ok(Boxed::within(self.markers_reach(handed, path, depth)?));
         }
         if name == "text" {
-            return Ok(Boxed::within(self.text_reach(node, *handed)?));
+            return Ok(Boxed::within(if handed.text {
+                Some(f32::from_bits(handed.reach))
+            } else {
+                self.text_reach(node, *handed)?
+            }));
         }
         let Some(inner) = self.reach(node, handed, depth)? else {
             return Ok(Boxed::Unbounded);
         };
         let reach = match name {
-            "svg" => inner.max(viewport_reach(node, None, font, percent, inner, true)),
+            "svg" => inner.max(viewport_reach(node, sized, font, percent, inner, true)),
             "use" => {
                 // A copy's position may lie in its box.
                 let position = position(node, font, percent);
@@ -608,50 +766,65 @@ impl<'a, 'input> Survey<'a, 'input> {
     }
 
     /// The box of the path of the shape `node`, which inherits `inherited`.
-    fn path_box(&mut self, node: Node<'a, 'input>, inherited: &Inherited<'a>) -> Boxed {
+    fn path_box(
+        &mut self,
+        node: Node<'a, 'input>,
+        inherited: &Inherited<'a>,
+    ) -> Result<Boxed, ProviderError> {
         let shape = self.shape(node, inherited);
         if !shape.exact {
-            return Boxed::within(Some(shape.magnitude));
+            return Ok(Boxed::within(Some(shape.magnitude)));
         }
-        match self
-            .path_bounds(node, inherited)
-            .and_then(|bounds| bounds.to_non_zero_rect())
-        {
-            Some(bounds) => Boxed::Exact(bounds),
-            None => Boxed::Empty,
-        }
+        Ok(
+            match self
+                .path_bounds(node, inherited)?
+                .and_then(|bounds| bounds.to_non_zero_rect())
+            {
+                Some(bounds) => Boxed::Exact(bounds),
+                None => Boxed::Empty,
+            },
+        )
     }
 
     /// How far from the origin the path of the shape `node`, which inherits
     /// `inherited`, reaches: a line's too, which joins a group's box though
     /// it has no area.
-    fn shape_reach(&mut self, node: Node<'a, 'input>, inherited: &Inherited<'a>) -> f32 {
+    fn shape_reach(
+        &mut self,
+        node: Node<'a, 'input>,
+        inherited: &Inherited<'a>,
+    ) -> Result<f32, ProviderError> {
         let shape = self.shape(node, inherited);
         if !shape.exact {
-            return shape.magnitude;
+            return Ok(shape.magnitude);
         }
-        self.path_bounds(node, inherited).map_or(0.0, |bounds| {
+        Ok(self.path_bounds(node, inherited)?.map_or(0.0, |bounds| {
             bounds
                 .left()
                 .abs()
                 .max(bounds.right().abs())
                 .max(bounds.top().abs())
                 .max(bounds.bottom().abs())
-        })
+        }))
     }
 
     /// The tight bounds of the exact path of the shape `node`, which
     /// inherits `inherited`, built once per shape, font size and viewport.
-    fn path_bounds(&mut self, node: Node<'a, 'input>, inherited: &Inherited<'a>) -> Option<Rect> {
+    fn path_bounds(
+        &mut self,
+        node: Node<'a, 'input>,
+        inherited: &Inherited<'a>,
+    ) -> Result<Option<Rect>, ProviderError> {
         let percent = self.percent_of(inherited);
         let key = (node.id(), inherited.font, percent.to_bits());
         if let Some(&bounds) = self.bounds.get(&key) {
-            return bounds;
+            return Ok(bounds);
         }
         let bounds = shapes::path(node, f32::from_bits(inherited.font), percent)
             .and_then(|path| path.compute_tight_bounds());
+        self.remember(size_of::<((NodeId, u32, u32), Option<Rect>)>() as u64)?;
         self.bounds.insert(key, bounds);
-        bounds
+        Ok(bounds)
     }
 
     /// How far from the origin the markers of a shape inheriting
@@ -665,7 +838,6 @@ impl<'a, 'input> Survey<'a, 'input> {
         path: f32,
         depth: usize,
     ) -> Result<Option<f32>, ProviderError> {
-        let font = f32::from_bits(inherited.font);
         let percent = self.percent_of(inherited);
         let mut farthest = 0.0f32;
         for slot in [MARKER_START, MARKER_MID, MARKER_END] {
@@ -679,6 +851,8 @@ impl<'a, 'input> Survey<'a, 'input> {
                 continue;
             }
             let context = self.context(marker)?;
+            // usvg resolves its lengths against its own font size.
+            let font = f32::from_bits(context.font);
             self.reaching.insert(marker.id());
             let content = self.reach(marker, &context, depth + 1);
             self.reaching.remove(&marker.id());
@@ -726,7 +900,13 @@ impl<'a, 'input> Survey<'a, 'input> {
         own: Inherited<'a>,
     ) -> Result<Option<f32>, ProviderError> {
         let percent = self.percent_of(&own);
-        let key = (text.id(), own.font, percent.to_bits());
+        let key = (
+            text.id(),
+            own.font,
+            percent.to_bits(),
+            own.size,
+            own.sizing.size,
+        );
         if let Some(&reach) = self.reaches.get(&key) {
             return Ok(reach);
         }
@@ -773,7 +953,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         let reach = x + y + carry + ADVANCE_REACH * largest;
         let reach = reach.is_finite().then_some(reach);
-        self.remember(size_of::<((NodeId, u32, u32), Option<f32>)>() as u64)?;
+        self.remember(size_of::<((NodeId, u32, u32, [u32; 2], [u32; 2]), Option<f32>)>() as u64)?;
         self.reaches.insert(key, reach);
         Ok(reach)
     }
@@ -792,7 +972,13 @@ impl<'a, 'input> Survey<'a, 'input> {
         if depth > MAX_DEPTH {
             return Ok(None);
         }
-        let key = (node.id(), handed.font, self.percent_of(handed).to_bits());
+        let key = (
+            node.id(),
+            handed.font,
+            self.percent_of(handed).to_bits(),
+            handed.size,
+            handed.sizing.size,
+        );
         if let Some(&reach) = self.reaches.get(&key) {
             return Ok(reach);
         }
@@ -802,9 +988,23 @@ impl<'a, 'input> Survey<'a, 'input> {
         let reach = self.reach_of(node, handed, depth);
         self.reaching.remove(&node.id());
         let reach = reach?;
-        self.remember(size_of::<((NodeId, u32, u32), Option<f32>)>() as u64)?;
+        self.remember(size_of::<((NodeId, u32, u32, [u32; 2], [u32; 2]), Option<f32>)>() as u64)?;
         self.reaches.insert(key, reach);
         Ok(reach)
+    }
+
+    /// What `node` hands its children within an element handing it
+    /// `parent`, its viewport and the sizes a `use` gives placed as the
+    /// survey's walk places them.
+    fn step(
+        &mut self,
+        parent: Inherited<'a>,
+        node: Node<'a, 'input>,
+    ) -> Result<Inherited<'a>, ProviderError> {
+        let handed = self.hands(parent, node)?;
+        let percent = self.percent_of(&handed);
+        let declared = self.cascade(node)?.declared;
+        Ok(super::placed(handed, node, &declared, percent))
     }
 
     /// [`Self::reach`], uncounted.
@@ -822,7 +1022,7 @@ impl<'a, 'input> Survey<'a, 'input> {
                     break;
                 }
                 if self.tree.kept.contains(&child.id()) {
-                    let child_reach = self.child_reach(child, handed, None, depth + 1)?;
+                    let child_reach = self.child_reach(child, handed, depth + 1)?;
                     farthest = farthest.zip(child_reach).map(|(far, near)| far.max(near));
                 }
             }
@@ -839,39 +1039,40 @@ impl<'a, 'input> Survey<'a, 'input> {
         else {
             return Ok(Some(0.0));
         };
+        // The copy in the state the `use` converts it with.
+        let copying = self.owning(node, handed);
         if !target.has_tag_name("symbol") {
-            return self.child_reach(target, handed, Some(node), depth + 1);
+            return self.child_reach(target, &copying, depth + 1);
         }
         // A symbol's content in the viewport the copy sizes, its own
         // transform and position ignored.
-        let context = self.hands(*handed, target)?;
+        let given = copying.size.map(f32::from_bits);
+        let context = self.step(copying, target)?;
         let Some(inner) = self.reach(target, &context, depth + 1)? else {
             return Ok(None);
         };
-        let font = f32::from_bits(handed.font);
-        let percent = self.percent_of(handed);
-        let reach = viewport_reach(target, Some(node), font, percent, inner, false);
+        let font = f32::from_bits(context.font);
+        let percent = self.percent_of(&context);
+        let reach = viewport_reach(target, given, font, percent, inner, false);
         Ok(reach.is_finite().then_some(reach))
     }
 
     /// How far from the origin the box of what `child`, within an element
-    /// that hands it `parent`, draws may lie, in its parent's units; a
-    /// nested `svg` copied by the `use` element `sizer`, which may size it.
+    /// that hands it `parent`, draws may lie, in its parent's units.
     fn child_reach(
         &mut self,
         child: Node<'a, 'input>,
         parent: &Inherited<'a>,
-        sizer: Option<Node<'a, 'input>>,
         depth: usize,
     ) -> Result<Option<f32>, ProviderError> {
         let Some(name) = tree::known(child).filter(|name| DRAWN.contains(name)) else {
             return Ok(Some(0.0));
         };
-        let handed = self.hands(*parent, child)?;
+        let handed = self.step(*parent, child)?;
         let font = f32::from_bits(handed.font);
         let percent = self.percent_of(&handed).max(self.percent_of(parent));
         let own = if SHAPES.contains(&name) {
-            let path = self.shape_reach(child, &handed);
+            let path = self.shape_reach(child, &handed)?;
             if self.marks(child, &handed) {
                 self.markers_reach(&handed, path, depth)?
             } else {
@@ -880,8 +1081,9 @@ impl<'a, 'input> Survey<'a, 'input> {
         } else if name == "image" {
             Some(image_reach(child, font, percent))
         } else if name == "svg" {
+            let sized = parent.sizing.size.map(f32::from_bits);
             self.reach(child, &handed, depth)?
-                .map(|inner| viewport_reach(child, sizer, font, percent, inner, true))
+                .map(|inner| viewport_reach(child, sized, font, percent, inner, true))
         } else if name == "use" {
             // Its position, then its own transform.
             self.reach(child, &handed, depth)?
@@ -929,7 +1131,9 @@ impl<'a, 'input> Survey<'a, 'input> {
 /// Whether usvg converts a group for `node` that takes its clip path, mask
 /// and filters: a graphic element or a nested viewport, never the root.
 fn converts_group(node: Node) -> bool {
-    DRAWN.contains(&node.tag_name().name()) && node.parent_element().is_some()
+    let name = node.tag_name().name();
+    // A `symbol` too, as the `use` that copies it converts it.
+    (DRAWN.contains(&name) || name == "symbol") && node.parent_element().is_some()
 }
 
 /// How far a `use` element's position may move what it copies.
@@ -947,23 +1151,24 @@ fn position(node: Node, font: f32, percent: f32) -> f32 {
 /// How far from the origin content reaching `inner` within the viewport of
 /// `node`, a nested `svg` or a `symbol`, may lie in its parent's units:
 /// moved to its position when `positioned`, and scaled and moved by its
-/// view box to its size, which the `use` element `sizer` may give.
+/// view box to its size, or the width and height `sized` a `use` gives
+/// where positive.
 fn viewport_reach(
     node: Node,
-    sizer: Option<Node>,
+    sized: [f32; 2],
     font: f32,
     percent: f32,
     inner: f32,
     positioned: bool,
 ) -> f32 {
-    let side = |element: Node, name: &str| {
-        tree::attribute(element, name).and_then(|value| length(value, font, percent))
-    };
-    let size = |name: &str| {
-        let own = side(node, name).unwrap_or(percent).abs();
-        sizer
-            .and_then(|sizer| side(sizer, name))
-            .map_or(own, |given| own.max(given.abs()))
+    let size = |index: usize, name: &str| {
+        if sized[index] > 0.0 {
+            return sized[index];
+        }
+        tree::attribute(node, name)
+            .and_then(|value| length(value, font, percent))
+            .unwrap_or(percent)
+            .abs()
     };
     let moved = if positioned {
         position(node, font, percent)
@@ -972,7 +1177,7 @@ fn viewport_reach(
     };
     match tree::attribute(node, "viewBox").and_then(|value| ViewBox::from_str(value).ok()) {
         Some(view_box) if view_box.w > 0.0 && view_box.h > 0.0 => {
-            let (width, height) = (size("width"), size("height"));
+            let (width, height) = (size(0, "width"), size(1, "height"));
             let scale = viewport_scale(width, height, &view_box);
             let corner = super::narrow(
                 view_box.x.abs() + view_box.y.abs() + view_box.w.abs() + view_box.h.abs(),
@@ -984,15 +1189,80 @@ fn viewport_reach(
     }
 }
 
-/// How far from the origin an image's box may lie: its viewport, a side it
-/// does not give its raster's, which no format writes past 2^31.
+/// How far from the origin an image's box may lie: its position and the
+/// raster fitted to its viewport, a side it does not give scaled as the
+/// raster's aspect, which no raster usvg keeps takes past
+/// [`RASTER_EDGE`] to one, and a view box sliced to cover it past its
+/// sides by as much.
 fn image_reach(image: Node, font: f32, percent: f32) -> f32 {
     let side =
         |name: &str| tree::attribute(image, name).and_then(|value| length(value, font, percent));
-    side("x").unwrap_or(0.0).abs()
-        + side("y").unwrap_or(0.0).abs()
-        + side("width").map_or(RASTER_REACH, f32::abs)
-        + side("height").map_or(RASTER_REACH, f32::abs)
+    let (width, height) = match (side("width"), side("height")) {
+        (Some(width), Some(height)) => (width.abs(), height.abs()),
+        (Some(width), None) => (width.abs(), width.abs() * RASTER_EDGE),
+        (None, Some(height)) => (height.abs() * RASTER_EDGE, height.abs()),
+        (None, None) => (RASTER_EDGE, RASTER_EDGE),
+    };
+    let scale = if aspect(image).slice {
+        RASTER_EDGE
+    } else {
+        1.0
+    };
+    side("x").unwrap_or(0.0).abs() + side("y").unwrap_or(0.0).abs() + (width + height) * scale
+}
+
+/// `node`'s `preserveAspectRatio`, as usvg reads it.
+fn aspect(node: Node) -> AspectRatio {
+    tree::attribute(node, "preserveAspectRatio")
+        .and_then(|value| AspectRatio::from_str(value).ok())
+        .unwrap_or_default()
+}
+
+/// Refuses a raster of at most [`RASTER_EDGE`] a side that usvg would fit
+/// by `aspect` into a viewport at `position`, of sides at most `up` and at
+/// least `low`, past `f32`: multiplying a side by the raster's, which may
+/// pass any `f32`, dividing by the other's, which may round to nothing,
+/// and placing each fitted side where a position far larger absorbs it. A
+/// viewport `shaped` as the raster, which gives at most one side, keeps
+/// its sides where it lies.
+///
+/// # Errors
+///
+/// [`Limit::Memory`](lt_format_api::Limit::Memory) for such an image, or
+/// one a side of which the survey does not bound from below.
+fn raster_fits(
+    position: (f32, f32),
+    (up, low): ((f32, f32), (f32, f32)),
+    aspect: AspectRatio,
+    shaped: bool,
+) -> Result<(), ProviderError> {
+    if aspect.align == Align::None {
+        return Ok(());
+    }
+    let edge = f64::from(RASTER_EDGE);
+    let most = f64::from(up.0.max(up.1));
+    let least = f64::from(low.0.min(low.1));
+    if most * edge * 2.0 > f64::from(f32::MAX) || least / edge < MARKER_SIZES.0 {
+        return Err(too_big());
+    }
+    // Each fitted side, and how far its far edge may lie: met within the
+    // viewport, at least its smaller side over the raster's aspect;
+    // sliced over it, at least its own side, at most its larger one times
+    // the aspect.
+    let placed = [(position.0, up.0, low.0), (position.1, up.1, low.1)]
+        .into_iter()
+        .all(|(position, up, low)| {
+            let (position, up, low) = (f64::from(position.abs()), f64::from(up), f64::from(low));
+            let (small, far) = if shaped {
+                (low, position * 2.0)
+            } else if aspect.slice {
+                (low, position + 2.0 * most * edge)
+            } else {
+                (least / edge, position + 2.0 * up)
+            };
+            small >= far * STEPS
+        });
+    if placed { Ok(()) } else { Err(too_big()) }
 }
 
 /// A rect of four values in the order `x`, `y`, `width` and `height`.
@@ -1066,29 +1336,67 @@ fn fit(rect: NonZeroRect, object: Boxed) -> Result<Option<NonZeroRect>, Provider
 
 /// A pattern's tile `rect`, in fractions of `object`, as usvg builds it:
 /// around a box the survey only bounds, within `f32` and, unless it covers
-/// the box, wide enough that no box of [`PATTERN_ABSORBED`] its distance
-/// from the origin absorbs it.
+/// the box, a fraction of a box no smaller than `least` that no position
+/// within its reach absorbs.
 ///
 /// # Errors
 ///
 /// [`Limit::Memory`](lt_format_api::Limit::Memory) for a tile usvg would
 /// panic building, or the survey cannot rule that out for.
-fn fit_tile(rect: NonZeroRect, object: Boxed) -> Result<(), ProviderError> {
+fn fit_tile(
+    rect: NonZeroRect,
+    object: Boxed,
+    least: Option<(f32, f32)>,
+) -> Result<(), ProviderError> {
     match object {
         Boxed::Empty => Ok(()),
         Boxed::Exact(bounds) => within(rect, bounds).map(|_| ()),
         Boxed::Within(reach) if finite_around(rect, reach) => {
-            let reach = f64::from(reach);
-            let wide = |position: f32, size: f32| {
-                reach * (1.0 + 2.0 * f64::from(position.abs())) < f64::from(size) * PATTERN_ABSORBED
+            if covers(rect) {
+                return Ok(());
+            }
+            let Some((width, height)) = least else {
+                return Err(too_big());
             };
-            if covers(rect) || (wide(rect.x(), rect.width()) && wide(rect.y(), rect.height())) {
+            let reach = f64::from(reach);
+            // The tile's side at the least box, beside its farthest corner.
+            let wide = |position: f32, size: f32, least: f32| {
+                let side = f64::from(size) * f64::from(least);
+                let far = reach * (1.0 + 2.0 * f64::from(position.abs()) + 2.0 * f64::from(size));
+                side >= f64::from(f32::MIN_POSITIVE) && side >= far * STEPS
+            };
+            if wide(rect.x(), rect.width(), width) && wide(rect.y(), rect.height(), height) {
                 Ok(())
             } else {
                 Err(too_big())
             }
         }
         Boxed::Within(_) | Boxed::Unbounded => Err(too_big()),
+    }
+}
+
+/// The least sides of the box of the basic shape `node`, which inherits
+/// `inherited`: a rect's sides, a circle's or ellipse's diameters, each at
+/// the least viewport; none for any other shape, or one the survey does
+/// not bound from below.
+fn least_box(node: Node, inherited: &Inherited) -> Option<(f32, f32)> {
+    let font = f32::from_bits(inherited.font);
+    let least = least_percent(inherited);
+    let read = |name: &str| {
+        tree::attribute(node, name)
+            .and_then(|value| Length::from_str(value.trim()).ok())
+            .filter(|length| length.number > 0.0)
+            .map(|length| least_length(length, font, least))
+            .filter(|&side| side > 0.0)
+    };
+    match node.tag_name().name() {
+        "rect" => Some((read("width")?, read("height")?)),
+        "circle" => read("r").map(|radius| (2.0 * radius, 2.0 * radius)),
+        "ellipse" => {
+            let (rx, ry) = (read("rx"), read("ry"));
+            Some((2.0 * rx.or(ry)?, 2.0 * ry.or(rx)?))
+        }
+        _ => None,
     }
 }
 

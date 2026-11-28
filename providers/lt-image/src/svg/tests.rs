@@ -2892,3 +2892,198 @@ fn a_light_s_height_scaled_in_f32_past_any_f32_is_refused() {
         refused_for_memory(&svg, SvgFonts::None);
     }
 }
+
+#[test]
+fn a_symbol_s_own_filter_and_mask_take_the_box_of_its_content() {
+    let far = r#"<rect x="-3e38" width="3e38" height="10"/>"#;
+    for body in [
+        format!(r##"<defs><symbol id="s" filter="blur(1)">{far}</symbol></defs><use href="#s"/>"##),
+        format!(
+            r##"<mask id="m"><rect width="1" height="1" fill="white"/></mask><defs><symbol id="s" mask="url(#m)">{far}</symbol></defs><use href="#s"/>"##
+        ),
+    ] {
+        refused_for_memory(&svg_of(&body), SvgFonts::None);
+    }
+    let near = svg_of(
+        r##"<defs><symbol id="s" filter="blur(1)"><rect width="10" height="10"/></symbol></defs><use href="#s"/>"##,
+    );
+    assert_eq!(opened_and_rendered(&near), Ok(()));
+}
+
+/// A `data:` URL of a PNG `width` by `height`.
+fn png_url(width: u32, height: u32) -> String {
+    format!("data:image/png;base64,{}", base64(&png(width, height, RED)))
+}
+
+#[test]
+fn an_image_s_raster_is_fitted_within_f32_however_its_aspect_falls() {
+    let documents = [
+        // A side it does not give scaled by the raster's aspect, and a
+        // view box sliced over the viewport, past `f32` around the region.
+        format!(
+            r#"<image width="1e35" href="{}" filter="blur(1)"/>"#,
+            png_url(1, 2000)
+        ),
+        format!(
+            r#"<image width="2e34" height="1" preserveAspectRatio="xMidYMid slice" href="{}" filter="blur(1)"/>"#,
+            png_url(1, 10_000)
+        ),
+        // Sliced over 10^38, met within 10^-43, and placed at 10^8.
+        format!(
+            r#"<image width="1e38" height="1e38" preserveAspectRatio="xMidYMid slice" href="{}"/>"#,
+            png_url(10, 1)
+        ),
+        format!(
+            r#"<image width="1e-43" height="1e-43" href="{}"/>"#,
+            png_url(1000, 1)
+        ),
+        format!(
+            r#"<image x="1e8" width="100" height="10" href="{}"/>"#,
+            png_url(1, 10)
+        ),
+        // An `feImage` slicing its raster over its subregion.
+        format!(
+            r##"<filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feImage href="{}" width="1e38" height="1e38" preserveAspectRatio="xMidYMid slice"/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+            png_url(10, 1)
+        ),
+    ];
+    for body in documents {
+        refused_for_memory(&svg_of(&body), SvgFonts::None);
+    }
+    for body in [
+        format!(r#"<image width="4" height="4" href="{}"/>"#, png_url(2, 1)),
+        format!(r#"<image width="4" href="{}"/>"#, png_url(2, 1)),
+        format!(r#"<image href="{}" filter="blur(1)"/>"#, png_url(2, 1)),
+    ] {
+        assert_eq!(opened_and_rendered(&svg_of(&body)), Ok(()), "{body}");
+    }
+}
+
+#[test]
+fn a_copy_s_sizes_reach_the_viewports_within_it() {
+    // The copy sizes the outer viewport 2 * 10^38 wide, whose nested
+    // viewport fills it, so the filtered box passes `f32`.
+    refused_for_memory(
+        &svg_of(
+            r##"<defs><svg id="outer"><g><svg viewBox="0 0 1 1"><rect width="1" height="1"/></svg></g></svg></defs><use href="#outer" width="2e38" height="2e38" filter="blur(1)"/>"##,
+        ),
+        SvgFonts::None,
+    );
+}
+
+#[test]
+fn a_tile_not_covering_a_box_known_only_from_above_is_refused() {
+    let pattern =
+        r#"<pattern id="p" width="0.25" height="0.25"><rect width="1" height="1"/></pattern>"#;
+    let documents = [
+        svg_of(&format!(
+            r##"{pattern}<rect x="1000" width="0.001%" height="10" fill="url(#p)"/>"##
+        )),
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 1 1">{pattern}<rect x="1000" width="0.005%" height="10" fill="url(#p)"/></svg>"##
+        ),
+        svg_of(&format!(
+            r##"{pattern}<g font-size="0.0001"><rect x="1000" width="1em" height="10" fill="url(#p)"/></g>"##
+        )),
+        svg_of(&format!(
+            r##"{pattern}<defs><rect id="r" x="1000" width="0.0001" height="1" fill="context-fill"/></defs><use href="#r" fill="url(#p)"/>"##
+        )),
+        svg_of(&format!(
+            r##"{pattern}<defs><rect id="r" width="1.4e-45" height="1" fill="context-fill"/></defs><use href="#r" fill="url(#p)"/>"##
+        )),
+    ];
+    for svg in documents {
+        refused_for_memory(&svg, SvgFonts::None);
+    }
+    refused_for_memory(
+        &svg_of(&format!(
+            r##"{pattern}<text x="1000" y="8" font-size="1e-4" fill="url(#p)">a</text>"##
+        )),
+        SvgFonts::System,
+    );
+    let half = svg_of(&format!(
+        r##"{pattern}<rect width="50%" height="50%" fill="url(#p)"/>"##
+    ));
+    assert_eq!(opened_and_rendered(&half), Ok(()));
+}
+
+#[test]
+fn a_copied_text_s_tile_takes_the_box_the_copy_lays_out() {
+    // The copy's font of 3 * 10^38 makes the text's box past `f32`.
+    refused_for_memory(
+        &svg_of(
+            r##"<defs><pattern id="p" width="2" height="1"><rect width="1" height="1"/></pattern><text id="t" y="8" fill="url(#p)">a</text></defs><use href="#t" font-size="3e38"/>"##,
+        ),
+        SvgFonts::System,
+    );
+}
+
+#[test]
+fn a_marker_s_lengths_take_its_own_font_and_the_least_viewport() {
+    let marker = |font: &str, attributes: &str| {
+        format!(
+            r##"<g font-size="{font}"><marker id="m" viewBox="0 0 1 1" {attributes}><rect width="1" height="1"/></marker></g>"##
+        )
+    };
+    let documents = [
+        // 1 em of a 10^30 font times a stroke 10^10 wide passes `f32`, and
+        // of a 10^-30 font times 10^-20 rounds to nothing.
+        svg_of(&format!(
+            r##"{}<path d="M0 0 L10 10" stroke="black" stroke-width="1e10" marker-start="url(#m)"/>"##,
+            marker("1e30", r#"markerWidth="1em" markerHeight="1""#)
+        )),
+        svg_of(&format!(
+            r##"{}<path d="M0 0 L10 10" stroke="black" stroke-width="1e-20" marker-start="url(#m)"/>"##,
+            marker("1e-30", r#"markerWidth="1em" markerHeight="1""#)
+        )),
+        // Percentages of a viewport 10^-20 wide round to nothing.
+        svg_of(
+            r##"<svg width="1e-20" height="1e-20"><defs><marker id="m" viewBox="0 0 1 1" markerWidth="1e-10%"><rect width="1" height="1"/></marker></defs><path d="M0 0 L1 1" stroke="black" stroke-width="1e-10%" marker-start="url(#m)"/></svg>"##,
+        ),
+    ];
+    for svg in documents {
+        refused_for_memory(&svg, SvgFonts::None);
+    }
+    let plain = svg_of(&format!(
+        r##"{}<path d="M0 0 L10 10" stroke="black" marker-start="url(#m)"/>"##,
+        marker("10", r#"markerWidth="1em""#)
+    ));
+    assert_eq!(opened_and_rendered(&plain), Ok(()));
+}
+
+#[test]
+fn a_miter_limit_past_f32_is_refused() {
+    for body in [
+        r#"<rect width="10" height="10" stroke="black" stroke-miterlimit="1e39"/>"#,
+        r#"<style>rect { stroke-miterlimit: 1e39 }</style><rect width="10" height="10" stroke="black"/>"#,
+        r##"<defs><rect id="r" width="10" height="10" stroke="black"/></defs><use href="#r" stroke-miterlimit="1e39"/>"##,
+    ] {
+        refused_for_memory(&svg_of(body), SvgFonts::None);
+    }
+    let plain = svg_of(r#"<rect width="10" height="10" stroke="black" stroke-miterlimit="1e38"/>"#);
+    assert_eq!(opened_and_rendered(&plain), Ok(()));
+}
+
+#[test]
+fn an_fe_image_s_region_and_corner_round_as_resvg_moves_them() {
+    // Unmoved, the region's right edge at 8,193.3 rounds a ULP of 2^-10
+    // past 10 columns; moved, it holds 10, which clip the lit layer 11
+    // wide. Around it, a group's layer moves 40 pixels and back before the
+    // corner at -0.3 rounds, which then clips the lit layer to 9 of 10.
+    let lit = |width: u32| {
+        format!(
+            r##"<filter id="l" filterUnits="userSpaceOnUse" x="0" y="0" width="{width}" height="10"><feDiffuseLighting><feDistantLight/></feDiffuseLighting></filter><g id="k"><rect width="{width}" height="10" filter="url(#l)"/></g>"##
+        )
+    };
+    let wide = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8200" height="10"><defs>{}</defs><filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feImage href="#k"/></filter><g transform="translate(8183.30029296875 0)"><rect width="10" height="10" filter="url(#f)"/></g></svg>"##,
+        lit(11)
+    );
+    let moved = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs>{}</defs><filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feImage href="#k" x="-0.3" y="0" width="10" height="10"/></filter><g opacity="0.5"><rect x="-40" width="1" height="1"/><g transform="translate(0.3 0)"><rect width="10" height="10" filter="url(#f)"/></g></g></svg>"##,
+        lit(10)
+    );
+    for svg in [wide, moved] {
+        refused_for_memory(&svg, SvgFonts::None);
+    }
+}

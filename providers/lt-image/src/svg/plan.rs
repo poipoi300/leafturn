@@ -203,6 +203,10 @@ pub(super) struct Windows {
     /// The fewest rows a band may have for the windows of such layers, and
     /// of every layer around them, to hold them whole.
     pub strict: u64,
+    /// Whether only a lone band, which resvg draws from the top, may draw
+    /// a top-level layer whose region rounds otherwise beneath a band's
+    /// move.
+    pub lone: bool,
 }
 
 impl Windows {
@@ -213,7 +217,7 @@ impl Windows {
     /// above the first band to three below the last; a lone band's window
     /// too.
     pub fn spares(&self, rows: u32, count: u32) -> bool {
-        if u64::from(rows) < self.strict {
+        if u64::from(rows) < self.strict || (self.lone && count > 1) {
             return false;
         }
         let rows = i64::from(rows);
@@ -717,6 +721,7 @@ impl Walk {
         for filter in group.filters() {
             matched(filter, transform, bbox, scope.fit(extent))?;
         }
+        self.settled(group, transform, scope)?;
         self.windows_for(group, extent, scope);
         let layer = Layers::of(extent, scope.window());
         let inside = self.layer(extent, scope)?;
@@ -732,6 +737,45 @@ impl Walk {
             peak = peak.or(self.mask(mask, inner, layer, inside.pixels)?);
         }
         Ok(peak.and(Peak::layer(layer)))
+    }
+
+    /// Refuses a layer whose filters assert their inputs' size where resvg,
+    /// reaching it through moves of whole pixels the plan does not make,
+    /// may round its region or the layer into other pixels than the plan
+    /// sizes them with: the layers around it, which a band leaves, and the
+    /// band, which only a lone band at the top leaves out. Within an
+    /// `feImage`'s region, whose content resvg draws as the plan does, only
+    /// the layers around count.
+    fn settled(
+        &mut self,
+        group: &Group,
+        transform: Transform,
+        scope: Scope,
+    ) -> Result<(), ProviderError> {
+        let asserting = group
+            .filters()
+            .iter()
+            .any(|filter| asserts(filter) && reads_layer(filter));
+        if !asserting {
+            return Ok(());
+        }
+        let shifts = match scope.frame {
+            Frame::Region => scope.depth,
+            Frame::Band | Frame::Tile => scope.depth + 2,
+        };
+        if shifts == 0
+            || !group
+                .filters()
+                .iter()
+                .any(|filter| drifts(filter.rect(), transform, shifts))
+        {
+            return Ok(());
+        }
+        if scope.frame == Frame::Band && scope.depth == 0 {
+            self.windows.lone = true;
+            return Ok(());
+        }
+        Err(beyond())
     }
 
     /// Notes the rows bands need for a layer of `extent`: a filtered
@@ -1253,17 +1297,28 @@ impl Walk {
                 // Its layers are fitted to the region, not to the band, and
                 // drawn from the subregion's corner within the layer, which
                 // resvg rounds after moving the layer to its fitted corner.
+                // resvg skips the primitive when either does not transform.
                 let moved = moved_to(transform, bbox, (scope.left, scope.origin.unwrap_or(0)));
-                let corner = match subregion.and_then(|_| primitive.rect().transform(moved)) {
-                    Some(subregion) => {
-                        let subregion = int_rect(subregion)?;
-                        (subregion.x(), subregion.y())
-                    }
-                    None => (0, 0),
+                let (Some(area), Some(_), Some(subregion)) = (
+                    filter.rect().transform(moved),
+                    subregion,
+                    primitive.rect().transform(moved),
+                ) else {
+                    continue;
                 };
+                // A layer within that asserts its inputs' size must find the
+                // corner and the region where the plan does, however the
+                // moves of the layers around and the band round.
+                if holds_asserting(image.root())
+                    && (drifts(filter.rect(), transform, scope.depth + 2)
+                        || drifts(primitive.rect(), transform, scope.depth + 2))
+                {
+                    return Err(beyond());
+                }
+                let (area, subregion) = (int_rect(area)?, int_rect(subregion)?);
                 #[expect(clippy::cast_precision_loss, reason = "as resvg converts the corner")]
-                let (dx, dy) = (corner.0 as f32, corner.1 as f32);
-                let (cols, rows) = (i64::from(region.width()), i64::from(region.height()));
+                let (dx, dy) = (subregion.x() as f32, subregion.y() as f32);
+                let (cols, rows) = (i64::from(area.width()), i64::from(area.height()));
                 let content = scope.whole(
                     Transform::from_row(sx, 0.0, 0.0, sy, dx, dy),
                     Frame::Region,
@@ -1687,6 +1742,81 @@ fn matched(
     } else {
         Err(beyond())
     }
+}
+
+/// Whether resvg, whose transform reaches `rect` through `shifts` moves of
+/// whole pixels made in `f32` that the plan's `transform` does not make,
+/// may round it into other whole pixels than the plan: its corner or its
+/// size within the error those moves may add of a whole pixel, unless
+/// every term mapping it is a multiple of 2^-6 within 2^15, which such
+/// moves leave exact.
+fn drifts(rect: NonZeroRect, transform: Transform, shifts: u64) -> bool {
+    let ts = transform;
+    let corners = [
+        (rect.left(), rect.top()),
+        (rect.right(), rect.top()),
+        (rect.left(), rect.bottom()),
+        (rect.right(), rect.bottom()),
+    ];
+    let exact = corners.iter().all(|&(x, y)| {
+        let (x, y) = (f64::from(x), f64::from(y));
+        [
+            x * f64::from(ts.sx),
+            y * f64::from(ts.kx),
+            f64::from(ts.tx),
+            x * f64::from(ts.ky),
+            y * f64::from(ts.sy),
+            f64::from(ts.ty),
+        ]
+        .iter()
+        .all(|term| (term * 64.0).fract() == 0.0 && term.abs() < 32_768.0)
+    });
+    let Some(mapped) = rect.transform(ts).filter(|_| !exact) else {
+        return false;
+    };
+    let magnitude = [
+        mapped.left(),
+        mapped.right(),
+        mapped.top(),
+        mapped.bottom(),
+        ts.tx,
+        ts.ty,
+    ]
+    .iter()
+    .fold(1.0f32, |most, value| most.max(value.abs()));
+    // Each move rounds by at most a step of the largest value it meets, a
+    // few times that of the layer's coordinates.
+    #[expect(clippy::cast_precision_loss, reason = "a count of layers")]
+    let slack = shifts as f32 * 4.0 * magnitude * f32::EPSILON;
+    let near = |value: f32| (value - value.round()).abs() <= slack;
+    near(mapped.left()) || near(mapped.top()) || near(mapped.width()) || near(mapped.height())
+}
+
+/// Whether `group` holds a layer whose filter asserts its inputs' size,
+/// through its groups, text, paints, clip paths, masks and the content of
+/// its `feImage` elements.
+fn holds_asserting(group: &Group) -> bool {
+    group.children().iter().any(|node| match node {
+        Node::Group(group) => {
+            group.filters().iter().any(|filter| {
+                asserts(filter)
+                    || filter.primitives().iter().any(|primitive| {
+                        matches!(primitive.kind(), filter::Kind::Image(image) if holds_asserting(image.root()))
+                    })
+            }) || group.clip_path().is_some_and(|clip| holds_asserting(clip.root()))
+                || group.mask().is_some_and(|mask| {
+                    holds_asserting(mask.root())
+                        || mask.mask().is_some_and(|inner| holds_asserting(inner.root()))
+                })
+                || holds_asserting(group)
+        }
+        Node::Path(path) => [path.fill().map(|fill| fill.paint()), path.stroke().map(|stroke| stroke.paint())]
+            .into_iter()
+            .flatten()
+            .any(|paint| matches!(paint, Paint::Pattern(pattern) if holds_asserting(pattern.root()))),
+        Node::Image(_) => false,
+        Node::Text(text) => holds_asserting(text.flattened()),
+    })
 }
 
 /// `transform` as resvg moves a layer of `bbox` to its fitted `corner`
