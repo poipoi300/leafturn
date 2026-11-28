@@ -33,6 +33,9 @@ struct Placed {
     centre: Point,
     scale: f64,
     canvas: Rect,
+    /// The base scale in effect when the frame was laid out, which `unmoved`
+    /// includes.
+    base: f64,
 }
 
 pub(super) struct Transforms {
@@ -201,6 +204,30 @@ impl Transforms {
         });
     }
 
+    /// Lays the placed frame out at base scale `to` without waiting for the
+    /// next render: its bounds scale about the frame's centre, as the page
+    /// does when the stretch is applied, and the content rectangle follows.
+    /// `to` is the effective base scale, 1 while the base scale is off.
+    pub fn rebase(&mut self, to: f64) {
+        let Some(placed) = self.placed.as_mut() else {
+            return;
+        };
+        let rate = to / placed.base;
+        if !rate.is_finite() || rate <= 0.0 {
+            return;
+        }
+        let c = placed.centre;
+        let about = |v: f64, c: f64| c + (v - c) * rate;
+        placed.unmoved = Rect::new(
+            about(placed.unmoved.min.x, c.x),
+            about(placed.unmoved.min.y, c.y),
+            about(placed.unmoved.max.x, c.x),
+            about(placed.unmoved.max.y, c.y),
+        );
+        placed.base = to;
+        self.refresh_geometry();
+    }
+
     /// Places the frame in the canvas: follows the origin while the frame is
     /// anchored, keeps a resized frame in view, records the geometry commands
     /// act on, and returns the map to draw, which lags behind the logical
@@ -210,6 +237,7 @@ impl Transforms {
         centre: Point,
         automatic: f64,
         canvas: Rect,
+        base: f64,
         fits: [Option<FittedPage>; 2],
     ) -> Affine {
         let preferences = self.preferences;
@@ -236,6 +264,7 @@ impl Transforms {
             centre,
             scale: self.manual.scale(),
             canvas,
+            base,
         });
         let context = ViewContext {
             preferences: &preferences,

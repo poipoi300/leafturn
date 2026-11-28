@@ -46,6 +46,7 @@ struct Shown {
     path: PathBuf,
     progress: Progress,
     position: Position,
+    journal: Option<crate::remember::BookJournal>,
     /// Changes whenever the book does or a move starts, so a listing that
     /// finishes after either is stale.
     generation: u64,
@@ -79,10 +80,53 @@ impl ActiveBooks {
                 path: path.to_owned(),
                 progress: Arc::clone(&progress),
                 position: Arc::clone(&position),
+                journal: None,
                 generation,
             },
         );
         (progress, position)
+    }
+
+    /// Associates the active book's journal handle with `window` so replacing
+    /// the reader synchronously flushes any held base-scale drag before the
+    /// next book recalls it.
+    pub fn set_journal(
+        window: WindowId,
+        journal: Option<crate::remember::BookJournal>,
+        cx: &mut App,
+    ) {
+        if let Some(shown) = cx.default_global::<Self>().0.get_mut(&window) {
+            shown.journal = journal;
+        }
+    }
+
+    /// Records an explicitly committed `base_scale` on the outgoing book's
+    /// journal synchronously before the reader is replaced or closed.
+    pub fn set_base_scale(window: WindowId, base_scale: f64, cx: &App) {
+        if let Some(journal) = cx
+            .try_global::<Self>()
+            .and_then(|books| books.0.get(&window))
+            .and_then(|shown| shown.journal.as_ref())
+        {
+            journal.set_base_scale(base_scale);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn seed_reading_from(source: WindowId, target: WindowId, cx: &App) {
+        let books = cx.try_global::<Self>();
+        let reading = books
+            .and_then(|books| books.0.get(&source))
+            .and_then(|shown| shown.journal.as_ref())
+            .and_then(crate::remember::BookJournal::last_reading);
+        if let (Some(reading), Some(journal)) = (
+            reading,
+            books
+                .and_then(|books| books.0.get(&target))
+                .and_then(|shown| shown.journal.as_ref()),
+        ) {
+            journal.record(reading);
+        }
     }
 
     /// What `window` was asked to open, which a reload opens again. A window

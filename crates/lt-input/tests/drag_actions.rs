@@ -188,9 +188,9 @@ fn a_finished_drag_spends_the_click_of_every_action() {
 
 #[test]
 fn a_drag_that_runs_no_action_still_spends_the_click_without_events() {
-    // Middle has no action, and left and right together is the window move,
-    // which the reader does not run yet.
-    for chord in [vec![Button::Middle], vec![Button::Left, Button::Right]] {
+    // Middle has no action, and neither does the right button with the
+    // side buttons, which no drag action is bound to.
+    for chord in [vec![Button::Middle], vec![Button::Right, Button::Back]] {
         let mut router = router();
         for button in &chord {
             router.press(scene(), *button, ORIGIN, Modifiers::default(), 1);
@@ -921,6 +921,16 @@ fn a_chord_that_starts_a_drag_takes_over_a_gesture_with_no_stroke() {
     );
     assert_eq!(outcome, Outcome::Unbound, "the second press is not spent");
     assert!(!router.captures_mouse_press(), "the gesture gave way");
+    // The drag state opens with the press, as in NeeView.
+    let started = router.take_drag_events();
+    assert_eq!(phases(&started), [DragPhase::Start]);
+    assert_eq!(started[0].action, DragActionId::MarqueeZoom);
+    assert_eq!(
+        started[0].origin,
+        at(106.0, 100.0),
+        "measured from the chord"
+    );
+    assert_eq!(started[0].delta, Point::default());
     router.pointer_moved(
         Context::Viewer,
         at(140.0, 140.0),
@@ -928,12 +938,8 @@ fn a_chord_that_starts_a_drag_takes_over_a_gesture_with_no_stroke() {
         Some(Button::Left),
     );
     let events = router.take_drag_events();
-    assert_eq!(events[0].action, DragActionId::MarqueeZoom);
-    assert_eq!(
-        events[0].origin,
-        at(106.0, 100.0),
-        "measured from the chord"
-    );
+    assert_eq!(phases(&events), [DragPhase::Update]);
+    assert_eq!(events[0].delta, at(34.0, 40.0));
     for button in [Button::Left, Button::Right] {
         assert_eq!(
             router.release(scene(), button, Modifiers::default()),
@@ -944,9 +950,54 @@ fn a_chord_that_starts_a_drag_takes_over_a_gesture_with_no_stroke() {
 }
 
 #[test]
-fn a_chord_that_runs_no_action_still_cancels_the_gesture_and_spends_the_press() {
-    // The default left-and-right chord is the window move, which does not run
-    // yet, so it keeps the gesture's old behaviour.
+fn the_default_chord_of_both_buttons_is_the_window_move_from_the_second_press() {
+    // Right then left, as NeeView's default `RightButton+LeftButton`.
+    let mut router = router();
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    drag_to(&mut router, Button::Right, at(106.0, 100.0));
+    assert!(router.captures_mouse_press(), "a gesture is waiting");
+    router.press(
+        scene(),
+        Button::Left,
+        at(106.0, 100.0),
+        Modifiers::default(),
+        1,
+    );
+    assert!(!router.captures_mouse_press(), "the gesture gave way");
+    assert!(router.gesture_hud(scene()).is_none());
+    // The first press had already crossed the distance, so the window move
+    // starts with the press, and two pixels more is a step of it.
+    let events = router.take_drag_events();
+    assert_eq!(phases(&events), [DragPhase::Start]);
+    assert_eq!(events[0].action, DragActionId::WindowMove);
+    assert_eq!(
+        events[0].origin,
+        at(106.0, 100.0),
+        "measured from the chord"
+    );
+    drag_to(&mut router, Button::Left, at(108.0, 100.0));
+    let events = router.take_drag_events();
+    assert_eq!(phases(&events), [DragPhase::Update]);
+    assert_eq!(events[0].delta, at(2.0, 0.0));
+    for button in [Button::Left, Button::Right] {
+        assert_eq!(
+            router.release(scene(), button, Modifiers::default()),
+            Outcome::Unbound
+        );
+    }
+    assert_eq!(phases(&router.take_drag_events()), [DragPhase::End]);
+    // Left first and then right waits for the distance, as a press in place.
+    let mut router = self::router();
+    router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    assert_eq!(router.take_drag_events(), []);
+    drag_to(&mut router, Button::Right, at(150.0, 140.0));
+    let events = router.take_drag_events();
+    assert_eq!(events[0].action, DragActionId::WindowMove);
+}
+
+#[test]
+fn releasing_the_pointer_forgets_its_buttons_and_leaves_the_keyboard_alone() {
     let mut router = router();
     router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
     drag_to(&mut router, Button::Right, at(106.0, 100.0));
@@ -957,8 +1008,53 @@ fn a_chord_that_runs_no_action_still_cancels_the_gesture_and_spends_the_press() 
         Modifiers::default(),
         1,
     );
-    drag_to(&mut router, Button::Left, at(150.0, 140.0));
-    assert_eq!(router.take_drag_events(), []);
+    assert!(router.drag_in_progress());
+    router.release_pointer();
+    assert!(router.held().is_empty());
+    assert!(!router.drag_in_progress());
+    assert_eq!(router.active_drag(), None);
+    assert_eq!(
+        phases(&router.take_drag_events()),
+        [DragPhase::Start, DragPhase::Cancel(DragCancel::Replaced)]
+    );
+    // The platform's swallowed releases never arrive. The next click is plain.
+    router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+    let outcome = router.release(scene(), Button::Left, Modifiers::default());
+    let Outcome::Run { invocation, .. } = outcome else {
+        panic!("a plain left click turns the page, got {outcome:?}");
+    };
+    assert_eq!(invocation.id(), CommandId::NextPage);
+}
+
+#[test]
+fn a_left_press_after_a_stroke_is_the_click_stroke_not_the_window_move() {
+    // NeeView ends a drawn gesture with the left button, and only a gesture
+    // with no stroke gives way to the chord.
+    let mut router = router();
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    drag_to(&mut router, Button::Right, at(160.0, 100.0));
+    assert!(
+        router
+            .gesture_hud(scene())
+            .is_some_and(|hud| !hud.strokes.is_empty())
+    );
+    let outcome = router.press(
+        scene(),
+        Button::Left,
+        at(160.0, 100.0),
+        Modifiers::default(),
+        1,
+    );
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Run { .. } | Outcome::Cancelled | Outcome::Unbound
+        ),
+        "the stroke ends: {outcome:?}"
+    );
+    drag_to(&mut router, Button::Left, at(220.0, 160.0));
+    assert_eq!(router.take_drag_events(), [], "no window move starts");
+    assert!(!router.captures_mouse_press());
 }
 
 #[test]

@@ -179,6 +179,7 @@ impl ReadState {
                 command,
                 Command::Jump(..)
                     | Command::Profile(_)
+                    | Command::BaseScale(_)
                     | Command::StripWindow { .. }
                     | Command::StripPosition { .. }
             )
@@ -274,6 +275,10 @@ impl ReadState {
             }
             Command::Profile(id) => {
                 self.options.book.effect_profile_id = id;
+                return Navigated::Kept(None);
+            }
+            Command::BaseScale(base_scale) => {
+                self.options.book.base_scale = base_scale;
                 return Navigated::Kept(None);
             }
             Command::Sort(command) => {

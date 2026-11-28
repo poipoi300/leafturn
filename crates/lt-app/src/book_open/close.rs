@@ -27,6 +27,19 @@ impl ReaderLaunch {
     /// Runs `app.close`: waits for the readers to settle, writes the
     /// reading memory and quits.
     pub(super) fn close_application(&self, cx: &mut App) {
+        for handle in cx.windows() {
+            if let Some(window) = handle.downcast::<ReaderView>() {
+                let _ = window.update(cx, |reader, window, cx| {
+                    if let Some(base_scale) = reader.commit_active_drag(window, cx) {
+                        crate::adjacent::ActiveBooks::set_base_scale(
+                            window.window_handle().window_id(),
+                            base_scale,
+                            cx,
+                        );
+                    }
+                });
+            }
+        }
         let library = self.library.clone();
         cx.spawn(async move |cx| {
             let mut waited = Duration::ZERO;

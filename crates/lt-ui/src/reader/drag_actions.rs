@@ -3,16 +3,19 @@
 //! [`lt_input::InputRouter`] decides which action a drag is and emits its steps
 //! as [`DragEvent`]s. This module is the other half: it runs them on the
 //! visible frame, after NeeView's `DragActionControl` classes. `Move` pans,
-//! `Scale` and `ScaleSlider` zoom, `Angle` and `AngleSlider` rotate,
-//! `FlipHorizontal` and `FlipVertical` mirror, and `MarqueeZoom` rubber-bands a
-//! region and zooms to it on release.
+//! `MoveScale` pans faster over a page larger than the view, `Scale` and
+//! `ScaleSlider` zoom, `BaseScale` and `BaseScaleSlider` do the same to the
+//! book's base scale, `Angle` and `AngleSlider` rotate, `FlipHorizontal` and
+//! `FlipVertical` mirror, `MarqueeZoom` rubber-bands a region and zooms to it
+//! on release, and `WindowMove` hands the window to the platform to move.
 //!
-//! Every action keeps the transform and the position state the drag began
-//! from. Ending the drag keeps what it did. A cancel by Escape, by losing
-//! focus, by a text field, an overlay or loupe mode, or by another button,
-//! puts them back, so a cancelled drag leaves nothing behind. A command that
-//! ran meanwhile, or a new frame, keeps the drag's work, since "before" is no
-//! longer what the drag started from.
+//! Every action but the pans keeps the transform and the position state the
+//! drag began from, and the base scale actions the book's base scale. Ending
+//! the drag keeps what it did. A cancel by Escape, by losing focus, by a text
+//! field, an overlay or loupe mode, or by another button, puts them back, so
+//! a cancelled drag leaves nothing behind. A command that ran meanwhile, or a
+//! new frame, keeps the drag's work, since "before" is no longer what the drag
+//! started from.
 
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window, div, px,
@@ -26,7 +29,7 @@ use lt_input::{DragActionId, DragCancel, DragEvent, DragPhase, mouse::Point as L
 use lt_theme::ColorToken;
 
 use super::{
-    ReaderView,
+    BaseScaleChanged, Command, Navigation, ReaderView,
     theme::{alpha, paint},
     transforms::Transforms,
 };
@@ -38,19 +41,24 @@ const SCALE_MIN_RADIUS: f64 = 32.0;
 const ANGLE_MIN_RADIUS: f64 = 10.0;
 /// How far, in logical pixels, a flip drag must cross before it flips.
 const FLIP_MARGIN: f64 = 16.0;
-/// `ScaleSlider`'s doublings per logical pixel at sensitivity 1.
+/// `ScaleSlider`'s doublings per logical pixel at sensitivity 1, and
+/// `BaseScaleSlider`'s.
 const SCALE_SLIDER_RATE: f64 = 0.01;
 /// `AngleSlider`'s degrees per logical pixel at sensitivity 1.
 const ANGLE_SLIDER_RATE: f64 = 0.5;
 
-/// NeeView's `SensitiveDragActionParameter.Sensitivity`, for the two slider
-/// actions. Each is in `[0, 2]`.
+/// NeeView's `SensitiveDragActionParameter.Sensitivity`, for the slider
+/// actions and `MoveScale`. Each is in `[0, 2]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DragSensitivity {
     /// `ScaleSlider`.
     pub scale_slider: f64,
     /// `AngleSlider`.
     pub angle_slider: f64,
+    /// `BaseScaleSlider`.
+    pub base_scale_slider: f64,
+    /// `MoveScale`.
+    pub move_scale: f64,
 }
 
 impl Default for DragSensitivity {
@@ -58,6 +66,8 @@ impl Default for DragSensitivity {
         Self {
             scale_slider: 1.0,
             angle_slider: 1.0,
+            base_scale_slider: 1.0,
+            move_scale: 1.0,
         }
     }
 }
@@ -74,7 +84,49 @@ impl DragSensitivity {
         Self {
             scale_slider: clamp(self.scale_slider),
             angle_slider: clamp(self.angle_slider),
+            base_scale_slider: clamp(self.base_scale_slider),
+            move_scale: clamp(self.move_scale),
         }
+    }
+}
+
+/// What starts a native window move. GPUI's test platform cannot move a
+/// window, so the reader reaches the real call through this seam.
+pub(super) trait WindowMover {
+    /// Hands the window to the platform to move until the button comes up.
+    /// Returns whether it took it.
+    fn start(&mut self, window: &Window) -> bool;
+}
+
+/// The platform's window move, which the compositor or window server carries
+/// out and which may swallow the button's release. GPUI's Windows backend
+/// leaves its call empty, so there Windows is asked for the move itself.
+struct NativeMover;
+
+impl WindowMover for NativeMover {
+    fn start(&mut self, window: &Window) -> bool {
+        #[cfg(windows)]
+        {
+            // GPUI's own call does nothing here, or panics in its test window.
+            win32_handle(window).is_some_and(lt_platform::window_move::start)
+        }
+        #[cfg(not(windows))]
+        {
+            window.start_window_move();
+            true
+        }
+    }
+}
+
+/// The `HWND` of `window`, as the platform helper takes it.
+#[cfg(windows)]
+fn win32_handle(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    // Not `window.window_handle()`, which is GPUI's own handle to the window.
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
     }
 }
 
@@ -85,6 +137,11 @@ struct Session {
     saved: (ViewTransform, PanZoom),
     start_scale: f64,
     start_angle: f64,
+    /// The book's base scale when the drag began, for the base scale actions.
+    start_base: f64,
+    /// NeeView's `MoveScale` ratio of the page to the view, taken when the
+    /// drag began, which its sensitivity multiplies.
+    move_ratio: f64,
     /// NeeView's `Context.First`, in logical pixels: where the sweep is
     /// measured from. `Scale`, `Angle` and the flips move it.
     first: Logical,
@@ -98,11 +155,37 @@ struct Session {
 }
 
 /// The drag actions' state on the reader.
-#[derive(Default)]
 pub(super) struct DragActions {
     sensitivity: DragSensitivity,
     session: Option<Session>,
     marquee: Option<Rect>,
+    mover: Box<dyn WindowMover>,
+}
+
+impl Default for DragActions {
+    fn default() -> Self {
+        Self {
+            sensitivity: DragSensitivity::default(),
+            session: None,
+            marquee: None,
+            mover: Box::new(NativeMover),
+        }
+    }
+}
+
+/// The base scale the page is laid out with: the book's while it is on, and
+/// none while it is off.
+const fn effective_base(base: f64, enabled: bool) -> f64 {
+    if enabled { base } else { 1.0 }
+}
+
+/// A base scale NeeView would store: the zoom limits' range, to five decimal
+/// places as `AppMath.Round` keeps it. `None` for no number.
+fn base_scale_value(target: f64) -> Option<f64> {
+    (!target.is_nan()).then(|| {
+        let target = target.clamp(ZOOM_LIMITS.0, ZOOM_LIMITS.1);
+        (target * 1e5).round() / 1e5
+    })
 }
 
 impl Transforms {
@@ -129,6 +212,74 @@ impl Transforms {
         // auto centre moved to, as it does for a zoom command.
         self.scale_with(target, pointer, self.preferences);
         self.manual != before
+    }
+
+    /// The base scale `target` from the state a drag began from, zoomed about
+    /// `centre` in device pixels as NeeView's `DoBaseScale` does: the page
+    /// grows or shrinks about it, within the movement constraint, and the
+    /// book's setting is the new value whether the base scale is on or not.
+    /// While it is off the page does not change, so neither does its place.
+    /// `start` is the book's base scale when the drag began.
+    fn base_scale_from(
+        &mut self,
+        saved: (ViewTransform, PanZoom),
+        start: f64,
+        target: f64,
+        centre: Point,
+        enabled: bool,
+    ) -> bool {
+        // A sweep that came back to where it began, or never left, leaves the
+        // base scale as it was, even one outside what a drag would store.
+        let target = if target == start {
+            start
+        } else if let Some(target) = base_scale_value(target) {
+            target
+        } else {
+            return false;
+        };
+        let before = (self.manual, self.book.base_scale);
+        self.restore_base(saved, start, enabled);
+        self.book.base_scale = target;
+        let from = effective_base(start, enabled);
+        let rate = effective_base(target, enabled) / from;
+        if rate != 1.0
+            && let Some(geometry) = self.geometry
+        {
+            // As a zoom does, remember where an automatic centre held the
+            // content, so the next drag from an exact fit holds it too.
+            if self.preferences.scale_center == TransformCenter::Auto {
+                self.pan_zoom.hold_auto_zoom_centre(geometry);
+            }
+            let content = geometry.content.center();
+            self.manual.shift(Point::new(
+                (content.x - centre.x) * (rate - 1.0),
+                (content.y - centre.y) * (rate - 1.0),
+            ));
+            self.pan_zoom.unlock();
+            self.pan_zoom.detach();
+            self.rebase(effective_base(target, enabled));
+            if let Some(geometry) = self.geometry {
+                let preferences = self.preferences;
+                self.pan_zoom.snap(
+                    ViewContext {
+                        preferences: &preferences,
+                        order: self.book.read_order,
+                        geometry,
+                    },
+                    &mut self.manual,
+                );
+                self.refresh_geometry();
+            }
+        }
+        (self.manual, self.book.base_scale) != before
+    }
+
+    /// Puts back the transform and position state a drag began from, and the
+    /// book's base scale `start`, laying the frame out at it at once.
+    fn restore_base(&mut self, saved: (ViewTransform, PanZoom), start: f64, enabled: bool) {
+        self.restore(saved);
+        self.book.base_scale = start;
+        self.rebase(effective_base(start, enabled));
     }
 
     /// A zoom to `target` as the zoom commands make it, under `preferences`.
@@ -334,6 +485,12 @@ impl ReaderView {
         self.drag_actions.marquee
     }
 
+    /// Replaces what starts a native window move, so a test can see it start.
+    #[cfg(test)]
+    pub(super) fn set_window_mover(&mut self, mover: Box<dyn WindowMover>) {
+        self.drag_actions.mover = mover;
+    }
+
     /// The drag action running now, if any.
     #[must_use]
     pub fn active_drag_action(&self) -> Option<DragActionId> {
@@ -379,6 +536,9 @@ impl ReaderView {
         self.drag_actions.session = None;
         self.drag_actions.marquee = None;
         self.drag_pan_remainder = Point::default();
+        if event.action == DragActionId::WindowMove {
+            return self.begin_window_move(event, window);
+        }
         if self.strip.enabled || !self.frame_drawable {
             return false;
         }
@@ -413,6 +573,9 @@ impl ReaderView {
             saved: (transforms.manual, transforms.pan_zoom),
             start_scale: transforms.manual.scale(),
             start_angle: transforms.manual.angle(),
+            start_base: transforms.book.base_scale,
+            move_ratio: (geometry.content.width() / geometry.view.width())
+                .max(geometry.content.height() / geometry.view.height()),
             first: event.origin,
             scale_centre,
             rotate_centre: preferences.rotate_center.resolve(view, target, pointer),
@@ -422,6 +585,29 @@ impl ReaderView {
         self.pause_slideshow_on_interaction(window, cx);
         self.clear_overlap_cue();
         true
+    }
+
+    /// `WindowMove`: NeeView moves a normal window, not a fullscreen or
+    /// maximized one, while the buttons are held. Here the platform takes
+    /// over the pointer for the move and may never report the release, so the
+    /// drag ends as it begins and the router forgets the held buttons. When
+    /// the platform declines, the buttons are still down, so only the click is
+    /// spent. The page is not touched and no session starts. Returns false
+    /// either way, so the router ends the drag.
+    fn begin_window_move(&mut self, event: &DragEvent, window: &Window) -> bool {
+        let scale = f64::from(window.scale_factor());
+        let pointer = Point::new(event.origin.x * scale, event.origin.y * scale);
+        if !window.is_fullscreen()
+            && !self.maximized(window)
+            && within(&self.viewport_rect(window), pointer)
+            && self.drag_actions.mover.start(window)
+        {
+            // The platform now owns the pointer and may swallow every
+            // release, so the buttons are forgotten rather than left to turn
+            // the next plain click into a chord with them.
+            self.input.release_pointer();
+        }
+        false
     }
 
     fn update_drag(&mut self, event: &DragEvent, window: &Window, cx: &mut Context<Self>) {
@@ -434,8 +620,15 @@ impl ReaderView {
         let mut keep = true;
         let mut changed = false;
         match session.action {
-            DragActionId::Move => {
-                let delta = Point::new(event.delta.x * scale, event.delta.y * scale);
+            DragActionId::Move | DragActionId::MoveScale => {
+                // NeeView's `MoveScale` moves the page faster the larger it
+                // is against the view, never slower than the pointer.
+                let rate = if session.action == DragActionId::MoveScale {
+                    (session.move_ratio * sensitivity.move_scale).max(1.0)
+                } else {
+                    1.0
+                };
+                let delta = Point::new(event.delta.x * scale * rate, event.delta.y * scale * rate);
                 if !self.pan_drag(delta, cx) {
                     self.input.cancel_drag();
                     self.drag_pan_remainder = Point::default();
@@ -464,6 +657,26 @@ impl ReaderView {
                 changed = self
                     .transforms
                     .scale_from(session.saved, target, session.scale_centre);
+            }
+            DragActionId::BaseScale => {
+                let centre = Logical {
+                    x: session.scale_centre.x / scale,
+                    y: session.scale_centre.y / scale,
+                };
+                let from = (session.first.x - centre.x, session.first.y - centre.y);
+                if length(from) < SCALE_MIN_RADIUS {
+                    session.first = at;
+                } else {
+                    let to = (at.x - centre.x, at.y - centre.y);
+                    let target = length(to) / length(from) * session.start_base;
+                    changed = self.base_scale_from(&session, target);
+                }
+            }
+            DragActionId::BaseScaleSlider => {
+                let sweep =
+                    (at.x - session.first.x) * SCALE_SLIDER_RATE * sensitivity.base_scale_slider;
+                let target = 2f64.powf(sweep) * session.start_base;
+                changed = self.base_scale_from(&session, target);
             }
             DragActionId::Angle => {
                 let centre = Logical {
@@ -504,12 +717,9 @@ impl ReaderView {
                 self.drag_actions.marquee = self.marquee_between(session.first, at, scale);
                 cx.notify();
             }
-            // Never started as drags.
-            DragActionId::BaseScale
-            | DragActionId::BaseScaleSlider
-            | DragActionId::MoveScale
-            | DragActionId::WindowMove
-            | DragActionId::Gesture => keep = false,
+            // The platform moves the window with no session, and the router
+            // draws the gesture.
+            DragActionId::WindowMove | DragActionId::Gesture => keep = false,
         }
         if changed {
             self.clear_overlap_cue();
@@ -518,6 +728,62 @@ impl ReaderView {
         if keep {
             self.drag_actions.session = Some(session);
         }
+    }
+
+    /// Ends any active drag as committed by a command (for example, when the
+    /// window is about to replace its book or close) and returns the committed
+    /// base scale if a base-scale drag was in progress.
+    pub fn commit_active_drag(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<f64> {
+        self.flush_drag_events(window, cx);
+        let is_base_scale = self.drag_actions.session.as_ref().is_some_and(|session| {
+            matches!(
+                session.action,
+                DragActionId::BaseScale | DragActionId::BaseScaleSlider
+            )
+        });
+        if self.input.end_drag(lt_input::DragCancel::Command) {
+            self.flush_drag_events(window, cx);
+            return is_base_scale.then_some(self.transforms.book.base_scale);
+        }
+        None
+    }
+
+    /// Tells the host and the loader the base scale a finished drag settled
+    /// on. The host hears first, in this update, and so before anything can
+    /// reopen the book; the loader's copy follows in its turn, which keeps its
+    /// own later reports right. A drag that put it back never told anyone, so
+    /// there is nothing to undo.
+    fn commit_base_scale(&self, session: &Session, cx: &mut Context<Self>) {
+        if !matches!(
+            session.action,
+            DragActionId::BaseScale | DragActionId::BaseScaleSlider
+        ) {
+            return;
+        }
+        let base_scale = self.transforms.book.base_scale;
+        // Sending fails only once the loader has stopped.
+        let _ = self.commands.try_send(Navigation {
+            intent: self.intent,
+            command: Command::BaseScale(base_scale),
+        });
+        cx.emit(BaseScaleChanged(base_scale));
+    }
+
+    /// Sets the book's base scale to `target` about the drag's scale centre,
+    /// from the state the drag began from.
+    fn base_scale_from(&mut self, session: &Session, target: f64) -> bool {
+        let enabled = self.sizing.preferences.base_scale_enabled;
+        self.transforms.base_scale_from(
+            session.saved,
+            session.start_base,
+            target,
+            session.scale_centre,
+            enabled,
+        )
     }
 
     /// NeeView's flip drag: crossing the margin sideways or up and down sets
@@ -552,6 +818,7 @@ impl ReaderView {
             return;
         };
         self.drag_pan_remainder = Point::default();
+        self.commit_base_scale(&session, cx);
         // The release decides where the band ends, not the last move.
         let scale = f64::from(window.scale_factor());
         if session.action == DragActionId::MarqueeZoom
@@ -608,12 +875,24 @@ impl ReaderView {
             }
             return;
         };
-        let moves_view = !matches!(
-            session.action,
-            DragActionId::Move | DragActionId::MarqueeZoom
-        );
-        if reason.restores() && moves_view {
-            self.transforms.restore(session.saved);
+        if !reason.restores() {
+            self.commit_base_scale(&session, cx);
+        }
+        if reason.restores() {
+            match session.action {
+                // A pan or a band leaves nothing to put back.
+                DragActionId::Move
+                | DragActionId::MoveScale
+                | DragActionId::MarqueeZoom
+                | DragActionId::WindowMove
+                | DragActionId::Gesture => {}
+                DragActionId::BaseScale | DragActionId::BaseScaleSlider => {
+                    let enabled = self.sizing.preferences.base_scale_enabled;
+                    self.transforms
+                        .restore_base(session.saved, session.start_base, enabled);
+                }
+                _ => self.transforms.restore(session.saved),
+            }
         }
         cx.notify();
     }
@@ -692,19 +971,130 @@ mod math_tests {
         let wild = DragSensitivity {
             scale_slider: 9.0,
             angle_slider: f64::NAN,
+            base_scale_slider: -3.0,
+            move_scale: 2.5,
         };
         assert_eq!(
             wild.clamped(),
             DragSensitivity {
                 scale_slider: 2.0,
-                angle_slider: 1.0
+                angle_slider: 1.0,
+                base_scale_slider: 0.0,
+                move_scale: 2.0,
             }
         );
         let low = DragSensitivity {
             scale_slider: -1.0,
             angle_slider: 0.5,
+            ..DragSensitivity::default()
         };
         assert_eq!(low.clamped().scale_slider, 0.0);
         assert_eq!(DragSensitivity::default().scale_slider, 1.0);
+    }
+
+    #[test]
+    fn a_base_scale_stays_a_positive_rounded_number_within_the_zoom_limits() {
+        assert_eq!(base_scale_value(f64::NAN), None);
+        assert_eq!(base_scale_value(1.234_567_8), Some(1.234_57));
+        assert_eq!(base_scale_value(0.0), Some(0.00098));
+        assert_eq!(base_scale_value(-4.0), base_scale_value(0.0));
+        assert_eq!(base_scale_value(1e9), Some(ZOOM_LIMITS.1));
+        assert_eq!(base_scale_value(f64::INFINITY), Some(ZOOM_LIMITS.1));
+        assert_eq!(base_scale_value(f64::NEG_INFINITY), base_scale_value(0.0));
+    }
+
+    #[test]
+    fn a_disabled_base_scale_lays_the_page_out_at_one() {
+        assert_eq!(effective_base(1.5, true), 1.5);
+        assert_eq!(effective_base(1.5, false), 1.0);
+    }
+
+    /// A page twice as wide as its 400 px view, pushed against the left edge
+    /// by the frame's origin, in a reader whose scale centre is automatic.
+    fn left_aligned_wide_page() -> Transforms {
+        use crate::reader::ReaderOptions;
+        use lt_core::{pan_zoom::MovementConstraint, stretch::FittedPage};
+
+        let mut options = ReaderOptions::default();
+        options.transforms.scale_center = TransformCenter::Auto;
+        options.transforms.movement = MovementConstraint::None;
+        let mut transforms = Transforms::new(&options);
+        transforms.pan_zoom.detach();
+        let canvas = Rect::new(0.0, 0.0, 400.0, 400.0);
+        let fit = FittedPage {
+            destination: Rect::new(-200.0, 0.0, 600.0, 400.0),
+            scale: 1.0,
+        };
+        transforms.place(canvas.center(), 0.0, canvas, 1.0, [Some(fit), None]);
+        transforms.manual.shift(Point::new(200.0, 0.0));
+        transforms.refresh_geometry();
+        transforms
+    }
+
+    /// The automatic scale centre a drag measures at its start.
+    fn auto_centre(transforms: &Transforms) -> Point {
+        transforms
+            .pan_zoom
+            .auto_zoom_centre(transforms.geometry.expect("a placed frame"))
+    }
+
+    fn content_span(transforms: &Transforms) -> (f64, f64) {
+        let content = transforms.geometry.expect("a placed frame").content;
+        (content.min.x, content.max.x)
+    }
+
+    #[test]
+    fn consecutive_automatic_base_scale_drags_hold_the_pivot_at_exact_fit() {
+        let mut transforms = left_aligned_wide_page();
+        assert_eq!(content_span(&transforms), (0.0, 800.0));
+        let start = (transforms.manual, transforms.pan_zoom);
+        let pivot = auto_centre(&transforms);
+        assert_eq!(pivot.x, 0.0, "the page has room, so it holds its left edge");
+
+        // Halving it holds the left edge, and ends at an exact fit.
+        assert!(transforms.base_scale_from(start, 1.0, 0.5, pivot, true));
+        assert_eq!(content_span(&transforms), (0.0, 400.0));
+        assert_eq!(transforms.book.base_scale, 0.5);
+
+        // Doubling it again from exact fit, where the page has no room to say
+        // where it was held, goes back to the left edge.
+        let second = (transforms.manual, transforms.pan_zoom);
+        let pivot = auto_centre(&transforms);
+        assert_eq!(pivot.x, 0.0, "the held pivot is remembered");
+        assert!(transforms.base_scale_from(second, 0.5, 1.0, pivot, true));
+        assert_eq!(content_span(&transforms), (0.0, 800.0));
+    }
+
+    #[test]
+    fn a_cancelled_automatic_base_scale_drag_leaves_the_pivot_it_found() {
+        let mut transforms = left_aligned_wide_page();
+        let start = (transforms.manual, transforms.pan_zoom);
+        let pivot = auto_centre(&transforms);
+        assert!(transforms.base_scale_from(start, 1.0, 0.5, pivot, true));
+        assert_ne!(transforms.pan_zoom, start.1, "the drag recorded its pivot");
+        transforms.restore_base(start, 1.0, true);
+        assert_eq!(transforms.pan_zoom, start.1);
+        assert_eq!(transforms.manual, start.0);
+        assert_eq!(transforms.book.base_scale, 1.0);
+        assert_eq!(content_span(&transforms), (0.0, 800.0));
+    }
+
+    #[test]
+    fn a_sweep_that_never_left_keeps_a_base_scale_a_drag_would_not_store() {
+        for stored in [2048.0, 1.234_567_8, 0.000_1] {
+            let mut transforms = left_aligned_wide_page();
+            transforms.book.base_scale = stored;
+            let start = (transforms.manual, transforms.pan_zoom);
+            let pivot = auto_centre(&transforms);
+            assert!(
+                !transforms.base_scale_from(start, stored, stored, pivot, true),
+                "{stored}"
+            );
+            assert_eq!(transforms.book.base_scale, stored);
+            assert_eq!(transforms.manual, start.0);
+            // Leaving it is a change, which a drag does store.
+            assert!(transforms.base_scale_from(start, stored, stored * 1.5, pivot, true));
+            assert_ne!(transforms.book.base_scale, stored);
+        }
     }
 }

@@ -349,6 +349,9 @@ enum Command {
     /// is, and the book hears of the change, so it remembers the profile
     /// with its page.
     Profile(i32),
+    /// The book is shown at this base scale, which a drag settled on. Like
+    /// the profile, the frame stays and the book hears of the change.
+    BaseScale(f64),
     StripWindow {
         demand: strip::StripDemand,
         active: usize,
@@ -736,6 +739,10 @@ impl<F: PageLoader> FrameLoader<F> {
             Command::Book(edit) => edit.apply(&mut self.options.book).then(|| frame.restart()),
             Command::Profile(id) => {
                 self.options.book.effect_profile_id = id;
+                None
+            }
+            Command::BaseScale(base_scale) => {
+                self.options.book.base_scale = base_scale;
                 None
             }
             Command::Sort(command) => {
@@ -1144,7 +1151,7 @@ impl ReaderView {
                             strip_position = Some(revision);
                             continue;
                         }
-                        if let Command::Profile(_) = command {
+                        if let Command::Profile(_) | Command::BaseScale(_) = command {
                             // A setting the reader already shows: no frame
                             // answers it.
                             loader.command(frame, anchor, command);
@@ -1909,7 +1916,14 @@ impl ReaderView {
         self.loading = false;
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
+            // The loader's settings are the ones the book opened with, and
+            // what it recalled. Once it is open the base scale is the
+            // reader's own, which a drag changes.
+            let base_scale = self.transforms.book.base_scale;
             self.transforms.book.clone_from(&loaded.book);
+            if !opening {
+                self.transforms.book.base_scale = base_scale;
+            }
             if opening {
                 self.follow_opened_effect_profile(loaded.book.effect_profile_id);
             }
@@ -2457,6 +2471,7 @@ impl ReaderView {
                     Command::Book(_)
                     | Command::Sort(_)
                     | Command::Profile(_)
+                    | Command::BaseScale(_)
                     | Command::StripWindow { .. }
                     | Command::StripPosition { .. } => probe::InputKind::Other,
                 },
@@ -2581,6 +2596,16 @@ impl gpui_kit::EventEmitter<PathsDropped> for ReaderView {}
 pub struct SpreadShiftChanged(pub bool);
 
 impl gpui_kit::EventEmitter<SpreadShiftChanged> for ReaderView {}
+
+/// Reports the base scale a drag settled on, once it is final: the button came
+/// up, or a command or another action took the drag and kept its work. A drag
+/// that Escape, a lost focus or a second button put back reports nothing.
+/// The host records it before anything else can reopen the book, since the
+/// reader's own loader hears of it only in its turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BaseScaleChanged(pub f64);
+
+impl gpui_kit::EventEmitter<BaseScaleChanged> for ReaderView {}
 
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2795,9 +2820,13 @@ impl Render for ReaderView {
                     self.transforms.glide.cancel();
                     self.transforms.slide.cancel();
                 }
-                let map =
-                    self.transforms
-                        .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
+                let map = self.transforms.place(
+                    centre,
+                    automatic,
+                    canvas,
+                    base_scale,
+                    [Some(left_fit), right_fit],
+                );
                 let main_page = match self.transforms.book.read_order {
                     ReadOrder::RightToLeft => right
                         .zip(right_fit)
