@@ -194,6 +194,16 @@ allocator (`tests/animated_metadata_memory.rs`):
   profile had held 167 MB while they were refused. The still provider,
   which the registry tries next, walks them before its decoder too and
   refuses the file over its memory limit: it had held 176 MB and opened.
+  Every decoder reads the head the walk read through a pin, its blocks
+  hashed under a key no file can know. The walk must end at the byte that
+  ends the extensions, or the GIF, cut short before its first image,
+  opens as no animation; the pin must hold everything that walk read, and
+  a second walk through the pin must end at the same byte with the same
+  peak, or the file is refused as changed. A pinned reader that fails a
+  block serves nothing more and tells its place as that block's start.
+  A source that served the pin short and then 40 MiB each of XMP and ICC,
+  or that was cut short in its extensions for both walks and then grew,
+  had held 84 MB against 1 MiB declared.
 - **WebP.** image-webp 0.2.4 records where `ICCP`, `EXIF` and `XMP `
   chunks lie and reads them on request. A frame decodes from a standalone
   copy that holds none of them, and the scan reads an `EXIF` chunk only up
@@ -336,10 +346,23 @@ against what it declares. It parses an entity's markup again at every
 reference. A preflight reads the text as roxmltree tokenizes it, the
 DOCTYPE's internal subset with its comments, instructions and quoted
 literals included, counts each entity's work once and charges it at every
-reference, and follows the namespaces in scope. A document is refused
+reference, and follows the namespaces in scope. It keeps parameter
+entities with the general ones, as roxmltree does, the first declaration of
+a name standing, and skips any other declaration of the subset to its first
+`>`, quoted or not. An entity whose markup does not close what it opens, or
+a reference nested past roxmltree's ten levels, is refused as `corrupt`:
+roxmltree would leave an unclosed element's namespaces in scope for the
+rest of the document. Copying the parent's namespaces into an element's
+own list searches the list so far for each, so for `s` in scope the copy
+passes `s (declared + 1) + s^2`, and an entity's cost is kept as a
+polynomial in the namespaces in scope where it is named. Every reference,
+in text or in an attribute, passes the entities declared before it finds
+its own, at 4 ns each. A document is refused
 unparsed, as taking too long, once the work would pass 2^33 ns, at 32 ns
 a pair of attributes and 16 ns a namespace passed, and the namespace
-lists count toward the credit at 8 bytes an entry. Measured: 40,000
+lists count toward the credit at 8 bytes an entry, held while usvg
+converts, so the survey prices conversion against the credit left after
+them. Measured: 40,000
 attributes on one element took 20.3 s, and 50,000 hidden behind a quote
 in a comment of the subset 14.1 s; 80,000 prefixed elements under 20,000
 namespaces took 24.8 s. After parsing, `survey` prices what usvg's conversion
@@ -432,9 +455,25 @@ would hold, and refuses the document as soon as the count passes the credit:
   nearest ancestor's in the tree, a copy's within its `use`, and a clip
   path's, mask's or filter's parent's. Unresolved, 400 children inheriting
   a link to a group of 2,000 and 300 inheriting a link back had taken
-  9.1 s. usvg then reads, for every `feImage` of its tree, the filter list
-  of the element it links to, at 32 ns a byte: 200 copies of one naming a
-  2 MB list had taken 12.5 s.
+  9.1 s. usvg copies an `!important` value into an `inherit` with its
+  importance, which a later declaration of the element's own then leaves
+  in place, for every property that takes `inherit`, from an attribute, a
+  rule or `style`. The survey settles each element's cascade for an
+  ancestor holding no value, a plain one or an important one, and carries
+  what each element hands down; conversion and these walks both read the
+  value kept. Before, 1,200 rects filled through it with a pattern of 400
+  had held 155.6 MB against 17.5 MB, and a recursive pattern took 9.6 s.
+  What `inherit` resolves to in place is found once for each ancestor,
+  without a frame for each: 100,000 copies of an element linking to one
+  1,000 groups deep had taken 30.7 s in a debug build. usvg then reads,
+  for every `feImage` of its tree, the filter list of the element it links
+  to, at 32 ns a byte: 200 copies of one naming a 2 MB list had taken
+  12.5 s. It gathers that element once for each name in the list that is
+  the `feImage`'s parent's id, into one list of node ids that grows by
+  doubling; the survey prices the list at 4 bytes an id, half again for
+  the block it grows from, against the credit left beside usvg's tree.
+  400 `feImage` elements linking to a list naming their parent 20,000
+  times had held 50.6 MB against 18.1 MB.
 - **Templates.** usvg follows a gradient's, pattern's or filter's `href`
   template chain while the chain stays within that kind. It stops only at a
   link back to where it started or to the element itself, so a chain that

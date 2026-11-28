@@ -30,17 +30,25 @@ const NAMESPACE_NANOS: u64 = 16;
 const NAMESPACE_BYTES: u64 = 8;
 /// The namespace every document has in scope: `xml`.
 const XML_NAMESPACES: u64 = 1;
+/// Nanoseconds roxmltree takes per entity declared to look a reference up,
+/// comparing its name with each declaration's in turn.
+const ENTITY_NANOS: u64 = 4;
+/// How deep roxmltree resolves references within references.
+const ENTITY_DEPTH: usize = 10;
 
-/// What parsing some markup takes, as a function of the namespaces in
-/// scope where it lies: `work` and `bytes` at none, plus `lookups` and
-/// `copies` for each.
+/// What parsing some markup takes, as a function of the namespaces `s` in
+/// scope where it lies: `work + lin s + quad s^2` namespaces passed, and
+/// `bytes + copies s` of namespace lists, besides attribute pairs and
+/// entity lookups.
 #[derive(Clone, Copy, Debug, Default)]
 struct Cost {
     pairs: u64,
     work: u64,
-    lookups: u64,
+    lin: u64,
+    quad: u64,
     bytes: u64,
     copies: u64,
+    references: u64,
 }
 
 impl Cost {
@@ -50,8 +58,13 @@ impl Cost {
         self.work = self
             .work
             .saturating_add(other.work)
-            .saturating_add(other.lookups.saturating_mul(scope));
-        self.lookups = self.lookups.saturating_add(other.lookups);
+            .saturating_add(other.lin.saturating_mul(scope))
+            .saturating_add(other.quad.saturating_mul(scope).saturating_mul(scope));
+        self.lin = self
+            .lin
+            .saturating_add(other.lin)
+            .saturating_add(other.quad.saturating_mul(2).saturating_mul(scope));
+        self.quad = self.quad.saturating_add(other.quad);
         self.bytes = self.bytes.saturating_add(other.bytes).saturating_add(
             other
                 .copies
@@ -59,7 +72,12 @@ impl Cost {
                 .saturating_mul(NAMESPACE_BYTES),
         );
         self.copies = self.copies.saturating_add(other.copies);
+        self.references = self.references.saturating_add(other.references);
     }
+}
+
+fn corrupt(reason: &str) -> ProviderError {
+    ProviderError::Corrupt(reason.into())
 }
 
 /// Refuses a document whose parse would take too long, and answers the
@@ -68,73 +86,106 @@ impl Cost {
 /// # Errors
 ///
 /// [`Limit::Deadline`] once the comparisons and lookups would pass the
-/// limit.
+/// limit, and [`ProviderError::Corrupt`] for an entity roxmltree would
+/// refuse: one whose markup does not close what it opens, or one nested
+/// past its limit.
 pub(super) fn preflight(text: &[u8]) -> Result<u64, ProviderError> {
     let mut entities = Entities::default();
-    let cost = scan(text, &mut entities, true);
+    let cost = scan(text, &mut entities, None)?;
     let mut total = Cost::default();
     total.add_at(cost, XML_NAMESPACES);
+    let lookups = total
+        .references
+        .saturating_mul(entities.declared)
+        .saturating_mul(ENTITY_NANOS);
     let nanos = total
         .pairs
         .saturating_mul(ATTRIBUTE_PAIR_NANOS)
-        .saturating_add(total.work.saturating_mul(NAMESPACE_NANOS));
+        .saturating_add(total.work.saturating_mul(NAMESPACE_NANOS))
+        .saturating_add(lookups);
     if nanos > MAX_NANOS {
         return Err(ProviderError::LimitExceeded(Limit::Deadline));
     }
     Ok(total.bytes)
 }
 
-/// The general entities a DOCTYPE declares, by name, with what parsing
-/// each one's replacement text costs once known.
+/// The entities a DOCTYPE declares, by name, the first of a name standing,
+/// parameter entities among them as roxmltree keeps them, with what
+/// parsing each one's replacement text costs once known.
 #[derive(Default)]
 struct Entities<'t> {
     values: HashMap<&'t [u8], &'t [u8]>,
+    /// Declarations, each of which a lookup passes.
+    declared: u64,
     costs: HashMap<&'t [u8], Option<Cost>>,
 }
 
 impl<'t> Entities<'t> {
-    /// What a reference to `name` costs; nothing for one it does not know
-    /// or one that refers to itself, which roxmltree refuses.
-    fn cost(&mut self, name: &'t [u8]) -> Cost {
+    /// What a reference to `name` costs, `depth` references deep; nothing
+    /// for one it does not know, or one that refers to itself, which
+    /// roxmltree refuses.
+    fn cost(&mut self, name: &'t [u8], depth: usize) -> Result<Cost, ProviderError> {
         match self.costs.get(name) {
-            Some(Some(cost)) => return *cost,
-            Some(None) => return Cost::default(),
+            Some(Some(cost)) => return Ok(*cost),
+            Some(None) => return Ok(Cost::default()),
             None => {}
         }
         let Some(&value) = self.values.get(name) else {
-            return Cost::default();
+            return Ok(Cost::default());
         };
+        if depth >= ENTITY_DEPTH {
+            return Err(corrupt("entity references nest too deep"));
+        }
         self.costs.insert(name, None);
-        let cost = scan(value, self, false);
+        let cost = scan(value, self, Some(depth + 1))?;
         self.costs.insert(name, Some(cost));
-        cost
+        Ok(cost)
     }
 }
 
-/// What parsing `text` costs, as the document when `document`, or as an
-/// entity's replacement text.
-fn scan<'t>(text: &'t [u8], entities: &mut Entities<'t>, document: bool) -> Cost {
+/// The name of the general reference `text` starts with, after its `&`:
+/// up to its `;`, and neither a character reference nor broken.
+fn reference(text: &[u8]) -> Option<&[u8]> {
+    let end = text.iter().position(|&byte| {
+        byte == b';' || byte == b'<' || byte == b'&' || byte.is_ascii_whitespace()
+    })?;
+    let name = &text[..end];
+    (text[end] == b';' && !name.is_empty() && !name.starts_with(b"#")).then_some(name)
+}
+
+/// The names of the general references in `text`.
+fn references(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|&byte| byte == b'&')
+        .skip(1)
+        .filter_map(reference)
+}
+
+/// What parsing `text` costs: the document when `depth` is none, else an
+/// entity's replacement text that many references deep.
+fn scan<'t>(
+    text: &'t [u8],
+    entities: &mut Entities<'t>,
+    depth: Option<usize>,
+) -> Result<Cost, ProviderError> {
     let mut cost = Cost::default();
     // The namespaces each open element declared, and their sum.
     let mut declared = Vec::new();
     let mut scope = 0u64;
+    let mut balanced = true;
     let mut rest = text;
     while !rest.is_empty() {
         let Some(at) = rest.iter().position(|&byte| byte == b'<' || byte == b'&') else {
             break;
         };
         rest = &rest[at..];
-        if rest[0] == b'&' {
-            rest = &rest[1..];
-            let end = rest
-                .iter()
-                .position(|&byte| byte == b';' || byte == b'<' || byte.is_ascii_whitespace())
-                .unwrap_or(rest.len());
-            if rest.get(end) == Some(&b';') && !rest.starts_with(b"#") {
-                let referenced = entities.cost(&rest[..end]);
+        if let Some(after) = rest.strip_prefix(b"&") {
+            rest = after;
+            if let Some(name) = reference(after) {
+                let referenced = entities.cost(name, depth.unwrap_or(0))?;
+                cost.references = cost.references.saturating_add(1);
                 cost.add_at(referenced, scope);
+                rest = &after[name.len() + 1..];
             }
-            rest = &rest[end..];
             continue;
         }
         let markup = &rest[1..];
@@ -145,18 +196,29 @@ fn scan<'t>(text: &'t [u8], entities: &mut Entities<'t>, document: bool) -> Cost
         } else if let Some(after) = markup.strip_prefix(b"?") {
             past(after, b"?>")
         } else if let Some(after) = markup.strip_prefix(b"!DOCTYPE") {
-            if document {
-                doctype(after, &mut entities.values)
+            if depth.is_none() {
+                doctype(after, entities)
             } else {
                 past(after, b">")
             }
         } else if let Some(after) = markup.strip_prefix(b"!") {
             past(after, b">")
         } else if let Some(after) = markup.strip_prefix(b"/") {
-            scope = scope.saturating_sub(declared.pop().unwrap_or(0));
+            match declared.pop() {
+                Some(own) => scope = scope.saturating_sub(own),
+                None => balanced = false,
+            }
             past(after, b">")
         } else {
             let (tag, after) = start_tag(markup);
+            // Values name entities whose text roxmltree looks up too.
+            for name in references(&markup[..markup.len() - after.len()]) {
+                let referenced = entities.cost(name, depth.unwrap_or(0))?;
+                cost.references = cost
+                    .references
+                    .saturating_add(1)
+                    .saturating_add(referenced.references);
+            }
             cost.pairs = cost.pairs.saturating_add(
                 tag.attributes
                     .saturating_mul(tag.attributes.saturating_sub(1))
@@ -166,13 +228,22 @@ fn scan<'t>(text: &'t [u8], entities: &mut Entities<'t>, document: bool) -> Cost
             // The element's prefix and every prefixed attribute's.
             let lookups = 1 + tag.prefixed;
             cost.work = cost.work.saturating_add(lookups.saturating_mul(within));
-            cost.lookups = cost.lookups.saturating_add(lookups);
+            cost.lin = cost.lin.saturating_add(lookups);
             if tag.declared > 0 {
-                // Each namespace in scope is checked against those declared
-                // and copied into the element's own list.
+                // Each of the parent's namespaces is copied into the
+                // element's own list after a search of the list so far,
+                // which starts at those declared and grows by each: for
+                // `s` in scope, under `s (declared + 1) + s^2` passed.
                 let checks = tag.declared + 1;
-                cost.work = cost.work.saturating_add(checks.saturating_mul(scope));
-                cost.lookups = cost.lookups.saturating_add(checks);
+                cost.work = cost
+                    .work
+                    .saturating_add(checks.saturating_mul(scope))
+                    .saturating_add(scope.saturating_mul(scope));
+                cost.lin = cost
+                    .lin
+                    .saturating_add(checks)
+                    .saturating_add(scope.saturating_mul(2));
+                cost.quad = cost.quad.saturating_add(1);
                 cost.bytes = cost
                     .bytes
                     .saturating_add(scope.saturating_mul(NAMESPACE_BYTES));
@@ -185,7 +256,12 @@ fn scan<'t>(text: &'t [u8], entities: &mut Entities<'t>, document: bool) -> Cost
             after
         };
     }
-    cost
+    // An entity's markup must close what it opens, or roxmltree would
+    // leave what it declares in scope for the document after it.
+    if depth.is_some() && (!balanced || !declared.is_empty()) {
+        return Err(corrupt("an entity's markup is not balanced"));
+    }
+    Ok(cost)
 }
 
 /// The text after the first `end` in `text`, or nothing.
@@ -214,9 +290,9 @@ fn unquoted<'t>(text: &'t [u8], ends: &[u8]) -> &'t [u8] {
     at.map_or(&[], |at| &text[at..])
 }
 
-/// Reads a DOCTYPE after its keyword as roxmltree does, keeping the general
+/// Reads a DOCTYPE after its keyword as roxmltree does, keeping the
 /// entities its internal subset declares, and answers the text after it.
-fn doctype<'t>(text: &'t [u8], values: &mut HashMap<&'t [u8], &'t [u8]>) -> &'t [u8] {
+fn doctype<'t>(text: &'t [u8], entities: &mut Entities<'t>) -> &'t [u8] {
     let rest = unquoted(text, b"[>");
     let mut rest = match rest.split_first() {
         Some((b'[', subset)) => subset,
@@ -226,7 +302,8 @@ fn doctype<'t>(text: &'t [u8], values: &mut HashMap<&'t [u8], &'t [u8]>) -> &'t 
     loop {
         rest = rest.trim_ascii_start();
         rest = if let Some(after) = rest.strip_prefix(b"<!ENTITY") {
-            entity(after, values)
+            entities.declared += 1;
+            entity(after, &mut entities.values)
         } else if let Some(after) = rest.strip_prefix(b"<!--") {
             past(after, b"-->")
         } else if let Some(after) = rest.strip_prefix(b"<?") {
@@ -234,8 +311,10 @@ fn doctype<'t>(text: &'t [u8], values: &mut HashMap<&'t [u8], &'t [u8]>) -> &'t 
         } else if let Some(after) = rest.strip_prefix(b"]") {
             let after = after.trim_ascii_start();
             return after.strip_prefix(b">").unwrap_or(after);
-        } else if rest.starts_with(b"<!") {
-            unquoted(&rest[2..], b">").get(1..).unwrap_or_default()
+        } else if let Some(after) = rest.strip_prefix(b"<!") {
+            // roxmltree skips any other declaration to its first `>`,
+            // quoted or not.
+            past(after, b">")
         } else {
             // roxmltree refuses anything else; read on as markup.
             return rest;
@@ -243,16 +322,13 @@ fn doctype<'t>(text: &'t [u8], values: &mut HashMap<&'t [u8], &'t [u8]>) -> &'t 
     }
 }
 
-/// Reads an entity declaration after its keyword, keeping a general one's
-/// literal value, and answers the text after it.
+/// Reads an entity declaration after its keyword, keeping its literal
+/// value, and answers the text after it.
 fn entity<'t>(text: &'t [u8], values: &mut HashMap<&'t [u8], &'t [u8]>) -> &'t [u8] {
     let rest = text.trim_ascii_start();
-    let parameter = rest.starts_with(b"%");
-    let rest = if parameter {
-        rest[1..].trim_ascii_start()
-    } else {
-        rest
-    };
+    let rest = rest
+        .strip_prefix(b"%")
+        .map_or(rest, <[u8]>::trim_ascii_start);
     let name_end = rest
         .iter()
         .position(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'>'))
@@ -263,9 +339,9 @@ fn entity<'t>(text: &'t [u8], values: &mut HashMap<&'t [u8], &'t [u8]>) -> &'t [
         && (quote == b'"' || quote == b'\'')
         && let Some(end) = literal.iter().position(|&byte| byte == quote)
     {
-        if !parameter {
-            values.entry(name).or_insert(&literal[..end]);
-        }
+        // roxmltree keeps parameter entities with the general ones, and a
+        // general reference finds whichever of the name came first.
+        values.entry(name).or_insert(&literal[..end]);
         return unquoted(&literal[end + 1..], b">")
             .get(1..)
             .unwrap_or_default();

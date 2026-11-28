@@ -66,6 +66,11 @@ impl Pin {
         }))
     }
 
+    /// The bytes pinned, fewer than asked for when the source ended first.
+    pub(super) const fn len(&self) -> u64 {
+        self.len
+    }
+
     /// A reader of `source` from its start that holds its head to the pin.
     pub(super) fn reader(self: &Arc<Self>, source: &Shared) -> BufReader<Pinned> {
         BufReader::with_capacity(
@@ -125,7 +130,12 @@ impl Pinned {
         checked
     }
 
+    /// Where the reader stands: after a failed block, at its start, the
+    /// last offset checked, however far the read of it went.
     fn position(&self) -> u64 {
+        if self.failed {
+            return self.pin.len.min((self.loaded * BLOCK) as u64);
+        }
         self.inner.position - (self.block.len() - self.served) as u64
     }
 }

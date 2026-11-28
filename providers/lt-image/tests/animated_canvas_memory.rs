@@ -8,7 +8,7 @@
 #[path = "../../../fixtures/large-stills/allocation.rs"]
 mod allocation;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use allocation::{LIVE, PEAK};
@@ -58,6 +58,31 @@ impl ByteSource for Unsized {
 
     fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<usize, ReadError> {
         Memory(Arc::clone(&self.0)).read_at(offset, bytes)
+    }
+}
+
+/// Which file a read serves, by its count from 1, or none for the end.
+type Plan = fn(usize) -> Option<usize>;
+
+/// A source of no known length whose reads each serve the file `plan`
+/// names.
+struct Scripted {
+    reads: AtomicUsize,
+    files: Vec<Vec<u8>>,
+    plan: Plan,
+}
+
+impl ByteSource for Scripted {
+    fn len(&self) -> Option<u64> {
+        None
+    }
+
+    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<usize, ReadError> {
+        let read = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some(file) = (self.plan)(read) else {
+            return Ok(0);
+        };
+        Memory(Arc::new(Mutex::new(self.files[file].clone()))).read_at(offset, bytes)
     }
 }
 
@@ -404,6 +429,67 @@ fn metadata_added_after_open_is_refused_before_it_is_gathered() {
             report.push_str(&format!(
                 "{name}: {decoded:?}, declared {declared}, held {held}\n"
             ));
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
+
+/// A GIF's extensions are pinned as far as the walk that priced them read,
+/// through the byte that ends them, or the GIF opens as no animation. A
+/// source that served the pin short of that walk and then 40 MiB each of
+/// XMP and ICC held 159.7 MiB against 1 MiB declared; one cut short in its
+/// extensions for both walks, then grown, held as much.
+#[test]
+fn a_gif_head_read_short_is_never_read_past_unchecked() {
+    let _turn = serial();
+    let small = growing_gif((4, 4), &[(4, 4), (4, 4)]);
+    let mut gathered = small[..13 + 6].to_vec();
+    gathered.extend(application(b"XMP DataXMP", 40 << 20));
+    gathered.extend(application(b"ICCRGBG1012", 40 << 20));
+    gathered.extend_from_slice(&small[13 + 6..]);
+    let cut = gathered[..13 + 6 + 100].to_vec();
+    // Reads: the sniff, the first walk, the pin, the second walk, then the
+    // decoder. The pin meets an end after the screen; the cut GIF serves
+    // both walks and the pin, and grows for the decoder.
+    let cases: [(&str, Vec<Vec<u8>>, Plan); 2] = [
+        (
+            "pinned short",
+            vec![small, gathered[..13].to_vec(), gathered.clone()],
+            |read| match read {
+                3 => Some(1),
+                4 => None,
+                7.. => Some(2),
+                _ => Some(0),
+            },
+        ),
+        ("cut in its extensions", vec![cut, gathered], |read| {
+            Some(usize::from(read >= 7))
+        }),
+    ];
+    let mut report = String::new();
+    for (name, files, plan) in cases {
+        let source = Scripted {
+            reads: AtomicUsize::new(0),
+            files,
+            plan,
+        };
+        let baseline = LIVE.load(Ordering::Relaxed);
+        PEAK.store(baseline, Ordering::Relaxed);
+        let opened = AnimatedProvider::default()
+            .open(Box::new(source))
+            .map(|mut session| {
+                session
+                    .describe()
+                    .map(|described| described.peak_working_set)
+            });
+        let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+        println!("{name}: {opened:?}, held {held}");
+        let refused = match name {
+            "pinned short" => matches!(opened, Err(ProviderError::Corrupt(_))),
+            _ => matches!(opened, Err(ProviderError::Unsupported)),
+        };
+        if !refused || held > 1 << 20 {
+            report.push_str(&format!("{name}: {opened:?}, held {held}\n"));
         }
     }
     assert!(report.is_empty(), "{report}");

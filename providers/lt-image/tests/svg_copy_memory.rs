@@ -2,7 +2,8 @@
 //! before usvg builds them, as a counting allocator measures it: a pattern
 //! shadowed by a copy that shares its id, `use` fan-outs within a pattern
 //! nothing uses or one copied out of `metadata`, and the text nodes of
-//! every copy of text.
+//! every copy of text, and the list of what `feImage` elements link to
+//! that usvg gathers as it breaks recursive ones.
 
 #[path = "../../../fixtures/large-stills/allocation.rs"]
 mod allocation;
@@ -69,6 +70,13 @@ fn copies_past_the_credit_are_refused_before_usvg_builds_them() {
     };
     let long = format!("<text>{}</text>", "a".repeat(1 << 16));
     let split = format!("<text>{}</text>", "a<!-- -->".repeat(400));
+    // 400 `feImage` elements linking to an element whose filter list
+    // names their parent 20,000 times: usvg gathers 8,000,000 node ids.
+    let gathered = svg_of(&format!(
+        r##"<defs><g id="r" filter="{}"/></defs><g id="f">{}</g>"##,
+        "url(#f) ".repeat(20_000),
+        r##"<feImage href="#r"/>"##.repeat(400),
+    ));
     let mut report = String::new();
     for (name, svg) in [
         ("a pattern shadowed by a copy", shadowed),
@@ -86,6 +94,7 @@ fn copies_past_the_credit_are_refused_before_usvg_builds_them() {
         ),
         ("copies of a long text", text(&long, &[10, 10, 10, 4])),
         ("copies of split text", text(&split, &[10, 10, 10, 2])),
+        ("what feImage elements link to, gathered", gathered),
     ] {
         let credit = SvgProvider::input_credit(svg.len() as u64);
         let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));

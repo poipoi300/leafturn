@@ -1400,6 +1400,66 @@ fn a_property_of_inherit_takes_the_value_usvg_gives_it_in_recursive_fixes() {
 }
 
 #[test]
+fn an_inherit_keeps_the_importance_of_what_it_copies() {
+    // usvg copies an `!important` value into an `inherit`, which the
+    // element's own `style` then leaves in place: 1,200 rects filled with a
+    // pattern of 400 held 155.6 MB against 17.5 MB.
+    let pattern = format!(
+        r#"<defs><pattern id="p" width="1" height="1">{}</pattern></defs>"#,
+        r#"<rect width="1" height="1"/>"#.repeat(400)
+    );
+    for (sheet, group, rect) in [
+        (
+            "",
+            r#"style="fill:url(#p) !important""#,
+            r#"fill="inherit" style="fill:none""#,
+        ),
+        (
+            "",
+            r#"style="fill:url(#p) !important""#,
+            r#"style="fill:inherit;fill:none""#,
+        ),
+        (
+            "<style>#a{fill:url(#p) !important} rect{fill:inherit}</style>",
+            r#"id="a""#,
+            r#"style="fill:none""#,
+        ),
+    ] {
+        let svg = svg_of(&format!(
+            r#"{sheet}{pattern}<g {group}>{}</g>"#,
+            format!(r#"<rect width="5" height="5" {rect}/>"#).repeat(1200)
+        ));
+        assert_eq!(
+            within(5.0, svg),
+            Some(Err(ProviderError::LimitExceeded(Limit::Memory))),
+            "{rect}"
+        );
+    }
+    // Recursive fixes follow the value kept: 9.6 s.
+    let svg = svg_of(&format!(
+        r##"<defs><g id="big">{}</g><pattern id="p" style="fill:url(#p) !important"><g style="fill:url(#big) !important">{}</g>{}</pattern></defs>"##,
+        "<g/>".repeat(2000),
+        r#"<g fill="inherit" style="fill:none"/>"#.repeat(400),
+        r#"<g fill="inherit" style="fill:none"/>"#.repeat(300),
+    ));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+    // So does every `feImage` reading a filter list, here its parent's
+    // copied: past 15 s.
+    let svg = svg_of(&format!(
+        r##"<defs><g style="filter:{} !important"><g id="r" filter="inherit" style="filter:none"/></g><feImage id="fi" href="#r"/></defs><filter id="u">{}</filter>"##,
+        "blur(1px) ".repeat(200_000),
+        r##"<use href="#fi"/>"##.repeat(400),
+    ));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
 fn every_fe_image_reads_the_filter_list_of_what_it_names() {
     // 400 `feImage` elements in a filter no one uses, naming an element
     // with a 2 MB filter list: 200 took 12.5 s.
@@ -1461,4 +1521,45 @@ fn every_prefix_is_looked_up_among_every_namespace_in_scope() {
         within(2.0, svg_of(&nested)),
         Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
     );
+}
+
+#[test]
+fn namespace_lists_are_held_while_usvg_converts() {
+    // 700 nested elements that each declare a namespace hold 2 MB of
+    // roxmltree's lists, beside copies of a rect that the survey prices.
+    let chain = |colon: &str, copies: usize| {
+        let open: String = (0..700)
+            .map(|level| format!(r#"<g xmlns{colon}n{level}="u">"#))
+            .collect();
+        let close = "</g>".repeat(700);
+        svg_of(&format!(
+            r##"{open}{close}<g id="l0"><rect width="1" height="1"/></g><g id="l1">{}</g><g id="l2">{}</g><g id="l3">{}</g>"##,
+            r##"<use href="#l0"/>"##.repeat(10),
+            r##"<use href="#l1"/>"##.repeat(10),
+            r##"<use href="#l2"/>"##.repeat(copies)
+        ))
+    };
+    // The same text with no namespaces declared, as many copies as it
+    // opens with, then with the namespaces those copies no longer fit.
+    let opens = |copies| open(&chain("_", copies)).is_ok();
+    let (mut fits, mut over) = (1, 2);
+    while opens(over) {
+        (fits, over) = (over, over * 2);
+    }
+    while over - fits > 1 {
+        let middle = (fits + over) / 2;
+        if opens(middle) {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    assert!(matches!(
+        open(&chain("_", over)),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    ));
+    assert!(matches!(
+        open(&chain(":", fits)),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    ));
 }

@@ -593,8 +593,7 @@ fn layout(body: &str) -> (f32, bool, bool) {
     let document = parsed(&text);
     let mut survey = surveying(&document);
     let node = document.root_element().first_element_child().unwrap();
-    let declared = survey.cascade(node).unwrap().declared;
-    let mut inherited = inherit(Inherited::default(), &declared, survey.percent);
+    let mut inherited = survey.hands(Inherited::default(), node).unwrap();
     survey
         .layout(node, Inherited::default(), &mut inherited)
         .unwrap();
@@ -678,11 +677,20 @@ fn bound_of(text: &str) -> Bound {
 }
 
 fn attributes<'a>(node: Node<'a, '_>) -> Declared<'a> {
-    let mut declared = [None; 19];
+    let mut declarations = Vec::new();
     for attribute in node.attributes() {
-        declare(&mut declared, attribute.name(), attribute.value(), false);
+        declare(
+            &mut declarations,
+            attribute.name(),
+            attribute.value(),
+            false,
+            true,
+        );
     }
-    declared
+    settle(&declarations, Ancestry::None).map(|outcome| match outcome {
+        Outcome::Fixed(value) => Some(value),
+        _ => None,
+    })
 }
 
 fn bound(skewed: bool, scale: f32, shift: f32) -> Bound {
@@ -2141,4 +2149,40 @@ fn every_parse_reads_each_attribute_and_a_use_looks_its_link_up() {
     // Each attribute is read once, and twice more for the link.
     let attributes: String = (0..100).map(|at| format!(r#" a{at}="""#)).collect();
     assert_eq!(each(&attributes) - each(""), 100 * 3 * ATTRIBUTE_NANOS);
+}
+
+#[test]
+fn what_inherit_resolves_to_in_place_is_found_once_for_each_ancestor() {
+    // 100,000 copies of an element linking to one 1,000 groups deep with
+    // nothing declared between: a search up the groups for each took
+    // seconds, and a frame for each group.
+    let deep = format!(
+        r#"<defs>{}<g id="x"/>{}</defs>"#,
+        "<g>".repeat(1000),
+        "</g>".repeat(1000)
+    );
+    let body = format!(
+        r##"{deep}<defs><g id="k">{}</g></defs>{}"##,
+        r##"<rect fill="url(#x)"/>"##.repeat(50),
+        (0..2000)
+            .map(|at| format!(r##"<use id="u{at}" href="#k"/>"##))
+            .collect::<String>()
+    );
+    let text = document(&body);
+    let document = parsed(&text);
+    // On the stack conversion runs on.
+    let took = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(super::super::STACK_BYTES)
+            .spawn_scoped(scope, || {
+                let mut survey = surveying(&document);
+                let start = std::time::Instant::now();
+                survey.fixes(document.root_element(), u64::MAX).unwrap();
+                start.elapsed()
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    assert!(took.as_secs_f64() < 2.0, "{took:?}");
 }

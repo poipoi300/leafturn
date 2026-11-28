@@ -701,8 +701,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             }
             for child in node.children() {
                 if self.tree.kept.contains(&child.id()) {
-                    let declared = self.cascade(child)?.declared;
-                    stack.push((child, self.hands(inherited, &declared)));
+                    stack.push((child, self.hands(inherited, child)?));
                 }
             }
         }

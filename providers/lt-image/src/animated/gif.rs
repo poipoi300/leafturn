@@ -12,7 +12,7 @@
 //! sub-block at a time, so the scan prices them ([`Extensions`]), and
 //! every decoder reads them through a [`Pin`] of the bytes priced.
 
-use std::io::{BufReader, Read, Seek};
+use std::io::{self, BufReader, Read, Seek};
 use std::sync::Arc;
 
 use gif::{
@@ -68,6 +68,8 @@ pub(super) struct Extensions {
     peak: u64,
     /// Where the walk stopped: past the byte that ends the extensions.
     end: u64,
+    /// What stopped it: that byte, or the stream's failure or end.
+    ended: Option<io::Error>,
 }
 
 impl Extensions {
@@ -75,7 +77,7 @@ impl Extensions {
     /// goes.
     pub(super) fn walk(reader: &mut BufReader<impl Read + Seek>) -> Self {
         let mut extensions = Self::default();
-        let _ = extensions.header(reader);
+        extensions.ended = extensions.header(reader).err();
         extensions.end = reader.stream_position().unwrap_or(u64::MAX);
         extensions
     }
@@ -85,18 +87,18 @@ impl Extensions {
         self.peak
     }
 
-    fn header(&mut self, reader: &mut BufReader<impl Read + Seek>) -> Option<()> {
+    fn header(&mut self, reader: &mut BufReader<impl Read + Seek>) -> io::Result<()> {
         let mut screen = [0; 13];
-        reader.read_exact(&mut screen).ok()?;
+        reader.read_exact(&mut screen)?;
         if screen[10] & 0x80 != 0 {
             let colors = 2i64 << (screen[10] & 7);
-            reader.seek_relative(3 * colors).ok()?;
+            reader.seek_relative(3 * colors)?;
         }
         while byte(reader)? == 0x21 {
             let label = byte(reader)?;
             self.extension(reader, label == 0xff)?;
         }
-        Some(())
+        Ok(())
     }
 
     /// One extension: its sub-blocks, up to the terminator. The first of
@@ -105,27 +107,27 @@ impl Extensions {
         &mut self,
         reader: &mut BufReader<impl Read + Seek>,
         application: bool,
-    ) -> Option<()> {
+    ) -> io::Result<()> {
         let mut kind = None;
         let mut named = !application;
         loop {
             let len = byte(reader)?;
             if len == 0 {
-                return Some(());
+                return Ok(());
             }
             if named {
                 if let Some(kind) = kind {
                     self.gather(kind, u64::from(len));
                 }
-                reader.seek_relative(i64::from(len)).ok()?;
+                reader.seek_relative(i64::from(len))?;
                 continue;
             }
             named = true;
             let mut name = [0; 11];
             if len == 11 {
-                reader.read_exact(&mut name).ok()?;
+                reader.read_exact(&mut name)?;
             } else {
-                reader.seek_relative(i64::from(len)).ok()?;
+                reader.seek_relative(i64::from(len))?;
             }
             kind = match &name {
                 XMP => {
@@ -191,10 +193,14 @@ impl Plane {
     }
 }
 
-fn byte(reader: &mut impl Read) -> Option<u8> {
+fn byte(reader: &mut impl Read) -> io::Result<u8> {
     let mut byte = [0];
-    reader.read_exact(&mut byte).ok()?;
-    Some(byte[0])
+    reader.read_exact(&mut byte)?;
+    Ok(byte[0])
+}
+
+fn changed() -> ProviderError {
+    ProviderError::Corrupt("the GIF changed as it opened".into())
 }
 
 /// Reads the logical screen, frame metadata and loop count. `None` when a
@@ -204,17 +210,39 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     // The decoder gathers these as it opens, so a GIF whose buffers alone
     // pass the budget opens as a still before they are allocated.
     let walked = Extensions::walk(&mut source.reader());
+    match walked.ended {
+        None => {}
+        // A GIF cut short before its first image holds no frame.
+        Some(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Some(error) => return Err(super::super::io_error(error)),
+    }
     if walked.peak().saturating_add(super::MARGIN) > super::MAX_WORKING_SET {
         return Ok(None);
     }
-    // Every decoder reads the bytes walked as they were, here too.
-    // The bytes the walk read, whether or not the source knows its length.
+    // Every decoder reads the bytes walked as they were, here too: the
+    // bytes the walk read, whether or not the source knows its length, up
+    // to the byte that ended the extensions, which the second walk must
+    // meet where the first did.
     let pin = Pin::of(source, walked.end)?;
+    if pin.len() < walked.end {
+        return Err(changed());
+    }
     let extensions = Extensions::walk(&mut pin.reader(source));
+    match extensions.ended {
+        None => {}
+        // A block that hashes otherwise, or a source now shorter.
+        Some(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            return Err(changed());
+        }
+        Some(error) => return Err(super::super::io_error(error)),
+    }
     if (extensions.peak(), extensions.end) != (walked.peak(), walked.end) {
-        return Err(ProviderError::Corrupt(
-            "the GIF changed as it opened".into(),
-        ));
+        return Err(changed());
     }
     let extensions = extensions.peak();
     let mut options = options();

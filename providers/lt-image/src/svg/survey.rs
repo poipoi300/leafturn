@@ -247,7 +247,7 @@ const RESOURCES: [&str; 7] = [
 ];
 
 /// One declared value and whether it was `!important`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Value<'a> {
     text: &'a str,
     important: bool,
@@ -255,6 +255,92 @@ struct Value<'a> {
 
 /// The cascaded values of [`PROPERTIES`] on one element.
 type Declared<'a> = [Option<Value<'a>>; 19];
+
+/// The properties usvg resolves `inherit` for from the parent alone, not
+/// the nearest ancestor that holds one, by their place in
+/// [`Inherited::local`].
+const LOCAL: [usize; 4] = [CLIP_PATH, MASK, FILTER, BASELINE_SHIFT];
+
+/// Whether usvg resolves `inherit` for a property from the nearest ancestor
+/// that holds it: every one but those [`LOCAL`] and `transform`, which
+/// takes no `inherit`.
+const fn inheritable(index: usize) -> bool {
+    !matches!(
+        index,
+        CLIP_PATH | MASK | FILTER | BASELINE_SHIFT | TRANSFORM
+    )
+}
+
+/// What the ancestor an `inherit` resolves to holds of a property: none,
+/// or a value, `!important` or not, whose importance the copy keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ancestry {
+    None,
+    Plain,
+    Important,
+}
+
+/// What a property holds on an element once usvg's parse has cascaded it.
+#[derive(Clone, Copy, Debug)]
+enum Outcome<'a> {
+    /// Nothing, so that a child's `inherit` passes it by.
+    Absent,
+    /// A value of its own.
+    Fixed(Value<'a>),
+    /// A copy of the ancestor's, `!important` as that was.
+    Ancestor,
+    /// The default usvg puts in for an `inherit` with no ancestor to copy:
+    /// what an element holds that declares nothing, never `!important`.
+    Fallback,
+}
+
+impl Outcome<'_> {
+    /// Whether a later declaration leaves it in place.
+    fn important(self, ancestry: Ancestry) -> bool {
+        match self {
+            Outcome::Fixed(value) => value.important,
+            Outcome::Ancestor => ancestry == Ancestry::Important,
+            Outcome::Absent | Outcome::Fallback => false,
+        }
+    }
+}
+
+/// One declaration the cascade applies to a property, by its index, and
+/// whether it is an attribute, which only the first of a name sets.
+#[derive(Clone, Copy)]
+struct Declaration<'a> {
+    index: usize,
+    value: Value<'a>,
+    attribute: bool,
+}
+
+/// What usvg's parse makes of `declarations` in order, for each property,
+/// where the ancestor an `inherit` copies holds `ancestry`.
+fn settle<'a>(declarations: &[Declaration<'a>], ancestry: Ancestry) -> [Outcome<'a>; 19] {
+    let mut settled = [Outcome::Absent; 19];
+    for declaration in declarations {
+        let slot = &mut settled[declaration.index];
+        let new = if declaration.value.text == "inherit" && declaration.index != TRANSFORM {
+            match ancestry {
+                Ancestry::Plain | Ancestry::Important => Outcome::Ancestor,
+                // usvg has no default family, and adds nothing.
+                Ancestry::None if declaration.index == FONT_FAMILY => continue,
+                Ancestry::None => Outcome::Fallback,
+            }
+        } else {
+            Outcome::Fixed(declaration.value)
+        };
+        let replaces = if declaration.attribute {
+            matches!(slot, Outcome::Absent)
+        } else {
+            !slot.important(ancestry)
+        };
+        if replaces {
+            *slot = new;
+        }
+    }
+    settled
+}
 
 /// Text of the document or its style sheets, compared and hashed by where
 /// it lies rather than by what it says. Every element inherits the same
@@ -284,6 +370,14 @@ impl Hash for Spelled<'_> {
 struct Inherited<'a> {
     /// The ids its fill, stroke and markers name.
     refs: [Option<Spelled<'a>>; 5],
+    /// By bit, the properties its nearest ancestor holding one holds, of
+    /// those [`inheritable`], and of those, the ones it holds
+    /// `!important`, which an `inherit` copies.
+    present: u32,
+    important: u32,
+    /// Its parent's own values of the properties [`LOCAL`], with whether
+    /// each is `!important`, which an `inherit` copies.
+    local: [Option<(Spelled<'a>, bool)>; 4],
     /// Whether its stroke paints.
     stroked: bool,
     /// The bits of its stroke width and font size in user units, so the
@@ -335,6 +429,9 @@ impl Default for Inherited<'_> {
     fn default() -> Self {
         Self {
             refs: [None; 5],
+            present: 0,
+            important: 0,
+            local: [None; 4],
             stroked: false,
             width: 1f32.to_bits(),
             font: DEFAULT_FONT_SIZE.to_bits(),
@@ -445,7 +542,12 @@ impl Bound {
 /// An element's cascade and what cascading it costs.
 #[derive(Clone, Copy)]
 struct Cascade<'a> {
+    /// The values where no ancestor holds the properties an `inherit`
+    /// would copy.
     declared: Declared<'a>,
+    /// By bit, the properties an `inherit` is declared for, whose values
+    /// [`Survey::outcomes`] holds for each ancestry.
+    inherits: u32,
     /// Bytes of the declarations usvg copies onto the element.
     copies: u64,
     /// Element tests matching the style sheet makes, each time usvg parses
@@ -585,8 +687,9 @@ fn price_within(
     if bytes > budget {
         return Err(too_big());
     }
-    // Once usvg's tree is known to fit, which bounds the walk.
-    survey.fixes(document.root_element())?;
+    // Once usvg's tree is known to fit, which bounds the walk, with the
+    // room left beside it.
+    survey.fixes(document.root_element(), budget - bytes)?;
     Ok(bytes)
 }
 
@@ -615,8 +718,9 @@ enum Edge {
 }
 
 impl Edge {
-    /// The reference properties an element follows itself, by index.
-    const OWN: [(usize, Self); 3] = [(5, Self::ClipPath), (6, Self::Mask), (7, Self::Filter)];
+    /// The reference properties an element follows itself, by their place
+    /// in [`LOCAL`].
+    const OWN: [(usize, Self); 3] = [(0, Self::ClipPath), (1, Self::Mask), (2, Self::Filter)];
 
     /// Whether conversion follows this edge to an element named `name`.
     fn reaches(self, name: &str) -> bool {
@@ -653,6 +757,9 @@ struct Survey<'a, 'input> {
     /// What each element hands its children, by element.
     contexts: HashMap<NodeId, Inherited<'a>>,
     cascades: HashMap<NodeId, Cascade<'a>>,
+    /// The values of a property an element declares `inherit` for, by
+    /// element and property, for each [`Ancestry`].
+    outcomes: HashMap<(NodeId, usize), [Outcome<'a>; 3]>,
     /// Geometry, by element and the bits of the font size it resolves `em`
     /// against.
     shapes: HashMap<(NodeId, u32), Shape>,
@@ -726,6 +833,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             instances: HashMap::new(),
             contexts: HashMap::new(),
             cascades: HashMap::new(),
+            outcomes: HashMap::new(),
             shapes: HashMap::new(),
             laid: HashMap::new(),
             layouts: HashMap::new(),
@@ -780,7 +888,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         self.spend(tree::parse_nanos(node))?;
         let cascade = self.cascade(node)?;
         self.work(cascade.work)?;
-        let inherited = self.hands(parent, &cascade.declared);
+        let inherited = self.hands(parent, node)?;
         let mut inherited = placed(inherited, node, &cascade.declared, self.percent);
         // usvg lays out only the text it keeps, never one within another.
         if name == "text" && self.tree.kept.contains(&node.id()) {
@@ -792,7 +900,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         let textual = TEXTUAL.contains(&name) && inherited.text;
         let mut bytes = parsed(node, &cascade)
             .saturating_add(self.tref(node)?)
-            .saturating_add(self.own(node, &cascade.declared, depth)?)
+            .saturating_add(self.own(node, &inherited, depth)?)
             .saturating_add(self.geometry(node, &inherited)?);
         // usvg parses the dash list again for each stroke it resolves, and
         // keeps a copy in each.
@@ -1242,8 +1350,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         let mut stack = vec![(node, parent)];
         while let Some((element, parent)) = stack.pop() {
             self.walked += 1;
-            let declared = self.cascade(element)?.declared;
-            let own = self.hands(parent, &declared);
+            let own = self.hands(parent, element)?;
             let font = f32::from_bits(own.font);
             largest = largest.max(font);
             // usvg parses each of these lists for every copy it lays out.
@@ -1265,8 +1372,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             carry += list("dx").sum::<f32>()
                 + list("dy").sum::<f32>()
                 + 2.0 * list("textLength").sum::<f32>();
-            carry += declared[BASELINE_SHIFT]
-                .map_or(0.0, |value| baseline_shift(value.text, font, percent));
+            carry += own.local[3].map_or(0.0, |(value, _)| baseline_shift(value.0, font, percent));
             rotated |= tree::attribute(element, "rotate").is_some();
             lengths |= tree::attribute(element, "textLength").is_some();
             adjusted |= stretches(element);
@@ -1332,16 +1438,20 @@ impl<'a, 'input> Survey<'a, 'input> {
         Ok(shape.points.saturating_mul(POINT_BYTES))
     }
 
-    /// The clip paths, masks and filters `node` converts for itself.
+    /// The clip paths, masks and filters `node` converts for itself, which
+    /// it hands its children as `handed`.
     fn own(
         &mut self,
         node: Node<'a, 'input>,
-        declared: &Declared<'a>,
+        handed: &Inherited<'a>,
         depth: usize,
     ) -> Result<u64, ProviderError> {
         let mut bytes = 0u64;
-        for (index, edge) in Edge::OWN {
-            for id in declared[index].iter().flat_map(|value| urls(value.text)) {
+        for (slot, edge) in Edge::OWN {
+            for id in handed.local[slot]
+                .iter()
+                .flat_map(|(value, _)| urls(value.0))
+            {
                 let resource = self.reference(id, node, edge, depth)?;
                 bytes = bytes.saturating_add(resource.bytes);
             }
@@ -1541,14 +1651,14 @@ impl<'a, 'input> Survey<'a, 'input> {
         let mut bytes = 0u64;
         // A clip path or mask can be clipped or masked in turn.
         if matches!(name, "clipPath" | "mask") {
-            let declared = self.cascade(node)?.declared;
+            let local = self.context(node)?.local;
             let edge = if name == "mask" {
                 Edge::Mask
             } else {
                 Edge::ClipPath
             };
-            let index = if name == "mask" { 6 } else { 5 };
-            for id in declared[index].iter().flat_map(|value| urls(value.text)) {
+            let slot = usize::from(name == "mask");
+            for id in local[slot].iter().flat_map(|(value, _)| urls(value.0)) {
                 bytes = bytes.saturating_add(self.reference(id, node, edge, depth)?.bytes);
             }
         }
@@ -1667,8 +1777,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             }
         }
         for ancestor in path.into_iter().rev() {
-            let declared = self.cascade(ancestor)?.declared;
-            inherited = self.hands(inherited, &declared);
+            inherited = self.hands(inherited, ancestor)?;
             self.contexts.insert(ancestor.id(), inherited);
         }
         Ok(inherited)
@@ -1684,12 +1793,16 @@ impl<'a, 'input> Survey<'a, 'input> {
         if let Some(&cascade) = self.cascades.get(&node.id()) {
             return Ok(cascade);
         }
-        let mut declared = [None; 19];
-        // usvg reads the first attribute of a name, so later ones are
-        // declared first and replaced.
-        for attribute in node.attributes().rev() {
+        let mut declarations = Vec::new();
+        for attribute in node.attributes() {
             if tree::copied(attribute.namespace()) {
-                declare(&mut declared, attribute.name(), attribute.value(), false);
+                declare(
+                    &mut declarations,
+                    attribute.name(),
+                    attribute.value(),
+                    false,
+                    true,
+                );
             }
         }
         let work = Cell::new(0u64);
@@ -1709,10 +1822,11 @@ impl<'a, 'input> Survey<'a, 'input> {
             if matched {
                 for declaration in &rule.declarations {
                     declare(
-                        &mut declared,
+                        &mut declarations,
                         declaration.name,
                         declaration.value,
                         declaration.important,
+                        false,
                     );
                     copies = copies.saturating_add(copied(declaration.name, declaration.value));
                 }
@@ -1721,16 +1835,39 @@ impl<'a, 'input> Survey<'a, 'input> {
         if let Some(style) = node.attribute("style") {
             for declaration in DeclarationTokenizer::from(style) {
                 declare(
-                    &mut declared,
+                    &mut declarations,
                     declaration.name,
                     declaration.value,
                     declaration.important,
+                    false,
                 );
                 copies = copies.saturating_add(copied(declaration.name, declaration.value));
             }
         }
+        let settled = settle(&declarations, Ancestry::None);
+        let declared = settled.map(|outcome| match outcome {
+            Outcome::Fixed(value) => Some(value),
+            _ => None,
+        });
+        let inherits = declarations
+            .iter()
+            .filter(|declaration| {
+                declaration.value.text == "inherit" && declaration.index != TRANSFORM
+            })
+            .fold(0u32, |bits, declaration| bits | 1 << declaration.index);
+        if inherits != 0 {
+            let plain = settle(&declarations, Ancestry::Plain);
+            let important = settle(&declarations, Ancestry::Important);
+            for index in (0..19).filter(|index| inherits & 1 << index != 0) {
+                self.outcomes.insert(
+                    (node.id(), index),
+                    [settled[index], plain[index], important[index]],
+                );
+            }
+        }
         let cascade = Cascade {
             declared,
+            inherits,
             copies,
             work: work.get(),
         };
@@ -1738,11 +1875,64 @@ impl<'a, 'input> Survey<'a, 'input> {
         self.cascades.insert(node.id(), cascade);
         Ok(cascade)
     }
-    /// What an element declaring `declared` hands its children: its
-    /// parent's inherited values with its own applied, the texts among them
-    /// in their one spelling.
-    fn hands(&mut self, parent: Inherited<'a>, declared: &Declared<'a>) -> Inherited<'a> {
-        let mut inherited = inherit(parent, declared, self.percent);
+    /// What `node` hands its children where its parent hands `parent`:
+    /// the parent's inherited values with its own applied, an `inherit`
+    /// resolved as usvg's parse resolves it, the texts among them in their
+    /// one spelling.
+    fn hands(
+        &mut self,
+        parent: Inherited<'a>,
+        node: Node<'a, 'input>,
+    ) -> Result<Inherited<'a>, ProviderError> {
+        let cascade = self.cascade(node)?;
+        let mut own = [None; 19];
+        let mut handed = parent;
+        for (index, slot_value) in own.iter_mut().enumerate() {
+            let bit = 1u32 << index;
+            let local = LOCAL.iter().position(|&each| each == index);
+            let ancestry = match local {
+                Some(slot) => parent.local[slot].map(|(_, important)| important),
+                None => (parent.present & bit != 0).then_some(parent.important & bit != 0),
+            };
+            let ancestry = match ancestry {
+                None => Ancestry::None,
+                Some(false) => Ancestry::Plain,
+                Some(true) => Ancestry::Important,
+            };
+            match self.outcome(node.id(), &cascade, index, ancestry) {
+                Outcome::Fixed(value) => {
+                    *slot_value = Some(value);
+                    if inheritable(index) {
+                        handed.present |= bit;
+                        if value.important {
+                            handed.important |= bit;
+                        } else {
+                            handed.important &= !bit;
+                        }
+                    }
+                }
+                // A local property copies the parent's own value; an
+                // inherited one keeps what the parent hands down.
+                Outcome::Ancestor => {
+                    *slot_value =
+                        local
+                            .and_then(|slot| parent.local[slot])
+                            .map(|(text, important)| Value {
+                                text: text.0,
+                                important,
+                            });
+                }
+                Outcome::Fallback if inheritable(index) => {
+                    handed.present |= bit;
+                    handed.important &= !bit;
+                }
+                Outcome::Fallback | Outcome::Absent => {}
+            }
+            if let Some(slot) = local {
+                handed.local[slot] = slot_value.map(|value| (Spelled(value.text), value.important));
+            }
+        }
+        let mut inherited = inherit(handed, &own, self.percent);
         for slot in inherited
             .refs
             .iter_mut()
@@ -1752,12 +1942,34 @@ impl<'a, 'input> Survey<'a, 'input> {
                 *slot = Some(self.spelling(text.0));
             }
         }
-        if let Some(value) = declared[STROKE_DASHARRAY] {
+        for slot in &mut inherited.local {
+            if let Some((text, important)) = *slot {
+                *slot = Some((self.spelling(text.0), important));
+            }
+        }
+        if let Some(value) = own[STROKE_DASHARRAY] {
             let (values, bytes) = self.dash_list(value.text);
             inherited.dashes = inherited.dashes.max(values);
             inherited.dash_text = inherited.dash_text.max(bytes);
         }
-        inherited
+        Ok(inherited)
+    }
+
+    /// The value of the property at `index` on `node`, whose cascade is
+    /// `cascade`, where the ancestor an `inherit` copies holds `ancestry`.
+    fn outcome(
+        &self,
+        node: NodeId,
+        cascade: &Cascade<'a>,
+        index: usize,
+        ancestry: Ancestry,
+    ) -> Outcome<'a> {
+        if cascade.inherits & 1 << index != 0
+            && let Some(outcomes) = self.outcomes.get(&(node, index))
+        {
+            return outcomes[ancestry as usize];
+        }
+        cascade.declared[index].map_or(Outcome::Absent, Outcome::Fixed)
     }
 
     /// The values usvg parses of the dash list `text`, as many as it reads
@@ -1862,13 +2074,22 @@ fn copied(name: &str, value: &str) -> u64 {
         .saturating_mul(copies)
 }
 
-/// Records one declaration of a cascaded property; `marker` sets all three
-/// markers and `font` the font's size and family.
-fn declare<'a>(declared: &mut Declared<'a>, name: &str, text: &'a str, important: bool) {
+/// Records one declaration of a cascaded property, an attribute's when
+/// `attribute`; `marker` sets all three markers and `font` the font's size
+/// and family.
+fn declare<'a>(
+    declarations: &mut Vec<Declaration<'a>>,
+    name: &str,
+    text: &'a str,
+    important: bool,
+    attribute: bool,
+) {
     let mut set = |index: usize, text: &'a str| {
-        if declared[index].is_none_or(|value| !value.important) {
-            declared[index] = Some(Value { text, important });
-        }
+        declarations.push(Declaration {
+            index,
+            value: Value { text, important },
+            attribute,
+        });
     };
     match name {
         "marker" => {

@@ -111,14 +111,14 @@ fn a_failed_last_block_serves_nothing_more_and_keeps_its_place() {
     let mut inner = pin.reader(&source).into_inner();
     let mut first = vec![0; BLOCK];
     inner.read_exact(&mut first).unwrap();
-    // The short last block fails: its place is still told, without the
-    // block, and every later read fails too.
+    // The short last block fails: the place told stays at its start, the
+    // last offset checked, and every later read fails too.
     let mut next = [0];
     assert_eq!(
         inner.read(&mut next).unwrap_err().kind(),
         ErrorKind::InvalidData
     );
-    assert_eq!(inner.stream_position().unwrap(), BLOCK as u64 + 10);
+    assert_eq!(inner.stream_position().unwrap(), BLOCK as u64);
     bytes.lock().unwrap()[BLOCK + 5] ^= 1;
     assert_eq!(
         inner.read(&mut next).unwrap_err().kind(),

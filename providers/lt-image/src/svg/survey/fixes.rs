@@ -16,19 +16,24 @@
 //! resources, or within what their links name, that link to a resource of
 //! the kind. A property of `inherit` takes the value usvg's parse gave it:
 //! a fill's or stroke's nearest ancestor's in the tree, a copy's within the
-//! `use`, and a clip path's, mask's or filter's parent's.
+//! `use`, and a clip path's, mask's or filter's parent's, and with it
+//! whether that was `!important`, which a later declaration of the
+//! element's own leaves in place.
 //!
 //! usvg then reads, for every `feImage` of its tree, the filter list of
-//! the element it links to whole, in one pass.
+//! the element it links to whole, in one pass, and gathers that element
+//! once for every name in the list that is the `feImage`'s parent's id,
+//! into one list of them all.
 
 use std::collections::{HashMap, HashSet};
 
 use lt_format_api::{Limit, ProviderError};
 use resvg::usvg::roxmltree::{Node, NodeId};
+use svgtypes::{FilterValue, FilterValueListParser};
 
 use super::{
-    CLIP_PATH, FILL, FILTER, HREF_NANOS, MASK, MAX_DEPTH, MAX_NANOS, STROKE, Survey, too_big, tree,
-    urls,
+    Ancestry, CLIP_PATH, FILL, FILTER, HREF_NANOS, MASK, MAX_DEPTH, MAX_NANOS, Outcome, STROKE,
+    Survey, too_big, tree, urls,
 };
 
 /// Nanoseconds usvg takes per element of its tree on one of these walks:
@@ -69,8 +74,10 @@ struct Within {
     /// each, and the links back it may find there.
     pass: u64,
     found: u64,
-    /// The time to read the filter lists the `feImage` elements link to.
+    /// The time to read the filter lists the `feImage` elements link to,
+    /// and the elements usvg gathers from them.
     images: u64,
+    gathered: u64,
 }
 
 impl Within {
@@ -83,32 +90,68 @@ impl Within {
         self.pass = self.pass.saturating_add(other.pass);
         self.found = self.found.saturating_add(other.found);
         self.images = self.images.saturating_add(other.images);
+        self.gathered = self.gathered.saturating_add(other.gathered);
     }
 }
 
-/// A value `inherit` resolves to, compared by where it lies.
-type Context = Option<(usize, usize)>;
+/// A value usvg's tree holds of a property, with whether it is
+/// `!important`; none for none, or for the default an `inherit` with no
+/// value to copy puts in, which links nowhere.
+type Resolved<'a> = Option<(&'a str, bool)>;
 
-fn context(value: Option<&str>) -> Context {
-    value.map(|value| (value.as_ptr() as usize, value.len()))
+/// Text compared by where it lies.
+type At = (usize, usize);
+
+fn at(text: &str) -> At {
+    (text.as_ptr() as usize, text.len())
 }
 
-/// One walk's state: what each element with an id holds, by whether it
-/// lies within text, whether its links were followed and what `inherit`
-/// resolves to there, the targets of `use` elements being copied, and the
-/// values elements hold in place, by property.
+/// Where an element lies: within text, its links followed, what `inherit`
+/// resolves to there, and its parent's id in usvg's tree, which a copy
+/// has none of.
+type Key = (NodeId, bool, bool, Option<(At, bool)>, At);
+
+/// One walk's state: what each element with an id holds, by where it lies,
+/// the targets of `use` elements being copied, what each element holds in
+/// place by property, with what it hands its children, and the times an
+/// element's filter list names an id.
 struct Walk<'a> {
     property: usize,
     kind: &'static str,
-    known: HashMap<(NodeId, bool, bool, Context), Within>,
+    known: HashMap<Key, Within>,
     open: HashSet<NodeId>,
-    placed: HashMap<(NodeId, usize), Option<&'a str>>,
+    placed: HashMap<(NodeId, usize), (Resolved<'a>, Resolved<'a>)>,
+    named: HashMap<(NodeId, At), u64>,
 }
+
+/// Bytes of a node id in usvg's tree.
+const NODE_ID_BYTES: u64 = 4;
 
 /// Whether a property is inherited, so that `inherit` takes the nearest
 /// ancestor's value rather than the parent's.
 const fn inherited(property: usize) -> bool {
     matches!(property, FILL | STROKE)
+}
+
+/// Where in usvg's tree a walk meets an element: within a `text` element,
+/// where `inherit` resolves to `inherit`; with its links followed, or only
+/// read; within what a `use` copies, which holds no ids; and with the id
+/// of its parent there.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    textual: bool,
+    follow: bool,
+    copy: bool,
+    parent: &'a str,
+}
+
+/// How a parent of `inherit`'s value hands it on.
+const fn ancestry(inherit: Resolved) -> Ancestry {
+    match inherit {
+        None => Ancestry::None,
+        Some((_, false)) => Ancestry::Plain,
+        Some((_, true)) => Ancestry::Important,
+    }
 }
 
 impl<'a, 'input> Survey<'a, 'input> {
@@ -119,8 +162,9 @@ impl<'a, 'input> Survey<'a, 'input> {
     ///
     /// [`Limit::Deadline`](lt_format_api::Limit::Deadline) once the passes
     /// would take too long, and [`Limit::Memory`](lt_format_api::Limit::Memory)
-    /// for copies nested past [`MAX_DEPTH`].
-    pub(super) fn fixes(&mut self, root: Node<'a, 'input>) -> Result<(), ProviderError> {
+    /// for copies nested past [`MAX_DEPTH`], or for a list of what the
+    /// `feImage` elements link to that holds more than `room`.
+    pub(super) fn fixes(&mut self, root: Node<'a, 'input>, room: u64) -> Result<(), ProviderError> {
         for (property, kind) in WALKS {
             let mut walk = Walk {
                 property,
@@ -128,8 +172,24 @@ impl<'a, 'input> Survey<'a, 'input> {
                 known: HashMap::new(),
                 open: HashSet::new(),
                 placed: HashMap::new(),
+                named: HashMap::new(),
             };
-            let tree = self.within(&mut walk, root, false, true, None, 0)?;
+            let place = Place {
+                textual: false,
+                follow: true,
+                copy: false,
+                parent: "",
+            };
+            let tree = self.within(&mut walk, root, place, None, 0)?;
+            // usvg's list of node ids grows by doubling, holding the old
+            // block beside the new as it grows the last time.
+            let capacity = tree
+                .gathered
+                .checked_next_power_of_two()
+                .unwrap_or(u64::MAX);
+            if capacity.saturating_mul(NODE_ID_BYTES).saturating_mul(3) / 2 > room {
+                return Err(too_big());
+            }
             // Each pass walks the whole tree for the resources, then each.
             let pass = tree
                 .nodes
@@ -141,17 +201,16 @@ impl<'a, 'input> Survey<'a, 'input> {
         Ok(())
     }
 
-    /// What `walk` meets within `node` as usvg's tree holds it, `textual`
-    /// when it lies within a `text` element, where `inherit` resolves to
-    /// `inherit`. Links are followed only when `follow`: what a link names
-    /// is walked for links back, not beyond.
+    /// What `walk` meets within `node` as usvg's tree holds it at `place`,
+    /// where `inherit` resolves to `inherit`. Links are followed only when
+    /// `place` says: what a link names is walked for links back, not
+    /// beyond.
     fn within(
         &mut self,
         walk: &mut Walk<'a>,
         node: Node<'a, 'input>,
-        textual: bool,
-        follow: bool,
-        inherit: Option<&'a str>,
+        place: Place<'a>,
+        inherit: Resolved<'a>,
         depth: usize,
     ) -> Result<Within, ProviderError> {
         if depth > 2 * MAX_DEPTH {
@@ -160,14 +219,32 @@ impl<'a, 'input> Survey<'a, 'input> {
         let Some(name) = tree::known(node) else {
             return Ok(Within::default());
         };
+        let Place {
+            textual,
+            follow,
+            copy,
+            parent,
+        } = place;
         if name == "style" || (textual && !tree::span(node, name)) {
             return Ok(Within::default());
         }
-        let key = (node.id(), textual, follow, context(inherit));
+        let key = (
+            node.id(),
+            textual,
+            follow,
+            inherit.map(|(text, important)| (at(text), important)),
+            at(parent),
+        );
         if let Some(&known) = walk.known.get(&key) {
             return Ok(known);
         }
-        let (mut within, value) = self.met(walk, node, follow, inherit, depth)?;
+        let (mut within, value) = self.met(walk, node, place, inherit, depth)?;
+        // The id usvg's tree holds for it, which a copy drops.
+        let id = if copy {
+            ""
+        } else {
+            node.attribute("id").unwrap_or_default()
+        };
         // What `inherit` resolves to within it.
         let inherit = if inherited(walk.property) {
             value.or(inherit)
@@ -182,7 +259,13 @@ impl<'a, 'input> Survey<'a, 'input> {
             if let Some(target) = target
                 && walk.open.insert(target.id())
             {
-                let copied = self.within(walk, target, false, follow, inherit, depth + 1);
+                let place = Place {
+                    textual: false,
+                    follow,
+                    copy: true,
+                    parent: id,
+                };
+                let copied = self.within(walk, target, place, inherit, depth + 1);
                 walk.open.remove(&target.id());
                 within.add(copied?);
             }
@@ -193,7 +276,13 @@ impl<'a, 'input> Survey<'a, 'input> {
                     within.nodes = within.nodes.saturating_add(1);
                     within.walk = within.walk.saturating_add(FIX_NANOS);
                 } else if child.is_element() {
-                    within.add(self.within(walk, child, textual, follow, inherit, depth + 1)?);
+                    let place = Place {
+                        textual,
+                        follow,
+                        copy,
+                        parent: id,
+                    };
+                    within.add(self.within(walk, child, place, inherit, depth + 1)?);
                 }
             }
         } else {
@@ -225,37 +314,48 @@ impl<'a, 'input> Survey<'a, 'input> {
         &mut self,
         walk: &mut Walk<'a>,
         node: Node<'a, 'input>,
-        follow: bool,
-        inherit: Option<&'a str>,
+        place: Place<'a>,
+        inherit: Resolved<'a>,
         depth: usize,
-    ) -> Result<(Within, Option<&'a str>), ProviderError> {
+    ) -> Result<(Within, Resolved<'a>), ProviderError> {
         let mut own = Within {
             nodes: 1,
             walk: FIX_NANOS,
             ..Within::default()
         };
+        let follow = place.follow;
         if follow && walk.property == FILL && node.has_tag_name("feImage") {
-            own.images = self.image(walk, node)?;
+            (own.images, own.gathered) = self.image(walk, node, place.parent)?;
         }
-        let Some(value) = self.value(node, walk.property, inherit)? else {
+        let resolved = self.value(node, walk.property, inherit)?;
+        let Some((value, _)) = resolved else {
             return Ok((own, None));
         };
         own.walk = own
             .walk
             .saturating_add((value.len() as u64).saturating_mul(HREF_NANOS));
         let Some(linked) = urls(value).next().and_then(|id| self.link(id)) else {
-            return Ok((own, Some(value)));
+            return Ok((own, resolved));
         };
         if linked.has_tag_name(walk.kind) {
             own.back = 1;
         }
         if follow {
             let around = self.placed_context(walk, linked, walk.property)?;
-            let named = self.within(walk, linked, false, false, around, depth + 1)?;
+            let place = Place {
+                textual: false,
+                follow: false,
+                copy: false,
+                parent: linked
+                    .parent_element()
+                    .and_then(|parent| parent.attribute("id"))
+                    .unwrap_or_default(),
+            };
+            let named = self.within(walk, linked, place, around, depth + 1)?;
             own.linked_walk = named.walk;
             own.linked_back = named.back;
         }
-        Ok((own, Some(value)))
+        Ok((own, resolved))
     }
 
     /// The value usvg gives `property` on `node`, where `inherit` resolves
@@ -264,13 +364,53 @@ impl<'a, 'input> Survey<'a, 'input> {
         &mut self,
         node: Node<'a, 'input>,
         property: usize,
-        inherit: Option<&'a str>,
-    ) -> Result<Option<&'a str>, ProviderError> {
-        let declared = self.cascade(node)?.declared[property].map(|value| value.text);
-        Ok(match declared {
-            Some("inherit") => inherit,
-            declared => declared,
-        })
+        inherit: Resolved<'a>,
+    ) -> Result<Resolved<'a>, ProviderError> {
+        let cascade = self.cascade(node)?;
+        Ok(
+            match self.outcome(node.id(), &cascade, property, ancestry(inherit)) {
+                Outcome::Fixed(value) => Some((value.text, value.important)),
+                Outcome::Ancestor => inherit,
+                Outcome::Absent | Outcome::Fallback => None,
+            },
+        )
+    }
+
+    /// The value `property` holds on `node` in place, and what `inherit`
+    /// resolves to in its children: its own value, or for an inherited
+    /// property, its nearest ancestor's when it holds none.
+    ///
+    /// The ancestors are resolved once each, from the nearest already
+    /// known down, without a frame for each.
+    fn placed(
+        &mut self,
+        walk: &mut Walk<'a>,
+        node: Node<'a, 'input>,
+        property: usize,
+    ) -> Result<(Resolved<'a>, Resolved<'a>), ProviderError> {
+        let mut path = Vec::new();
+        let mut around = None;
+        let mut next = Some(node);
+        while let Some(element) = next {
+            if let Some(&(_, handed)) = walk.placed.get(&(element.id(), property)) {
+                around = handed;
+                break;
+            }
+            path.push(element);
+            next = element.parent_element();
+        }
+        for element in path.into_iter().rev() {
+            let value = self.value(element, property, around)?;
+            let handed = if inherited(property) {
+                value.or(around)
+            } else {
+                value
+            };
+            walk.placed
+                .insert((element.id(), property), (value, handed));
+            around = handed;
+        }
+        Ok(walk.placed[&(node.id(), property)])
     }
 
     /// The value `property` holds on `node` in place.
@@ -279,14 +419,8 @@ impl<'a, 'input> Survey<'a, 'input> {
         walk: &mut Walk<'a>,
         node: Node<'a, 'input>,
         property: usize,
-    ) -> Result<Option<&'a str>, ProviderError> {
-        if let Some(&value) = walk.placed.get(&(node.id(), property)) {
-            return Ok(value);
-        }
-        let around = self.placed_context(walk, node, property)?;
-        let value = self.value(node, property, around)?;
-        walk.placed.insert((node.id(), property), value);
-        Ok(value)
+    ) -> Result<Resolved<'a>, ProviderError> {
+        Ok(self.placed(walk, node, property)?.0)
     }
 
     /// What `inherit` resolves to on `node` in place: its parent's value,
@@ -296,26 +430,40 @@ impl<'a, 'input> Survey<'a, 'input> {
         walk: &mut Walk<'a>,
         node: Node<'a, 'input>,
         property: usize,
-    ) -> Result<Option<&'a str>, ProviderError> {
-        let Some(parent) = node.parent_element() else {
-            return Ok(None);
-        };
-        let value = self.placed_value(walk, parent, property)?;
-        if value.is_some() || !inherited(property) {
-            return Ok(value);
+    ) -> Result<Resolved<'a>, ProviderError> {
+        match node.parent_element() {
+            Some(parent) => Ok(self.placed(walk, parent, property)?.1),
+            None => Ok(None),
         }
-        self.placed_context(walk, parent, property)
     }
 
-    /// The time usvg takes, for the `feImage` element `node`, to resolve its
-    /// link and read the filter list of what it names.
-    fn image(&mut self, walk: &mut Walk<'a>, node: Node<'a, 'input>) -> Result<u64, ProviderError> {
+    /// For the `feImage` element `node`, whose parent in usvg's tree has
+    /// the id `parent`: the time usvg takes to resolve its link and read the
+    /// filter list of what it names, and the times it gathers that
+    /// element, once for each name in the list that is `parent`.
+    fn image(
+        &mut self,
+        walk: &mut Walk<'a>,
+        node: Node<'a, 'input>,
+        parent: &'a str,
+    ) -> Result<(u64, u64), ProviderError> {
         let link = tree::attribute(node, "href").map_or(0, str::len) as u64;
         let mut nanos = link.saturating_mul(HREF_NANOS);
-        if let Some(linked) = tree::href(node).and_then(|id| self.link(id)) {
-            let list = self.placed_value(walk, linked, FILTER)?.map_or(0, str::len) as u64;
-            nanos = nanos.saturating_add(list.saturating_mul(FILTER_LIST_NANOS));
+        let mut gathered = 0;
+        if let Some(linked) = tree::href(node).and_then(|id| self.link(id))
+            && let Some((list, _)) = self.placed_value(walk, linked, FILTER)?
+        {
+            nanos = nanos.saturating_add((list.len() as u64).saturating_mul(FILTER_LIST_NANOS));
+            gathered = *walk
+                .named
+                .entry((linked.id(), at(parent)))
+                .or_insert_with(|| {
+                    FilterValueListParser::from(list)
+                        .flatten()
+                        .filter(|value| matches!(value, FilterValue::Url(url) if *url == parent))
+                        .count() as u64
+                });
         }
-        Ok(nanos)
+        Ok((nanos, gathered))
     }
 }

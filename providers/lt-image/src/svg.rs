@@ -448,7 +448,10 @@ fn parse(text: &str, fonts: SvgFonts) -> Result<Tree, ProviderError> {
         },
     )
     .map_err(|error| ProviderError::Corrupt(error.to_string()))?;
-    let held = (text.len() as u64).saturating_add(survey::xml_bytes(&document));
+    // roxmltree's namespace lists stay held while usvg converts.
+    let held = (text.len() as u64)
+        .saturating_add(survey::xml_bytes(&document))
+        .saturating_add(namespaces);
     let fontdb = fonts.database();
     survey::price(&document, &fontdb, budget.saturating_sub(held))?;
     let seen = Mutex::new(Seen::new());
