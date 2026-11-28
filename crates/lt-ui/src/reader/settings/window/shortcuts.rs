@@ -455,11 +455,12 @@ impl SettingsWindow {
         self.finish(slot, window, cx);
     }
 
-    /// Returns every slot to the preset.
+    /// Returns every shortcut slot to the preset, leaving drag actions,
+    /// gestures, tap zones and the tap-zone grid as they are.
     pub fn reset_all_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts.recording = None;
         let result = self.model.update(cx, |model, cx| {
-            model.edit_shortcuts(|editor| editor.reset_all(), cx)
+            model.edit_shortcuts(|editor| editor.reset_all_shortcuts(), cx)
         });
         self.error = result.err().map(|error| error.to_string());
         self.shortcuts.notice = self
@@ -524,7 +525,7 @@ impl SettingsWindow {
                     .or_insert_with(|| cx.focus_handle().tab_stop(true));
             }
         }
-        let modified = !self.model.read(cx).shortcuts().overrides().is_empty();
+        let modified = self.model.read(cx).shortcuts().has_shortcut_changes();
         let mut heading = div().flex().items_start().gap_3().child(
             div()
                 .flex_1()

@@ -13,7 +13,7 @@ use lt_command::{CommandId, CommandSpec, RetiredAlias};
 
 use crate::{
     drag::{DragActionId, DragKey},
-    gesture::{Gesture, TapZone},
+    gesture::{Gesture, GestureError, TapZone},
     keymap::{Assignment, Keymap, KeymapError, Overrides, Slot},
     tap_grid::TapZoneGrid,
     trigger::Trigger,
@@ -288,17 +288,30 @@ pub struct ShortcutEditor {
 }
 
 impl ShortcutEditor {
-    /// An editor over `overrides`, pruned against their preset.
+    /// An editor over `overrides`, validated and pruned against their preset.
     pub fn new(overrides: &Overrides) -> Result<Self, KeymapError> {
-        let defaults = Keymap::preset(overrides.base)?;
-        let overrides = overrides.pruned(&defaults);
-        let keymap = Keymap::new(overrides.base, &overrides)?;
+        let keymap = Keymap::new(overrides.base, overrides)?;
+        let overrides = overrides.pruned(&keymap);
         Ok(Self { overrides, keymap })
     }
 
     /// The user's changes, sparse.
     pub const fn overrides(&self) -> &Overrides {
         &self.overrides
+    }
+
+    /// Whether the user has changed any shortcut, drag action, mouse gesture,
+    /// tap zone or the tap-zone grid.
+    #[must_use]
+    pub fn has_changes(&self) -> bool {
+        !self.overrides.is_empty()
+    }
+
+    /// Whether the user has changed any keyboard, mouse or wheel shortcut
+    /// trigger under `[Shortcuts]`.
+    #[must_use]
+    pub fn has_shortcut_changes(&self) -> bool {
+        self.overrides.iter().next().is_some()
     }
 
     /// The effective keymap.
@@ -477,6 +490,22 @@ impl ShortcutEditor {
         self.replace(&changed)
     }
 
+    /// Returns every shortcut slot under `[Shortcuts]` to the preset, leaving
+    /// drag actions, mouse gestures, tap zones and the tap-zone grid alone.
+    /// Returns whether any shortcut slot had changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the keymap's error and leaves the editor unchanged.
+    pub fn reset_all_shortcuts(&mut self) -> Result<bool, KeymapError> {
+        let mut changed = self.overrides.clone();
+        let slots: Vec<Slot> = changed.iter().map(|(slot, _)| slot).collect();
+        for slot in slots {
+            changed.reset(slot);
+        }
+        self.replace(&changed)
+    }
+
     /// Returns every shortcut, drag action, mouse gesture, tap zone and the
     /// tap-zone grid to its defaults. Returns whether anything had changed.
     ///
@@ -647,19 +676,23 @@ impl ShortcutEditor {
     }
 
     /// What binding `gesture` to `slot` would do.
-    #[must_use]
-    pub fn propose_gesture(&self, slot: Slot, gesture: Gesture) -> Proposal {
+    ///
+    /// # Errors
+    ///
+    /// Refuses a gesture the reader cannot draw.
+    pub fn propose_gesture(&self, slot: Slot, gesture: Gesture) -> Result<Proposal, GestureError> {
+        gesture.bindable()?;
         let others: Vec<Slot> = self
             .keymap
             .gesture_holders(gesture)
             .filter(|holder| *holder != slot)
             .collect();
         if !others.is_empty() {
-            Proposal::Taken(others)
+            Ok(Proposal::Taken(others))
         } else if self.keymap.gestures_for(slot).contains(&gesture) {
-            Proposal::Unchanged
+            Ok(Proposal::Unchanged)
         } else {
-            Proposal::Free
+            Ok(Proposal::Free)
         }
     }
 
@@ -667,15 +700,22 @@ impl ShortcutEditor {
     ///
     /// # Errors
     ///
-    /// Refuses a gesture other slots list unless `resolution` reassigns it,
-    /// and leaves the editor unchanged.
+    /// Refuses an undrawable gesture, or a gesture other slots list unless
+    /// `resolution` reassigns it, and leaves the editor unchanged.
     pub fn bind_gesture(
         &mut self,
         slot: Slot,
         gesture: Gesture,
         resolution: Resolution,
     ) -> Result<bool, EditError> {
-        let holders = match self.propose_gesture(slot, gesture) {
+        let proposal = self.propose_gesture(slot, gesture).map_err(|source| {
+            EditError::Keymap(KeymapError::Gesture {
+                command: slot.command,
+                gesture,
+                source,
+            })
+        })?;
+        let holders = match proposal {
             Proposal::Unchanged => return Ok(false),
             Proposal::Free => Vec::new(),
             Proposal::Taken(holders) if resolution == Resolution::Reassign => holders,
@@ -1155,7 +1195,7 @@ mod tests {
         let du: Gesture = "DU".parse().unwrap();
         assert_eq!(
             editor.propose_gesture(rotate, ud),
-            Proposal::Taken(vec![reload])
+            Ok(Proposal::Taken(vec![reload]))
         );
         assert_eq!(
             editor.bind_gesture(rotate, ud, Resolution::Refuse),
@@ -1240,11 +1280,113 @@ mod tests {
         editor.bind_gesture(rotate, du, Resolution::Refuse).unwrap();
         editor.set_tap_grid(grid).unwrap();
         assert!(!editor.overrides().is_empty());
+        assert!(editor.has_changes());
+        assert!(editor.has_shortcut_changes());
         assert!(editor.reset_all().unwrap());
         assert!(editor.overrides().is_empty());
+        assert!(!editor.has_changes());
+        assert!(!editor.has_shortcut_changes());
         assert_eq!(editor.tap_grid(), &TapZoneGrid::neeview());
         assert_eq!(editor.drag_action(DragActionId::Scale).key, DragKey::NONE);
         assert!(editor.gestures_for(rotate).is_empty());
         assert!(editor.taps_for(first).is_empty());
+    }
+
+    #[test]
+    fn reset_all_shortcuts_preserves_drags_gestures_taps_and_tap_grid() {
+        let mut editor = editor();
+        let rotate = first_slot(CommandId::RotateRight);
+        let first = first_slot(CommandId::FirstPage);
+        let middle: DragKey = "MiddleButton".parse().unwrap();
+        let ul: Gesture = "UL".parse().unwrap();
+        let uc: Gesture = "UC".parse().unwrap();
+        let rlc: Gesture = "RLC".parse().unwrap();
+        let grid = TapZoneGrid::new(0.35, 0.5, None, true).unwrap();
+
+        editor
+            .bind_drag(DragActionId::Scale, middle, Resolution::Refuse)
+            .unwrap();
+        editor.bind_gesture(rotate, uc, Resolution::Refuse).unwrap();
+        editor
+            .bind_gesture(rotate, rlc, Resolution::Refuse)
+            .unwrap();
+        assert!(
+            editor
+                .bind_gesture(rotate, ul, Resolution::Reassign)
+                .unwrap()
+        );
+        editor
+            .bind_tap(first, TapZone::Center, Resolution::Refuse)
+            .unwrap();
+        editor.set_tap_grid(grid).unwrap();
+
+        assert!(editor.has_changes());
+        assert!(!editor.has_shortcut_changes());
+        assert!(!editor.reset_all_shortcuts().unwrap());
+
+        editor
+            .bind(rotate, trigger("Shift+Q"), Resolution::Refuse)
+            .unwrap();
+        assert!(editor.has_shortcut_changes());
+        assert!(editor.reset_all_shortcuts().unwrap());
+        assert!(!editor.has_shortcut_changes());
+        assert!(editor.has_changes());
+        assert!(!editor.shortcut(rotate).modified);
+        assert_eq!(editor.drag_action(DragActionId::Scale).key, middle);
+        assert_eq!(editor.gestures_for(rotate), [uc, rlc, ul]);
+        assert_eq!(editor.taps_for(first), [TapZone::Center]);
+        assert_eq!(editor.tap_grid(), &grid);
+    }
+
+    #[test]
+    fn editor_rejects_undrawable_gestures_and_per_slot_duplicate_overrides() {
+        let mut editor = editor();
+        let rotate = first_slot(CommandId::RotateRight);
+        for bad in ["UU", "C", "UCD"] {
+            let parsed: Gesture = bad.parse().unwrap();
+            assert!(editor.propose_gesture(rotate, parsed).is_err(), "{bad}");
+            assert!(
+                matches!(
+                    editor.bind_gesture(rotate, parsed, Resolution::Reassign),
+                    Err(EditError::Keymap(KeymapError::Gesture { .. }))
+                ),
+                "{bad}"
+            );
+        }
+        assert!(editor.overrides().is_empty());
+
+        let preset = Preset::default();
+        let slot = first_slot(CommandId::FirstPage);
+        let mut dup_trigger = Overrides::new(preset);
+        let q = Assignment {
+            trigger: trigger("Shift+Q"),
+            argument: None,
+        };
+        dup_trigger.set(slot, vec![q, q]);
+        assert_eq!(
+            ShortcutEditor::new(&dup_trigger).unwrap_err(),
+            KeymapError::DuplicateTrigger {
+                slot,
+                trigger: q.trigger,
+            }
+        );
+
+        let mut dup_gesture = Overrides::new(preset);
+        let ud: Gesture = "UD".parse().unwrap();
+        dup_gesture.set_gestures(slot, vec![ud, ud]);
+        assert_eq!(
+            ShortcutEditor::new(&dup_gesture).unwrap_err(),
+            KeymapError::DuplicateGesture { slot, gesture: ud }
+        );
+
+        let mut dup_tap = Overrides::new(preset);
+        dup_tap.set_taps(slot, vec![TapZone::Center, TapZone::Center]);
+        assert_eq!(
+            ShortcutEditor::new(&dup_tap).unwrap_err(),
+            KeymapError::DuplicateTapZone {
+                slot,
+                zone: TapZone::Center,
+            }
+        );
     }
 }

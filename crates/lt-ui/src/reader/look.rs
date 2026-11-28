@@ -21,7 +21,7 @@ use super::ReaderView;
 #[derive(Default)]
 pub(super) struct LookState {
     /// The settings as last applied.
-    settings: LookSettings,
+    pub(super) settings: LookSettings,
     /// Loads the pack off the main thread. Dropping it abandons the load.
     loading: Option<Task<()>>,
     /// Whether the page list opens, as a layout asks, once the book has one.
@@ -29,7 +29,7 @@ pub(super) struct LookState {
     /// The user's shortcut changes, which win over a pack's keymap.
     pub user_shortcuts: Overrides,
     /// The pack's keymap, while the settings opt in to it.
-    pack_shortcuts: Option<Overrides>,
+    pub(super) pack_shortcuts: Option<Overrides>,
     /// Why the pack's keymap is not in use, when it should be.
     pub keymap_note: Option<String>,
 }

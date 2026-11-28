@@ -97,8 +97,13 @@ bottom = 0.75
   `"UD"`, `"RLC"`, or `[]` to unbind), using the same single-slot list and
   multi-slot upstream-name subtable addressing as `Shortcuts`. Gesture strings
   are parsed case-insensitively and written canonically (`U`, `D`, `L`, `R`,
-  `C`). Duplicate gestures in one list fail both decoding and encoding. Slots
-  whose gestures equal the preset's, in any order, are omitted.
+  `C`). Every bound gesture must be drawable by the reader: it holds 1 to 16
+  strokes, starts with a directional stroke (`U`, `D`, `L` or `R`), never
+  repeats the same stroke twice in a row (continuous motion extends one
+  stroke), and uses `C` at most once, as the final stroke (clicking submits the
+  gesture at once). Undrawable gestures (`"UU"`, `"C"`, `"UCD"`) and duplicate
+  gestures in one list fail both decoding and encoding. Slots whose gestures
+  equal the preset's, in any order, are omitted.
 - `TapZones` maps command slots to lists of tap-zone names (`"TouchL1"`,
   `"TouchL2"`, `"TouchR1"`, `"TouchR2"`, `"TouchCenter"`, or `[]` to unbind),
   with the same slot addressing as `Shortcuts` and `Gestures`. Zone names are
@@ -168,7 +173,8 @@ instead, as RFC 0001 says the editor lists the keymap's conflicts.
 **Removing and resetting.** Each trigger is a button that removes it. Reset
 on a changed row returns it to the preset's triggers; when another command
 has taken one of them, the status says which. Reset all returns every
-command to the preset and leaves the file with only the preset.
+command's shortcuts on the page to the preset, leaving `[DragActions]`,
+`[Gestures]`, `[TapZones]` and `[TapGrid]` as they are.
 
 Every command the page lists runs from the keymap: the reader runs the
 page, page-mode, view, rotate, flip and panel commands, and hands the book,

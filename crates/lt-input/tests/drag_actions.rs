@@ -1226,3 +1226,127 @@ fn touch_taps_are_unaffected_by_a_drag() {
         "and the tap leaves the drag"
     );
 }
+
+#[test]
+fn gesture_rebound_to_middle_button_or_chord_updates_hud_clicks_and_dispatches_on_release() {
+    let mut overrides = Overrides::default();
+    overrides.set_drag(DragActionId::Gesture, key("MiddleButton"));
+    overrides.set_gestures(
+        lt_input::editor::first_slot(CommandId::FirstPage),
+        vec!["LC".parse().unwrap()],
+    );
+    let mut router = InputRouter::new(InputSettings::default(), &overrides).unwrap();
+
+    // Right button no longer starts a gesture when Gesture moved to MiddleButton.
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    drag_to(&mut router, Button::Right, at(160.0, 100.0));
+    assert_eq!(router.gesture_hud(scene()), None);
+    assert_eq!(
+        router.release(scene(), Button::Right, Modifiers::default()),
+        Outcome::Unbound
+    );
+
+    // MiddleButton arms, updates the live HUD across strokes, and dispatches on
+    // middle-button release.
+    router.press(scene(), Button::Middle, ORIGIN, Modifiers::default(), 1);
+    assert!(router.gesture_hud(scene()).unwrap().strokes.is_empty());
+    router.pointer_moved(
+        Context::Viewer,
+        at(100.0, 60.0),
+        Modifiers::default(),
+        Some(Button::Middle),
+    );
+    assert!(router.captures_mouse_press());
+    let up_hud = router.gesture_hud(scene()).expect("live HUD on U");
+    assert_eq!(up_hud.letters(), "U");
+    router.pointer_moved(
+        Context::Viewer,
+        at(100.0, 105.0),
+        Modifiers::default(),
+        Some(Button::Middle),
+    );
+    let ud_hud = router.gesture_hud(scene()).expect("live HUD on UD");
+    assert_eq!(ud_hud.letters(), "UD");
+    assert_eq!(ud_hud.exact, Some(CommandId::ReloadBook));
+    let outcome = router.release(scene(), Button::Middle, Modifiers::default());
+    assert!(
+        matches!(outcome, Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::ReloadBook),
+        "{outcome:?}"
+    );
+    assert_eq!(router.gesture_hud(scene()), None);
+
+    // Secondary LeftButton click submits Stroke::Click ("LC") during a
+    // MiddleButton gesture and spends both releases cleanly.
+    router.press(scene(), Button::Middle, ORIGIN, Modifiers::default(), 1);
+    router.pointer_moved(
+        Context::Viewer,
+        at(60.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Middle),
+    );
+    assert_eq!(router.gesture_hud(scene()).unwrap().letters(), "L");
+    let click_outcome = router.press(
+        scene(),
+        Button::Left,
+        at(60.0, 100.0),
+        Modifiers::default(),
+        1,
+    );
+    assert!(
+        matches!(click_outcome, Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::FirstPage),
+        "{click_outcome:?}"
+    );
+    assert_eq!(
+        router.release(scene(), Button::Left, Modifiers::default()),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        router.release(scene(), Button::Middle, Modifiers::default()),
+        Outcome::Unbound
+    );
+
+    // Non-Left secondary button (Right) cancels a MiddleButton gesture cleanly.
+    router.press(scene(), Button::Middle, ORIGIN, Modifiers::default(), 1);
+    router.pointer_moved(
+        Context::Viewer,
+        at(60.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Middle),
+    );
+    assert_eq!(
+        router.press(
+            scene(),
+            Button::Right,
+            at(60.0, 100.0),
+            Modifiers::default(),
+            1,
+        ),
+        Outcome::Cancelled
+    );
+    assert_eq!(
+        router.release(scene(), Button::Right, Modifiers::default()),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        router.release(scene(), Button::Middle, Modifiers::default()),
+        Outcome::Unbound
+    );
+
+    // A modifier+button chord ("Alt+MiddleButton") tracks both modifiers and button.
+    let mut chord_overrides = Overrides::default();
+    chord_overrides.set_drag(DragActionId::Gesture, key("Alt+MiddleButton"));
+    let mut chord_router = InputRouter::new(InputSettings::default(), &chord_overrides).unwrap();
+    chord_router.press(scene(), Button::Middle, ORIGIN, mods("Alt"), 1);
+    chord_router.pointer_moved(
+        Context::Viewer,
+        at(60.0, 100.0),
+        mods("Alt"),
+        Some(Button::Middle),
+    );
+    assert_eq!(chord_router.gesture_hud(scene()).unwrap().letters(), "L");
+    let chord_outcome = chord_router.release(scene(), Button::Middle, mods("Alt"));
+    assert!(
+        matches!(chord_outcome, Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::NextPage),
+        "{chord_outcome:?}"
+    );
+}

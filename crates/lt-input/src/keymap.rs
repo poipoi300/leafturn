@@ -24,7 +24,7 @@ use lt_command::{Argument, CommandId, Invocation, Preset};
 use crate::{
     chord::Chord,
     drag::{DragActionId, DragKey, DragKeymap},
-    gesture::{Gesture, Stroke, TapZone},
+    gesture::{Gesture, GestureError, Stroke, TapZone},
     inspect::{Continuation, Input, Next, Origin, Scope},
     sequence::{self, KeySequence, SequenceError},
     tap_grid::{TapRect, TapZoneGrid},
@@ -94,6 +94,40 @@ pub enum KeymapError {
         /// Why the argument was refused.
         reason: lt_command::ArgumentError,
     },
+    /// A mouse gesture in the overrides cannot be drawn by the reader.
+    #[error("{command} cannot bind Gesture:{gesture}: {source}")]
+    Gesture {
+        /// The command.
+        command: CommandId,
+        /// The gesture.
+        gesture: Gesture,
+        /// Why the gesture cannot be drawn.
+        source: GestureError,
+    },
+    /// A slot lists one trigger twice.
+    #[error("{} lists {trigger} twice", .slot.command)]
+    DuplicateTrigger {
+        /// The slot.
+        slot: Slot,
+        /// The repeated trigger.
+        trigger: Trigger,
+    },
+    /// A slot lists one mouse gesture twice.
+    #[error("{} lists gesture {gesture} twice", .slot.command)]
+    DuplicateGesture {
+        /// The slot.
+        slot: Slot,
+        /// The repeated gesture.
+        gesture: Gesture,
+    },
+    /// A slot lists one tap zone twice.
+    #[error("{} lists tap zone {zone} twice", .slot.command)]
+    DuplicateTapZone {
+        /// The slot.
+        slot: Slot,
+        /// The repeated tap zone.
+        zone: TapZone,
+    },
 }
 
 /// The user's changes to the preset keymap.
@@ -113,24 +147,25 @@ fn canonical_zero(value: f64) -> f64 {
 }
 
 fn canonical_grid(grid: TapZoneGrid) -> TapZoneGrid {
-    let grid = if grid.is_mirrored() {
-        grid.mirrored()
-    } else {
-        grid
-    };
+    let mirrored = grid.is_mirrored();
     let center = grid.center().map(|rect| TapRect {
         left: canonical_zero(rect.left),
         top: canonical_zero(rect.top),
         right: canonical_zero(rect.right),
         bottom: canonical_zero(rect.bottom),
     });
-    TapZoneGrid::new(
+    let normalized = TapZoneGrid::new(
         canonical_zero(grid.column()),
         canonical_zero(grid.row()),
         center,
         grid.mirrors_rtl(),
     )
-    .expect("an existing TapZoneGrid has valid bounds")
+    .expect("an existing TapZoneGrid has valid bounds");
+    if mirrored {
+        normalized.mirrored()
+    } else {
+        normalized
+    }
 }
 
 impl Overrides {
@@ -266,7 +301,7 @@ impl Overrides {
             .map(|(slot, zones)| (*slot, zones.as_slice()))
     }
 
-    /// Sets a custom tap-zone grid, stored in canonical unmirrored coordinates.
+    /// Sets a custom tap-zone grid, preserving its runtime orientation.
     pub fn set_tap_grid(&mut self, grid: TapZoneGrid) {
         self.tap_grid = Some(canonical_grid(grid));
     }
@@ -503,6 +538,7 @@ impl Keymap {
                 let parsed = gesture
                     .trigger
                     .parse::<Gesture>()
+                    .and_then(Gesture::bindable)
                     .map_err(|reason| default_binding(spec.id, &gesture.trigger, reason))?;
                 slot.binding(gesture.argument)?;
                 default_gestures.entry(slot).or_default().push(parsed);
@@ -522,10 +558,11 @@ impl Keymap {
         }
         let sequences = sequence_table(sequences, &defaults)?;
         let mut effective = defaults.clone();
+        let mut overridden = BTreeSet::new();
         for (slot, assignments) in &overrides.slots {
-            let Some(entry) = effective.get_mut(slot) else {
+            if !effective.contains_key(slot) {
                 return Err(KeymapError::UnknownSlot(slot.command, slot.variant));
-            };
+            }
             for assignment in assignments {
                 slot.command
                     .spec()
@@ -535,32 +572,80 @@ impl Keymap {
                         reason,
                     })?;
             }
-            *entry = assignments.clone();
         }
         let mut effective_gestures = default_gestures.clone();
+        let mut overridden_gestures = BTreeSet::new();
         for (slot, list) in &overrides.gestures {
-            let Some(entry) = effective_gestures.get_mut(slot) else {
+            if !effective_gestures.contains_key(slot) {
                 return Err(KeymapError::UnknownSlot(slot.command, slot.variant));
-            };
+            }
+            for &gesture in list {
+                gesture.bindable().map_err(|source| KeymapError::Gesture {
+                    command: slot.command,
+                    gesture,
+                    source,
+                })?;
+            }
             if !list.is_empty() {
                 slot.binding(None)?;
             }
-            *entry = list.clone();
         }
         let mut effective_taps = default_taps.clone();
+        let mut overridden_taps = BTreeSet::new();
         for (slot, list) in &overrides.taps {
-            let Some(entry) = effective_taps.get_mut(slot) else {
+            if !effective_taps.contains_key(slot) {
                 return Err(KeymapError::UnknownSlot(slot.command, slot.variant));
-            };
+            }
             if !list.is_empty() {
                 slot.binding(None)?;
             }
-            *entry = list.clone();
+        }
+        for (slot, assignments) in &overrides.slots {
+            for (position, assignment) in assignments.iter().enumerate() {
+                if assignments[..position]
+                    .iter()
+                    .any(|earlier| earlier.trigger == assignment.trigger)
+                {
+                    return Err(KeymapError::DuplicateTrigger {
+                        slot: *slot,
+                        trigger: assignment.trigger,
+                    });
+                }
+            }
+            if !same_set(&defaults[slot], assignments) {
+                overridden.insert(*slot);
+                effective.insert(*slot, assignments.clone());
+            }
+        }
+        for (slot, list) in &overrides.gestures {
+            for (position, &gesture) in list.iter().enumerate() {
+                if list[..position].contains(&gesture) {
+                    return Err(KeymapError::DuplicateGesture {
+                        slot: *slot,
+                        gesture,
+                    });
+                }
+            }
+            if !same_set(&default_gestures[slot], list) {
+                overridden_gestures.insert(*slot);
+                effective_gestures.insert(*slot, list.clone());
+            }
+        }
+        for (slot, list) in &overrides.taps {
+            for (position, &zone) in list.iter().enumerate() {
+                if list[..position].contains(&zone) {
+                    return Err(KeymapError::DuplicateTapZone { slot: *slot, zone });
+                }
+            }
+            if !same_set(&default_taps[slot], list) {
+                overridden_taps.insert(*slot);
+                effective_taps.insert(*slot, list.clone());
+            }
         }
 
         let mut index = HashMap::new();
         let mut conflicts = Vec::new();
-        let changed = |slot: &Slot| overrides.slots.contains_key(slot);
+        let changed = |slot: &Slot| overridden.contains(slot);
         // The user's slots claim their triggers first.
         let order = effective
             .keys()
@@ -596,7 +681,7 @@ impl Keymap {
 
         let mut gestures = BTreeMap::new();
         let mut gesture_conflicts = Vec::new();
-        let gesture_changed = |slot: &Slot| overrides.gestures.contains_key(slot);
+        let gesture_changed = |slot: &Slot| overridden_gestures.contains(slot);
         let gesture_order = effective_gestures
             .keys()
             .filter(|slot| gesture_changed(slot))
@@ -629,7 +714,7 @@ impl Keymap {
 
         let mut taps = BTreeMap::new();
         let mut tap_conflicts = Vec::new();
-        let tap_changed = |slot: &Slot| overrides.taps.contains_key(slot);
+        let tap_changed = |slot: &Slot| overridden_taps.contains(slot);
         let tap_order = effective_taps
             .keys()
             .filter(|slot| tap_changed(slot))
@@ -663,18 +748,18 @@ impl Keymap {
             effective,
             conflicts,
             native,
-            overridden: overrides.slots.keys().copied().collect(),
+            overridden,
             sequences,
             default_gestures,
             effective_gestures,
             gestures,
             gesture_conflicts,
-            overridden_gestures: overrides.gestures.keys().copied().collect(),
+            overridden_gestures,
             default_taps,
             effective_taps,
             taps,
             tap_conflicts,
-            overridden_taps: overrides.taps.keys().copied().collect(),
+            overridden_taps,
             drags: overrides.drag_keymap(),
             tap_grid: overrides.effective_tap_grid(),
         })
@@ -1524,7 +1609,7 @@ mod tests {
             DragKey::of(crate::Modifiers::default(), crate::Buttons::NONE),
         );
 
-        // Tap-zone grid canonicalizes mirrored state and -0.0.
+        // Tap-zone grid preserves its runtime mirrored state and normalizes -0.0.
         let custom_grid = TapZoneGrid::new(
             0.35,
             0.5,
@@ -1539,7 +1624,7 @@ mod tests {
         .unwrap()
         .mirrored();
         overrides.set_tap_grid(custom_grid);
-        assert!(!overrides.tap_grid().unwrap().is_mirrored());
+        assert!(overrides.tap_grid().unwrap().is_mirrored());
         assert_eq!(
             overrides
                 .tap_grid()
@@ -1649,5 +1734,117 @@ mod tests {
                 ..
             }
         ));
+
+        // Undrawable gestures and per-slot duplicates fail Keymap::new.
+        for bad_gesture in ["UU", "C", "UCD"] {
+            let mut undrawable = Overrides::new(preset);
+            let parsed: Gesture = bad_gesture.parse().unwrap();
+            undrawable.set_gestures(slot(CommandId::FirstPage), vec![parsed]);
+            assert!(matches!(
+                Keymap::new(preset, &undrawable).unwrap_err(),
+                KeymapError::Gesture {
+                    command: CommandId::FirstPage,
+                    gesture,
+                    ..
+                } if gesture == parsed
+            ));
+        }
+        let mut dup_trigger = Overrides::new(preset);
+        let home = Assignment {
+            trigger: trigger("Home"),
+            argument: None,
+        };
+        dup_trigger.set(slot(CommandId::FirstPage), vec![home, home]);
+        assert_eq!(
+            Keymap::new(preset, &dup_trigger).unwrap_err(),
+            KeymapError::DuplicateTrigger {
+                slot: slot(CommandId::FirstPage),
+                trigger: home.trigger,
+            }
+        );
+        let mut dup_gesture = Overrides::new(preset);
+        dup_gesture.set_gestures(slot(CommandId::FirstPage), vec![ud, ud]);
+        assert_eq!(
+            Keymap::new(preset, &dup_gesture).unwrap_err(),
+            KeymapError::DuplicateGesture {
+                slot: slot(CommandId::FirstPage),
+                gesture: ud,
+            }
+        );
+        let mut dup_tap = Overrides::new(preset);
+        dup_tap.set_taps(
+            slot(CommandId::FirstPage),
+            vec![TapZone::Center, TapZone::Center],
+        );
+        assert_eq!(
+            Keymap::new(preset, &dup_tap).unwrap_err(),
+            KeymapError::DuplicateTapZone {
+                slot: slot(CommandId::FirstPage),
+                zone: TapZone::Center,
+            }
+        );
+    }
+
+    #[test]
+    fn preset_matching_entries_in_overrides_never_steal_priority_or_user_origin() {
+        let preset = Preset::default();
+        let defaults = Keymap::preset(preset).unwrap();
+        let mut overrides = Overrides::new(preset);
+
+        // ReloadBook comes before RotateRight in the roster; if a preset-matching
+        // entry on ReloadBook counted as overridden, ReloadBook would win UD over
+        // RotateRight before pruning and lose after pruning.
+        assert!(CommandId::ReloadBook < CommandId::RotateRight);
+        let ud: Gesture = "UD".parse().unwrap();
+        overrides.set_gestures(slot(CommandId::ReloadBook), vec![ud]);
+        overrides.set_gestures(slot(CommandId::RotateRight), vec![ud]);
+
+        // NextPage comes before RotateRight in the roster; NextPage's preset taps
+        // are [L1, L2], listed here in reverse order (same set).
+        assert!(CommandId::NextPage < CommandId::RotateRight);
+        overrides.set_taps(slot(CommandId::NextPage), vec![TapZone::L2, TapZone::L1]);
+        overrides.set_taps(slot(CommandId::RotateRight), vec![TapZone::L1]);
+
+        // NextPage comes before RotateRight in the roster; NextPage's preset
+        // triggers listed identically do not steal LeftClick from RotateRight.
+        overrides.set(
+            slot(CommandId::NextPage),
+            defaults
+                .default_assignments(slot(CommandId::NextPage))
+                .to_vec(),
+        );
+        overrides.set(
+            slot(CommandId::RotateRight),
+            vec![Assignment {
+                trigger: trigger("LeftClick"),
+                argument: None,
+            }],
+        );
+
+        let keymap = Keymap::new(preset, &overrides).unwrap();
+        assert_eq!(
+            keymap.gesture(&ud).unwrap().slot,
+            slot(CommandId::RotateRight)
+        );
+        assert!(!keymap.is_gesture_overridden(slot(CommandId::ReloadBook)));
+        assert_eq!(
+            keymap.origin(slot(CommandId::ReloadBook), "Gesture:UD".parse().unwrap()),
+            Origin::Preset(preset)
+        );
+        assert_eq!(
+            keymap.tap(TapZone::L1).unwrap().slot,
+            slot(CommandId::RotateRight)
+        );
+        assert!(!keymap.is_tap_overridden(slot(CommandId::NextPage)));
+        assert_eq!(
+            keymap.origin(slot(CommandId::NextPage), "TouchL1".parse().unwrap()),
+            Origin::Preset(preset)
+        );
+        assert_eq!(runs(&keymap, "LeftClick"), Some(CommandId::RotateRight));
+        assert!(!keymap.is_overridden(slot(CommandId::NextPage)));
+        assert_eq!(
+            keymap.origin(slot(CommandId::NextPage), "LeftClick".parse().unwrap()),
+            Origin::Preset(preset)
+        );
     }
 }

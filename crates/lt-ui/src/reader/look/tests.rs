@@ -609,12 +609,17 @@ fn user_drag_gesture_tap_and_grid_overrides_layer_above_look_packs_and_survive_r
     );
 
     // ReaderView::with_options snapshots custom DragKeymap and TapZoneGrid from
-    // options.input so apply_shortcuts never loses test-configured routers.
+    // options.input so apply_shortcuts never loses test-configured routers,
+    // including an explicitly mirrored runtime TapZoneGrid.
+    let mirrored_grid = TapZoneGrid::new(0.3, 0.5, None, false).unwrap().mirrored();
+    assert!(mirrored_grid.is_mirrored());
+    assert_eq!(mirrored_grid.at(0.6, 0.2), TapZone::L1);
+    assert_eq!(mirrored_grid.at(0.8, 0.2), TapZone::R1);
     let mut router =
         InputRouter::new(lt_command::InputSettings::default(), &Overrides::default()).unwrap();
     let custom_drags = DragKeymap::with_overrides([(DragActionId::Scale, middle)]);
     router.set_drag_keymap(custom_drags.clone());
-    router.set_tap_grid(user_grid);
+    router.set_tap_grid(mirrored_grid);
     let mut app = TestApp::new();
     let mut window = app.open_window(move |window, cx| {
         ReaderView::with_loader(
@@ -632,6 +637,9 @@ fn user_drag_gesture_tap_and_grid_overrides_layer_above_look_packs_and_survive_r
     window.update(|view, window, cx| view.apply_shortcuts(window, cx));
     window.read(|view, _| {
         assert_eq!(view.input().drag_keymap(), &custom_drags);
-        assert_eq!(view.input().tap_grid(), &user_grid);
+        assert_eq!(view.input().tap_grid(), &mirrored_grid);
+        assert!(view.input().tap_grid().is_mirrored());
+        assert_eq!(view.input().tap_grid().at(0.6, 0.2), TapZone::L1);
+        assert_eq!(view.input().tap_grid().at(0.8, 0.2), TapZone::R1);
     });
 }

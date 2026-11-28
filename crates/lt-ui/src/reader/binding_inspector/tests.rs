@@ -858,3 +858,128 @@ fn the_key_that_opened_the_inspector_is_not_pressed_again_by_its_repeats() {
     window.simulate_keystroke("i");
     assert_eq!(report(&window).input, "i");
 }
+
+#[test]
+fn look_pack_shortcuts_gestures_and_taps_report_the_pack_not_personal_keymap() {
+    use std::num::NonZeroUsize;
+
+    use lt_input::{ShortcutEditor, Slot};
+    use lt_settings::native::{LookSettings, NativeSettings};
+    use lt_theme::OptIn;
+
+    use crate::reader::tests::listed;
+
+    let pack_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        pack_dir.path().join("theme.json"),
+        r##"{"name": "Paper", "themes": [
+            {"name": "Paper dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+    let pack_keymap = pack_dir.path().join("keymap.toml");
+    std::fs::write(
+        &pack_keymap,
+        "schema_version = 1\n\n\
+         [Shortcuts]\n\"view.flip.horizontal\" = [\"Shift+Z\"]\n\n\
+         [Gestures]\n\"view.rotate.right\" = [\"DR\"]\n\n\
+         [TapZones]\n\"view.rotate.right\" = [\"TouchCenter\"]\n",
+    )
+    .unwrap();
+
+    let user_dir = tempfile::tempdir().unwrap();
+    let user_keymap = user_dir.path().join("keymap.toml");
+    let mut user_overrides = Overrides::new(Preset::default());
+    let rotate = Slot {
+        command: CommandId::RotateRight,
+        variant: 0,
+    };
+    user_overrides.set(
+        rotate,
+        vec![lt_input::Assignment {
+            trigger: "Shift+Q".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    std::fs::write(
+        &user_keymap,
+        lt_input::keymap_file::encode(&user_overrides).unwrap(),
+    )
+    .unwrap();
+
+    let look = LookSettings {
+        pack: Some(pack_dir.path().to_path_buf()),
+        opt_in: OptIn {
+            layout: false,
+            keymap: true,
+        },
+        ..LookSettings::default()
+    };
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        let settings = NativeSettings {
+            look: look.clone(),
+            ..NativeSettings::default()
+        };
+        SettingsModel::install(settings, None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Pack".into(),
+            ReaderOptions {
+                look,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&user_overrides).unwrap();
+            model.use_keymap(editor, Some(user_keymap.clone()), cx);
+        });
+    });
+    settle(&mut app, &mut window);
+    window.simulate_keystrokes("ctrl-k i");
+    settle(&mut app, &mut window);
+
+    // Pack bindings in `[Shortcuts]`, `[Gestures]` and `[TapZones]` cite the
+    // look pack's `keymap.toml`, never the user's personal `keymap.toml`, even
+    // when the user overrode the same command's `[Shortcuts]` entry!
+    for (typed, expected_cmd) in [
+        ("Shift+Z", CommandId::FlipHorizontal),
+        ("Gesture:DR", CommandId::RotateRight),
+        ("TouchCenter", CommandId::RotateRight),
+    ] {
+        type_input(&mut window, typed);
+        let inspected = report(&window);
+        assert_eq!(inspected.command, Some(expected_cmd), "{typed}");
+        let origin = inspected.origin.unwrap();
+        assert!(origin.starts_with("look pack Paper ("), "{typed}: {origin}");
+        assert!(
+            origin.contains(&pack_keymap.display().to_string()),
+            "{typed}: {origin}"
+        );
+        assert!(
+            !origin.contains(&user_keymap.display().to_string()),
+            "{typed}: {origin}"
+        );
+        assert!(!origin.contains("your change"), "{typed}: {origin}");
+    }
+
+    // The user's own binding on the same command still cites the personal
+    // `keymap.toml` and its line number.
+    type_input(&mut window, "Shift+Q");
+    let personal = report(&window);
+    assert_eq!(personal.command, Some(CommandId::RotateRight));
+    let origin = personal.origin.unwrap();
+    assert!(
+        origin.starts_with(&format!("your change in {}, line ", user_keymap.display())),
+        "{origin}"
+    );
+}

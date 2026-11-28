@@ -189,9 +189,8 @@ pub struct InputRouter {
     /// buttons it held. The click stays spent, and a move with modifiers that
     /// match an action starts it from there.
     stalled: Option<crate::Buttons>,
-    /// The modifiers the gesture in progress was armed with, which it keeps
-    /// while they stay held.
-    gesture_modifiers: Modifiers,
+    /// The modifiers and buttons the gesture in progress was armed with.
+    gesture_key: DragKey,
 }
 
 impl InputRouter {
@@ -216,7 +215,7 @@ impl InputRouter {
             spent: None,
             spent_escape: false,
             stalled: None,
-            gesture_modifiers: Modifiers::default(),
+            gesture_key: DragKey::NONE,
         })
     }
 
@@ -251,6 +250,12 @@ impl InputRouter {
         self.stalled = None;
         self.abandon_drag(DragCancel::Command);
         self.mouse.cancel_drag();
+        if self.mouse_gesture.is_some()
+            && drags.resolve(self.gesture_key) != Some(DragActionId::Gesture)
+        {
+            self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
+        }
         self.drags = drags.clone();
         self.keymap.set_drag_keymap(drags);
     }
@@ -277,10 +282,10 @@ impl InputRouter {
         if self.drags != drags {
             self.end_drag(DragCancel::Command);
             if self.mouse_gesture.is_some()
-                && drags.resolve(DragKey::of(self.gesture_modifiers, self.mouse.held()))
-                    != Some(DragActionId::Gesture)
+                && drags.resolve(self.gesture_key) != Some(DragActionId::Gesture)
             {
                 self.mouse_gesture = None;
+                self.gesture_key = DragKey::NONE;
                 self.mouse.cancel_drag();
             }
             self.drags = drags;
@@ -449,6 +454,7 @@ impl InputRouter {
             }
             self.abandon_drag(DragCancel::Context);
             self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
             return Outcome::Captured;
         }
         // Another button ends the drag (or paused drag) it joins, and is spent with it.
@@ -462,12 +468,12 @@ impl InputRouter {
             self.mouse.cancel();
         }
         let drawn = self.mouse_gesture.take();
+        let armed = std::mem::replace(&mut self.gesture_key, DragKey::NONE);
         let was_armed = self.mouse.armed();
         let double = self.mouse.press(button, at, modifiers, click_count);
         self.pressed_at = at;
-        let resolved = self
-            .drags
-            .resolve(DragKey::of(modifiers, self.mouse.held()));
+        let current_key = DragKey::of(modifiers, self.mouse.held());
+        let resolved = self.drags.resolve(current_key);
         // A gesture with no stroke yet gives way to a chord of buttons that
         // starts a drag action, which then measures its distance from here.
         let chord = scene.context == Context::Viewer
@@ -475,7 +481,7 @@ impl InputRouter {
             && resolved.is_some_and(|action| action.starts_drag());
         if scene.context == Context::Viewer && resolved == Some(DragActionId::Gesture) {
             self.mouse_gesture = Some(GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, at));
-            self.gesture_modifiers = modifiers;
+            self.gesture_key = current_key;
         } else if let Some(mut drawn) =
             drawn.filter(|drawn| !chord && (!was_armed || !drawn.is_empty()))
         {
@@ -484,8 +490,12 @@ impl InputRouter {
                 return Outcome::Unbound;
             }
             // Another press ends a drawn gesture. The left button can submit
-            // a click stroke while the viewer still owns the gesture.
-            if scene.context == Context::Viewer && button == Button::Left {
+            // a click stroke while the viewer still owns the gesture and the
+            // left button did not arm the gesture itself.
+            if scene.context == Context::Viewer
+                && button == Button::Left
+                && !armed.buttons.contains(button)
+            {
                 drawn.click();
                 return self.finish_mouse_gesture(scene, drawn);
             }
@@ -535,6 +545,7 @@ impl InputRouter {
             self.finish_drag(scene.context, button, at);
             self.mouse.release_elsewhere(button);
             self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
             return Outcome::Captured;
         }
         if self.finish_drag(scene.context, button, at) || self.finish_stalled(button) {
@@ -637,10 +648,12 @@ impl InputRouter {
     fn released_gesture(&mut self, context: Context, button: Button) -> Option<GestureBuilder> {
         if context != Context::Viewer {
             self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
         }
-        if button != Button::Right {
+        if !self.gesture_key.buttons.contains(button) {
             return None;
         }
+        self.gesture_key = DragKey::NONE;
         self.mouse_gesture.take().filter(|drawn| !drawn.is_empty())
     }
 
@@ -669,16 +682,22 @@ impl InputRouter {
             self.abandon_drag(DragCancel::Lost);
             self.mouse.reset();
             self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
             return;
         }
-        let armed = self.gesture_modifiers;
+        let armed = self.gesture_key;
+        let held = self.mouse.held();
         if let Some(drawn) = self.mouse_gesture.as_mut() {
-            if context != Context::Viewer || pressed != Some(Button::Right) {
+            if context != Context::Viewer
+                || held != armed.buttons
+                || !pressed.is_some_and(|button| armed.buttons.contains(button))
+            {
                 self.cancel_click();
-            } else if modifiers == armed || !drawn.is_empty() {
+            } else if modifiers == armed.modifiers || !drawn.is_empty() {
                 drawn.moved(at);
             } else {
                 self.mouse_gesture = None;
+                self.gesture_key = DragKey::NONE;
             }
         }
         if let Some(active) = self.drag {
@@ -727,10 +746,11 @@ impl InputRouter {
             return;
         };
         let held = self.mouse.held();
+        let current_key = DragKey::of(modifiers, held);
         let resolved = (context == Context::Viewer
             && self.mouse_gesture.is_none()
             && pressed.is_some_and(|button| held.contains(button)))
-        .then(|| self.drags.resolve(DragKey::of(modifiers, held)))
+        .then(|| self.drags.resolve(current_key))
         .flatten();
         if resolved == Some(DragActionId::Gesture) {
             // The buttons and modifiers became the gesture's only now, such as
@@ -739,7 +759,7 @@ impl InputRouter {
             let mut drawn = GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, self.pressed_at);
             drawn.moved(at);
             self.mouse_gesture = Some(drawn);
-            self.gesture_modifiers = modifiers;
+            self.gesture_key = current_key;
             self.mouse.cancel();
             return;
         }
@@ -868,6 +888,7 @@ impl InputRouter {
         self.abandon_drag(DragCancel::Deactivated);
         self.mouse.reset();
         self.mouse_gesture = None;
+        self.gesture_key = DragKey::NONE;
         self.pending = None;
         self.spent = None;
         self.spent_escape = false;
@@ -881,6 +902,7 @@ impl InputRouter {
         self.abandon_drag(DragCancel::Command);
         self.mouse.cancel();
         self.mouse_gesture = None;
+        self.gesture_key = DragKey::NONE;
     }
 
     /// Abandons the mouse gesture or drag in progress when input is no longer
@@ -912,6 +934,7 @@ impl InputRouter {
         self.stalled = None;
         self.mouse.reset();
         self.mouse_gesture = None;
+        self.gesture_key = DragKey::NONE;
     }
 
     /// Stops a drag when the reader replaces the frame it was moving.
@@ -926,7 +949,7 @@ impl InputRouter {
         self.mouse.held()
     }
 
-    /// A right-button drag has passed the click distance and takes the next
+    /// A mouse gesture has passed the click distance and takes the next
     /// press even if the pointer is currently over reader chrome.
     #[must_use]
     pub fn captures_mouse_press(&self) -> bool {

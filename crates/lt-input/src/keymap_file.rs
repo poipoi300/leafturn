@@ -213,6 +213,9 @@ pub enum EncodeError {
         /// The tap zone.
         zone: TapZone,
     },
+    /// The tap-zone grid could not be canonicalized for saving.
+    #[error("TapGrid: {0}")]
+    TapGrid(#[from] TapZoneGridError),
     /// The overrides do not build a keymap.
     #[error(transparent)]
     Keymap(#[from] KeymapError),
@@ -254,7 +257,16 @@ impl KeymapLocations {
 /// Refuses overrides that would not load back as they are.
 pub fn encode(overrides: &Overrides) -> Result<String, EncodeError> {
     let defaults = Keymap::preset(overrides.base)?;
-    Keymap::new(overrides.base, overrides)?;
+    Keymap::new(overrides.base, overrides).map_err(|error| match error {
+        KeymapError::DuplicateTrigger { slot, trigger } => EncodeError::Duplicate { slot, trigger },
+        KeymapError::DuplicateGesture { slot, gesture } => {
+            EncodeError::DuplicateGesture { slot, gesture }
+        }
+        KeymapError::DuplicateTapZone { slot, zone } => {
+            EncodeError::DuplicateTapZone { slot, zone }
+        }
+        other => EncodeError::Keymap(other),
+    })?;
     let pruned = overrides.pruned(&defaults);
 
     let mut shortcuts = Table::new();
@@ -333,23 +345,50 @@ pub fn encode(overrides: &Overrides) -> Result<String, EncodeError> {
         document.insert(TAP_ZONES.into(), Value::Table(tap_zones));
     }
     if let Some(grid) = pruned.tap_grid() {
-        let mut tap_grid = Table::new();
-        tap_grid.insert(COLUMN_SPLIT.into(), Value::Float(grid.column()));
-        tap_grid.insert(ROW_SPLIT.into(), Value::Float(grid.row()));
-        tap_grid.insert(MIRROR_RTL.into(), Value::Boolean(grid.mirrors_rtl()));
-        let center = match grid.center() {
-            None => Value::Boolean(false),
-            Some(rect) => Value::Table(Table::from_iter([
-                ("left".into(), Value::Float(rect.left)),
-                ("top".into(), Value::Float(rect.top)),
-                ("right".into(), Value::Float(rect.right)),
-                ("bottom".into(), Value::Float(rect.bottom)),
-            ])),
-        };
-        tap_grid.insert(CENTER.into(), center);
-        document.insert(TAP_GRID.into(), Value::Table(tap_grid));
+        let grid = unmirrored_equivalent(grid)?;
+        if grid != TapZoneGrid::neeview() {
+            let mut tap_grid = Table::new();
+            tap_grid.insert(COLUMN_SPLIT.into(), Value::Float(grid.column()));
+            tap_grid.insert(ROW_SPLIT.into(), Value::Float(grid.row()));
+            tap_grid.insert(MIRROR_RTL.into(), Value::Boolean(grid.mirrors_rtl()));
+            let center = match grid.center() {
+                None => Value::Boolean(false),
+                Some(rect) => Value::Table(Table::from_iter([
+                    ("left".into(), Value::Float(rect.left)),
+                    ("top".into(), Value::Float(rect.top)),
+                    ("right".into(), Value::Float(rect.right)),
+                    ("bottom".into(), Value::Float(rect.bottom)),
+                ])),
+            };
+            tap_grid.insert(CENTER.into(), center);
+            document.insert(TAP_GRID.into(), Value::Table(tap_grid));
+        }
     }
     Ok(toml::to_string_pretty(&document).expect("a table of strings and finite floats serialises"))
+}
+
+fn canonical_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+/// Converts a runtime-mirrored [`TapZoneGrid`] into the unmirrored grid with
+/// the same effective screen edges so `decode(encode(o))` round-trips cleanly.
+fn unmirrored_equivalent(grid: TapZoneGrid) -> Result<TapZoneGrid, TapZoneGridError> {
+    if !grid.is_mirrored() {
+        return Ok(grid);
+    }
+    let center = grid.center().map(|rect| TapRect {
+        left: canonical_zero(1.0 - rect.right),
+        top: canonical_zero(rect.top),
+        right: canonical_zero(1.0 - rect.left),
+        bottom: canonical_zero(rect.bottom),
+    });
+    TapZoneGrid::new(
+        canonical_zero(1.0 - grid.column()),
+        canonical_zero(grid.row()),
+        center,
+        false,
+    )
 }
 
 fn insert_slot_array(section: &mut Table, slot: Slot, values: Vec<Value>) {
@@ -525,6 +564,7 @@ fn decode_gestures(path: &str, values: Vec<Value>) -> Result<Vec<Gesture>, Decod
         };
         let gesture = text
             .parse::<Gesture>()
+            .and_then(Gesture::bindable)
             .map_err(|source| DecodeError::Gesture {
                 path: path.to_owned(),
                 source,
@@ -1293,9 +1333,75 @@ bottom = 0.75
             decode("schema_version = 1\n[Gestures]\n\"page.next\" = [\"UX\"]").unwrap_err(),
             DecodeError::Gesture { .. }
         ));
+        for undrawable in ["UU", "C", "UCD", "RLCU"] {
+            let doc = format!("schema_version = 1\n[Gestures]\n\"page.next\" = [\"{undrawable}\"]");
+            assert!(
+                matches!(decode(&doc).unwrap_err(), DecodeError::Gesture { .. }),
+                "{undrawable}"
+            );
+            let mut bad = Overrides::new(Preset::default());
+            bad.set_gestures(
+                Slot {
+                    command: CommandId::NextPage,
+                    variant: 0,
+                },
+                vec![undrawable.parse().unwrap()],
+            );
+            assert!(
+                matches!(
+                    encode(&bad).unwrap_err(),
+                    EncodeError::Keymap(KeymapError::Gesture { .. })
+                ),
+                "{undrawable}"
+            );
+        }
+        let valid_gestures =
+            "schema_version = 1\n[Gestures]\n\"page.first\" = [\"UD\", \"UL\", \"UC\", \"RLC\"]\n";
+        let decoded_valid = decode(valid_gestures).unwrap();
+        assert_eq!(
+            decode(&encode(&decoded_valid).unwrap()).unwrap(),
+            decoded_valid
+        );
         assert!(matches!(
             decode("schema_version = 1\n[TapZones]\n\"page.next\" = [\"TouchL9\"]").unwrap_err(),
             DecodeError::TapZone { .. }
         ));
+    }
+
+    #[test]
+    fn sparse_priority_and_mirrored_tap_grids_survive_encode_and_decode() {
+        let preset = Preset::default();
+        let reload = Slot {
+            command: CommandId::ReloadBook,
+            variant: 0,
+        };
+        let first = Slot {
+            command: CommandId::FirstPage,
+            variant: 0,
+        };
+        assert!(reload < first);
+        let ud: Gesture = "UD".parse().unwrap();
+        let mut overrides = Overrides::new(preset);
+        overrides.set_gestures(reload, vec![ud]);
+        overrides.set_gestures(first, vec![ud]);
+
+        let before = Keymap::new(preset, &overrides).unwrap();
+        let round_tripped = decode(&encode(&overrides).unwrap()).unwrap();
+        let after = Keymap::new(preset, &round_tripped).unwrap();
+        assert_eq!(before.gesture(&ud).unwrap().slot, first);
+        assert_eq!(after.gesture(&ud).unwrap().slot, first);
+        assert_eq!(before.gesture_conflicts(), after.gesture_conflicts());
+
+        // An explicitly mirrored runtime TapZoneGrid encodes to its unmirrored
+        // screen-equivalent geometry so decode(encode(..)) round-trips cleanly.
+        let mirrored_grid = TapZoneGrid::new(0.3, 0.5, None, false).unwrap().mirrored();
+        let mut with_mirrored = Overrides::new(preset);
+        with_mirrored.set_tap_grid(mirrored_grid);
+        let encoded = encode(&with_mirrored).unwrap();
+        let decoded = decode(&encoded).unwrap();
+        assert_eq!(decode(&encode(&decoded).unwrap()).unwrap(), decoded);
+        let loaded_grid = decoded.effective_tap_grid();
+        assert_eq!(loaded_grid.at(0.6, 0.2), mirrored_grid.at(0.6, 0.2));
+        assert_eq!(loaded_grid.at(0.8, 0.2), mirrored_grid.at(0.8, 0.2));
     }
 }

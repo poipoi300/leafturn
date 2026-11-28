@@ -209,6 +209,15 @@ fn located(overrides: &Overrides, file_text: Option<&str>) -> KeymapLocations {
     }
 }
 
+fn overrides_slot(overrides: &Overrides, slot: lt_input::Slot, input: Input) -> bool {
+    match input {
+        Input::Trigger(_) => overrides.get(slot).is_some(),
+        Input::Gesture(_) => overrides.get_gestures(slot).is_some(),
+        Input::Tap(_) => overrides.get_taps(slot).is_some(),
+        Input::Sequence(_) => false,
+    }
+}
+
 fn title(id: CommandId) -> &'static str {
     id.spec().title
 }
@@ -430,16 +439,9 @@ impl ReaderView {
         let Some(session) = self.binding_inspector.session.as_mut() else {
             return;
         };
-        let (file, overrides) = SettingsModel::global(cx).map_or((None, None), |model| {
-            let model = model.read(cx);
-            (
-                model.keymap_file().map(Path::to_path_buf),
-                Some(model.shortcuts().overrides().clone()),
-            )
-        });
-        session.lines = overrides
-            .map(|overrides| located(&overrides, session.file_text.as_deref()))
-            .unwrap_or_default();
+        let file = SettingsModel::global(cx)
+            .and_then(|model| model.read(cx).keymap_file().map(Path::to_path_buf));
+        session.lines = located(&self.look.user_shortcuts, session.file_text.as_deref());
         session.file = file;
         if let Some(input) = session.input {
             self.inspect(input, cx);
@@ -773,12 +775,37 @@ impl ReaderView {
         }
     }
 
-    /// Who made a binding, and for the user's change the file and the line
-    /// that hold it.
+    /// Who made a binding, and for the user's or look pack's change the file
+    /// and the line that hold it.
     fn origin_text(&self, bound: &Bound, session: &Session) -> String {
         match bound.origin {
             Origin::Preset(preset) => format!("NeeView's preset ({})", preset_name(preset)),
             Origin::Leafturn => "Leafturn's default".to_owned(),
+            Origin::User
+                if !overrides_slot(&self.look.user_shortcuts, bound.slot, bound.input)
+                    && self
+                        .look
+                        .pack_shortcuts
+                        .as_ref()
+                        .is_some_and(|pack| overrides_slot(pack, bound.slot, bound.input)) =>
+            {
+                self.appearance.look_pack().map_or_else(
+                    || "the active look pack".to_owned(),
+                    |pack| {
+                        let line = pack
+                            .keymap(self.look.settings.opt_in)
+                            .and_then(|text| {
+                                keymap_file::locate_all(text).line_for(bound.slot, bound.input)
+                            })
+                            .map_or_else(String::new, |line| format!(", line {line}"));
+                        format!(
+                            "look pack {} ({}{line})",
+                            pack.name(),
+                            pack.root().join("keymap.toml").display()
+                        )
+                    },
+                )
+            }
             Origin::User => session.file.as_ref().map_or_else(
                 || "your change, not saved to a file".to_owned(),
                 |path| {
