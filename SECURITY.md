@@ -97,11 +97,12 @@ The following surfaces are explicitly in scope for security reports:
 - **Optional native codec packs** (such as `lt-archive-worker`, `lt-heif`, and
   `lt-media-worker` FFmpeg/GStreamer/libmpv backends) are untrusted-input
   parsers that must remain isolated behind worker boundaries.
-- **Scripting** (`crates/lt-script`, currently a crate stub on `main`):
-  capability enforcement over the QuickJS host and NeeView script facade is
-  not yet implemented or enforced on `main`, and remains in scope as a planned
-  security boundary (privilege escalation beyond granted script capabilities)
-  once scripting lands.
+- **Scripting** (`crates/lt-script`): the headless Luau host runs reviewed
+  source in a fresh sandboxed VM with per-script grants, a heap cap and
+  cooperative deadlines and cancellation. Sandbox escapes and effects
+  outside the approved grants are in scope. Reader integration and a worker
+  with hard deadlines are pending. Legacy NeeView `.nvjs` files are read as
+  data for migration. See [RFC 0009](docs/rfcs/0009-luau-scripting.md).
 
 ### 4. Single-Instance Hand-Off and Local Privacy
 
