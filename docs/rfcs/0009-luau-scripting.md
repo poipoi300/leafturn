@@ -13,9 +13,11 @@ the Phase 3 deliverable of §13. The evidence behind the choice is the
 Leafturn ships no JavaScript: no JavaScript engine, no JavaScript plugin or
 script API, and no `.d.ts` file as a scripting contract. Scripts are
 [Luau](https://luau.org), interpreted by [`mlua`](https://github.com/mlua-rs/mlua)
-0.12 with its `luau` feature. A reader can edit a five-line script, get
-completion for Leafturn's commands and settings, and reload it without a
-build tool. Existing NeeView `.nvjs` scripts are reported, never run.
+0.12 with its `luau` feature. The intended workflow lets a reader edit a
+five-line script, get completion for Leafturn's commands and settings, and
+reload it without a build tool. The headless host lives in `lt-script`.
+Reader integration and generated editor definitions are pending. Existing
+NeeView `.nvjs` files are read for migration only.
 
 | Rejected | Why |
 | --- | --- |
@@ -30,7 +32,7 @@ build tool. Existing NeeView `.nvjs` scripts are reported, never run.
 | §4.1 `lt-script` | QuickJS host, `nv` compatibility facade, permissions | Luau host, `nv` facade, review gate and grants, command batches, `.nvjs` report |
 | §6.6 script row | `.nvjs` / Leafturn JS on a QuickJS worker, off until enabled | `.luau` on the script worker, one VM per run, off until reviewed |
 | §8.6 | QuickJS worker, `nv` facade, `SampleScripts/` as the suite, `leafturn.d.ts` | This RFC |
-| §9 import | Reads `Scripts/*.nvjs` | Reads `Scripts/*.nvjs` into the report below, keeps every file, ports nothing |
+| §9 import | Reads `Scripts/*.nvjs` | Lists unsupported script files and leaves them in the source. The standalone analyzer provides porting guidance. |
 | §13 Phase 3 | "QuickJS `nv`" | "Luau `nv`"; the `SampleScripts/` dispositions are the report and the Luau fixtures |
 
 ## The runtime
@@ -204,11 +206,11 @@ raises the reason: a later phase, a clone, or a script command.
 ## Typings
 
 Luau's gradual types and the luau-lsp language server accept a definition
-file. Leafturn generates `leafturn.d.luau` from the sources the runtime
-binds, never by hand: the command roster in `lt-command` (Leafturn IDs,
-NeeView names, parameter schemas), the settings schema in `lt-settings` and
-the facade's classes. Editors load it with luau-lsp's `--definitions`, and
-scripts may opt into `--!strict`. Its shape:
+file. The planned generator will build `leafturn.d.luau` from the sources
+the runtime binds, including the command roster in `lt-command` (Leafturn
+IDs, NeeView names, parameter schemas), the settings schema in `lt-settings`
+and the facade's classes. Editors will load it with luau-lsp's
+`--definitions`. Scripts may opt into `--!strict`. The planned shape:
 
 ```luau
 declare class Page
@@ -256,11 +258,15 @@ edit.
 
 ## Importing `.nvjs`
 
-The NeeView importer reads `Scripts/*.nvjs` from a profile directory or a
-backup as before, stages each file disabled, and keeps it where it was found,
-unchanged. It never runs or translates one. `lt_script::nvjs_report::Report`
-is the report on one file; the importer does not show it yet, and
-connecting the two is follow-up work. A report holds:
+The NeeView profile importer reads `Scripts/*.nvjs` from a directory or
+backup ZIP and parses headers for staged legacy binding metadata. Its dry
+run lists the script files as unsupported. Applying the import leaves them
+in the source directory or backup, unchanged.
+
+The line-level porting report is currently available through the standalone
+Rust API `lt_script::nvjs_report::Report`, which takes a path and decoded
+source text. It keeps the path as supplied and analyzes the text without
+executing or translating it. Each report includes the following details.
 
 - the trigger: the event the file name reserves, or its `Script_<stem>`
   command. `Startup.nvjs` is NeeView's example for its `--script` option,
@@ -318,19 +324,19 @@ destination, or an approved external program).
 
 ## Ledger
 
-The parity target becomes the event and command surface, not JavaScript
-source compatibility. The ledger re-tiers, in its own change:
+The [ledger](../../ledger/README.md) tracks native scripting parity in its
+event, command and API rows. It records legacy script files as a superseded
+input format with migration evidence.
 
-- `file.Scripts/*.nvjs`: the import keeps each file and stages it disabled,
-  and nothing runs; `lt_script::nvjs_report` reports what porting it takes,
-  and the import shows that report once the two are connected. Tests:
-  `test:lt-script::a_page_change_script_needs_a_decision_for_its_file_check`,
-  `test:lt-script::startup_is_reported_as_a_command_not_the_startup_event`.
+- `file.Scripts/*.nvjs` is P3. The profile import fixture covers the
+  unsupported-file entry and source preservation for directory and backup
+  inputs. The standalone report fixtures cover the page-change handler's
+  file-check gap and the distinction between `Script_Startup` and
+  `OnStartup`. The row records the tested migration behavior and leaves
+  `input_accepted` false because profile import declines script installation.
 - `cmd.Script_OnPageChanged`:
   `test:lt-script::approved_page_change_script_commits_one_serialized_command_batch`,
   `test:lt-script::disabled_or_cancelled_script_cannot_publish_commands`.
 - `api.Book.Page` and `api.Book.ViewPage`: raise the 46.3 obsolete error;
   `nv.Book.Pages` and `nv.Book.ViewPages` read the pages. Test:
   `test:lt-script::approved_page_change_script_commits_one_serialized_command_batch`.
-- The rows that wait for "the runtime that replaces QuickJS (#9)" now wait
-  for this one.
