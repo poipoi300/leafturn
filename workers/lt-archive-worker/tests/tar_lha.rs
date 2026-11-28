@@ -146,11 +146,17 @@ fn tar_and_lha_chapters_open_from_folders_and_both_zip_storage_methods() {
 
             let mut book = Book::open(&path, &mut archives, still_registry()).unwrap();
             assert_eq!(book.count(), 2);
-            assert!(book.name(0).unwrap().starts_with(name));
-            assert!(!book.decode(1).unwrap().frame.pixels.is_empty());
             assert_eq!(
                 book.spool_file_count(),
                 usize::from(storage == Storage::Deflated)
+            );
+            assert!(book.name(0).unwrap().starts_with(name));
+            assert!(!book.decode(1).unwrap().frame.pixels.is_empty());
+            // The decoded forward-only chapter member is spooled alongside any
+            // deflated inner archive so backward turns avoid restarting the stream.
+            assert_eq!(
+                book.spool_file_count(),
+                usize::from(storage == Storage::Deflated) + 1
             );
             let locator = book
                 .locator(book.order().request(1).unwrap().handle())

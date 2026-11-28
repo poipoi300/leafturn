@@ -10,6 +10,7 @@ use lt_format_api::{
 };
 use lt_provider_zip::ZipIndex;
 
+use super::solid_spool::SolidSpool;
 use super::*;
 use crate::{registry::Candidate, source::MemorySource, still::StillPolicy};
 
@@ -108,6 +109,7 @@ enum Input {
         token: u64,
         zip_fallback: Arc<ZipFallbackIndex>,
         raw_name: Arc<[u8]>,
+        solid: Option<Arc<SolidSpool>>,
     },
     Folder {
         snapshot: Arc<FolderSnapshot>,
@@ -160,6 +162,7 @@ impl PageDecode {
                 source,
                 provider,
                 zip_fallback,
+                solid,
             } => {
                 let PageEvidence::Member { size, .. } = page.locator.evidence else {
                     unreachable!("archive entry has member evidence");
@@ -174,6 +177,7 @@ impl PageDecode {
                         token: page.member,
                         zip_fallback: Arc::clone(zip_fallback),
                         raw_name: Arc::clone(raw_name),
+                        solid: page.spoolable.then(|| Arc::clone(solid)),
                     },
                     root.clone(),
                     Some(DecodeMember::Provider {
@@ -491,21 +495,56 @@ impl PageDecode {
                 token,
                 zip_fallback,
                 raw_name,
+                solid,
             } => {
                 self.validate()?;
-                let mut session = session.lock().unwrap();
                 check_cancel(cancelled)?;
                 let cap = u32::try_from(self.size).expect("member size is bounded");
-                let bytes = match session.read_member(*token, cap) {
-                    Ok(bytes) => {
-                        drop(session);
-                        bytes
+                let key = (0, *token);
+                let spooled = match solid {
+                    Some(solid) => solid.get(key, cap)?,
+                    None => None,
+                };
+                let bytes = if let Some(spooled) = spooled {
+                    spooled
+                } else {
+                    let mut session = session.lock().unwrap();
+                    check_cancel(cancelled)?;
+                    // A read that waited for the session may find the member
+                    // spooled by the one ahead of it.
+                    let spooled = match solid {
+                        Some(solid) => solid.get(key, cap)?,
+                        None => None,
+                    };
+                    if let Some(spooled) = spooled {
+                        spooled
+                    } else {
+                        match session.read_member(*token, cap) {
+                            Ok(bytes) => {
+                                // Published before the lock is released, so a
+                                // read waiting on it finds the member.
+                                if let Some(solid) = solid
+                                    && bytes.len() as u64 <= u64::from(cap)
+                                {
+                                    solid.store(key, &bytes);
+                                }
+                                drop(session);
+                                bytes
+                            }
+                            Err(ProviderError::Unsupported) => {
+                                drop(session);
+                                read_zip_fallback(
+                                    source,
+                                    zip_fallback,
+                                    raw_name,
+                                    cap,
+                                    cancelled,
+                                    None,
+                                )?
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
                     }
-                    Err(ProviderError::Unsupported) => {
-                        drop(session);
-                        read_zip_fallback(source, zip_fallback, raw_name, cap, cancelled, None)?
-                    }
-                    Err(error) => return Err(error.into()),
                 };
                 self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
             }
@@ -537,6 +576,7 @@ impl PageDecode {
                     token,
                     raw_name,
                     declared_size,
+                    spoolable,
                 } => {
                     self.validate()?;
                     let nested::Container::Provider {
@@ -548,6 +588,53 @@ impl PageDecode {
                     else {
                         unreachable!("provider member points to a provider container");
                     };
+                    check_cancel(cancelled)?;
+                    let key = (*container, *token);
+                    let solid = spoolable.then_some(&book.solid);
+                    // A spooled member decompresses nothing, so a hit is
+                    // charged to no expansion or ratio budget and needs none
+                    // left. It is still bounded by the member's own size.
+                    let member_cap = u32::try_from(
+                        declared_size
+                            .unwrap_or(self.size)
+                            .min(u64::from(MEMBER_BYTES)),
+                    )
+                    .expect("member size is bounded");
+                    let hit_refused = |error| match error {
+                        ProviderError::LimitExceeded(Limit::OutputBytes)
+                            if declared_size.is_some() =>
+                        {
+                            ProviderError::OutputRejected(
+                                "archive member exceeded declared size".into(),
+                            )
+                            .into()
+                        }
+                        error => nested::recover_budget_hit(budget_hit, error),
+                    };
+                    let spooled = match solid {
+                        Some(solid) => solid.get(key, member_cap).map_err(hit_refused)?,
+                        None => None,
+                    };
+                    if let Some(bytes) = spooled {
+                        return self.decode_memory(stills, budget, cancelled, bytes.into(), decode);
+                    }
+                    // What follows is one critical section under the
+                    // container's session lock: the second lookup, the budget
+                    // check, the read, its charge and the spool entry. A read
+                    // ahead of this one has then already charged and published
+                    // its member, so this one finds it instead of finding the
+                    // budget spent, and none reads a member twice. The spool
+                    // never takes the session lock, so the order is fixed.
+                    let mut session = session.lock().unwrap();
+                    check_cancel(cancelled)?;
+                    let spooled = match solid {
+                        Some(solid) => solid.get(key, member_cap).map_err(hit_refused)?,
+                        None => None,
+                    };
+                    if let Some(bytes) = spooled {
+                        drop(session);
+                        return self.decode_memory(stills, budget, cancelled, bytes.into(), decode);
+                    }
                     let rem_exp = book.budget.remaining_expanded_bytes();
                     if let Some(declared) = *declared_size
                         && declared > rem_exp
@@ -557,13 +644,8 @@ impl PageDecode {
                             limit: book.budget.limits().max_expanded_bytes,
                         }));
                     }
-                    let cap_u64 = declared_size
-                        .unwrap_or(self.size)
-                        .min(u64::from(MEMBER_BYTES))
-                        .min(rem_exp);
+                    let cap_u64 = u64::from(member_cap).min(rem_exp);
                     let cap = u32::try_from(cap_u64).expect("member size is bounded");
-                    let mut session = session.lock().unwrap();
-                    check_cancel(cancelled)?;
                     let bytes = match session.read_member(*token, cap) {
                         Ok(bytes) => bytes,
                         Err(ProviderError::Unsupported) => fallback
@@ -580,7 +662,6 @@ impl PageDecode {
                         }
                         Err(error) => return Err(nested::recover_budget_hit(budget_hit, error)),
                     };
-                    drop(session);
                     if bytes.len() as u64 > cap_u64 {
                         return Err(ProviderError::OutputRejected(
                             "archive member exceeded declared size".into(),
@@ -588,6 +669,11 @@ impl PageDecode {
                         .into());
                     }
                     book.budget.charge_expanded(bytes.len() as u64)?;
+                    // Only a member that passed every check is kept.
+                    if let Some(solid) = solid {
+                        solid.store(key, &bytes);
+                    }
+                    drop(session);
                     self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
                 }
             },

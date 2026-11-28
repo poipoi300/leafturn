@@ -98,6 +98,10 @@ fn rar_chapters_inside_zip_use_the_worker_and_reopen_the_same_occurrence() {
         let mut book = Book::open(&path, &mut archives, stills()).unwrap();
         assert_eq!(book.count(), 3);
         assert_eq!(
+            book.spool_file_count(),
+            usize::from(storage == Storage::Deflated)
+        );
+        assert_eq!(
             book.name(1).as_deref(),
             Some("chapter.cbr/chapter/page 2.PNG")
         );
@@ -111,9 +115,11 @@ fn rar_chapters_inside_zip_use_the_worker_and_reopen_the_same_occurrence() {
             book.decode(0).unwrap().frame.pixels[..4],
             [0xff, 0xed, 0xca, 0xff]
         );
+        // The two decoded forward-only RAR members are spooled alongside any
+        // deflated inner archive so backward turns avoid restarting the stream.
         assert_eq!(
             book.spool_file_count(),
-            usize::from(storage == Storage::Deflated)
+            usize::from(storage == Storage::Deflated) + 2
         );
         drop(book);
 
