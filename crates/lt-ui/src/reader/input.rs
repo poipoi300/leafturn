@@ -7,8 +7,8 @@
 
 use gpui_kit::{
     App, Context, DispatchPhase, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NavigationDirection, ScrollDelta, ScrollEvent, TouchDragEvent,
-    TouchPhase, Window, canvas,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, ScrollDelta, ScrollEvent,
+    TouchDragEvent, TouchPhase, Window, canvas,
 };
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
 use lt_core::{geom::Point as DevicePoint, reading::Turn, spread::TurnUnit, stretch::StretchCycle};
@@ -310,9 +310,12 @@ impl ReaderView {
         // changes or replaces what a drag moves ends it, keeping its work, so
         // a later Escape cannot put the view back over the command.
         self.flush_drag_events(window, cx);
-        if Owner::of(command.id()).is_some_and(Owner::changes_view)
-            && self.input.end_drag(lt_input::DragCancel::Command)
-        {
+        let changes_view = Owner::of(command.id()).is_some_and(Owner::changes_view);
+        if changes_view {
+            // A pinch is zooming the state a command is about to change.
+            self.pinch.cancel();
+        }
+        if changes_view && self.input.end_drag(lt_input::DragCancel::Command) {
             self.flush_drag_events(window, cx);
         }
         let ran = self.run_registered(command, window, cx);
@@ -711,6 +714,16 @@ impl ReaderView {
                         });
                     }
                 });
+                // A pinch the page never heard, because the pointer was off it
+                // or an overlay covered it, still ends, or is cancelled when
+                // the viewer is no longer the page's, with the gesture.
+                let pinched = reader.clone();
+                window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            pinched.update(cx, |reader, cx| reader.pinch_seen(event, window, cx));
+                    }
+                });
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = reader.update(cx, |reader, cx| {
@@ -783,6 +796,7 @@ impl ReaderView {
             && self.input.held().is_empty();
         let mut handled = false;
         let mut strip = [0.0; 2];
+        let mut unbound = [false; 2];
         for (axis, units) in [vertical, horizontal].into_iter().enumerate() {
             if units == 0.0 {
                 continue;
@@ -800,6 +814,7 @@ impl ReaderView {
                 action: MouseAction::Wheel(wheel),
             });
             let binding = self.input.keymap().lookup(&trigger).copied();
+            unbound[axis] = binding.is_none();
             let continuous = plain_strip
                 && binding.map_or(is_horizontal, |binding| {
                     !self.input.keymap().is_overridden(binding.slot)
@@ -823,6 +838,7 @@ impl ReaderView {
             }
         }
         handled |= self.strip_wheel(strip[0], strip[1], window, cx);
+        handled |= self.precision_pan(event, scene, unbound, window, cx);
         self.sync_gesture_hud(window, cx);
         if handled {
             self.loupe.cancel_hold();

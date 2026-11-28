@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, ScrollDelta, ScrollEvent, Window};
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
     geom::Point,
@@ -10,6 +10,8 @@ use lt_core::{
     reading::Turn,
     spread::TurnUnit,
 };
+
+use lt_input::Scene;
 
 use super::{Command, ReaderView, transforms::Transforms};
 
@@ -75,6 +77,45 @@ impl ReaderView {
             cx.notify();
         }
         true
+    }
+
+    /// A trackpad's two-finger scroll over the page moves it, on the axes the
+    /// keymap binds no wheel turn to: the page follows the fingers by the
+    /// pixels the platform reports. An axis with a binding keeps counting
+    /// notches for it, so a bound wheel runs its command whatever device
+    /// turned it, and so does a wheel's line delta, which is never a pan.
+    /// `unbound` marks the vertical and then the horizontal wheel as turned
+    /// with no binding. Returns whether the pan used the event up.
+    pub(super) fn precision_pan(
+        &mut self,
+        event: &ScrollEvent,
+        scene: Scene,
+        unbound: [bool; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ScrollDelta::Pixels(pixels) = event.delta else {
+            return false;
+        };
+        if !unbound.contains(&true)
+            || scene.context != lt_input::Context::Viewer
+            || super::input::modifiers(event.modifiers) != lt_input::Modifiers::default()
+            || !self.input.held().is_empty()
+            || !self.on_page(event.position, window)
+        {
+            return false;
+        }
+        let scale = f64::from(window.scale_factor());
+        let axis = |unbound: bool, pixels: gpui_kit::Pixels| {
+            let pixels = f64::from(f32::from(pixels));
+            if unbound && pixels.is_finite() {
+                pixels * scale
+            } else {
+                0.0
+            }
+        };
+        let delta = Point::new(axis(unbound[1], pixels.x), axis(unbound[0], pixels.y));
+        delta != Point::default() && self.pan_drag(delta, cx)
     }
 
     /// Dispatches a registered pan, zoom, reset or scroll-then-turn command to

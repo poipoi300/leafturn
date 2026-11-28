@@ -53,6 +53,7 @@ mod overlap_cue;
 pub(crate) mod page_list;
 mod page_slider;
 mod palette;
+mod pinch;
 mod placeholder;
 pub mod plugins;
 pub mod probe;
@@ -990,6 +991,8 @@ pub struct ReaderView {
     drag_pan_remainder: Point,
     /// The drag action that moves, zooms, rotates or flips the page.
     drag_actions: drag_actions::DragActions,
+    /// The trackpad pinch that is zooming the page.
+    pinch: pinch::PinchState,
     /// Text fields in this window. While one has focus, no viewer binding runs.
     text_inputs: Vec<FocusHandle>,
     /// The command palette, closed until `app.palette` opens it.
@@ -1319,6 +1322,7 @@ impl ReaderView {
         cx.observe_window_activation(window, |view: &mut Self, window, cx| {
             if !window.is_window_active() {
                 view.input.reset();
+                view.pinch.reset();
                 view.flush_drag_events(window, cx);
                 view.drag_pan_remainder = Point::default();
                 view.loupe.cancel_hold();
@@ -1428,6 +1432,7 @@ impl ReaderView {
             input: options.input.clone(),
             drag_pan_remainder: Point::default(),
             drag_actions: drag_actions::DragActions::default(),
+            pinch: pinch::PinchState::default(),
             text_inputs: Vec::new(),
             palette: palette::Palette::new(),
             quick_open: quick_open::QuickOpen::new(),
@@ -2043,6 +2048,7 @@ impl ReaderView {
         let mut title = format!("{} — {}", self.title, self.progress);
         let changed = self.transforms.apply_frame(&loaded, window);
         if changed {
+            self.pinch.cancel();
             self.input.cancel_drag();
             self.flush_drag_events(window, cx);
             self.drag_pan_remainder = Point::default();
@@ -2715,6 +2721,7 @@ impl Render for ReaderView {
             .size_full()
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::scroll_wheel))
+            .on_pinch(cx.listener(Self::viewport_pinched))
             .on_mouse_move(cx.listener(Self::viewport_pointer_moved))
             .role(Role::Image)
             .aria_label(
@@ -3160,6 +3167,8 @@ mod drag_action_tests;
 mod i18n_tests;
 #[cfg(test)]
 mod input_tests;
+#[cfg(test)]
+mod pinch_tests;
 #[cfg(test)]
 mod prefetch_tests;
 #[cfg(test)]
