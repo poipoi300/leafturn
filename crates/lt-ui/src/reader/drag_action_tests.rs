@@ -2149,23 +2149,20 @@ fn right_then_left_before_a_stroke_moves_the_window_and_touches_nothing_else() {
     let near = by(from, 6.0, 0.0);
     held(&mut window, near, MouseButton::Right);
     down(&mut window, near, MouseButton::Left, NONE);
-    assert_eq!(moves.get(), 0, "it waits for the pointer to move");
-    held(&mut window, by(near, 30.0, 20.0), MouseButton::Left);
+    // The right button had already moved on, so the window move starts with
+    // the left press, with no second distance to cross.
     assert_eq!(moves.get(), 1, "the platform is handed the window once");
     assert_eq!(
         window.read(|view, _| view.active_drag_action()),
         None,
         "no session is left running"
     );
+    held(&mut window, by(near, 2.0, 0.0), MouseButton::Left);
     held(&mut window, by(near, 60.0, 40.0), MouseButton::Left);
     assert_eq!(moves.get(), 1);
-    // The platform swallows both releases, and the pointer comes back with
-    // nothing held. Nothing is stuck, and the next click is a plain one.
-    window.simulate_event(MouseMoveEvent {
-        position: from,
-        pressed_button: None,
-        modifiers: NONE,
-    });
+    // The platform swallows both releases and the pointer never reports a
+    // move with nothing held. The next click is still a plain click, not
+    // `RightButton+LeftClick`.
     assert!(window.read(|view, _| view.input.held().is_empty()));
     assert_eq!(
         (manual(&window), content(&window), base_scale(&window)),
@@ -2175,6 +2172,21 @@ fn right_then_left_before_a_stroke_moves_the_window_and_touches_nothing_else() {
     up(&mut window, from, MouseButton::Left);
     settle(&mut app, &mut window);
     assert_ne!(shown(&window), [START], "the click turned the page");
+    assert_eq!(moves.get(), 1);
+}
+
+#[test]
+fn a_right_then_left_press_in_place_waits_for_the_distance() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, DragKeymap::new());
+    let moves = recorded(&mut window);
+    let from = centre();
+    down(&mut window, from, MouseButton::Right, NONE);
+    down(&mut window, from, MouseButton::Left, NONE);
+    assert_eq!(moves.get(), 0, "still a click chord");
+    held(&mut window, by(from, 2.0, 0.0), MouseButton::Left);
+    assert_eq!(moves.get(), 0, "within the distance");
+    held(&mut window, by(from, 30.0, 0.0), MouseButton::Left);
     assert_eq!(moves.get(), 1);
 }
 
@@ -2272,4 +2284,196 @@ fn the_dragged_base_scale_survives_the_next_published_frame() {
         content(&window).width() > wide * 0.99,
         "the new page is laid out at the base scale"
     );
+}
+
+/// A book that journals the base scale each settled frame reports, and
+/// recalls the one it is given when it opens.
+struct JournalBook {
+    pages: super::tests::ScheduledTestBook,
+    initial: Option<lt_core::book_setting::BookSetting>,
+    journal: std::sync::Arc<std::sync::Mutex<Vec<(usize, f64)>>>,
+}
+
+impl super::decode::ScheduledBook for JournalBook {
+    fn initial_settings(&mut self) -> Option<lt_core::book_setting::BookSetting> {
+        self.initial.take()
+    }
+
+    fn shown(&mut self, shown: super::decode::Shown<'_>) {
+        self.journal
+            .lock()
+            .unwrap()
+            .push((shown.index, shown.setting.base_scale));
+    }
+
+    fn finish_listing(
+        &mut self,
+        count: usize,
+    ) -> Result<Option<(std::num::NonZeroUsize, usize)>, String> {
+        self.pages.finish_listing(count)
+    }
+
+    fn job(
+        &self,
+        index: usize,
+        quality: super::decode::Quality,
+        detail: Option<super::decode::DetailHint>,
+        urgency: super::decode::DecodeUrgency,
+        limits: lt_sched::still::Limits,
+    ) -> Result<super::decode::DecodeJob, String> {
+        self.pages.job(index, quality, detail, urgency, limits)
+    }
+}
+
+type Journal = std::sync::Arc<std::sync::Mutex<Vec<(usize, f64)>>>;
+
+/// A scheduled reader of a three-page book that recalls `recalled`.
+fn open_journalled(
+    app: &mut TestApp,
+    recalled: Option<f64>,
+) -> (TestAppWindow<ReaderView>, Journal) {
+    let journal = Journal::default();
+    let book = JournalBook {
+        pages: super::tests::ScheduledTestBook::default(),
+        initial: recalled.map(|base_scale| lt_core::book_setting::BookSetting {
+            base_scale,
+            ..lt_core::book_setting::BookSetting::default()
+        }),
+        journal: Journal::clone(&journal),
+    };
+    app.update(|cx| cx.set_reduce_motion(true));
+    let options = options(base_keys());
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_scheduled_loader(
+            "Journal".into(),
+            options,
+            lt_sched::still::Limits::default(),
+            move || Ok((3.try_into().unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    settle(app, &mut window);
+    (window, journal)
+}
+
+fn journalled(journal: &Journal) -> Vec<(usize, f64)> {
+    journal.lock().unwrap().clone()
+}
+
+#[test]
+fn a_committed_base_scale_is_what_the_book_remembers_and_recalls() {
+    let mut app = TestApp::new();
+    let (mut window, journal) = open_journalled(&mut app, None);
+    assert_eq!(journalled(&journal).last(), Some(&(0, 1.0)));
+    let from = view_centre(&mut window);
+
+    // A drag that Escape puts back is never told to the book.
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, 100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert_eq!(base_scale(&window), 2.0);
+    window.simulate_keystroke("escape");
+    up(&mut window, by(from, 100.0, 0.0), MouseButton::Middle);
+    settle(&mut app, &mut window);
+    assert_eq!(base_scale(&window), 1.0);
+    assert!(journalled(&journal).iter().all(|&(_, base)| base == 1.0));
+
+    // One that finishes is, for the page it is on.
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, 100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    up(&mut window, by(from, 100.0, 0.0), MouseButton::Middle);
+    settle(&mut app, &mut window);
+    assert_eq!(journalled(&journal).last(), Some(&(0, 2.0)));
+
+    // It stays with the book across a turn, and in what it remembers.
+    window.simulate_keystroke("pagedown");
+    settle(&mut app, &mut window);
+    let last = *journalled(&journal).last().unwrap();
+    assert_ne!(last.0, 0, "the page turned");
+    assert_eq!(last.1, 2.0);
+    assert_eq!(base_scale(&window), 2.0);
+
+    // A command that ends a drag keeps its work, and so the book does.
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, -100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    run(&mut window, CommandId::ToggleStripMode);
+    settle(&mut app, &mut window);
+    assert!(
+        journalled(&journal).iter().any(|&(_, base)| base == 1.0),
+        "the drag's result was told: {:?}",
+        journalled(&journal)
+    );
+    up(&mut window, from, MouseButton::Middle);
+
+    // Reopening the book recalls what it remembered.
+    let (reopened, _) = open_journalled(&mut app, Some(2.0));
+    assert_eq!(base_scale(&reopened), 2.0);
+}
+
+fn handover_keys() -> DragKeymap {
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::BaseScaleSlider, key("Ctrl+Alt+LeftButton"));
+    keys
+}
+
+#[test]
+fn handing_a_pan_to_the_base_scale_slider_leaves_a_saved_base_scale_alone() {
+    // 2048 is past what a drag stores, and a book can still open at it.
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, handover_keys(), |options| {
+        options.book.base_scale = 2048.0;
+    });
+    assert_eq!(base_scale(&window), 2048.0);
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Left, NONE);
+    drag(&mut window, by(from, 30.0, 0.0), MouseButton::Left, NONE);
+    let panned = manual(&window);
+    // Ctrl and Alt hand the drag over with no movement behind it.
+    drag(&mut window, by(from, 30.0, 0.0), MouseButton::Left, both());
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        Some(DragActionId::BaseScaleSlider)
+    );
+    assert_eq!(base_scale(&window), 2048.0, "nothing to change yet");
+    assert_eq!(manual(&window), panned);
+    // Moving away is a change, which a drag keeps within its limits.
+    drag(&mut window, by(from, 80.0, 0.0), MouseButton::Left, both());
+    assert_eq!(base_scale(&window), ZOOM_LIMITS.1);
+    drag(&mut window, by(from, 30.0, 0.0), MouseButton::Left, both());
+    assert_eq!(base_scale(&window), 2048.0, "and back is where it was");
+    up(&mut window, by(from, 30.0, 0.0), MouseButton::Left);
+}
+
+#[test]
+fn returning_to_the_start_keeps_a_base_scale_with_more_places_than_a_drag_stores() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, base_keys(), |options| {
+        options.book.base_scale = 1.123_456_7;
+    });
+    let from = view_centre(&mut window);
+    let before = (manual(&window), content(&window));
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(&mut window, by(from, 40.0, 0.0), MouseButton::Middle, alt());
+    assert_ne!(base_scale(&window), 1.123_456_7);
+    drag(&mut window, from, MouseButton::Middle, alt());
+    assert_eq!(base_scale(&window), 1.123_456_7);
+    assert_eq!(manual(&window), before.0);
+    window.draw();
+    assert!(same_rect(content(&window), before.1));
+    up(&mut window, from, MouseButton::Middle);
 }

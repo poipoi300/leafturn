@@ -29,7 +29,7 @@ use lt_input::{DragActionId, DragCancel, DragEvent, DragPhase, mouse::Point as L
 use lt_theme::ColorToken;
 
 use super::{
-    ReaderView,
+    Command, Navigation, ReaderView,
     theme::{alpha, paint},
     transforms::Transforms,
 };
@@ -98,12 +98,30 @@ pub(super) trait WindowMover {
 }
 
 /// The platform's window move, which the compositor or window server carries
-/// out and which may swallow the button's release.
+/// out and which may swallow the button's release. GPUI's Windows backend
+/// leaves its call empty, so there Windows is asked for the move itself.
 struct NativeMover;
 
 impl WindowMover for NativeMover {
     fn start(&mut self, window: &Window) {
+        #[cfg(windows)]
+        if let Some(hwnd) = win32_handle(window) {
+            lt_platform::window_move::start(hwnd);
+            return;
+        }
         window.start_window_move();
+    }
+}
+
+/// The `HWND` of `window`, as the platform helper takes it.
+#[cfg(windows)]
+fn win32_handle(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    // Not `window.window_handle()`, which is GPUI's own handle to the window.
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
     }
 }
 
@@ -205,7 +223,13 @@ impl Transforms {
         centre: Point,
         enabled: bool,
     ) -> bool {
-        let Some(target) = base_scale_value(target) else {
+        // A sweep that came back to where it began, or never left, leaves the
+        // base scale as it was, even one outside what a drag would store.
+        let target = if target == start {
+            start
+        } else if let Some(target) = base_scale_value(target) {
+            target
+        } else {
             return false;
         };
         let before = (self.manual, self.book.base_scale);
@@ -216,6 +240,11 @@ impl Transforms {
         if rate != 1.0
             && let Some(geometry) = self.geometry
         {
+            // As a zoom does, remember where an automatic centre held the
+            // content, so the next drag from an exact fit holds it too.
+            if self.preferences.scale_center == TransformCenter::Auto {
+                self.pan_zoom.hold_auto_zoom_centre(geometry);
+            }
             let content = geometry.content.center();
             self.manual.shift(Point::new(
                 (content.x - centre.x) * (rate - 1.0),
@@ -556,9 +585,9 @@ impl ReaderView {
     /// `WindowMove`: NeeView moves a normal window, not a fullscreen or
     /// maximized one, while the buttons are held. Here the platform takes
     /// over the pointer for the move and may never report the release, so the
-    /// drag ends as it begins, with the held buttons forgotten at the next
-    /// pointer move that finds none down. The page is not touched and no
-    /// session starts. Returns false, which spends the click.
+    /// drag ends as it begins and the router forgets the held buttons. The
+    /// page is not touched and no session starts. Returns false, which spends
+    /// the click.
     fn begin_window_move(&mut self, event: &DragEvent, window: &Window) -> bool {
         let scale = f64::from(window.scale_factor());
         let pointer = Point::new(event.origin.x * scale, event.origin.y * scale);
@@ -567,6 +596,10 @@ impl ReaderView {
             && within(&self.viewport_rect(window), pointer)
         {
             self.drag_actions.mover.start(window);
+            // The platform now owns the pointer and may swallow every
+            // release, so the buttons are forgotten rather than left to turn
+            // the next plain click into a chord with them.
+            self.input.release_pointer();
         }
         false
     }
@@ -691,6 +724,23 @@ impl ReaderView {
         }
     }
 
+    /// Tells the loader, and through it the book's remembered settings, the
+    /// base scale a finished drag settled on. A drag that put it back never
+    /// told anyone, so there is nothing to undo.
+    fn commit_base_scale(&self, session: &Session) {
+        if !matches!(
+            session.action,
+            DragActionId::BaseScale | DragActionId::BaseScaleSlider
+        ) {
+            return;
+        }
+        // Sending fails only once the loader has stopped.
+        let _ = self.commands.try_send(Navigation {
+            intent: self.intent,
+            command: Command::BaseScale(self.transforms.book.base_scale),
+        });
+    }
+
     /// Sets the book's base scale to `target` about the drag's scale centre,
     /// from the state the drag began from.
     fn base_scale_from(&mut self, session: &Session, target: f64) -> bool {
@@ -736,6 +786,7 @@ impl ReaderView {
             return;
         };
         self.drag_pan_remainder = Point::default();
+        self.commit_base_scale(&session);
         // The release decides where the band ends, not the last move.
         let scale = f64::from(window.scale_factor());
         if session.action == DragActionId::MarqueeZoom
@@ -792,6 +843,9 @@ impl ReaderView {
             }
             return;
         };
+        if !reason.restores() {
+            self.commit_base_scale(&session);
+        }
         if reason.restores() {
             match session.action {
                 // A pan or a band leaves nothing to put back.
@@ -921,5 +975,94 @@ mod math_tests {
     fn a_disabled_base_scale_lays_the_page_out_at_one() {
         assert_eq!(effective_base(1.5, true), 1.5);
         assert_eq!(effective_base(1.5, false), 1.0);
+    }
+
+    /// A page twice as wide as its 400 px view, pushed against the left edge
+    /// by the frame's origin, in a reader whose scale centre is automatic.
+    fn left_aligned_wide_page() -> Transforms {
+        use crate::reader::ReaderOptions;
+        use lt_core::{pan_zoom::MovementConstraint, stretch::FittedPage};
+
+        let mut options = ReaderOptions::default();
+        options.transforms.scale_center = TransformCenter::Auto;
+        options.transforms.movement = MovementConstraint::None;
+        let mut transforms = Transforms::new(&options);
+        transforms.pan_zoom.detach();
+        let canvas = Rect::new(0.0, 0.0, 400.0, 400.0);
+        let fit = FittedPage {
+            destination: Rect::new(-200.0, 0.0, 600.0, 400.0),
+            scale: 1.0,
+        };
+        transforms.place(canvas.center(), 0.0, canvas, 1.0, [Some(fit), None]);
+        transforms.manual.shift(Point::new(200.0, 0.0));
+        transforms.refresh_geometry();
+        transforms
+    }
+
+    /// The automatic scale centre a drag measures at its start.
+    fn auto_centre(transforms: &Transforms) -> Point {
+        transforms
+            .pan_zoom
+            .auto_zoom_centre(transforms.geometry.expect("a placed frame"))
+    }
+
+    fn content_span(transforms: &Transforms) -> (f64, f64) {
+        let content = transforms.geometry.expect("a placed frame").content;
+        (content.min.x, content.max.x)
+    }
+
+    #[test]
+    fn consecutive_automatic_base_scale_drags_hold_the_pivot_at_exact_fit() {
+        let mut transforms = left_aligned_wide_page();
+        assert_eq!(content_span(&transforms), (0.0, 800.0));
+        let start = (transforms.manual, transforms.pan_zoom);
+        let pivot = auto_centre(&transforms);
+        assert_eq!(pivot.x, 0.0, "the page has room, so it holds its left edge");
+
+        // Halving it holds the left edge, and ends at an exact fit.
+        assert!(transforms.base_scale_from(start, 1.0, 0.5, pivot, true));
+        assert_eq!(content_span(&transforms), (0.0, 400.0));
+        assert_eq!(transforms.book.base_scale, 0.5);
+
+        // Doubling it again from exact fit, where the page has no room to say
+        // where it was held, goes back to the left edge.
+        let second = (transforms.manual, transforms.pan_zoom);
+        let pivot = auto_centre(&transforms);
+        assert_eq!(pivot.x, 0.0, "the held pivot is remembered");
+        assert!(transforms.base_scale_from(second, 0.5, 1.0, pivot, true));
+        assert_eq!(content_span(&transforms), (0.0, 800.0));
+    }
+
+    #[test]
+    fn a_cancelled_automatic_base_scale_drag_leaves_the_pivot_it_found() {
+        let mut transforms = left_aligned_wide_page();
+        let start = (transforms.manual, transforms.pan_zoom);
+        let pivot = auto_centre(&transforms);
+        assert!(transforms.base_scale_from(start, 1.0, 0.5, pivot, true));
+        assert_ne!(transforms.pan_zoom, start.1, "the drag recorded its pivot");
+        transforms.restore_base(start, 1.0, true);
+        assert_eq!(transforms.pan_zoom, start.1);
+        assert_eq!(transforms.manual, start.0);
+        assert_eq!(transforms.book.base_scale, 1.0);
+        assert_eq!(content_span(&transforms), (0.0, 800.0));
+    }
+
+    #[test]
+    fn a_sweep_that_never_left_keeps_a_base_scale_a_drag_would_not_store() {
+        for stored in [2048.0, 1.234_567_8, 0.000_1] {
+            let mut transforms = left_aligned_wide_page();
+            transforms.book.base_scale = stored;
+            let start = (transforms.manual, transforms.pan_zoom);
+            let pivot = auto_centre(&transforms);
+            assert!(
+                !transforms.base_scale_from(start, stored, stored, pivot, true),
+                "{stored}"
+            );
+            assert_eq!(transforms.book.base_scale, stored);
+            assert_eq!(transforms.manual, start.0);
+            // Leaving it is a change, which a drag does store.
+            assert!(transforms.base_scale_from(start, stored, stored * 1.5, pivot, true));
+            assert_ne!(transforms.book.base_scale, stored);
+        }
     }
 }

@@ -349,6 +349,9 @@ enum Command {
     /// is, and the book hears of the change, so it remembers the profile
     /// with its page.
     Profile(i32),
+    /// The book is shown at this base scale, which a drag settled on. Like
+    /// the profile, the frame stays and the book hears of the change.
+    BaseScale(f64),
     StripWindow {
         demand: strip::StripDemand,
         active: usize,
@@ -736,6 +739,10 @@ impl<F: PageLoader> FrameLoader<F> {
             Command::Book(edit) => edit.apply(&mut self.options.book).then(|| frame.restart()),
             Command::Profile(id) => {
                 self.options.book.effect_profile_id = id;
+                None
+            }
+            Command::BaseScale(base_scale) => {
+                self.options.book.base_scale = base_scale;
                 None
             }
             Command::Sort(command) => {
@@ -1144,7 +1151,7 @@ impl ReaderView {
                             strip_position = Some(revision);
                             continue;
                         }
-                        if let Command::Profile(_) = command {
+                        if let Command::Profile(_) | Command::BaseScale(_) = command {
                             // A setting the reader already shows: no frame
                             // answers it.
                             loader.command(frame, anchor, command);
@@ -2464,6 +2471,7 @@ impl ReaderView {
                     Command::Book(_)
                     | Command::Sort(_)
                     | Command::Profile(_)
+                    | Command::BaseScale(_)
                     | Command::StripWindow { .. }
                     | Command::StripPosition { .. } => probe::InputKind::Other,
                 },

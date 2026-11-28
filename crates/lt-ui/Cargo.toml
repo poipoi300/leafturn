@@ -30,6 +30,10 @@ notify = "8.2.2"
 serde_json.workspace = true
 thiserror = "2"
 
+# The window's Win32 handle, for the move GPUI leaves empty on Windows.
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6.2"
+
 # Media workers are Linux-only for now (spike D).
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["time"] }

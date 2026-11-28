@@ -468,11 +468,16 @@ impl InputRouter {
             }
             return Outcome::Cancelled;
         }
-        if chord && !was_armed {
+        if chord
+            && !was_armed
+            && let Some(action) = resolved
+        {
             // The right button had already moved on, so as in NeeView the
-            // press moves to the chord's drag state, which fires no click or
-            // double click of its own. Moving past the distance starts it.
-            self.mouse.spend_click();
+            // press moves to the chord's drag state at once: the action
+            // starts here, with no second distance to cross, and no click or
+            // double click fires. An in-place chord keeps its click.
+            self.mouse.start_drag(at);
+            self.begin_drag(action, self.mouse.held(), at, at, Point::default());
             return Outcome::Unbound;
         }
         let outcome = double.map_or(Outcome::Unbound, |trigger| {
@@ -873,6 +878,17 @@ impl InputRouter {
             self.cancel_click();
         }
         abandon || dragging
+    }
+
+    /// The platform has taken the pointer, as when it starts to move the
+    /// window, and may never report the buttons coming up. Every button, the
+    /// drag, a pause and a gesture are forgotten at once, so the next press
+    /// is a fresh click. Keys and a waiting key sequence are left alone.
+    pub fn release_pointer(&mut self) {
+        self.abandon_drag(DragCancel::Replaced);
+        self.stalled = None;
+        self.mouse.reset();
+        self.mouse_gesture = None;
     }
 
     /// Stops a drag when the reader replaces the frame it was moving.
@@ -1573,6 +1589,20 @@ mod tests {
             !router.end_gesture_outside_viewer(Context::TextInput),
             "none left"
         );
+    }
+
+    #[test]
+    fn releasing_the_pointer_leaves_a_waiting_key_sequence_alone() {
+        let mut router = grouped();
+        router.key(scene(0), chord("Ctrl+K"), false);
+        let waiting = router.pending();
+        assert!(waiting.is_some());
+        router.release_pointer();
+        assert_eq!(router.pending(), waiting);
+        assert!(matches!(
+            router.key(scene(10), chord("g"), false),
+            Outcome::Pending(_)
+        ));
     }
 
     #[test]
