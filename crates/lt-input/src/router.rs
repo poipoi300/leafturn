@@ -274,9 +274,10 @@ impl InputRouter {
         // Escape abandons a drag, or a gesture that has strokes, and the
         // button's release then ends nothing. Before the first stroke it is an
         // ordinary key.
-        // A drag ends on Escape even with the modifiers that started it held.
+        // A drag ends on Escape even with the modifiers that started it held,
+        // including when paused for modifiers that match no action.
         if scene.context == Context::Viewer
-            && ((chord.key == Key::Named(NamedKey::Escape) && self.drag.is_some())
+            && ((chord.key == Key::Named(NamedKey::Escape) && self.drag_in_progress())
                 || (sequence::is_escape(&chord)
                     && self
                         .mouse_gesture
@@ -285,7 +286,7 @@ impl InputRouter {
         {
             // The cancelling Escape ends a waiting key sequence too, and its
             // repeats stay spent until another chord is pressed.
-            self.spent_escape |= self.abandon_drag(DragCancel::Escape);
+            self.spent_escape |= self.end_drag(DragCancel::Escape);
             self.cancel_click();
             self.pending = None;
             self.spent = Some(chord);
@@ -629,6 +630,7 @@ impl InputRouter {
         pressed: Option<Button>,
     ) {
         if pressed.is_none() {
+            self.stalled = None;
             self.abandon_drag(DragCancel::Lost);
             self.mouse.reset();
             self.mouse_gesture = None;
@@ -744,6 +746,12 @@ impl InputRouter {
     /// The drag in progress, if the pointer has crossed the drag distance.
     pub const fn active_drag(&self) -> Option<ActiveDrag> {
         self.drag
+    }
+
+    /// Whether a drag is active or paused for modifiers that match no action.
+    #[must_use]
+    pub const fn drag_in_progress(&self) -> bool {
+        self.drag.is_some() || self.stalled.is_some()
     }
 
     /// The steps the drag has taken since the last call, oldest first.

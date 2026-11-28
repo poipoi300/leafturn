@@ -1501,6 +1501,61 @@ fn a_released_paused_pan_leaves_the_next_press_free_to_pan() {
 }
 
 #[test]
+fn a_second_button_over_chrome_or_escape_ends_a_paused_pan() {
+    let both = Modifiers {
+        control: true,
+        shift: true,
+        ..NONE
+    };
+    for over_toolbar in [false, true] {
+        let mut app = TestApp::new();
+        let (mut window, from, left) = paused_pan(&mut app);
+        let chrome = window.update(|view, window, _| {
+            if over_toolbar {
+                point(px(60.0), px(view.appearance.metrics().toolbar * 0.5))
+            } else {
+                let height = view.slider_drawn_height(window);
+                assert!(height > 0.0, "the slider covers the bottom of the viewport");
+                point(px(300.0), window.viewport_size().height - px(height * 0.5))
+            }
+        });
+        down(&mut window, chrome, MouseButton::Right, both);
+        up(&mut window, chrome, MouseButton::Right);
+        drag(&mut window, by(from, 90.0, 0.0), MouseButton::Left, NONE);
+        assert_eq!(
+            window.read(|view, _| view.active_drag_action()),
+            None,
+            "over the toolbar: {over_toolbar}"
+        );
+        assert_eq!(manual(&window), left, "the paused pan stayed ended");
+        up(&mut window, by(from, 90.0, 0.0), MouseButton::Left);
+        assert_spent(&mut app, &mut window);
+        let scale = scale_factor(&mut window);
+        down(&mut window, from, MouseButton::Left, NONE);
+        drag(&mut window, by(from, 40.0, 0.0), MouseButton::Left, NONE);
+        assert_eq!(
+            window.read(|view, _| view.active_drag_action()),
+            Some(DragActionId::Move)
+        );
+        assert!(close(
+            manual(&window).offset().x,
+            left.offset().x + 40.0 * scale
+        ));
+        up(&mut window, by(from, 40.0, 0.0), MouseButton::Left);
+    }
+
+    let mut app = TestApp::new();
+    let (mut window, from, left) = paused_pan(&mut app);
+    window.simulate_keystroke("ctrl-shift-escape");
+    assert!(window.read(|view, _| view.escape_spent));
+    drag(&mut window, by(from, 90.0, 0.0), MouseButton::Left, NONE);
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    assert_eq!(manual(&window), left, "Escape ended the paused pan");
+    up(&mut window, by(from, 90.0, 0.0), MouseButton::Left);
+    assert_spent(&mut app, &mut window);
+}
+
+#[test]
 fn zooming_a_panned_page_down_to_exact_fit_keeps_the_auto_anchor_it_measured() {
     let mut app = TestApp::new();
     let mut window = open_with(&mut app, DragKeymap::new(), |options| {

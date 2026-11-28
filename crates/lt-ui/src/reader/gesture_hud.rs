@@ -153,7 +153,7 @@ impl ReaderView {
         }
         // A drag ends on Escape with its modifiers still held. A gesture's
         // Escape is a plain one.
-        let dragging = self.input.active_drag().is_some();
+        let dragging = self.input.drag_in_progress();
         if event.keystroke.modifiers.modified() && !dragging {
             return;
         }

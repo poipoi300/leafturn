@@ -512,7 +512,7 @@ impl ReaderView {
         let logical = point(event.position);
         let scale = f64::from(window.scale_factor());
         let device = DevicePoint::new(logical.x * scale, logical.y * scale);
-        let captured = (self.input.captures_mouse_press() || self.input.active_drag().is_some())
+        let captured = (self.input.captures_mouse_press() || self.input.drag_in_progress())
             && !scene.context.in_text();
         let outcome = self.input.press(
             scene,
@@ -683,7 +683,7 @@ impl ReaderView {
                             // even over chrome. A synthesized touch tap is no
                             // second button.
                             if reader.input.captures_mouse_press()
-                                || (reader.input.active_drag().is_some() && !reader.touch_press)
+                                || (reader.input.drag_in_progress() && !reader.touch_press)
                             {
                                 reader.button_pressed(event, window, cx);
                             }
