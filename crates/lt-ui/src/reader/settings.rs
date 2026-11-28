@@ -210,6 +210,20 @@ impl SettingsModel {
         chosen
     }
 
+    /// Marks a look pack load for `path` as in flight so preset switches do
+    /// not prune personal choices before a retry settles.
+    pub fn mark_pack_load_pending(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.settings.look.pack.as_deref() != Some(path)
+            || self.loaded_pack.as_ref().is_some_and(|(p, _)| p == path)
+        {
+            return;
+        }
+        self.pack_settled = false;
+        if self.sync_pack_keymap() {
+            cx.notify();
+        }
+    }
+
     /// Records that loading the look pack at `path` failed. When readers keep
     /// a previously loaded pack keymap as fallback, `fallback` preserves it.
     pub fn record_pack_load_failed(

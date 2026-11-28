@@ -5395,29 +5395,32 @@ fn switching_preset_before_an_opted_in_pack_finishes_loading_keeps_personal_choi
     app.update(|cx| {
         model.update(cx, |model, cx| model.use_keymap(initial, None, cx));
     });
-    let look = settings.look.clone();
-    let reader = reader_with(
-        &mut app,
-        ReaderOptions {
-            look,
-            ..ReaderOptions::default()
-        },
-    );
-    let root = reader.root();
+    let mut reader_win = reader(&mut app, ReaderOptions::default());
+    let root = reader_win.root();
     let model_for_window = model.clone();
-    let mut window =
+    let window =
         app.open_window(move |window, cx| SettingsWindow::new(model_for_window, &root, window, cx));
-    // Switch to Modern BEFORE `app.run_until_parked()` finishes the async pack
-    // load: the pending state preserves the personal ZoomIn override.
+    // Switch to Modern while the initial pack load is still Pending, before the
+    // background `LookPack::open` finishes, then let the load complete.
     let modern = Preset {
         scheme: InputScheme::Modern,
         order: PageReadOrder::RightToLeft,
     };
-    window.update(|view, _, cx| view.set_preset(modern, cx));
+    let look = settings.look.clone();
+    let settings_entity = window.root();
+    let model_for_check = model.clone();
+    reader_win.update(|view, window, cx| {
+        view.set_look(&look, window, cx);
+        assert_eq!(
+            model_for_check.read(cx).pack_keymap_state(),
+            &super::super::PackKeymap::Pending
+        );
+        settings_entity.update(cx, |settings, cx| settings.set_preset(modern, cx));
+    });
     app.run_until_parked();
     let runs = |text: &str| {
         let wanted = trigger(text);
-        reader.read(|view, _| {
+        reader_win.read(|view, _| {
             view.input()
                 .keymap()
                 .lookup(&wanted)
@@ -5464,7 +5467,7 @@ fn switching_preset_before_an_opted_in_pack_finishes_loading_keeps_personal_choi
     let broken_settings = NativeSettings {
         look: LookSettings {
             density: Density::Comfortable,
-            pack: Some(missing),
+            pack: Some(missing.clone()),
             opt_in: OptIn {
                 keymap: true,
                 layout: false,
@@ -5473,16 +5476,24 @@ fn switching_preset_before_an_opted_in_pack_finishes_loading_keeps_personal_choi
         ..NativeSettings::default()
     };
     let mut broken_app = TestApp::new();
+    broken_app.update(gpui_kit::init);
     let broken_model =
         broken_app.update(|cx| SettingsModel::install(broken_settings.clone(), None, cx));
     assert_eq!(
         broken_app.read(|cx| broken_model.read(cx).pack_keymap_state().clone()),
         super::super::PackKeymap::Pending
     );
-    let _broken_reader = reader_with(
+    let mut initial_broken = ShortcutEditor::new(&lt_input::Overrides::default()).unwrap();
+    initial_broken
+        .bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+        .unwrap();
+    broken_app.update(|cx| {
+        broken_model.update(cx, |model, cx| model.use_keymap(initial_broken, None, cx));
+    });
+    let first_broken = reader_with(
         &mut broken_app,
         ReaderOptions {
-            look: broken_settings.look,
+            look: broken_settings.look.clone(),
             ..ReaderOptions::default()
         },
     );
@@ -5491,6 +5502,57 @@ fn switching_preset_before_an_opted_in_pack_finishes_loading_keeps_personal_choi
         broken_app.read(|cx| broken_model.read(cx).pack_keymap_state().clone()),
         super::super::PackKeymap::None
     );
+
+    // Open Settings and a second reader (initially with no pack) while the
+    // model is settled at None, then restore the pack on disk and trigger the
+    // second reader's retry without parking: the retry returns the model to
+    // Pending so switching preset mid-retry preserves personal ZoomIn over F9.
+    let mut recovered = reader(&mut broken_app, ReaderOptions::default());
+    let rec_root = first_broken.root();
+    let rec_model = broken_model.clone();
+    let rec_window = broken_app
+        .open_window(move |window, cx| SettingsWindow::new(rec_model, &rec_root, window, cx));
+    std::fs::create_dir(&missing).unwrap();
+    std::fs::write(
+        missing.join("theme.json"),
+        r##"{"name": "Recovered", "themes": [
+            {"name": "Recovered dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+    std::fs::write(
+        missing.join("keymap.toml"),
+        "schema_version = 1\n[Shortcuts]\n\"view.zoom.in\" = [\"F9\"]\n",
+    )
+    .unwrap();
+    let retry_look = broken_settings.look;
+    let rec_settings_entity = rec_window.root();
+    let rec_model_check = broken_model.clone();
+    recovered.update(|view, window, cx| {
+        view.set_look(&retry_look, window, cx);
+        assert_eq!(
+            rec_model_check.read(cx).pack_keymap_state(),
+            &super::super::PackKeymap::Pending
+        );
+        rec_settings_entity.update(cx, |settings, cx| settings.set_preset(modern, cx));
+    });
+    broken_app.run_until_parked();
+    let rec_runs = |text: &str| {
+        let wanted = trigger(text);
+        recovered.read(|view, _| {
+            view.input()
+                .keymap()
+                .lookup(&wanted)
+                .map(|binding| binding.slot.command)
+        })
+    };
+    assert_eq!(rec_runs("Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    assert_eq!(rec_runs("F9"), None);
+    assert!(matches!(
+        broken_app.read(|cx| broken_model.read(cx).pack_keymap_state().clone()),
+        super::super::PackKeymap::Loaded(_)
+    ));
 }
 
 #[test]

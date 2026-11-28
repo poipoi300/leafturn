@@ -154,12 +154,14 @@ impl ReaderView {
             self.adopt_pack(None, window, cx);
             return;
         };
-        if let Some(cached) = super::settings::SettingsModel::global(cx)
-            .and_then(|model| model.read(cx).cached_pack(&root))
-        {
-            self.look.loading = None;
-            self.adopt_pack(Some(cached), window, cx);
-            return;
+        if let Some(model) = super::settings::SettingsModel::global(cx) {
+            if let Some(cached) = model.read(cx).cached_pack(&root) {
+                self.look.loading = None;
+                self.adopt_pack(Some(cached), window, cx);
+                return;
+            }
+            let path = root.clone();
+            model.update(cx, |model, cx| model.mark_pack_load_pending(&path, cx));
         }
         self.look.loading = Some(cx.spawn_in(window, async move |view, cx| {
             let path = root.clone();
