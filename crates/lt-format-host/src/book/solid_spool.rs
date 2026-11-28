@@ -29,7 +29,7 @@ use std::{
 };
 
 use lt_format_api::{AccessClass, Limit, ProviderError};
-use lt_source::{AncestryBudget, Spool, SpoolFile, WriteFailure};
+use lt_source::{AncestryBudget, Spool, SpoolFile};
 
 /// Default quota, NeeView's `PreExtractSolidSize` (1000 MiB).
 pub const DEFAULT_SOLID_SPOOL_BYTES: u64 = 1000 << 20;
@@ -106,9 +106,10 @@ struct Reservation<'a> {
     spool: &'a SolidSpool,
     key: Key,
     len: u64,
-    /// A file whose unlink failed after a failed write: its bytes stay
-    /// charged and the file is retried like any other retired file.
-    leftover: Option<SpoolFile>,
+    /// The file being written, named as soon as it exists. If the write fails
+    /// or unwinds and the file could not be unlinked, it is still here: its
+    /// bytes stay charged and the file is retried like any retired file.
+    created: Option<SpoolFile>,
     committed: bool,
 }
 
@@ -119,7 +120,7 @@ impl Drop for Reservation<'_> {
         }
         let mut state = self.spool.lock();
         state.entries.remove(&self.key);
-        if let Some(file) = self.leftover.take() {
+        if let Some(file) = self.created.take() {
             state.next_id += 1;
             let id = state.next_id;
             state.held.insert(
@@ -261,7 +262,7 @@ impl SolidSpool {
         key: Key,
         bytes: &[u8],
         between: impl FnOnce(),
-        write: impl FnOnce(&Spool, &[u8]) -> Result<SpoolFile, WriteFailure>,
+        write: impl FnOnce(&Spool, &[u8], &mut Option<SpoolFile>) -> std::io::Result<SpoolFile>,
     ) {
         let len = bytes.len() as u64;
         if self.quota == 0 || len == 0 || len > self.quota {
@@ -274,58 +275,44 @@ impl SolidSpool {
             spool: self,
             key,
             len,
-            leftover: None,
+            created: None,
             committed: false,
         };
         between();
-        match write(&self.spool, bytes) {
-            Ok(file) => {
-                let mut state = self.lock();
-                state.clock += 1;
-                state.next_id += 1;
-                let (id, used_at) = (state.next_id, state.clock);
-                state.held.insert(
-                    id,
-                    Held {
-                        file,
-                        len,
-                        readers: 0,
-                        retired: false,
-                        unlinked: false,
-                    },
-                );
-                state.entries.insert(key, Slot::Ready { id, used_at });
-                reservation.committed = true;
-            }
-            Err(failure) => reservation.leftover = failure.leftover,
+        // On failure the reservation releases or retains the file, whichever
+        // it needs.
+        if let Ok(file) = write(&self.spool, bytes, &mut reservation.created) {
+            let mut state = self.lock();
+            state.clock += 1;
+            state.next_id += 1;
+            let (id, used_at) = (state.next_id, state.clock);
+            state.held.insert(
+                id,
+                Held {
+                    file,
+                    len,
+                    readers: 0,
+                    retired: false,
+                    unlinked: false,
+                },
+            );
+            state.entries.insert(key, Slot::Ready { id, used_at });
+            reservation.committed = true;
         }
     }
 
     /// Reserves `len` bytes for `key`, evicting as needed. Nothing is evicted
-    /// unless every byte `len` needs can then be had.
+    /// unless the members that can still be evicted would free every byte
+    /// `len` needs, and a member whose file cannot be unlinked stays cached
+    /// and readable.
     fn reserve(&self, key: Key, len: u64) -> bool {
         let mut state = self.lock();
         if state.entries.contains_key(&key) {
             return false;
         }
         self.retry_retired(&mut state);
-        let reclaimable: u64 = state
-            .entries
-            .values()
-            .filter_map(|slot| match slot {
-                Slot::Ready { id, .. } => state.held.get(id).filter(|held| held.readers == 0),
-                Slot::Pending => None,
-            })
-            .map(|held| held.len)
-            .sum();
-        let free = self.quota.saturating_sub(state.used);
-        let budget_free = self
-            .budget
-            .as_ref()
-            .map_or(u64::MAX, |budget| budget.remaining_spool_bytes());
-        if free.saturating_add(reclaimable) < len || budget_free.saturating_add(reclaimable) < len {
-            return false;
-        }
+        // Members whose unlink failed during this reservation.
+        let mut kept = Vec::new();
         loop {
             if state
                 .used
@@ -337,10 +324,45 @@ impl SolidSpool {
                 state.entries.insert(key, Slot::Pending);
                 return true;
             }
-            if !self.evict_oldest(&mut state) {
+            let candidates = Self::evictable(&state, &kept);
+            let reclaimable: u64 = candidates
+                .iter()
+                .map(|&(_, _, id)| state.held[&id].len)
+                .sum();
+            let free = self.quota.saturating_sub(state.used);
+            let budget_free = self
+                .budget
+                .as_ref()
+                .map_or(u64::MAX, |budget| budget.remaining_spool_bytes());
+            if free.saturating_add(reclaimable) < len
+                || budget_free.saturating_add(reclaimable) < len
+            {
                 return false;
             }
+            let Some(&(_, oldest, id)) = candidates.iter().min() else {
+                return false;
+            };
+            if !self.evict(&mut state, oldest, id) {
+                kept.push(id);
+            }
         }
+    }
+
+    /// Cached members nobody is reading and no unlink has failed for, as
+    /// (last use, key, file).
+    fn evictable(state: &State, kept: &[u64]) -> Vec<(u64, Key, u64)> {
+        state
+            .entries
+            .iter()
+            .filter_map(|(key, slot)| match slot {
+                Slot::Ready { id, used_at }
+                    if state.held[id].readers == 0 && !kept.contains(id) =>
+                {
+                    Some((*used_at, *key, *id))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn charge(&self, len: u64) -> bool {
@@ -355,24 +377,19 @@ impl SolidSpool {
         }
     }
 
-    /// Retires the least recently used member nobody is reading. Returns
-    /// whether there was one.
-    fn evict_oldest(&self, state: &mut State) -> bool {
-        let oldest = state
-            .entries
-            .iter()
-            .filter_map(|(key, slot)| match slot {
-                Slot::Ready { id, used_at } if state.held[id].readers == 0 => {
-                    Some((*used_at, *key, *id))
-                }
-                _ => None,
-            })
-            .min();
-        let Some((_, key, id)) = oldest else {
+    /// Drops a cached member, unlinking its file first. A file that cannot be
+    /// unlinked is still on the disk and still readable, so the member stays
+    /// cached with its bytes charged. Returns whether it was evicted.
+    fn evict(&self, state: &mut State, key: Key, id: u64) -> bool {
+        let held = state.held.get_mut(&id).expect("a ready entry is held");
+        debug_assert_eq!(held.readers, 0);
+        if self.spool.remove_file(&held.file).is_err() {
             return false;
-        };
+        }
+        held.unlinked = true;
+        held.retired = true;
         state.entries.remove(&key);
-        self.retire(state, id);
+        self.settle(state, id);
         true
     }
 
@@ -732,25 +749,23 @@ mod tests {
         assert!(spool.get((0, 1), 100).unwrap().is_some());
     }
 
+    /// A write that leaves its file behind, as one whose unlink failed does.
+    fn leaves_file(
+        spool: &Spool,
+        bytes: &[u8],
+        created: &mut Option<SpoolFile>,
+    ) -> std::io::Result<SpoolFile> {
+        *created = Some(spool.write_file(bytes, &mut None)?);
+        Err(std::io::Error::other("disk full"))
+    }
+
     #[test]
     fn a_failed_write_that_leaves_a_file_keeps_its_bytes_charged() {
         let root = tempfile::tempdir().unwrap();
         let budget = Arc::new(AncestryBudget::new(NestedArchiveLimits::DEFAULT));
         let shared = Spool::new(Some(root.path().to_path_buf()));
         let spool = SolidSpool::nested(Arc::clone(&shared), Arc::clone(&budget), 100);
-        // The write fails and its cleanup unlink fails: the file stays.
-        spool.store_with(
-            (0, 1),
-            b"abcd",
-            || {},
-            |spool, bytes| {
-                let leftover = spool.write_file(bytes).unwrap();
-                Err(WriteFailure {
-                    error: std::io::Error::other("disk full"),
-                    leftover: Some(leftover),
-                })
-            },
-        );
+        spool.store_with((0, 1), b"abcd", || {}, leaves_file);
         assert_eq!(spool.used_bytes(), 4);
         assert_eq!(budget.usage().spool_bytes, 4);
         assert_eq!(spool.stuck_count(), 1);
@@ -765,6 +780,35 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_during_the_write_that_leaves_a_file_keeps_its_bytes_charged() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = Arc::new(AncestryBudget::new(NestedArchiveLimits::DEFAULT));
+        let shared = Spool::new(Some(root.path().to_path_buf()));
+        let spool = SolidSpool::nested(Arc::clone(&shared), Arc::clone(&budget), 100);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spool.store_with(
+                (0, 1),
+                b"abcd",
+                || {},
+                |spool, bytes, created| {
+                    let _ = leaves_file(spool, bytes, created);
+                    panic!("write panics");
+                },
+            );
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(spool.used_bytes(), 4, "the file is still on the disk");
+        assert_eq!(budget.usage().spool_bytes, 4);
+        assert_eq!(spool.stuck_count(), 1);
+        assert!(spool.lock().entries.is_empty());
+        assert_eq!(on_disk(&spool), 4);
+        // The retry frees it.
+        spool.store((0, 2), b"efgh");
+        assert_eq!(spool.stuck_count(), 0);
+        assert_eq!(budget.usage().spool_bytes, 4);
+    }
+
+    #[test]
     fn a_failed_write_without_a_leftover_refunds_everything() {
         let root = tempfile::tempdir().unwrap();
         let spool = spool(100, root.path());
@@ -772,7 +816,7 @@ mod tests {
             (0, 1),
             b"abcd",
             || {},
-            |_, _| Err(std::io::Error::other("disk full").into()),
+            |_, _, _| Err(std::io::Error::other("disk full")),
         );
         assert_eq!(spool.used_bytes(), 0);
         assert_eq!(spool.stuck_count(), 0);
@@ -803,5 +847,43 @@ mod tests {
             Some(&b"wxyz"[..])
         );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_eviction_unlink_keeps_the_readable_members_cached() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let spool = spool(8, root.path());
+        spool.store((0, 1), b"aaaa");
+        spool.store((0, 2), b"bbbb");
+        let dir = spool.directory().unwrap();
+        let lock = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        lock(0o500);
+        let bound = fs::File::create(dir.join("probe")).is_err();
+        if !bound {
+            let _ = fs::remove_file(dir.join("probe"));
+            lock(0o700);
+            return;
+        }
+        // Neither member can be unlinked, so neither makes room.
+        spool.store((0, 3), b"cccc");
+        let kept = (
+            spool.get((0, 1), 100).unwrap(),
+            spool.get((0, 2), 100).unwrap(),
+            spool.get((0, 3), 100).unwrap(),
+        );
+        let used = spool.used_bytes();
+        lock(0o700);
+        assert_eq!(kept.0.as_deref(), Some(&b"aaaa"[..]));
+        assert_eq!(kept.1.as_deref(), Some(&b"bbbb"[..]));
+        assert_eq!(kept.2, None);
+        assert_eq!(used, 8);
+        assert_eq!(spool.stuck_count(), 0);
+        // Once unlinking works again the oldest goes, as usual.
+        spool.store((0, 3), b"cccc");
+        assert!(spool.get((0, 3), 100).unwrap().is_some());
+        assert!(spool.get((0, 1), 100).unwrap().is_none());
+        assert_eq!(spool.used_bytes(), 8);
     }
 }

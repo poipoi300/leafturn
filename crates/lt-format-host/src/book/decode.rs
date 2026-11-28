@@ -521,12 +521,14 @@ impl PageDecode {
                     } else {
                         match session.read_member(*token, cap) {
                             Ok(bytes) => {
-                                drop(session);
+                                // Published before the lock is released, so a
+                                // read waiting on it finds the member.
                                 if let Some(solid) = solid
                                     && bytes.len() as u64 <= u64::from(cap)
                                 {
                                     solid.store(key, &bytes);
                                 }
+                                drop(session);
                                 bytes
                             }
                             Err(ProviderError::Unsupported) => {
@@ -616,6 +618,23 @@ impl PageDecode {
                     if let Some(bytes) = spooled {
                         return self.decode_memory(stills, budget, cancelled, bytes.into(), decode);
                     }
+                    // What follows is one critical section under the
+                    // container's session lock: the second lookup, the budget
+                    // check, the read, its charge and the spool entry. A read
+                    // ahead of this one has then already charged and published
+                    // its member, so this one finds it instead of finding the
+                    // budget spent, and none reads a member twice. The spool
+                    // never takes the session lock, so the order is fixed.
+                    let mut session = session.lock().unwrap();
+                    check_cancel(cancelled)?;
+                    let spooled = match solid {
+                        Some(solid) => solid.get(key, member_cap).map_err(hit_refused)?,
+                        None => None,
+                    };
+                    if let Some(bytes) = spooled {
+                        drop(session);
+                        return self.decode_memory(stills, budget, cancelled, bytes.into(), decode);
+                    }
                     let rem_exp = book.budget.remaining_expanded_bytes();
                     if let Some(declared) = *declared_size
                         && declared > rem_exp
@@ -627,32 +646,12 @@ impl PageDecode {
                     }
                     let cap_u64 = u64::from(member_cap).min(rem_exp);
                     let cap = u32::try_from(cap_u64).expect("member size is bounded");
-                    let mut session = session.lock().unwrap();
-                    check_cancel(cancelled)?;
-                    // A read that waited for the session may find the member
-                    // spooled by the one ahead of it.
-                    let spooled = match solid {
-                        Some(solid) => solid.get(key, member_cap).map_err(hit_refused)?,
-                        None => None,
-                    };
-                    if let Some(bytes) = spooled {
-                        drop(session);
-                        return self.decode_memory(stills, budget, cancelled, bytes.into(), decode);
-                    }
                     let bytes = match session.read_member(*token, cap) {
-                        Ok(bytes) => {
-                            drop(session);
-                            bytes
-                        }
-                        Err(ProviderError::Unsupported) => {
-                            drop(session);
-                            fallback.as_ref().ok_or(ProviderError::Unsupported)?.read(
-                                &book.budget,
-                                raw_name,
-                                cap,
-                                cancelled,
-                            )?
-                        }
+                        Ok(bytes) => bytes,
+                        Err(ProviderError::Unsupported) => fallback
+                            .as_ref()
+                            .ok_or(ProviderError::Unsupported)?
+                            .read(&book.budget, raw_name, cap, cancelled)?,
                         Err(ProviderError::LimitExceeded(Limit::OutputBytes))
                             if declared_size.is_some_and(|declared| declared <= rem_exp) =>
                         {
@@ -674,6 +673,7 @@ impl PageDecode {
                     if let Some(solid) = solid {
                         solid.store(key, &bytes);
                     }
+                    drop(session);
                     self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
                 }
             },

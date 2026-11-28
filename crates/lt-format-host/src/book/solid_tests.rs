@@ -48,6 +48,9 @@ struct Members {
     access: AccessClass,
 }
 
+/// Two barriers the next member read waits on: it signals it is reading,
+/// then waits to be let go.
+type Gate = Arc<Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>>;
 type Listing = Vec<(String, Vec<u8>, AccessClass)>;
 type Serve = Box<dyn FnMut(usize, &[u8]) -> Listing + Send>;
 
@@ -57,12 +60,14 @@ struct MockProvider {
     opens: usize,
     serve: Serve,
     reads: Reads,
+    gate: Gate,
 }
 
 struct MockSession {
     generation: usize,
     members: Listing,
     reads: Reads,
+    gate: Gate,
 }
 
 impl FormatProvider for MockProvider {
@@ -89,6 +94,7 @@ impl FormatProvider for MockProvider {
             generation,
             members,
             reads: Arc::clone(&self.reads),
+            gate: Arc::clone(&self.gate),
         }))
     }
 }
@@ -129,6 +135,11 @@ impl Session for MockSession {
     }
 
     fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, proceed)) = gate {
+            entered.wait();
+            proceed.wait();
+        }
         *self
             .reads
             .lock()
@@ -159,6 +170,14 @@ fn registry(
     reads: &Reads,
     serve: impl FnMut(usize, &[u8]) -> Listing + Send + 'static,
 ) -> Registry {
+    registry_gated(reads, &Gate::default(), serve)
+}
+
+fn registry_gated(
+    reads: &Reads,
+    gate: &Gate,
+    serve: impl FnMut(usize, &[u8]) -> Listing + Send + 'static,
+) -> Registry {
     let mut archives = Registry::default();
     archives
         .register(Registration {
@@ -172,6 +191,7 @@ fn registry(
                 opens: 0,
                 serve: Box::new(serve),
                 reads: Arc::clone(reads),
+                gate: Arc::clone(gate),
             }),
             executor: Executor::Builtin,
             priority: 0,
@@ -594,6 +614,7 @@ fn concurrent_readers_never_exceed_the_quota() {
 struct Nested {
     dir: tempfile::TempDir,
     reads: Reads,
+    gate: Gate,
     book: Book,
 }
 
@@ -612,8 +633,9 @@ impl Nested {
         let root = dir.path().join("spools");
         fs::create_dir(&root).unwrap();
         let reads = Reads::default();
+        let gate = Gate::default();
         let access = members.access;
-        let mut archives = registry(&reads, move |_, head| {
+        let mut archives = registry_gated(&reads, &gate, move |_, head| {
             if head.starts_with(b"OUTER") {
                 vec![("inner.solidtest".into(), b"INNER-archive".to_vec(), access)]
             } else {
@@ -636,7 +658,12 @@ impl Nested {
             },
         )
         .unwrap();
-        Self { dir, reads, book }
+        Self {
+            dir,
+            reads,
+            gate,
+            book,
+        }
     }
 
     fn inner_reads(&self, token: u64) -> u32 {
@@ -819,4 +846,52 @@ fn a_spooled_entry_replaced_by_a_symlink_is_read_from_the_session() {
     assert_eq!(fs::read(&decoy).unwrap(), vec![0_u8; pages(2)[0].len()]);
     // The links were unlinked and the members spooled again as whole files.
     assert_eq!(fixture.spool_bytes(), 2 * pages(2)[0].len() as u64);
+}
+
+#[test]
+fn concurrent_nested_reads_expand_a_member_once_when_the_budget_allows_one() {
+    for _ in 0..6 {
+        let pages = pages(1);
+        let len = pages[0].len() as u64;
+        // The inner archive and one expansion of the page, nothing more.
+        let limits = NestedArchiveLimits {
+            max_expanded_bytes: b"INNER-archive".len() as u64 + len,
+            ..NestedArchiveLimits::DEFAULT
+        };
+        let nested = Nested::open(
+            Members {
+                pages,
+                access: AccessClass::SolidGroup,
+            },
+            limits,
+            DEFAULT_SOLID_SPOOL_BYTES,
+        );
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let proceed = Arc::new(std::sync::Barrier::new(2));
+        *nested.gate.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&proceed)));
+        let request = nested.book.order().request(0).unwrap();
+        let first = nested.book.page_decode(request).unwrap();
+        let second = nested.book.page_decode(request).unwrap();
+        let decode = |page: &PageDecode| {
+            page.decode(
+                &mut stills(),
+                DecodeQuality::Detail,
+                DecodeBudget::default(),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| decode(&first));
+            // The first read is inside the member read, holding the session.
+            entered.wait();
+            let b = scope.spawn(|| decode(&second));
+            // Give the second time to miss the spool and queue on the session.
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            proceed.wait();
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(nested.inner_reads(0), 1);
+    }
 }
