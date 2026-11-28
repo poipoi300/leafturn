@@ -21,6 +21,7 @@
 
 pub mod activation;
 pub mod allocator;
+pub mod associations;
 pub mod clipboard;
 pub mod external_app;
 pub mod grant;
@@ -36,6 +37,9 @@ pub mod window_move;
 /// shell matches a window to its launcher.
 pub const APP_ID: &str = "io.github.poipoi300.Leafturn";
 
-pub use activation::{ActivationError, ActivationQueue, OpenRequest, OpenSource, parse_activation};
+pub use activation::{
+    ActivationError, ActivationQueue, OpenRequest, OpenSource, open_request_from_shell_urls,
+    parse_activation,
+};
 pub use open::OpenError;
 pub use wheel::{wheel_scroll_chars, wheel_scroll_lines};
