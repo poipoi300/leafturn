@@ -158,6 +158,12 @@ fn byte(reader: &mut impl Read) -> Option<u8> {
 /// truncated or damaged stream leaves fewer than two whole frames: the
 /// still provider then decides what to show.
 pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> {
+    // The decoder gathers these as it opens, so a GIF whose buffers alone
+    // pass the budget opens as a still before they are allocated.
+    let extensions = Extensions::walk(&mut source.reader()).peak();
+    if extensions.saturating_add(super::MARGIN) > super::MAX_WORKING_SET {
+        return Ok(None);
+    }
     let mut options = options();
     options.skip_frame_decoding(true);
     let Ok(mut decoder) = options.read_info(source.reader()) else {
@@ -202,7 +208,7 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         .map(|frame| u64::from(frame.width) * u64::from(frame.height))
         .max()
         .unwrap_or(0);
-    let staging = plane.saturating_add(Extensions::walk(&mut source.reader()).peak());
+    let staging = plane.saturating_add(extensions);
     Ok(Some(Animation {
         width,
         height,

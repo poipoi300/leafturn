@@ -23,10 +23,10 @@ use allocation::{LIVE, PEAK};
 use gif::{AnyExtension, Encoder, Frame, Repeat};
 use lt_format_api::{
     ByteSource, DecodeRequest, DecodeTarget, FormatProvider as _, FrameShape, FrameSink,
-    ProviderError, ReadError,
+    MAX_FRAMES, ProviderError, ReadError,
 };
 use lt_image::AnimatedProvider;
-use vp8l::{anmf, chunk, riff, vp8x};
+use vp8l::{Image, anmf, chunk, riff, vp8x};
 
 const MIB: usize = 1 << 20;
 
@@ -511,4 +511,60 @@ fn webp_sessions_cover_what_the_container_carries() {
         ));
     }
     check(cases);
+}
+
+/// A GIF whose XMP and ICC buffers alone pass the host's working set opens
+/// as a still before the decoder gathers them.
+#[test]
+fn gifs_whose_extensions_pass_the_budget_are_refused_before_they_are_gathered() {
+    let _turn = serial();
+    let file = gif(&[
+        (Place::Head, 0xff, application(b"XMP DataXMP", 40 * MIB)),
+        (Place::Head, 0xff, application(b"ICCRGBG1012", 40 * MIB)),
+    ]);
+    let source: Box<dyn ByteSource> = Box::new(Memory(file));
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = AnimatedProvider::default().open(source).map(|_| ());
+    let held = PEAK.load(Ordering::Relaxed) - baseline;
+    assert_eq!(opened, Err(ProviderError::Unsupported));
+    assert!(held < MIB, "{held} bytes held to refuse it");
+}
+
+/// Animations at the frame cap price the tables of their frames.
+#[test]
+fn sessions_at_the_frame_cap_cover_their_frame_tables() {
+    let _turn = serial();
+    let count = MAX_FRAMES;
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder
+            .set_animated(u32::try_from(count).unwrap(), 0)
+            .unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for _ in 0..count {
+            writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let mut gif = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut gif, 1, 1, &[0, 0, 0, 255, 255, 255]).unwrap();
+        encoder.set_repeat(Repeat::Infinite).unwrap();
+        let mut frame = Frame::from_indexed_pixels(1, 1, vec![0], None);
+        frame.delay = 10;
+        for _ in 0..count {
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    let lossless = chunk(b"VP8L", &Image::constant(1, 1, [1, 2, 3, 255]).write());
+    let mut chunks = vec![vp8x(0x12, 1, 1), chunk(b"ANIM", &[0; 6])];
+    chunks.extend(std::iter::repeat_n(anmf(1, 1, &[lossless]), count));
+    check(vec![
+        ("APNG".into(), png, Expect::Plays),
+        ("GIF".into(), gif, Expect::Plays),
+        ("WebP".into(), riff(&chunks), Expect::Plays),
+    ]);
 }

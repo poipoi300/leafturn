@@ -522,6 +522,7 @@ fn map_settings(
         slide_show,
         loupe: staged.loupe(),
         mouse: staged.mouse(),
+        image_standard: staged.image_standard(),
         ..base.clone()
     }
 }
@@ -804,6 +805,12 @@ fn mapped_setting(path: &str) -> bool {
                 | "IsBaseOnOriginal"
         ),
         "Mouse" => matches!(field, "LongButtonDownMode" | "LongButtonDownTime"),
+        "Image" => matches!(
+            field,
+            "Standard.IsAnimatedGifEnabled"
+                | "Standard.IsAnimatedPngEnabled"
+                | "Standard.IsAnimatedWebpEnabled"
+        ),
         "Command" => matches!(field, "PresetInputScheme" | "PresetPageReadOrder"),
         _ => false,
     }

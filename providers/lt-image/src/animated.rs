@@ -41,6 +41,10 @@ const MAX_CANVAS_BYTES: u64 = 24 << 20;
 /// need more opens as a still instead.
 const MAX_WORKING_SET: u64 = 128 << 20;
 
+/// What a session holds beyond what it prices: its source reader, the
+/// codecs' fixed state and the bounded chunks the png crate keeps.
+const MARGIN: u64 = 1 << 20;
+
 /// The longest canvas edge an animation may have.
 const MAX_EDGE: u32 = 16_384;
 
@@ -174,7 +178,7 @@ impl Animation {
     /// The most a session holds at once: the canvas, the area saved for
     /// restore-to-previous, the largest decoded frame, which a GIF frame
     /// hanging off its screen can make larger than the canvas, the codec's
-    /// own memory, and a margin for the rest.
+    /// own memory, the frame tables, and a margin for the rest.
     fn peak_working_set(&self) -> u64 {
         let frame = self
             .frames
@@ -186,7 +190,25 @@ impl Animation {
             .saturating_mul(2)
             .saturating_add(frame)
             .saturating_add(self.staging)
-            .saturating_add(1 << 20)
+            .saturating_add(self.tables())
+            .saturating_add(MARGIN)
+    }
+
+    /// What the frame tables hold, as the scan builds them and the session
+    /// keeps them. A scan's list of frames, and WebP's list of bitstreams,
+    /// grows by doubling, so it holds up to three times its entries while
+    /// it moves, and twice them after; WebP's then becomes a shared table
+    /// beside it. APNG copies its list into a second one. The description
+    /// keeps a timing a frame, and so does the copy `describe` returns.
+    fn tables(&self) -> u64 {
+        let streams = match self.layout {
+            Layout::Webp(_) => size_of::<webp::Bitstream>(),
+            Layout::Gif | Layout::Png => 0,
+        };
+        let entry = 3 * (size_of::<apng::ScanEntry>() + streams)
+            + size_of::<FrameInfo>()
+            + 2 * size_of::<FrameTiming>();
+        (self.frames.len() as u64).saturating_mul(entry as u64)
     }
 
     fn description(&self) -> Description {
@@ -248,7 +270,7 @@ impl AnimatedSession {
         self.drawn = 0;
         self.decoder = Some(match &self.layout {
             Layout::Gif => gif::frames(&self.source)?,
-            Layout::Png => apng::frames(&self.source)?,
+            Layout::Png => apng::frames(&self.source, self.canvas.size())?,
             Layout::Webp(streams) => webp::frames(&self.source, Arc::clone(streams)),
         });
         Ok(())

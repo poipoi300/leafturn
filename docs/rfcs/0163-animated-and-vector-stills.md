@@ -16,8 +16,9 @@ bundled SVG renderer whose resource use is bounded before it runs.
 
 `lt:format@1.0.0` is amended in place: no provider outside this repository
 implements it yet. The worker wire format changes with it, so
-`PROTOCOL_VERSION` goes from 2 to 3 and a worker built against version 2 is
-refused at the handshake.
+`PROTOCOL_VERSION` goes from 4 to 5 and a worker built against version 4 is
+refused at the handshake. Revisions 3 and 4 added the document calls and the
+scene grants while this RFC was in review.
 
 - `frame-timing` gains `blend`, which is `source` (replace the canvas under
   the frame) or `over` (composite with the frame's alpha). `disposal` keeps
@@ -48,11 +49,21 @@ the host's 128 MiB working set answers `unsupported`, and the still
 providers show its first frame.
 
 A session holds the canvas, the area saved for restore-to-previous, the
-largest decoded frame and the codec's own memory. A GIF frame may be larger
+largest decoded frame, the codec's own memory and its frame tables. The
+tables count three entries a frame for the scan's growing list (and for
+WebP's list of bitstreams), the copy APNG makes, and a timing each in the
+description and the copy `describe` returns: at the 65,536-frame cap, 1 by
+1 sessions with unpriced tables had held 2.6 MB (GIF), 3.5 MB (APNG) and
+9.0 MB (WebP) against about 1 MB declared. The scan stops
+at the frame past the cap and answers `unsupported`, rather than reading
+the stop as a cut stream. A GIF frame may be larger
 than its screen, so its largest frame counts, with the plane of palette
 indices it decodes through; the frame decodes straight into the session's
 buffer. The png crate expands each APNG frame into a buffer the size of the
-whole image. A WebP frame decodes from a staged copy, through image-webp's
+whole image, sized from the first `IHDR`, so a second `IHDR` is `corrupt`
+and the decoder's canvas must be the one priced before it allocates. A WebP
+frame decodes from a staged copy, in one buffer the size of the largest
+staged frame that every frame reuses and that never grows, through image-webp's
 copies of its partitions and, for a lossy frame, YUV planes and an alpha
 plane decoded as lossless RGBA. image-webp sizes those planes from the
 keyframe's own header before comparing it with the frame, so a keyframe
@@ -136,7 +147,10 @@ allocator (`tests/animated_metadata_memory.rs`):
   follows both vectors' growth, so a replaced vector's peak counts too.
   A 20 MiB XMP held 33,660,422 B open and 50,407,086 B while it opened,
   against 1,051,904 B declared; it now declares 51,383,552 B. Comments and
-  other application extensions are never gathered.
+  other application extensions are never gathered. The walk runs before
+  the decoder opens, so a GIF whose vectors alone pass the working set
+  opens as a still without gathering them: a 40 MiB XMP and a 40 MiB ICC
+  profile had held 167 MB while they were refused.
 - **WebP.** image-webp 0.2.4 records where `ICCP`, `EXIF` and `XMP `
   chunks lie and reads them on request. A frame decodes from a standalone
   copy that holds none of them, and the scan reads an `EXIF` chunk only up
@@ -160,8 +174,11 @@ working set answers `unsupported`.
 - **Residency.** `FrameStore` keeps every frame of an animation with at most
   64 frames and 64 MiB of them. Anything larger keeps a ring of three slots:
   the frame on screen and the next ones due. Each frame the store evicts is
-  handed back, so its atlas copy can be released. `release` empties the store
-  when the page is left or the book closes.
+  handed back, so its atlas copy can be released, and so is each frame a
+  failed lookahead decoded, so the ring never passes its slots. `release`
+  empties the store when the page is left or the book closes.
+- **Late frames.** A frame that comes due while `Player::frame` decodes,
+  even a finite animation's last, makes `next_change` due at once.
 - **Settings.** `Image.Standard.IsAnimatedGifEnabled`,
   `IsAnimatedPngEnabled` and `IsAnimatedWebpEnabled` choose
   `Playback::Still` for their container, sniffed from the file's signature:
@@ -186,11 +203,18 @@ The table is the one nested table in `settings.toml`, written
 | `IsAnimatedWebpEnabled` | boolean | `true` | Whether an animated WebP plays |
 
 Every other `Image` key is unknown to the native schema. The importer reads
-the three keys from NeeView's `Config.Image.Standard` as typed settings.
+the three keys from NeeView's `Config.Image.Standard` as typed settings, and
+applying a whole settings import saves them, a missing key as on.
 
 ## Vector stills
 
-`lt_image::SvgProvider` renders SVG through resvg and usvg, pinned at 0.46.0
+`lt_image::SvgProvider` claims a document whose root element is `svg`
+(score 100). A prolog longer than the 64 KiB probe head hides the root, so
+a head that ends inside its prolog claims a `.svg` file at score 20, and
+`open` reads the whole document and refuses any other root as
+`unsupported`.
+
+The provider renders SVG through resvg and usvg, pinned at 0.46.0
 with tiny-skia 0.11.4, simplecss 0.2.2, svgtypes 0.16.2, kurbo 0.13.1 and
 ttf-parser 0.25.1. The document is parsed once at open. Each decode renders
 the vector tree again at the requested size, so a larger target is a sharper

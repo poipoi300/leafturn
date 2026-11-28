@@ -211,6 +211,18 @@ fn declared_working_sets_cover_what_lossy_decodes_hold() {
                 0x12,
             ),
         ),
+        // An odd payload, whose padding byte would double a buffer that
+        // the payload had just filled.
+        (
+            "padded to an odd length",
+            animation(
+                [
+                    &[padded_vp8((9 << 20) + 1 - (vp8.len() % 2))],
+                    slice::from_ref(&vp8),
+                ],
+                0x02,
+            ),
+        ),
         ("starved", starved_animation),
     ] {
         let (declared, held) = animated(file);

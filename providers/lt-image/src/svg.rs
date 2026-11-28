@@ -42,8 +42,9 @@ use std::thread::{Scope, ScopedJoinHandle};
 
 use lt_format_api::{
     AccessClass, AlphaMode, ByteSource, ColorInfo, DecodeModes, DecodeRequest, DecodeTarget,
-    Description, FormatProvider, FrameShape, FrameSink, Limit, MAX_READ_BYTES, MediaClass,
-    PixelFormat, PlayCount, ProbeResult, ProviderError, ProviderInfo, Session, vector_size,
+    Description, FormatProvider, FrameShape, FrameSink, Limit, MAX_PROBE_HEAD, MAX_READ_BYTES,
+    MediaClass, PixelFormat, PlayCount, ProbeResult, ProviderError, ProviderInfo, Session,
+    vector_size,
 };
 use resvg::tiny_skia::{Pixmap, PremultipliedColorU8, Transform};
 use resvg::usvg::{self, ImageHrefResolver, ImageKind, Tree, fontdb, roxmltree};
@@ -148,15 +149,27 @@ impl FormatProvider for SvgProvider {
         &self.info
     }
 
-    fn probe(&mut self, head: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
-        Ok(if root_is_svg(head) {
-            ProbeResult {
-                score: 100,
-                media: MediaClass::Still,
-                access: AccessClass::Random,
-            }
+    fn probe(
+        &mut self,
+        head: &[u8],
+        name_hint: Option<&str>,
+    ) -> Result<ProbeResult, ProviderError> {
+        // A prolog longer than the head hides the root, so a `.svg` name
+        // claims it weakly and `open` checks the root.
+        let score = if root_is_svg(head) {
+            ROOT_SCORE
+        } else if head.len() >= MAX_PROBE_HEAD
+            && prolog_may_continue(head)
+            && name_hint.is_some_and(has_svg_extension)
+        {
+            HINTED_SCORE
         } else {
-            ProbeResult::NOT_MINE
+            return Ok(ProbeResult::NOT_MINE);
+        };
+        Ok(ProbeResult {
+            score,
+            media: MediaClass::Still,
+            access: AccessClass::Random,
         })
     }
 
@@ -543,6 +556,34 @@ fn embedded_image(data: Arc<Vec<u8>>, seen: &Mutex<Seen>) -> Option<ImageKind> {
 
 /// Whether the first element after the prolog is an `svg` root, prefixed
 /// or not. Text that ends before the root element shows is not SVG.
+/// The probe score of a document whose root is `svg`.
+const ROOT_SCORE: u8 = 100;
+
+/// The probe score of a `.svg` file whose head ends before its root.
+const HINTED_SCORE: u8 = 20;
+
+/// Whether `head` ends inside the prolog, or inside the root's name, so that
+/// the rest of the document may still show an `svg` root.
+fn prolog_may_continue(head: &[u8]) -> bool {
+    match prolog(head) {
+        Some(prolog) => !prolog.root[1..]
+            .iter()
+            .any(|&byte| byte.is_ascii_whitespace() || byte == b'>' || byte == b'/'),
+        None => {
+            let rest = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+            let rest = rest.trim_ascii_start();
+            rest.is_empty() || rest.starts_with(b"<")
+        }
+    }
+}
+
+/// Whether a file name ends in `.svg`, in any case.
+fn has_svg_extension(name: &str) -> bool {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    file.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("svg"))
+}
+
 fn root_is_svg(head: &[u8]) -> bool {
     prolog(head).is_some_and(|prolog| {
         let after = &prolog.root[1..];

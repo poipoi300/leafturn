@@ -252,11 +252,12 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     for frame in &frames {
         check_inside(frame, (width, height))?;
     }
-    // A frame decodes from its staged copy. image-webp copies a lossy
-    // frame's partitions while reading them, and decodes through planes
-    // under two frames of RGBA: YUV, and an alpha plane decoded as lossless
-    // RGBA. A lossless bitstream adds its prefix codes and transform images.
-    let staging = streams
+    // A frame decodes from its staged copy, in one buffer the size of the
+    // largest that every frame reuses. image-webp copies a lossy frame's
+    // partitions while reading them, and decodes through planes under two
+    // frames of RGBA: YUV, and an alpha plane decoded as lossless RGBA. A
+    // lossless bitstream adds its prefix codes and transform images.
+    let decoding = streams
         .iter()
         .zip(&frames)
         .map(|(stream, frame)| {
@@ -270,13 +271,11 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
             } else {
                 0
             };
-            stream.staged_bytes()
-                + partitions
-                + super::rgba_bytes(frame.width, frame.height) * 2
-                + stream.lossless
+            partitions + super::rgba_bytes(frame.width, frame.height) * 2 + stream.lossless
         })
         .max()
         .unwrap_or(0);
+    let staging = staged_capacity(&streams) + decoding;
     Ok(Some(Animation {
         width,
         height,
@@ -347,13 +346,26 @@ fn frame_bitstream(
     Err(ProviderError::Corrupt("WebP frame without an image".into()))
 }
 
+/// The bytes of the largest standalone image a frame becomes.
+fn staged_capacity(streams: &[Bitstream]) -> u64 {
+    streams
+        .iter()
+        .map(Bitstream::staged_bytes)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Decodes the frames in order, each from its own bitstream.
 pub(super) fn frames(source: &Shared, streams: Arc<[Bitstream]>) -> Box<dyn Frames> {
+    // Staging fills this exactly once at most, so it never grows: a buffer
+    // that doubled, or kept a larger frame's growth, would pass its price.
+    let capacity = usize::try_from(staged_capacity(&streams))
+        .expect("the scan priced the staged frames within the working set");
     Box::new(WebpFrames {
         source: source.clone(),
         streams,
         next: 0,
-        staged: Vec::new(),
+        staged: Vec::with_capacity(capacity),
     })
 }
 

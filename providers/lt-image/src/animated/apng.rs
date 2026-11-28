@@ -94,6 +94,10 @@ pub(super) fn may_animate(head: &[u8]) -> bool {
     true
 }
 
+/// A frame control as the scan lists it, and whether it precedes the
+/// image data. The largest entry of any container's scan list.
+pub(super) type ScanEntry = (FrameInfo, bool);
+
 /// Walks the chunks for the canvas, the animation control and every frame
 /// control. `None` for a PNG that is not animated, or a stream that breaks
 /// before two whole frames.
@@ -105,7 +109,7 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     }
     let mut canvas = None;
     let mut control = None;
-    let mut frames = Vec::new();
+    let mut frames: Vec<ScanEntry> = Vec::new();
     let mut image_data = false;
     let mut complete = false;
     let mut exif = Exif::new();
@@ -158,6 +162,11 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         let field =
             |at: usize| u32::from_be_bytes(payload[at..at + 4].try_into().expect("four bytes"));
         match &header[4..] {
+            // The decoder sizes its rows from the first; pricing a later one
+            // would undercount them.
+            b"IHDR" if canvas.is_some() => {
+                return Err(ProviderError::Corrupt("a second PNG IHDR".into()));
+            }
             b"IHDR" => canvas = Some((field(0), field(4))),
             b"acTL" if !image_data => control = Some((field(0), field(4))),
             b"fcTL" => frames.push((frame_control(&payload)?, !image_data)),
@@ -170,6 +179,11 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     let (Some((width, height)), Some((declared, plays))) = (canvas, control) else {
         return Ok(None);
     };
+    // The walk stops at the frame past the cap, so what follows would read
+    // that stop as a cut stream and drop the evidence.
+    if frames.len() > MAX_FRAMES && declared as usize > MAX_FRAMES {
+        return Err(ProviderError::Unsupported);
+    }
     if !complete {
         // The frame whose data the stream cut is incomplete.
         frames.pop();
@@ -240,8 +254,11 @@ fn frame_control(payload: &[u8; 26]) -> Result<FrameInfo, ProviderError> {
     })
 }
 
-/// Decodes frames in stream order.
-pub(super) fn frames(source: &Shared) -> Result<Box<dyn Frames>, ProviderError> {
+/// Decodes frames in stream order on the `canvas` the scan priced.
+pub(super) fn frames(
+    source: &Shared,
+    canvas: (u32, u32),
+) -> Result<Box<dyn Frames>, ProviderError> {
     // The png crate takes each frame's output line from its byte limit and
     // never gives it back, so a long animation would exhaust any limit. The
     // scan has priced the one buffer it leaves unbounded.
@@ -253,6 +270,13 @@ pub(super) fn frames(source: &Shared) -> Result<Box<dyn Frames>, ProviderError> 
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
     let reader = decoder.read_info().map_err(png_error)?;
+    // Every frame's rows take the size of this canvas, so it must be the one
+    // the scan priced.
+    if reader.info().size() != canvas {
+        return Err(ProviderError::Corrupt(
+            "APNG canvas changed after open".into(),
+        ));
+    }
     Ok(Box::new(PngFrames {
         skip_default: reader.info().frame_control().is_none(),
         reader,

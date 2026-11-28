@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use lt_format_api::{
     AlphaMode, Blend, ByteSource, DecodeRequest, DecodeTarget, Description, Disposal,
-    FormatProvider, FrameBuf, Limit, MediaClass, OutputContract, PixelFormat, PlayCount,
-    ProbeResult, ProviderError, ReadError, Session,
+    FormatProvider, FrameBuf, Limit, MAX_FRAMES, MediaClass, OutputContract, PixelFormat,
+    PlayCount, ProbeResult, ProviderError, ReadError, Session,
 };
 
 use super::fixtures::{self, BLUE, CLEAR, Frame, GREEN, LOSSY, RED};
@@ -147,8 +147,12 @@ fn gif_frames_keep_their_delays_disposal_and_play_count() {
         "two repeats after the first play"
     );
     assert!(description.modes.full && !description.modes.scaled && !description.vector);
-    // The canvas and the area it saves, the largest frame and its indices.
-    assert_eq!(description.peak_working_set, 2 * 32 + 32 + 8 + (1 << 20));
+    // The canvas and the area it saves, the largest frame and its indices,
+    // and the frame tables.
+    assert_eq!(
+        description.peak_working_set,
+        2 * 32 + 32 + 8 + tables(4, 0) + (1 << 20)
+    );
     assert!(description.clone().checked().is_ok());
     plays_as_expected(&mut *session, 4, 2, &frames);
 
@@ -315,6 +319,71 @@ fn apng_controls_outside_the_specification_are_refused() {
 }
 
 #[test]
+fn a_second_ihdr_is_refused_and_frames_decode_on_the_priced_canvas() {
+    let apng = fixtures::apng(4, 2, &disposal_frames(), 0, None);
+    // The decoder would size its rows from a first IHDR of 4,096 pixels
+    // square, while the frames fit the 4 by 2 one after it.
+    let mut first = apng[8..33].to_vec();
+    first[8..12].copy_from_slice(&4096u32.to_be_bytes());
+    first[12..16].copy_from_slice(&4096u32.to_be_bytes());
+    let doubled = [&apng[..8], &first, &apng[8..]].concat();
+    assert!(matches!(open(doubled), Err(ProviderError::Corrupt(_))));
+    // A decoder whose canvas is not the one priced allocates no rows.
+    assert!(matches!(
+        super::apng::frames(&shared(apng.clone()), (2, 2)),
+        Err(ProviderError::Corrupt(_))
+    ));
+    assert!(super::apng::frames(&shared(apng), (4, 2)).is_ok());
+}
+
+/// A 1 by 1 APNG of `count` frames whose `acTL` declares `declared`, for
+/// the scan alone: the CRCs are not computed and the image data is not
+/// valid.
+fn apng_of(count: u32, declared: u32) -> Vec<u8> {
+    let chunk = |kind: &[u8; 4], payload: &[u8]| {
+        let mut out = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&[0; 4]);
+        out
+    };
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    out.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+    out.extend(chunk(b"acTL", &[declared.to_be_bytes(), [0; 4]].concat()));
+    for index in 0..count {
+        let mut control = (2 * index).to_be_bytes().to_vec();
+        for field in [1u32, 1, 0, 0] {
+            control.extend_from_slice(&field.to_be_bytes());
+        }
+        control.extend_from_slice(&[0, 1, 0, 10, 0, 0]);
+        out.extend(chunk(b"fcTL", &control));
+        if index == 0 {
+            out.extend(chunk(b"IDAT", &[0; 8]));
+        } else {
+            out.extend(chunk(
+                b"fdAT",
+                &[(2 * index + 1).to_be_bytes(), [0; 4]].concat(),
+            ));
+        }
+    }
+    out.extend(chunk(b"IEND", &[]));
+    out
+}
+
+#[test]
+fn apngs_past_the_frame_cap_open_as_stills() {
+    let cap = u32::try_from(MAX_FRAMES).unwrap();
+    let frames = |bytes| open(bytes).map(|mut session| session.describe().unwrap().frames.len());
+    assert_eq!(frames(apng_of(cap, cap)), Ok(MAX_FRAMES));
+    assert_eq!(
+        frames(apng_of(cap + 1, cap + 1)),
+        Err(ProviderError::Unsupported)
+    );
+    // Frames past the declared count are not part of the animation.
+    assert_eq!(frames(apng_of(cap + 1, cap)), Ok(MAX_FRAMES));
+}
+
+#[test]
 fn still_short_or_damaged_pngs_are_left_to_the_png_provider() {
     let mut still = Vec::new();
     image::RgbaImage::new(2, 2)
@@ -459,6 +528,15 @@ fn lossy_webp_frames_with_and_without_alpha_composite() {
     }
 }
 
+/// The frame tables of `frames` frames whose bitstream entries take
+/// `streams` bytes each.
+fn tables(frames: u64, streams: u64) -> u64 {
+    let entry = 3 * (size_of::<super::apng::ScanEntry>() as u64 + streams)
+        + size_of::<super::FrameInfo>() as u64
+        + 2 * size_of::<lt_format_api::FrameTiming>() as u64;
+    frames * entry
+}
+
 #[test]
 fn working_sets_count_frames_past_the_screen_and_each_codec_s_buffers() {
     let rgba = |frame: &Frame| u64::from(frame.width * frame.height * 4);
@@ -472,7 +550,7 @@ fn working_sets_count_frames_past_the_screen_and_each_codec_s_buffers() {
     let description = open(gif.clone()).unwrap().describe().unwrap();
     assert_eq!(
         description.peak_working_set,
-        2 * 16 + 64 * 64 * 4 + 64 * 64 + (1 << 20)
+        2 * 16 + 64 * 64 * 4 + 64 * 64 + tables(2, 0) + (1 << 20)
     );
     // Declared 6000 by 6000, that frame needs more than the host allows,
     // so the GIF opens as a still.
@@ -487,11 +565,11 @@ fn working_sets_count_frames_past_the_screen_and_each_codec_s_buffers() {
     let mut apng = open(fixtures::apng(4, 2, &frames, 0, None)).unwrap();
     assert_eq!(
         apng.describe().unwrap().peak_working_set,
-        2 * 32 + 32 + 32 + (1 << 20)
+        2 * 32 + 32 + 32 + tables(2, 0) + (1 << 20)
     );
-    // A WebP frame decodes from a staged copy, through planes, and a
-    // lossless one through its prefix codes; lossy partitions are measured
-    // in `tests/webp_lossy_memory.rs`.
+    // A WebP frame decodes from a staged copy the size of the largest,
+    // through planes, and a lossless one through its prefix codes; lossy
+    // partitions are measured in `tests/webp_lossy_memory.rs`.
     let staged = |frame: &Frame| {
         let image = fixtures::lossless(frame);
         12 + 18 + u64::from(u32::from_le_bytes(image[4..8].try_into().unwrap())) + 9
@@ -500,15 +578,17 @@ fn working_sets_count_frames_past_the_screen_and_each_codec_s_buffers() {
         crate::vp8l::lossless_peak(&fixtures::lossless(frame)[8..], (frame.width, frame.height))
             .unwrap()
     };
-    let codec = frames
-        .iter()
-        .map(|frame| staged(frame) + 2 * rgba(frame) + codes(frame))
-        .max()
-        .unwrap();
+    let codec = frames.iter().map(staged).max().unwrap()
+        + frames
+            .iter()
+            .map(|frame| 2 * rgba(frame) + codes(frame))
+            .max()
+            .unwrap();
     let mut webp = open(fixtures::webp(4, 2, &frames, 0)).unwrap();
+    let streams = size_of::<super::webp::Bitstream>() as u64;
     assert_eq!(
         webp.describe().unwrap().peak_working_set,
-        2 * 32 + 32 + codec + (1 << 20)
+        2 * 32 + 32 + codec + tables(2, streams) + (1 << 20)
     );
 }
 

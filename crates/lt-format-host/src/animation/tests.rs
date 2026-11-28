@@ -382,7 +382,72 @@ fn a_failed_decode_keeps_the_frames_already_resident() {
         failed.map(|(index, _)| index),
         Err(ProviderError::Truncated)
     );
-    assert!(player.store().get(0).is_some() && player.store().get(1).is_some());
+    assert!(player.store().get(0).is_some());
+    // Frame 1, decoded by the failed call, is handed back.
+    assert!(player.store().get(1).is_none());
+    assert_eq!(player.take_released(), [solid(1)]);
+}
+
+#[test]
+fn a_failed_lookahead_never_grows_a_ring_past_its_slots() {
+    let clock = ManualClock::default();
+    let delays = [20; INDEXED_FRAMES + 6];
+    let description = description(&delays, PlayCount::Forever);
+    let mut player = Player::new(&description, Playback::Playing, &clock);
+    assert_eq!(player.store().residency(), Residency::Ring);
+    player
+        .frame(|index| Ok::<_, ProviderError>(solid(index)))
+        .unwrap();
+    assert_eq!(player.store().len(), RING_SLOTS);
+    // Three frames on, none resident is wanted and the last lookahead fails.
+    clock.advance(ms(60));
+    for _ in 0..3 {
+        let failed = player.frame(|index| {
+            if index == 5 {
+                Err(ProviderError::Truncated)
+            } else {
+                Ok(solid(index))
+            }
+        });
+        assert!(failed.is_err());
+        assert!(
+            player.store().len() <= RING_SLOTS,
+            "{} frames resident",
+            player.store().len()
+        );
+        assert!(player.store().resident_bytes() <= RING_SLOTS as u64 * 16);
+    }
+    let dropped: Vec<_> = player.take_released();
+    assert_eq!(
+        dropped,
+        [solid(3), solid(4), solid(3), solid(4), solid(3), solid(4)]
+    );
+}
+
+#[test]
+fn a_frame_that_comes_due_during_a_slow_decode_is_due_at_once() {
+    let clock = ManualClock::default();
+    let description = description(&[50, 50, 50], PlayCount::Times(1));
+    let mut player = Player::new(&description, Playback::Playing, &clock);
+    player
+        .frame(|index| Ok::<_, ProviderError>(solid(index)))
+        .unwrap();
+    clock.advance(ms(50));
+    // Frame 1 is due; decoding its lookahead takes until the last frame is.
+    let (index, _) = player
+        .frame(|index| {
+            clock.advance(ms(60));
+            Ok::<_, ProviderError>(solid(index))
+        })
+        .unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(player.timeline().frame(clock.now()), 2);
+    assert_eq!(player.next_change(), Some(clock.now()), "update at once");
+    let (index, _) = player
+        .frame(|index| Ok::<_, ProviderError>(solid(index)))
+        .unwrap();
+    assert_eq!(index, 2);
+    assert_eq!(player.next_change(), None, "the animation rests");
 }
 
 #[test]

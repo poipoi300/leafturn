@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use lt_format_api::{
     AlphaMode, ByteSource, DecodeRequest, DecodeTarget, FormatProvider, Frame, FrameBuf, Limit,
-    MediaClass, OutputContract, PixelFormat, PlayCount, ProbeResult, ProviderError, ReadError,
-    Region, Session,
+    MAX_PROBE_HEAD, MediaClass, OutputContract, PixelFormat, PlayCount, ProbeResult, ProviderError,
+    ReadError, Region, Session,
 };
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::ImageKind;
@@ -71,6 +71,46 @@ fn svg_roots_are_recognised_after_any_prolog() {
     ] {
         assert!(!claimed(&mut provider, head), "{head}");
     }
+}
+
+#[test]
+fn a_prolog_longer_than_the_head_is_claimed_by_a_svg_name_and_checked_at_open() {
+    let mut provider = SvgProvider::default();
+    let comment = format!(
+        "<?xml version=\"1.0\"?>\n<!-- {} -->\n",
+        "c".repeat(MAX_PROBE_HEAD)
+    );
+    let document = format!("{comment}{HALF}");
+    let head = &document.as_bytes()[..MAX_PROBE_HEAD];
+    let score =
+        |provider: &mut SvgProvider, head: &[u8], name| provider.probe(head, name).unwrap().score;
+    assert_eq!(score(&mut provider, head, None), 0);
+    assert_eq!(score(&mut provider, head, Some("book/cover.xml")), 0);
+    let hinted = score(&mut provider, head, Some("book/Cover.SVG"));
+    assert!(hinted > 0 && hinted < score(&mut provider, HALF.as_bytes(), None));
+    assert_eq!(score(&mut provider, head, Some("book.svg/cover")), 0);
+    let mut session = provider
+        .open(Box::new(Bytes(document.into_bytes())))
+        .unwrap();
+    assert_eq!(session.describe().unwrap().width, 10);
+    // A head that ends in the root's name, or in whitespace, may too.
+    let padded = format!("{}<sv", " ".repeat(MAX_PROBE_HEAD - 3));
+    assert!(score(&mut provider, padded.as_bytes(), Some("a.svg")) > 0);
+    let blank = " ".repeat(MAX_PROBE_HEAD);
+    assert!(score(&mut provider, blank.as_bytes(), Some("a.svg")) > 0);
+    // A whole head is the whole story: a complete prolog before another
+    // root, or text that is no prolog, and a short head that ends early.
+    let html = format!("{}<html>", " ".repeat(MAX_PROBE_HEAD));
+    assert_eq!(score(&mut provider, html.as_bytes(), Some("a.svg")), 0);
+    let text = "t".repeat(MAX_PROBE_HEAD);
+    assert_eq!(score(&mut provider, text.as_bytes(), Some("a.svg")), 0);
+    assert_eq!(score(&mut provider, b"<!-- cut", Some("a.svg")), 0);
+    // The root decides at open.
+    let other = format!("{comment}<html/>");
+    assert!(matches!(
+        provider.open(Box::new(Bytes(other.into_bytes()))),
+        Err(ProviderError::Unsupported)
+    ));
 }
 
 #[test]

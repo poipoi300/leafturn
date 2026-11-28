@@ -534,6 +534,8 @@ pub struct Player<F, C> {
     store: FrameStore<F>,
     clock: C,
     released: Vec<F>,
+    /// The frame [`Self::frame`] last returned, which is on screen.
+    shown: Option<usize>,
 }
 
 impl<F: FrameBytes, C: Clock> Player<F, C> {
@@ -555,6 +557,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
             store: FrameStore::new(residency),
             clock,
             released: Vec::new(),
+            shown: None,
         }
     }
 
@@ -576,7 +579,9 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
     ///
     /// # Errors
     ///
-    /// The first failure of `decode`; resident frames stay.
+    /// The first failure of `decode`. The frames resident before the call
+    /// stay; those it decoded wait in [`Self::take_released`], so a failed
+    /// lookahead never grows a ring past its slots.
     pub fn frame<E>(
         &mut self,
         mut decode: impl FnMut(usize) -> Result<F, E>,
@@ -588,13 +593,26 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
             Residency::Ring => RING_SLOTS,
         };
         let wanted = self.timeline.upcoming(current, now, ahead);
+        let mut decoded = Vec::new();
         for &index in &wanted {
             if self.store.get(index).is_none() {
-                let frame = decode(index)?;
-                self.store.insert(index, frame);
+                match decode(index) {
+                    Ok(frame) => {
+                        self.store.insert(index, frame);
+                        decoded.push(index);
+                    }
+                    Err(error) => {
+                        let dropped = decoded
+                            .into_iter()
+                            .filter_map(|index| self.store.take(index));
+                        self.released.extend(dropped);
+                        return Err(error);
+                    }
+                }
             }
         }
         self.released.extend(self.store.retain(&wanted));
+        self.shown = Some(current);
         let frame = self
             .store
             .get(current)
@@ -603,10 +621,18 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
     }
 
     /// When the frame on screen gives way to another, on the player's
-    /// clock; `None` when no timer is needed.
+    /// clock; `None` when no timer is needed. A frame that came due while
+    /// [`Self::frame`] decoded is due now, even when it is the last one.
     #[must_use]
     pub fn next_change(&self) -> Option<Duration> {
-        self.timeline.next_change(self.clock.now())
+        let now = self.clock.now();
+        if self
+            .shown
+            .is_some_and(|shown| shown != self.timeline.frame(now))
+        {
+            return Some(now);
+        }
+        self.timeline.next_change(now)
     }
 
     /// Plays, overriding reduced motion; a still stays still.
@@ -624,7 +650,8 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
         self.timeline.toggle(self.clock.now());
     }
 
-    /// Frames a ring evicted since the last call.
+    /// Frames a ring evicted, or a failed [`Self::frame`] dropped, since
+    /// the last call.
     pub fn take_released(&mut self) -> Vec<F> {
         std::mem::take(&mut self.released)
     }
