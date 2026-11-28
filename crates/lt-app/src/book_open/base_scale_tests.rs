@@ -143,3 +143,95 @@ fn a_finished_base_scale_drag_is_recalled_by_an_immediate_reopen() {
 fn a_base_scale_drag_that_escape_put_back_is_not() {
     assert_eq!(reopened_after_a_drag(true), 1.0);
 }
+
+#[test]
+fn reloading_while_a_base_scale_drag_is_held_keeps_the_dragged_scale() {
+    for via_command in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite3");
+        let book = directory.path().join("sample.cbz");
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/kill-test/sample.cbz"),
+            &book,
+        )
+        .unwrap();
+        let args = crate::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--library".as_ref(),
+                library.as_os_str(),
+                book.as_os_str(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        assert_eq!(
+            launch.settings.book_policy.base_scale,
+            SelectMode::RestoreOrDefault
+        );
+        let books = launch.library().unwrap();
+        let root = book.canonicalize().unwrap();
+        let mut app = TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            crate::open_window(book.clone(), launch.clone(), cx).unwrap()
+        });
+        app.update_window(window.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        let mut keys = DragKeymap::new();
+        keys.bind(
+            DragActionId::BaseScaleSlider,
+            "Alt+MiddleButton".parse().unwrap(),
+        );
+        window
+            .update(&mut app, |reader, window, cx| {
+                reader.set_drag_keymap(keys, window, cx)
+            })
+            .unwrap();
+        wait_for(&mut app, window, || books.recall(&root).is_some());
+        assert_eq!(books.recall(&root).unwrap().setting.base_scale, 1.0);
+
+        let mut visual = VisualTestContext::from_window(window.into(), &app);
+        let from = point(px(300.0), px(300.0));
+        visual.simulate_mouse_down(from, MouseButton::Middle, alt());
+        visual.simulate_mouse_move(point(px(400.0), px(300.0)), MouseButton::Middle, alt());
+        let dragged = window
+            .update(&mut app, |reader, _, _| reader.book_setting().base_scale)
+            .unwrap();
+        assert_eq!(dragged, 2.0, "the drag is still held");
+
+        // Trigger reload or direct replacement without releasing the drag button.
+        if via_command {
+            let reload = lt_command::CommandId::ReloadBook
+                .spec()
+                .invocation(None)
+                .unwrap();
+            let ran = window
+                .update(&mut app, |reader, window, cx| {
+                    reader.dispatch_registered(reload, window, cx)
+                })
+                .unwrap();
+            assert!(ran, "book.reload ran through the hosted command path");
+        } else {
+            app.update(|cx| launch.clone().replace(book.clone(), window, cx).unwrap());
+        }
+        assert_eq!(
+            books.recall(&root).unwrap().setting.base_scale,
+            2.0,
+            "the journal recorded the held drag before replacement (via_command={via_command})"
+        );
+        wait_for(&mut app, window, || {
+            visual
+                .window_title()
+                .is_some_and(|title| title.contains(" — page "))
+        });
+        let opened = window
+            .update(&mut app, |reader, _, _| reader.book_setting().base_scale)
+            .unwrap();
+        app.update(|cx| cx.shutdown());
+        assert_eq!(
+            opened, 2.0,
+            "the reloaded book keeps the held base scale (via_command={via_command})"
+        );
+    }
+}

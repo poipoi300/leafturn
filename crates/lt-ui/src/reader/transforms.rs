@@ -343,6 +343,10 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (BookSetting, ViewTransform) {
+        self.flush_drag_events(window, cx);
+        if self.input.end_drag(lt_input::DragCancel::Command) {
+            self.flush_drag_events(window, cx);
+        }
         let id = window.window_handle().window_id().as_u64();
         self.loupe.exit();
         self.stop_slideshow_for_close();

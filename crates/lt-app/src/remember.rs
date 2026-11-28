@@ -178,6 +178,21 @@ impl BookJournal {
         }
     }
 
+    /// Records `base_scale` when releasing a reader if it differs from the last
+    /// reported reading (for example, when a book is replaced while a drag is
+    /// held, before GPUI flushes the outgoing entity's emitted event).
+    pub fn sync_base_scale(&self, base_scale: f64) {
+        let mut reports = self.lock();
+        let reports = &mut *reports;
+        if let Some(last) = reports.last.as_mut()
+            && last.setting.base_scale.to_bits() != base_scale.to_bits()
+        {
+            reports.base_scale = Some(base_scale);
+            last.setting.base_scale = base_scale;
+            self.journal.record(last.clone());
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Reports> {
         self.reports
             .lock()

@@ -134,6 +134,20 @@ impl Owner {
     }
 }
 
+/// Hosted commands that replace, reload or close the open book.
+const fn hosted_changes_book(id: CommandId) -> bool {
+    matches!(
+        id,
+        CommandId::OpenBook
+            | CommandId::ReloadBook
+            | CommandId::CloseBook
+            | CommandId::PreviousBook
+            | CommandId::NextBook
+            | CommandId::ParentBook
+            | CommandId::CloseApplication
+    )
+}
+
 /// Which of a scroll event's two axes to read.
 #[derive(Clone, Copy)]
 enum Axis {
@@ -308,11 +322,14 @@ impl ReaderView {
     ) -> bool {
         // Whatever the drag has queued is settled first. A command that
         // changes or replaces what a drag moves ends it, keeping its work, so
-        // a later Escape cannot put the view back over the command.
+        // a later Escape cannot put the view back over the command and a
+        // hosted reload commits an active base-scale drag before replacing.
         self.flush_drag_events(window, cx);
-        if Owner::of(command.id()).is_some_and(Owner::changes_view)
-            && self.input.end_drag(lt_input::DragCancel::Command)
-        {
+        let ends_drag = match Owner::of(command.id()) {
+            Some(owner) => owner.changes_view(),
+            None => hosted_changes_book(command.id()),
+        };
+        if ends_drag && self.input.end_drag(lt_input::DragCancel::Command) {
             self.flush_drag_events(window, cx);
         }
         let ran = self.run_registered(command, window, cx);

@@ -359,6 +359,7 @@ impl ReaderLaunch {
     ) -> gpui_kit::Result<()> {
         handle.update(cx, |reader, window, cx| {
             let (book, previous) = reader.release_book(window, cx);
+            ActiveBooks::sync_base_scale(window.window_handle().window_id(), book.base_scale, cx);
             self.settings.current_book = book;
             self.theme = reader.theme_source();
             let theme_file = reader.theme_file().map(Path::to_path_buf);
@@ -466,6 +467,7 @@ impl ReaderLaunch {
         // A base scale a drag settled on is recorded as it is, in this update,
         // so a book opened next recalls it even if the loader has yet to hear.
         let reports = journal.clone().map(remember::BookJournal::new);
+        ActiveBooks::set_journal(id, reports.clone(), cx);
         if let Some(reports) = reports.clone() {
             cx.subscribe_self(move |_, BaseScaleChanged(base_scale), _| {
                 reports.set_base_scale(*base_scale);
