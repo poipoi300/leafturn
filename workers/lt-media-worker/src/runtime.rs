@@ -13,7 +13,7 @@ use lt_format_api::transport::Channel;
 use lt_format_api::wire::{Confinement, WORKER_FD, WORKER_FD_ENV, WireError};
 use lt_source::{ByteSource, FileSource, Window};
 
-use crate::backend::{Backend, backend_for};
+use crate::backend::{Backend, HwPolicy, backend_for_hw};
 use crate::output::Output;
 
 /// A source the host passed as a descriptor and a byte range.
@@ -338,8 +338,13 @@ impl Session {
 }
 
 /// A worker binary's whole `main`: connect on [`WORKER_FD`], handshake and
-/// serve until the host closes the connection.
+/// serve until the host closes the connection using [`HwPolicy::Software`].
 pub fn run() -> ExitCode {
+    run_with(HwPolicy::default())
+}
+
+/// Like [`run`], configuring the backend with `hw`.
+pub fn run_with(hw: HwPolicy) -> ExitCode {
     if std::env::var(WORKER_FD_ENV)
         .ok()
         .and_then(|value| value.parse::<i32>().ok())
@@ -361,7 +366,7 @@ pub fn run() -> ExitCode {
     // SAFETY: the supervisor placed the connected socket on WORKER_FD and
     // announced it through WORKER_FD_ENV; nothing else owns that number.
     let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(WORKER_FD) });
-    match serve(stream, backend_for) {
+    match serve(stream, move |kind| backend_for_hw(kind, hw)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("lt-media-worker: {error}");

@@ -40,8 +40,8 @@ pub mod source;
 pub mod synthetic;
 
 #[cfg(target_os = "linux")]
-pub use backend::{Backend, FpsCap, backend_for};
+pub use backend::{Backend, FpsCap, HwFallback, HwPolicy, HwStatus, backend_for, backend_for_hw};
 #[cfg(target_os = "linux")]
 pub use output::{Cancelled, Output};
 #[cfg(target_os = "linux")]
-pub use runtime::{run, serve};
+pub use runtime::{run, run_with, serve};

@@ -48,13 +48,14 @@
 //!
 //! # Not supported
 //!
-//! Selecting another video track and hardware decoding (see [`HwPolicy`]).
+//! Selecting another video track.
 
 mod audio;
 mod bitmap;
 mod colour;
 mod convert;
 mod demux;
+mod hw;
 mod meta;
 mod orient;
 mod page;
@@ -81,6 +82,7 @@ use lt_format_api::stream::{
 use lt_source::{ByteSource, ReadAtCursor};
 
 use crate::backend::Backend;
+pub use crate::backend::{HwFallback, HwPolicy, HwStatus};
 use crate::output::Output;
 pub use page::{PROVIDER_ID, VideoProvider};
 use picture::Pictures;
@@ -122,35 +124,15 @@ fn limit_pixels(context: &mut codec::Context) {
     unsafe { (*context.as_mut_ptr()).max_pixels = MAX_PIXELS };
 }
 
-/// How video decoding may use hardware.
-///
-/// Only [`HwPolicy::Software`] exists. A hardware policy would attach a
-/// device context and a pixel-format callback to the decoder in
-/// [`HwPolicy::configure`], download frames to system memory before
-/// conversion, and fall back to software when the device refuses a stream.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HwPolicy {
-    /// Decode on the CPU.
-    #[default]
-    Software,
-}
-
-impl HwPolicy {
-    /// Prepares a video decoder context before it opens: every codec thread
-    /// the machine offers, with both frame and slice parallelism.
-    fn configure(self, context: &mut codec::Context) {
-        match self {
-            Self::Software => {
-                // SAFETY: the context is allocated and not yet opened, which
-                // is when these fields may be set.
-                unsafe {
-                    let raw = context.as_mut_ptr();
-                    (*raw).thread_count = 0;
-                    (*raw).thread_type =
-                        ffmpeg_next::ffi::FF_THREAD_FRAME | ffmpeg_next::ffi::FF_THREAD_SLICE;
-                }
-            }
-        }
+/// Configures a CPU software decoder context before it opens: every codec
+/// thread the machine offers, with both frame and slice parallelism.
+fn configure_software_threads(context: &mut codec::Context) {
+    // SAFETY: the context is allocated and not yet opened, which is when
+    // these fields may be set.
+    unsafe {
+        let raw = context.as_mut_ptr();
+        (*raw).thread_count = 0;
+        (*raw).thread_type = ffmpeg_next::ffi::FF_THREAD_FRAME | ffmpeg_next::ffi::FF_THREAD_SLICE;
     }
 }
 
@@ -333,6 +315,7 @@ pub struct Ffmpeg {
     opened: Option<Opened>,
     running: Option<Running>,
     hw: HwPolicy,
+    hw_status: Option<Arc<Mutex<HwStatus>>>,
     details: Option<MediaDetails>,
     /// Playback rate times 1000.
     rate: u32,
@@ -341,14 +324,41 @@ pub struct Ffmpeg {
 
 impl Default for Ffmpeg {
     fn default() -> Self {
+        Self::new(HwPolicy::default())
+    }
+}
+
+impl Ffmpeg {
+    /// Creates an FFmpeg backend configured with `hw`.
+    #[must_use]
+    pub fn new(hw: HwPolicy) -> Self {
         Self {
             opened: None,
             running: None,
-            hw: HwPolicy::default(),
+            hw,
+            hw_status: None,
             details: None,
             rate: 1000,
             colour: ColourTarget::default(),
         }
+    }
+
+    /// The configured hardware decode policy.
+    #[must_use]
+    pub const fn hw_policy(&self) -> &HwPolicy {
+        &self.hw
+    }
+
+    /// The active video decode status once bound, including any fallback to
+    /// software decoding; `None` before `bind` or for audio-only media.
+    #[must_use]
+    pub fn hw_status(&self) -> Option<HwStatus> {
+        self.hw_status.as_ref().map(|status| {
+            status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
     }
 }
 
@@ -612,6 +622,7 @@ impl Backend for Ffmpeg {
         name_hint: Option<&str>,
     ) -> Result<MediaInfo, ProviderError> {
         let container = open_container(source, name_hint)?;
+        self.hw_status = None;
         self.details = Some(container.details);
         self.opened = Some(container.opened);
         Ok(container.info)
@@ -649,8 +660,13 @@ impl Backend for Ffmpeg {
                 .map_err(|error| ProviderError::Corrupt(format!("thread start: {error}")))
         };
         if let Some(stream) = &opened.video {
+            let opened_decoder = video::open(&stream.track, &self.hw)?;
+            let status = Arc::new(Mutex::new(opened_decoder.status.clone()));
+            self.hw_status = Some(Arc::clone(&status));
             let config = video::Config {
-                decoder: video::open(&stream.track, self.hw)?,
+                opened: opened_decoder,
+                track: stream.track.clone(),
+                hw_status: status,
                 time_base: stream.track.time_base,
                 start_us: opened.start_us,
                 max_box: (layout.max_width(), layout.max_height()),
@@ -809,9 +825,16 @@ mod tests {
     #[test]
     fn the_default_hardware_policy_is_software() {
         assert_eq!(HwPolicy::default(), HwPolicy::Software);
+        let backend = Ffmpeg::default();
+        assert_eq!(backend.hw_policy(), &HwPolicy::Software);
+        assert_eq!(backend.hw_status(), None);
+        let auto = Ffmpeg::new(HwPolicy::Auto);
+        assert_eq!(auto.hw_policy(), &HwPolicy::Auto);
+        assert_eq!(auto.hw_status(), None);
+
         init_library();
         let mut context = codec::Context::new();
-        HwPolicy::Software.configure(&mut context);
+        configure_software_threads(&mut context);
         // SAFETY: reads fields of a context this test owns.
         let (threads, kind) = unsafe {
             let raw = context.as_ptr();
