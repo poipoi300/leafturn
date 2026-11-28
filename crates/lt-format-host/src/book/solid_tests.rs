@@ -30,8 +30,12 @@ fn jpeg(shade: u8) -> Vec<u8> {
 
 /// Equal-sized pages with distinct pixels.
 fn pages(count: u8) -> Vec<Vec<u8>> {
+    padded_pages(count, 0)
+}
+
+fn padded_pages(count: u8, at_least: usize) -> Vec<Vec<u8>> {
     let mut pages: Vec<_> = (0..count).map(|n| jpeg(n * 20 + 10)).collect();
-    let len = pages.iter().map(Vec::len).max().unwrap();
+    let len = pages.iter().map(Vec::len).max().unwrap().max(at_least);
     for page in &mut pages {
         // Padding after the end of image marker is ignored by decoders.
         page.resize(len, 0);
@@ -110,7 +114,12 @@ impl Session for MockSession {
                     raw_name: name.clone().into_bytes(),
                     encoding_hint: None,
                     kind: EntryKind::File,
-                    size: Some(data.len() as u64),
+                    // A member named like a liar declares half its size.
+                    size: Some(if name.contains("liar") {
+                        data.len() as u64 / 2
+                    } else {
+                        data.len() as u64
+                    }),
                     packed_size: None,
                     access: *access,
                 })
@@ -126,8 +135,8 @@ impl Session for MockSession {
             .unwrap()
             .entry((self.generation, token))
             .or_default() += 1;
-        let (_, data, _) = &self.members[usize::try_from(token).unwrap()];
-        if data.len() > max_bytes as usize {
+        let (name, data, _) = &self.members[usize::try_from(token).unwrap()];
+        if data.len() > max_bytes as usize && !name.contains("liar") {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
         }
         Ok(data.clone())
@@ -590,6 +599,15 @@ struct Nested {
 
 impl Nested {
     fn open(members: Members, limits: NestedArchiveLimits, solid_spool_bytes: u64) -> Self {
+        Self::open_tweaked(members, limits, solid_spool_bytes, |_| {})
+    }
+
+    fn open_tweaked(
+        members: Members,
+        limits: NestedArchiveLimits,
+        solid_spool_bytes: u64,
+        tweak: fn(&mut Listing),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("spools");
         fs::create_dir(&root).unwrap();
@@ -599,7 +617,9 @@ impl Nested {
             if head.starts_with(b"OUTER") {
                 vec![("inner.solidtest".into(), b"INNER-archive".to_vec(), access)]
             } else {
-                named(&members)
+                let mut listing = named(&members);
+                tweak(&mut listing);
+                listing
             }
         });
         let path = dir.path().join("outer.solidtest");
@@ -699,4 +719,104 @@ fn a_nested_book_with_a_zero_quota_spools_only_the_inner_archive() {
     }
     assert_eq!(nested.inner_reads(0), 2);
     assert_eq!(nested.book.spool_file_count(), 1);
+}
+
+#[test]
+fn nested_spool_hits_charge_no_expansion_budget() {
+    let pages = pages(3);
+    let len = pages[0].len() as u64;
+    // The inner archive and each page expand once and not a byte more.
+    let limits = NestedArchiveLimits {
+        max_expanded_bytes: b"INNER-archive".len() as u64 + 3 * len,
+        ..NestedArchiveLimits::DEFAULT
+    };
+    let mut nested = Nested::open(
+        Members {
+            pages,
+            access: AccessClass::SolidGroup,
+        },
+        limits,
+        DEFAULT_SOLID_SPOOL_BYTES,
+    );
+    for index in [0, 1, 2, 1, 0, 2, 0, 1] {
+        assert_eq!(nested.book.decode(index).unwrap().frame.shape.width, 1);
+    }
+    for token in 0..3 {
+        assert_eq!(nested.inner_reads(token), 1);
+    }
+}
+
+#[test]
+fn a_nested_member_over_its_declared_size_is_not_spooled() {
+    let mut nested = Nested::open_tweaked(
+        Members {
+            pages: pages(2),
+            access: AccessClass::Forward,
+        },
+        NestedArchiveLimits::DEFAULT,
+        DEFAULT_SOLID_SPOOL_BYTES,
+        |listing| listing[0].0 = "p0-liar.jpg".into(),
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            nested.book.decode(0),
+            Err(BookError::Provider(ProviderError::OutputRejected(_)))
+        ));
+    }
+    // Both attempts read the member: nothing was kept, and only the inner
+    // archive's own file is in the spool.
+    assert_eq!(nested.inner_reads(0), 2);
+    assert_eq!(nested.book.spool_file_count(), 1);
+}
+
+#[test]
+fn a_nested_member_over_the_expansion_ratio_is_not_spooled() {
+    // Over the ratio's grace size, from a few bytes of compressed input.
+    let mut nested = Nested::open(
+        Members {
+            pages: padded_pages(2, 70 << 10),
+            access: AccessClass::SolidGroup,
+        },
+        NestedArchiveLimits::DEFAULT,
+        DEFAULT_SOLID_SPOOL_BYTES,
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            nested.book.decode(0),
+            Err(BookError::LimitExceeded(
+                lt_core::archive_budget::BudgetLimit::ExpansionRatio { .. }
+            ))
+        ));
+    }
+    assert_eq!(nested.inner_reads(0), 2);
+    assert_eq!(nested.book.spool_file_count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_spooled_entry_replaced_by_a_symlink_is_read_from_the_session() {
+    let mut fixture = Fixture::open(
+        Members {
+            pages: pages(2),
+            access: AccessClass::SolidGroup,
+        },
+        DEFAULT_SOLID_SPOOL_BYTES,
+    );
+    fixture.read(0);
+    fixture.read(1);
+    let dir = fixture.book.spool_directory().unwrap();
+    let decoy = fixture.dir.path().join("decoy");
+    fs::write(&decoy, vec![0_u8; pages(2)[0].len()]).unwrap();
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+    }
+    for index in [0, 1] {
+        fixture.read(index);
+    }
+    assert_eq!((fixture.reads(0), fixture.reads(1)), (2, 2));
+    assert_eq!(fs::read(&decoy).unwrap(), vec![0_u8; pages(2)[0].len()]);
+    // The links were unlinked and the members spooled again as whole files.
+    assert_eq!(fixture.spool_bytes(), 2 * pages(2)[0].len() as u64);
 }

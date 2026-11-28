@@ -522,7 +522,9 @@ impl PageDecode {
                         match session.read_member(*token, cap) {
                             Ok(bytes) => {
                                 drop(session);
-                                if let Some(solid) = solid {
+                                if let Some(solid) = solid
+                                    && bytes.len() as u64 <= u64::from(cap)
+                                {
                                     solid.store(key, &bytes);
                                 }
                                 bytes
@@ -584,6 +586,36 @@ impl PageDecode {
                     else {
                         unreachable!("provider member points to a provider container");
                     };
+                    check_cancel(cancelled)?;
+                    let key = (*container, *token);
+                    let solid = spoolable.then_some(&book.solid);
+                    // A spooled member decompresses nothing, so a hit is
+                    // charged to no expansion or ratio budget and needs none
+                    // left. It is still bounded by the member's own size.
+                    let member_cap = u32::try_from(
+                        declared_size
+                            .unwrap_or(self.size)
+                            .min(u64::from(MEMBER_BYTES)),
+                    )
+                    .expect("member size is bounded");
+                    let hit_refused = |error| match error {
+                        ProviderError::LimitExceeded(Limit::OutputBytes)
+                            if declared_size.is_some() =>
+                        {
+                            ProviderError::OutputRejected(
+                                "archive member exceeded declared size".into(),
+                            )
+                            .into()
+                        }
+                        error => nested::recover_budget_hit(budget_hit, error),
+                    };
+                    let spooled = match solid {
+                        Some(solid) => solid.get(key, member_cap).map_err(hit_refused)?,
+                        None => None,
+                    };
+                    if let Some(bytes) = spooled {
+                        return self.decode_memory(stills, budget, cancelled, bytes.into(), decode);
+                    }
                     let rem_exp = book.budget.remaining_expanded_bytes();
                     if let Some(declared) = *declared_size
                         && declared > rem_exp
@@ -593,65 +625,43 @@ impl PageDecode {
                             limit: book.budget.limits().max_expanded_bytes,
                         }));
                     }
-                    let cap_u64 = declared_size
-                        .unwrap_or(self.size)
-                        .min(u64::from(MEMBER_BYTES))
-                        .min(rem_exp);
+                    let cap_u64 = u64::from(member_cap).min(rem_exp);
                     let cap = u32::try_from(cap_u64).expect("member size is bounded");
+                    let mut session = session.lock().unwrap();
                     check_cancel(cancelled)?;
-                    let key = (*container, *token);
-                    let solid = spoolable.then_some(&book.solid);
-                    // A refused read, whether the session's or a spooled hit
-                    // larger than the cap, is reported one way.
-                    let refused = |error| match error {
-                        ProviderError::LimitExceeded(Limit::OutputBytes)
-                            if declared_size.is_some_and(|declared| declared <= rem_exp) =>
-                        {
-                            ProviderError::OutputRejected(
-                                "archive member exceeded declared size".into(),
-                            )
-                            .into()
-                        }
-                        error => nested::recover_budget_hit(budget_hit, error),
-                    };
-                    let mut spooled = match solid {
-                        Some(solid) => solid.get(key, cap).map_err(refused)?,
+                    // A read that waited for the session may find the member
+                    // spooled by the one ahead of it.
+                    let spooled = match solid {
+                        Some(solid) => solid.get(key, member_cap).map_err(hit_refused)?,
                         None => None,
                     };
-                    let bytes = if let Some(bytes) = spooled.take() {
-                        bytes
-                    } else {
-                        let mut session = session.lock().unwrap();
-                        check_cancel(cancelled)?;
-                        // A read that waited for the session may find the
-                        // member spooled by the one ahead of it.
-                        let spooled = match solid {
-                            Some(solid) => solid.get(key, cap).map_err(refused)?,
-                            None => None,
-                        };
-                        if let Some(bytes) = spooled {
+                    if let Some(bytes) = spooled {
+                        drop(session);
+                        return self.decode_memory(stills, budget, cancelled, bytes.into(), decode);
+                    }
+                    let bytes = match session.read_member(*token, cap) {
+                        Ok(bytes) => {
+                            drop(session);
                             bytes
-                        } else {
-                            match session.read_member(*token, cap) {
-                                Ok(bytes) => {
-                                    drop(session);
-                                    if let Some(solid) = solid {
-                                        solid.store(key, &bytes);
-                                    }
-                                    bytes
-                                }
-                                Err(ProviderError::Unsupported) => {
-                                    drop(session);
-                                    fallback.as_ref().ok_or(ProviderError::Unsupported)?.read(
-                                        &book.budget,
-                                        raw_name,
-                                        cap,
-                                        cancelled,
-                                    )?
-                                }
-                                Err(error) => return Err(refused(error)),
-                            }
                         }
+                        Err(ProviderError::Unsupported) => {
+                            drop(session);
+                            fallback.as_ref().ok_or(ProviderError::Unsupported)?.read(
+                                &book.budget,
+                                raw_name,
+                                cap,
+                                cancelled,
+                            )?
+                        }
+                        Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+                            if declared_size.is_some_and(|declared| declared <= rem_exp) =>
+                        {
+                            return Err(ProviderError::OutputRejected(
+                                "archive member exceeded declared size".into(),
+                            )
+                            .into());
+                        }
+                        Err(error) => return Err(nested::recover_budget_hit(budget_hit, error)),
                     };
                     if bytes.len() as u64 > cap_u64 {
                         return Err(ProviderError::OutputRejected(
@@ -660,6 +670,10 @@ impl PageDecode {
                         .into());
                     }
                     book.budget.charge_expanded(bytes.len() as u64)?;
+                    // Only a member that passed every check is kept.
+                    if let Some(solid) = solid {
+                        solid.store(key, &bytes);
+                    }
                     self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
                 }
             },

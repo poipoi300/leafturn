@@ -11,21 +11,25 @@
 //! session, so a member the worker already decoded is never lost to it.
 //!
 //! Files live in a private directory owned by [`lt_source::Spool`]: created
-//! lazily on the first stored member, mode 0700, opaque names, removed when the
-//! last owner drops. A nested book hands in its own spool and ancestry budget,
-//! so these files are charged to `NestedArchiveLimits::max_spool_bytes` beside
-//! the inner archives and cannot exceed it.
+//! lazily on the first stored member, mode 0700, opaque names, opened and
+//! unlinked through the directory's handle without following links, and
+//! removed when the last owner drops. A nested book hands in its own spool and
+//! ancestry budget, so these files are charged to
+//! `NestedArchiveLimits::max_spool_bytes` beside the inner archives and cannot
+//! exceed it.
+//!
+//! A file's bytes stay charged until it is unlinked *and* the last reader that
+//! opened it has closed it: an unlinked file still occupies the disk while a
+//! descriptor is open, so refunding earlier would let the quota be exceeded.
 
 use std::{
     collections::HashMap,
-    fs,
     io::Read as _,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use lt_format_api::{AccessClass, Limit, ProviderError};
-use lt_source::{AncestryBudget, Spool};
+use lt_source::{AncestryBudget, Spool, SpoolFile, WriteFailure};
 
 /// Default quota, NeeView's `PreExtractSolidSize` (1000 MiB).
 pub const DEFAULT_SOLID_SPOOL_BYTES: u64 = 1000 << 20;
@@ -44,22 +48,31 @@ enum Slot {
     Pending,
     Ready {
         id: u64,
-        path: PathBuf,
-        len: u64,
         used_at: u64,
     },
 }
 
+/// One file the spool holds charged bytes for.
+struct Held {
+    file: SpoolFile,
+    len: u64,
+    /// Readers that have it open or are about to. A file with readers is not
+    /// evicted.
+    readers: u32,
+    /// No longer in the index. Its bytes are refunded once it is unlinked and
+    /// unread.
+    retired: bool,
+    unlinked: bool,
+}
+
 #[derive(Default)]
 struct State {
-    /// Reserved, written and stuck bytes. Never above the quota.
+    /// Reserved and held bytes. Never above the quota.
     used: u64,
     clock: u64,
     next_id: u64,
     entries: HashMap<Key, Slot>,
-    /// Files whose unlink failed. They keep their bytes charged until a later
-    /// attempt, or the spool's drop, removes them.
-    stuck: Vec<(PathBuf, u64)>,
+    held: HashMap<u64, Held>,
 }
 
 pub(super) struct SolidSpool {
@@ -71,14 +84,69 @@ pub(super) struct SolidSpool {
     state: Mutex<State>,
 }
 
+/// Holds a reader count on one file for as long as it lives.
+struct Reader<'a> {
+    spool: &'a SolidSpool,
+    id: u64,
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let mut state = self.spool.lock();
+        if let Some(held) = state.held.get_mut(&self.id) {
+            held.readers -= 1;
+        }
+        self.spool.settle(&mut state, self.id);
+    }
+}
+
+/// Bytes reserved for a member being written. Dropping it, including by
+/// unwinding, releases the reservation unless the write left a file behind.
+struct Reservation<'a> {
+    spool: &'a SolidSpool,
+    key: Key,
+    len: u64,
+    /// A file whose unlink failed after a failed write: its bytes stay
+    /// charged and the file is retried like any other retired file.
+    leftover: Option<SpoolFile>,
+    committed: bool,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut state = self.spool.lock();
+        state.entries.remove(&self.key);
+        if let Some(file) = self.leftover.take() {
+            state.next_id += 1;
+            let id = state.next_id;
+            state.held.insert(
+                id,
+                Held {
+                    file,
+                    len: self.len,
+                    readers: 0,
+                    retired: true,
+                    unlinked: false,
+                },
+            );
+        } else {
+            state.used -= self.len;
+            self.spool.refund(self.len);
+        }
+    }
+}
+
 impl SolidSpool {
     /// A spool of its own under `root`, or the OS temp directory.
-    pub(super) fn standalone(quota: u64, root: Option<PathBuf>) -> Arc<Self> {
+    pub(super) fn standalone(quota: u64, root: Option<std::path::PathBuf>) -> Arc<Self> {
         Arc::new(Self::new(Spool::new(root), quota, None))
     }
 
     /// A spool sharing `spool` and `budget` with a nested book. Its bytes are
-    /// charged to `budget`'s spool limit and refunded when evicted.
+    /// charged to `budget`'s spool limit and refunded when released.
     pub(super) fn nested(spool: Arc<Spool>, budget: Arc<AncestryBudget>, quota: u64) -> Arc<Self> {
         Arc::new(Self::new(spool, quota, Some(budget)))
     }
@@ -92,7 +160,7 @@ impl SolidSpool {
         }
     }
 
-    pub(super) fn directory(&self) -> Option<PathBuf> {
+    pub(super) fn directory(&self) -> Option<std::path::PathBuf> {
         self.spool.directory()
     }
 
@@ -106,10 +174,18 @@ impl SolidSpool {
         self.lock().used
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Retired files that could not be unlinked yet.
+    #[cfg(test)]
+    fn stuck_count(&self) -> usize {
+        self.lock()
+            .held
+            .values()
+            .filter(|held| held.retired && !held.unlinked)
+            .count()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The spooled bytes of `key`, or `None` when they are absent or unusable.
@@ -120,40 +196,73 @@ impl SolidSpool {
     /// Returns [`Limit::OutputBytes`] when the member is larger than `cap`, the
     /// refusal the session gives the same read.
     pub(super) fn get(&self, key: Key, cap: u32) -> Result<Option<Vec<u8>>, ProviderError> {
+        self.get_while_open(key, cap, || {})
+    }
+
+    /// [`Self::get`], running `open` once the file is open and counted.
+    fn get_while_open(
+        &self,
+        key: Key,
+        cap: u32,
+        open: impl FnOnce(),
+    ) -> Result<Option<Vec<u8>>, ProviderError> {
         if self.quota == 0 {
             return Ok(None);
         }
-        let (id, path, len) = {
+        let (id, file, len) = {
             let mut state = self.lock();
             state.clock += 1;
             let clock = state.clock;
-            match state.entries.get_mut(&key) {
-                Some(Slot::Ready {
-                    id,
-                    path,
-                    len,
-                    used_at,
-                }) => {
-                    *used_at = clock;
-                    (*id, path.clone(), *len)
-                }
-                _ => return Ok(None),
-            }
+            let Some(Slot::Ready { id, used_at }) = state.entries.get_mut(&key) else {
+                return Ok(None);
+            };
+            *used_at = clock;
+            let id = *id;
+            let held = state.held.get_mut(&id).expect("a ready entry is held");
+            held.readers += 1;
+            (id, held.file.clone(), held.len)
         };
+        let _reader = Reader { spool: self, id };
         if len > u64::from(cap) {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
         }
-        if let Some(bytes) = read_exact_file(&path, len) {
-            return Ok(Some(bytes));
+        let bytes = self.read_file(&file, len, open);
+        if bytes.is_none() {
+            self.discard(key, id);
         }
-        self.discard(key, id);
-        Ok(None)
+        Ok(bytes)
+    }
+
+    /// Reads a whole member. The descriptor is closed when this returns, so
+    /// the caller's reader count outlives it.
+    fn read_file(&self, file: &SpoolFile, len: u64, open: impl FnOnce()) -> Option<Vec<u8>> {
+        let file = self.spool.open_file(file).ok()?;
+        open();
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() != len {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(len).ok()?);
+        file.take(len).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 == len).then_some(bytes)
     }
 
     /// Keeps `bytes` for later reads of `key` when they fit the quota,
     /// evicting the least recently used members to make room. Any failure
     /// leaves the spool without the member.
     pub(super) fn store(&self, key: Key, bytes: &[u8]) {
+        self.store_with(key, bytes, || {}, Spool::write_file);
+    }
+
+    /// [`Self::store`] with `between` run once the bytes are reserved and
+    /// `write` standing in for the spool's write.
+    fn store_with(
+        &self,
+        key: Key,
+        bytes: &[u8],
+        between: impl FnOnce(),
+        write: impl FnOnce(&Spool, &[u8]) -> Result<SpoolFile, WriteFailure>,
+    ) {
         let len = bytes.len() as u64;
         if self.quota == 0 || len == 0 || len > self.quota {
             return;
@@ -161,38 +270,69 @@ impl SolidSpool {
         if !self.reserve(key, len) {
             return;
         }
-        let written = self.spool.write_file(bytes);
-        let mut state = self.lock();
-        match written {
-            Ok(path) => {
+        let mut reservation = Reservation {
+            spool: self,
+            key,
+            len,
+            leftover: None,
+            committed: false,
+        };
+        between();
+        match write(&self.spool, bytes) {
+            Ok(file) => {
+                let mut state = self.lock();
                 state.clock += 1;
                 state.next_id += 1;
-                let slot = Slot::Ready {
-                    id: state.next_id,
-                    path,
-                    len,
-                    used_at: state.clock,
-                };
-                state.entries.insert(key, slot);
+                let (id, used_at) = (state.next_id, state.clock);
+                state.held.insert(
+                    id,
+                    Held {
+                        file,
+                        len,
+                        readers: 0,
+                        retired: false,
+                        unlinked: false,
+                    },
+                );
+                state.entries.insert(key, Slot::Ready { id, used_at });
+                reservation.committed = true;
             }
-            Err(_) => {
-                state.entries.remove(&key);
-                state.used -= len;
-                drop(state);
-                self.refund(len);
-            }
+            Err(failure) => reservation.leftover = failure.leftover,
         }
     }
 
-    /// Reserves `len` bytes for `key`, evicting as needed.
+    /// Reserves `len` bytes for `key`, evicting as needed. Nothing is evicted
+    /// unless every byte `len` needs can then be had.
     fn reserve(&self, key: Key, len: u64) -> bool {
         let mut state = self.lock();
         if state.entries.contains_key(&key) {
             return false;
         }
-        self.retry_stuck(&mut state);
+        self.retry_retired(&mut state);
+        let reclaimable: u64 = state
+            .entries
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Ready { id, .. } => state.held.get(id).filter(|held| held.readers == 0),
+                Slot::Pending => None,
+            })
+            .map(|held| held.len)
+            .sum();
+        let free = self.quota.saturating_sub(state.used);
+        let budget_free = self
+            .budget
+            .as_ref()
+            .map_or(u64::MAX, |budget| budget.remaining_spool_bytes());
+        if free.saturating_add(reclaimable) < len || budget_free.saturating_add(reclaimable) < len {
+            return false;
+        }
         loop {
-            if state.used + len <= self.quota && self.charge(len) {
+            if state
+                .used
+                .checked_add(len)
+                .is_some_and(|total| total <= self.quota)
+                && self.charge(len)
+            {
                 state.used += len;
                 state.entries.insert(key, Slot::Pending);
                 return true;
@@ -215,72 +355,84 @@ impl SolidSpool {
         }
     }
 
-    /// Unlinks the least recently used written member. Returns whether there
-    /// was one.
+    /// Retires the least recently used member nobody is reading. Returns
+    /// whether there was one.
     fn evict_oldest(&self, state: &mut State) -> bool {
         let oldest = state
             .entries
             .iter()
             .filter_map(|(key, slot)| match slot {
-                Slot::Ready { used_at, .. } => Some((*used_at, *key)),
-                Slot::Pending => None,
+                Slot::Ready { id, used_at } if state.held[id].readers == 0 => {
+                    Some((*used_at, *key, *id))
+                }
+                _ => None,
             })
-            .min()
-            .map(|(_, key)| key);
-        let Some(key) = oldest else {
+            .min();
+        let Some((_, key, id)) = oldest else {
             return false;
         };
-        if let Some(Slot::Ready { path, len, .. }) = state.entries.remove(&key) {
-            self.release(state, path, len);
-        }
+        state.entries.remove(&key);
+        self.retire(state, id);
         true
     }
 
-    /// Frees `len` bytes once `path` is unlinked. A file that cannot be
-    /// unlinked keeps its bytes charged, so the quota bounds the disk.
-    fn release(&self, state: &mut State, path: PathBuf, len: u64) {
-        if self.spool.remove_file(&path).is_ok() {
+    fn retire(&self, state: &mut State, id: u64) {
+        if let Some(held) = state.held.get_mut(&id) {
+            held.retired = true;
+        }
+        self.settle(state, id);
+    }
+
+    /// Unlinks a retired file, and refunds its bytes once it is both unlinked
+    /// and unread. A file that cannot be unlinked keeps its bytes charged, so
+    /// the quota bounds the disk.
+    fn settle(&self, state: &mut State, id: u64) {
+        let Some(held) = state.held.get_mut(&id) else {
+            return;
+        };
+        if !held.retired {
+            return;
+        }
+        if !held.unlinked && self.spool.remove_file(&held.file).is_ok() {
+            held.unlinked = true;
+        }
+        if held.unlinked && held.readers == 0 {
+            let len = held.len;
+            state.held.remove(&id);
             state.used -= len;
             self.refund(len);
-        } else {
-            state.stuck.push((path, len));
         }
     }
 
-    fn retry_stuck(&self, state: &mut State) {
-        for (path, len) in std::mem::take(&mut state.stuck) {
-            self.release(state, path, len);
+    fn retry_retired(&self, state: &mut State) {
+        let retired: Vec<u64> = state
+            .held
+            .iter()
+            .filter(|(_, held)| held.retired)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in retired {
+            self.settle(state, id);
         }
     }
 
-    /// Drops a member whose file proved unusable, unless it was replaced.
+    /// Retires a member whose file proved unusable, unless it was replaced.
     fn discard(&self, key: Key, id: u64) {
         let mut state = self.lock();
         let current =
             matches!(state.entries.get(&key), Some(Slot::Ready { id: now, .. }) if *now == id);
-        if !current {
-            return;
-        }
-        if let Some(Slot::Ready { path, len, .. }) = state.entries.remove(&key) {
-            self.release(&mut state, path, len);
+        if current {
+            state.entries.remove(&key);
+            self.retire(&mut state, id);
         }
     }
-}
-
-fn read_exact_file(path: &Path, len: u64) -> Option<Vec<u8>> {
-    let file = fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() != len {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(len).ok()?);
-    file.take(len).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 == len).then_some(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lt_core::archive_budget::{BudgetLimit, NestedArchiveLimits};
+    use std::{fs, path::Path};
 
     fn spool(quota: u64, root: &Path) -> Arc<SolidSpool> {
         SolidSpool::standalone(quota, Some(root.to_path_buf()))
@@ -465,13 +617,191 @@ mod tests {
         assert_eq!(budget.usage().spool_bytes, 8);
         assert!(spool.get((0, 1), 100).unwrap().is_none());
         assert!(spool.get((0, 2), 100).unwrap().is_some());
-        // A member the limit can never hold is skipped, not an error.
+        // 7 more bytes cannot fit even with the cached page evicted (4 + 7 is
+        // over 10), so the page stays cached and nothing is evicted for it.
         spool.store((0, 3), &[0; 7]);
         assert!(spool.get((0, 3), 100).unwrap().is_none());
+        assert!(spool.get((0, 2), 100).unwrap().is_some());
+        assert_eq!(budget.usage().spool_bytes, 8);
         assert!(budget.usage().spool_bytes <= 10);
         assert!(matches!(
             budget.charge_spool(7),
             Err(BudgetLimit::SpoolBytes { .. })
         ));
+    }
+
+    #[test]
+    fn a_member_that_cannot_fit_after_full_eviction_evicts_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let spool = spool(10, root.path());
+        spool.store((0, 1), b"aaaa");
+        spool.store((0, 2), b"bbbb");
+        // Member 1 is being read, so only member 2 can be reclaimed: 2 free
+        // plus 4 is short of 7.
+        let (reached, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                spool
+                    .get_while_open((0, 1), 100, || {
+                        reached.wait();
+                        release.wait();
+                    })
+                    .unwrap()
+            });
+            reached.wait();
+            spool.store((0, 3), &[0; 7]);
+            // Release before asserting, so a failure cannot leave the reader
+            // waiting for ever.
+            release.wait();
+            assert!(reader.join().unwrap().is_some());
+        });
+        assert!(spool.get((0, 3), 100).unwrap().is_none());
+        assert!(spool.get((0, 2), 100).unwrap().is_some());
+        assert_eq!(spool.used_bytes(), 8);
+    }
+
+    #[test]
+    fn a_retired_file_stays_charged_until_its_last_reader_closes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = Arc::new(AncestryBudget::new(NestedArchiveLimits {
+            max_spool_bytes: 8,
+            ..NestedArchiveLimits::DEFAULT
+        }));
+        let shared = Spool::new(Some(root.path().to_path_buf()));
+        let spool = SolidSpool::nested(shared, Arc::clone(&budget), 8);
+        spool.store((0, 1), b"aaaaaaaa");
+        let id = match spool.lock().entries[&(0, 1)] {
+            Slot::Ready { id, .. } => id,
+            Slot::Pending => unreachable!(),
+        };
+        let (reached, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                spool
+                    .get_while_open((0, 1), 100, || {
+                        reached.wait();
+                        release.wait();
+                    })
+                    .unwrap()
+            });
+            reached.wait();
+            // Another reader found the file unusable and retired it.
+            spool.discard((0, 1), id);
+            let held = (
+                on_disk(&spool),
+                spool.used_bytes(),
+                budget.usage().spool_bytes,
+            );
+            spool.store((0, 2), b"bbbbbbbb");
+            let stored = spool.get((0, 2), 100).unwrap();
+            let still_held = spool.used_bytes();
+            // Release before asserting, so a failure cannot leave the reader
+            // waiting for ever.
+            release.wait();
+            let read = reader.join().unwrap();
+            assert_eq!(
+                held,
+                (0, 8, 8),
+                "unlinked, but the open descriptor holds it"
+            );
+            assert!(stored.is_none());
+            assert_eq!(still_held, 8);
+            assert!(read.is_some());
+        });
+        assert_eq!(spool.used_bytes(), 0);
+        assert_eq!(budget.usage().spool_bytes, 0);
+        spool.store((0, 2), b"bbbbbbbb");
+        assert!(spool.get((0, 2), 100).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_panic_after_the_reservation_releases_it() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = Arc::new(AncestryBudget::new(NestedArchiveLimits::DEFAULT));
+        let shared = Spool::new(Some(root.path().to_path_buf()));
+        let spool = SolidSpool::nested(shared, Arc::clone(&budget), 100);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spool.store_with((0, 1), b"abcd", || panic!("between"), Spool::write_file);
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(spool.used_bytes(), 0);
+        assert_eq!(budget.usage().spool_bytes, 0);
+        assert!(spool.lock().entries.is_empty());
+        // The key is free again.
+        spool.store((0, 1), b"abcd");
+        assert!(spool.get((0, 1), 100).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_write_that_leaves_a_file_keeps_its_bytes_charged() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = Arc::new(AncestryBudget::new(NestedArchiveLimits::DEFAULT));
+        let shared = Spool::new(Some(root.path().to_path_buf()));
+        let spool = SolidSpool::nested(Arc::clone(&shared), Arc::clone(&budget), 100);
+        // The write fails and its cleanup unlink fails: the file stays.
+        spool.store_with(
+            (0, 1),
+            b"abcd",
+            || {},
+            |spool, bytes| {
+                let leftover = spool.write_file(bytes).unwrap();
+                Err(WriteFailure {
+                    error: std::io::Error::other("disk full"),
+                    leftover: Some(leftover),
+                })
+            },
+        );
+        assert_eq!(spool.used_bytes(), 4);
+        assert_eq!(budget.usage().spool_bytes, 4);
+        assert_eq!(spool.stuck_count(), 1);
+        assert!(spool.get((0, 1), 100).unwrap().is_none());
+        assert_eq!(on_disk(&spool), 4);
+        // The next reservation retries the unlink, which now succeeds.
+        spool.store((0, 2), b"efgh");
+        assert_eq!(spool.stuck_count(), 0);
+        assert_eq!(spool.used_bytes(), 4);
+        assert_eq!(budget.usage().spool_bytes, 4);
+        assert_eq!(on_disk(&spool), 4);
+    }
+
+    #[test]
+    fn a_failed_write_without_a_leftover_refunds_everything() {
+        let root = tempfile::tempdir().unwrap();
+        let spool = spool(100, root.path());
+        spool.store_with(
+            (0, 1),
+            b"abcd",
+            || {},
+            |_, _| Err(std::io::Error::other("disk full").into()),
+        );
+        assert_eq!(spool.used_bytes(), 0);
+        assert_eq!(spool.stuck_count(), 0);
+        assert!(spool.lock().entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_replaced_by_a_symlink_is_dropped_and_never_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let spool = spool(100, root.path());
+        spool.store((0, 1), b"abcd");
+        spool.store((0, 2), b"wxyz");
+        let dir = spool.directory().unwrap();
+        // Names sort in write order.
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        fs::remove_file(dir.join(&names[0])).unwrap();
+        // Same length, inside the directory, so only the link check stops it.
+        std::os::unix::fs::symlink(&names[1], dir.join(&names[0])).unwrap();
+        assert_eq!(spool.get((0, 1), 100).unwrap(), None);
+        assert_eq!(spool.used_bytes(), 4);
+        assert_eq!(
+            spool.get((0, 2), 100).unwrap().as_deref(),
+            Some(&b"wxyz"[..])
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 }
