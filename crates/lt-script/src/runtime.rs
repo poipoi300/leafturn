@@ -18,9 +18,10 @@ use mlua::{
     UserDataFields, UserDataMethods, Value, VmState,
 };
 
+use crate::Grant;
 use crate::command::{ParameterBinding, Target, parameter_binding, parameter_kind, target};
 use crate::host::{CancelToken, Limits};
-use crate::script::{Grant, Script};
+use crate::script::Script;
 use crate::snapshot::{Book, Config, Operation, Page, Scalar, Setting, Snapshot};
 
 /// The NeeView release whose script surface `nv` follows.
@@ -695,7 +696,9 @@ impl UserData for CommandAccessor {
             state.require(Grant::Command, &action)?;
             let (id, preset) = match &this.target {
                 Target::Action { id, preset } => (*id, *preset),
-                Target::Unavailable(reason) => return Err(Error::runtime(reason.clone())),
+                Target::Unavailable(reason) => {
+                    return Err(Error::runtime(format!("`{}` {reason}", this.name)));
+                }
             };
             let spec = id.spec();
             let argument = match argument {

@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::runtime::{self, ScriptError};
-use crate::script::{Approval, Grant, Refusal, Script, Trigger, UndeclaredGrant};
+use crate::script::{Approval, Refusal, Script, UndeclaredGrant};
 use crate::snapshot::{Batch, Scalar, Snapshot};
+use crate::{Grant, Trigger};
 
 /// Resource limits for one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

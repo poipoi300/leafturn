@@ -12,6 +12,7 @@ use gpui_kit::{
     div, px, size, transparent_black,
 };
 use lt_settings::neeview::apply::{ProfileApplyReport, ProfileTarget};
+use lt_settings::neeview::report::Report;
 use lt_theme::{BackgroundMode, ColorToken, ReaderTheme};
 
 use crate::reader::{
@@ -583,6 +584,7 @@ impl ImportWizardView {
                                 .child(format!("  {kind}: {amount}")),
                         );
                     }
+                    body = body.child(review_scripts(report, palette));
                     body = body.child(review_list(
                         "Unresolved Windows roots", report.unresolved_roots.len(), report.unresolved_roots_not_listed,
                         report.unresolved_roots.iter().map(|(root, count)| format!("{root} ({count} locations)")), palette,
@@ -758,6 +760,39 @@ impl ImportWizardView {
         }
         row
     }
+}
+
+fn review_scripts(report: &Report, palette: Palette) -> Div {
+    let mut section = div().flex().flex_col().gap(px(8.0));
+    if report.legacy_scripts.is_empty() {
+        return section;
+    }
+    let title = "Legacy script porting guidance";
+    section = section.child(
+        div()
+            .font_weight(FontWeight::MEDIUM)
+            .child(title.test_text(title)),
+    );
+    let omitted =
+        report.legacy_scripts_not_listed + report.legacy_scripts.len().saturating_sub(REVIEW_ROWS);
+    if omitted > 0 {
+        let message = SharedString::from(format!("{omitted} scripts not listed"));
+        section = section.child(div().child(message.clone().test_text(message)));
+    }
+    for script in report.legacy_scripts.iter().take(REVIEW_ROWS) {
+        let mut rows = div().flex().flex_col().gap(px(3.0)).pl(px(8.0));
+        for (index, line) in script.lines(REVIEW_ROWS).into_iter().enumerate() {
+            let line = SharedString::from(line);
+            rows = rows.child(
+                div()
+                    .text_color(palette.ink)
+                    .when(index == 0, |row| row.font_weight(FontWeight::MEDIUM))
+                    .child(line.clone().test_text(line)),
+            );
+        }
+        section = section.child(rows);
+    }
+    section
 }
 
 fn review_list(

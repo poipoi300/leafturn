@@ -16,7 +16,8 @@ use std::fmt;
 use lt_command::ScriptEvent;
 
 use crate::command::{Target, target};
-use crate::script::{Grant, Trigger};
+use crate::metadata::script_event;
+use crate::{Grant, Trigger};
 
 /// What porting one `.nvjs` file to Luau takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,10 +49,22 @@ impl Report {
     /// Reports on the decoded text of the script at `path`, a profile path
     /// with `/` or `\` separators. The file name names the trigger.
     pub fn new(path: impl Into<String>, source: &str) -> Self {
-        let path = path.into();
-        let file = path
-            .rsplit_once(['/', '\\'])
-            .map_or(path.as_str(), |(_, file)| file);
+        Self::analyze(path.into(), source, Spelling::Source)
+    }
+
+    /// Reports normalized members for a profile path with `/` separators.
+    /// Comments, whitespace and computed index expressions stay in the
+    /// source. A computed index appears as an ellipsis in the guidance.
+    pub fn for_import(path: impl Into<String>, source: &str) -> Self {
+        Self::analyze(path.into(), source, Spelling::Guidance)
+    }
+
+    fn analyze(path: String, source: &str, spelling: Spelling) -> Self {
+        let file = match spelling {
+            Spelling::Source => path.rsplit_once(['/', '\\']),
+            Spelling::Guidance => path.rsplit_once('/'),
+        }
+        .map_or(path.as_str(), |(_, file)| file);
         let stem = match file.len().checked_sub(EXTENSION.len()) {
             Some(cut)
                 if file.is_char_boundary(cut) && file[cut..].eq_ignore_ascii_case(EXTENSION) =>
@@ -64,12 +77,17 @@ impl Report {
             .into_iter()
             .find(|event| event.stem() == stem)
             .map_or_else(|| Trigger::Command(stem.to_owned()), Trigger::Event);
-        let findings = findings(source, &lex(source));
+        let findings = findings(source, &lex(source), spelling);
         Self {
             path,
             trigger,
             findings,
         }
+    }
+
+    /// Whether this file needs a new stem before a Luau port can load it.
+    pub fn needs_rename(&self) -> bool {
+        script_event(self.trigger.stem()).is_err()
     }
 
     /// The grants a port declares: those its replacements need.
@@ -401,10 +419,64 @@ enum Access {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Segment<'a> {
-    /// `.Name`, `?.Name` or `["Name"]`.
+    /// `.Name` or `?.Name`.
     Name(&'a str),
-    /// `[expression]`, as written.
+    /// `["Name"]`.
+    Quoted(&'a str),
+    /// `[expression]`, as written in the source report.
     Index(&'a str),
+}
+
+impl<'a> Segment<'a> {
+    fn name(&self) -> Option<&'a str> {
+        match self {
+            Self::Name(name) | Self::Quoted(name) => Some(name),
+            Self::Index(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spelling {
+    Source,
+    Guidance,
+}
+
+fn identifier(name: &str) -> bool {
+    name.starts_with(|ch: char| ch.is_alphabetic() || matches!(ch, '_' | '$'))
+        && name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '\u{200c}' | '\u{200d}'))
+}
+
+fn member_guidance(root: &str, segments: &[Segment<'_>], known_command: bool) -> String {
+    use fmt::Write as _;
+
+    let mut member = root.to_owned();
+    let command = root == "nv" && segments.first().and_then(Segment::name) == Some("Command");
+    for (position, segment) in segments.iter().enumerate() {
+        let command_key = command && position == 1;
+        match segment {
+            Segment::Name(name) => write!(member, ".{name}"),
+            Segment::Quoted(_) if command_key && !known_command => write!(member, "[\"…\"]"),
+            Segment::Quoted(name) if identifier(name) => {
+                write!(member, ".{name}")
+            }
+            Segment::Quoted(name) if command_key => {
+                if let Some((base, suffix)) = name.split_once(':')
+                    && let Ok(number) = suffix.trim_ascii().parse::<i32>()
+                {
+                    write!(member, "[\"{base}:{number}\"]")
+                } else {
+                    write!(member, "[{name:?}]")
+                }
+            }
+            Segment::Quoted(_) => write!(member, "[\"…\"]"),
+            Segment::Index(index) => write!(member, "[{index}]"),
+        }
+        .expect("writing to a String succeeds");
+    }
+    member
 }
 
 /// What the catalogue makes of a chain's leading segments.
@@ -413,6 +485,8 @@ struct Port {
     replacement: Option<String>,
     grant: Option<Grant>,
     note: Option<String>,
+    // A registry key can be displayed. A script name is private source data.
+    known_command: bool,
 }
 
 impl Port {
@@ -422,6 +496,7 @@ impl Port {
             replacement: Some(replacement),
             grant,
             note: None,
+            known_command: false,
         }
     }
 
@@ -431,6 +506,7 @@ impl Port {
             replacement: Some(replacement),
             grant: None,
             note: Some(note.to_owned()),
+            known_command: false,
         }
     }
 
@@ -440,11 +516,12 @@ impl Port {
             replacement: None,
             grant: None,
             note: Some(note.into()),
+            known_command: false,
         }
     }
 }
 
-fn findings(source: &str, tokens: &[Token]) -> Vec<Finding> {
+fn findings(source: &str, tokens: &[Token], spelling: Spelling) -> Vec<Finding> {
     let text = |token: &Token| &source[token.start..token.end];
     let punct = |index: usize, wanted: &[&str]| {
         tokens
@@ -486,19 +563,32 @@ fn findings(source: &str, tokens: &[Token]) -> Vec<Finding> {
                 ends.push(tokens[next + 1].end);
                 next += 2;
                 resume.push(next);
-            } else if punct(next, &["["]) {
-                let Some(close) = closing[next] else {
+            } else {
+                let optional = spelling == Spelling::Guidance && punct(next, &["?."]);
+                let open = next + usize::from(optional);
+                if !punct(open, &["["]) {
+                    break;
+                }
+                let Some(close) = closing[open] else {
                     break;
                 };
-                segments.push(match &tokens[next + 1..close] {
-                    [only] if only.kind == Kind::Text => Segment::Name(text(only)),
-                    _ => Segment::Index(source[tokens[next].end..tokens[close].start].trim()),
-                });
+                let segment = match &tokens[open + 1..close] {
+                    [only] if only.kind == Kind::Text => Segment::Quoted(text(only)),
+                    _ if spelling == Spelling::Source => {
+                        Segment::Index(source[tokens[open].end..tokens[close].start].trim())
+                    }
+                    [only]
+                        if only.kind == Kind::Number
+                            && text(only).bytes().all(|byte| byte.is_ascii_digit()) =>
+                    {
+                        Segment::Index(text(only))
+                    }
+                    _ => Segment::Index("…"),
+                };
+                segments.push(segment);
                 ends.push(tokens[close].end);
                 next = close + 1;
                 resume.push(next);
-            } else {
-                break;
             }
         }
         let access = if punct(next, &["("]) {
@@ -512,23 +602,28 @@ fn findings(source: &str, tokens: &[Token]) -> Vec<Finding> {
             Access::Read
         };
         let port = if root == "nv" {
-            nv(&segments, access)
+            nv(&segments, access, spelling)
         } else {
             clr(&segments)
         };
         findings.push(Finding {
             line: token.line,
-            member: source[token.start..ends[port.consumed]].to_owned(),
+            member: match spelling {
+                Spelling::Source => source[token.start..ends[port.consumed]].to_owned(),
+                Spelling::Guidance => {
+                    member_guidance(root, &segments[..port.consumed], port.known_command)
+                }
+            },
             replacement: port.replacement,
             grant: port.grant,
             note: port.note,
         });
-        // The scan goes on after the part of the chain this finding took.
-        // A use nested in that part stays in it: a finding of its own would
-        // copy the rest of the nest again, and the report would grow with
-        // the square of the nesting depth. A trailing part it did not take,
-        // such as `[nv.Args[0]]` after `nv.Book.Path`, is scanned.
-        at = resume[port.consumed];
+        // The source report copies the consumed slice, including its indices.
+        // Guidance can scan inside it because computed indices use a fixed label.
+        at = match spelling {
+            Spelling::Source => resume[port.consumed],
+            Spelling::Guidance => at + 1,
+        };
     }
     findings
 }
@@ -573,13 +668,7 @@ fn engine_global(name: &str, line: usize) -> Finding {
 }
 
 fn clr(segments: &[Segment]) -> Port {
-    let names: Vec<_> = segments
-        .iter()
-        .map_while(|segment| match segment {
-            Segment::Name(name) => Some(*name),
-            Segment::Index(_) => None,
-        })
-        .collect();
+    let names: Vec<_> = segments.iter().map_while(Segment::name).collect();
     if names.starts_with(&["IO", "File", "Exists"]) {
         Port::missing(
             3,
@@ -599,15 +688,15 @@ fn effective(access: Access, consumed: usize, segments: &[Segment]) -> Access {
     }
 }
 
-fn nv(segments: &[Segment], access: Access) -> Port {
-    let Some(&Segment::Name(member)) = segments.first() else {
+fn nv(segments: &[Segment], access: Access, spelling: Spelling) -> Port {
+    let Some(member) = segments.first().and_then(Segment::name) else {
         return Port::same(0, "nv".to_owned(), None);
     };
     let rest = &segments[1..];
     match member {
         "Book" => book(rest, access),
-        "Config" => config(rest, access),
-        "Command" => command(rest, access),
+        "Config" => config(rest, access, spelling),
+        "Command" => command(rest, access, spelling),
         "Args" => list("nv.Args", rest, 1, &[]),
         "ShowMessage" | "ShowToast" => Port::same(1, format!("nv.{member}"), Some(Grant::Message)),
         "ShowDialog" | "ShowInputDialog" | "OpenFileDialog" | "OpenFolderDialog" => Port::missing(
@@ -641,7 +730,7 @@ fn nv(segments: &[Segment], access: Access) -> Port {
 }
 
 fn book(segments: &[Segment], access: Access) -> Port {
-    let Some(&Segment::Name(member)) = segments.first() else {
+    let Some(member) = segments.first().and_then(Segment::name) else {
         return Port::same(1, "nv.Book".to_owned(), None);
     };
     let path = format!("nv.Book.{member}");
@@ -674,7 +763,9 @@ fn book(segments: &[Segment], access: Access) -> Port {
 /// segments: positions move up by one, and `.length` becomes `#`.
 fn list(path: &str, segments: &[Segment], consumed: usize, extra: &[&str]) -> Port {
     match segments {
-        [Segment::Name("length"), ..] => Port::same(consumed + 1, format!("#{path}"), None),
+        [Segment::Name("length") | Segment::Quoted("length"), ..] => {
+            Port::same(consumed + 1, format!("#{path}"), None)
+        }
         [Segment::Index(index), rest @ ..] => {
             let next = index
                 .parse::<usize>()
@@ -683,16 +774,14 @@ fn list(path: &str, segments: &[Segment], consumed: usize, extra: &[&str]) -> Po
             let position = next.map_or_else(|| format!("{index} + 1"), |next| next.to_string());
             let item = format!("{path}[{position}]");
             let note = "Luau lists start at 1";
-            match rest.first() {
-                Some(Segment::Name(member))
-                    if ["Index", "Path", "RawPath", "Size", "IsBook"].contains(member)
-                        || extra.contains(member) =>
+            match rest.first().and_then(Segment::name) {
+                Some(member)
+                    if ["Index", "Path", "RawPath", "Size", "IsBook"].contains(&member)
+                        || extra.contains(&member) =>
                 {
                     Port::noted(consumed + 2, format!("{item}.{member}"), note)
                 }
-                Some(Segment::Name(member))
-                    if member.starts_with(|c: char| c.is_ascii_uppercase()) =>
-                {
+                Some(member) if member.starts_with(|c: char| c.is_ascii_uppercase()) => {
                     Port::missing(consumed + 2, NOT_YET)
                 }
                 _ => Port::noted(consumed + 1, item, note),
@@ -702,19 +791,34 @@ fn list(path: &str, segments: &[Segment], consumed: usize, extra: &[&str]) -> Po
     }
 }
 
-fn config(segments: &[Segment], access: Access) -> Port {
-    // Settings are PascalCase like their C# properties; a lower-case name
-    // after them is a JavaScript member of the value, such as `split`.
+fn config(segments: &[Segment], access: Access, spelling: Spelling) -> Port {
+    // Settings use PascalCase. A lower-case tail can be a JavaScript
+    // member of the value, such as `split`.
     let path: Vec<_> = segments
         .iter()
-        .map_while(|segment| match segment {
-            Segment::Name(name) if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                Some(*name)
-            }
-            _ => None,
+        .map_while(|segment| {
+            segment.name().filter(|name| {
+                name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && (spelling == Spelling::Source
+                        || name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+            })
         })
         .collect();
     let consumed = 1 + path.len();
+    let tail = &segments[path.len()..];
+    let reads_value_member = path.len() >= 2
+        && access != Access::Write
+        && matches!(tail, [Segment::Name(member)] if member.starts_with(|c: char| c.is_ascii_lowercase()));
+    if spelling == Spelling::Guidance && !tail.is_empty() && !reads_value_member {
+        let mut port = Port::missing(
+            consumed + 1,
+            "identify a static PascalCase config path before porting this access",
+        );
+        port.grant = (access == Access::Write).then_some(Grant::Config);
+        return port;
+    }
     let replacement = ["nv.Config"]
         .into_iter()
         .chain(path.iter().copied())
@@ -724,20 +828,33 @@ fn config(segments: &[Segment], access: Access) -> Port {
     Port::same(consumed, replacement, written.then_some(Grant::Config))
 }
 
-fn command(segments: &[Segment], access: Access) -> Port {
-    let (path, action) = match segments.first() {
+fn command(segments: &[Segment], access: Access, spelling: Spelling) -> Port {
+    let (path, action, known_command) = match segments.first() {
         None => return Port::same(1, "nv.Command".to_owned(), None),
         Some(&Segment::Index(expression)) => (
             format!("nv.Command[{expression}]"),
             "a computed name, which must be a Leafturn ID or a NeeView 46.3 command".to_owned(),
+            false,
         ),
-        Some(&Segment::Name(name)) => {
+        Some(&Segment::Name(name) | &Segment::Quoted(name)) => {
             let id = match target(name) {
                 None => return Port::missing(2, "not a NeeView 46.3 command"),
                 Some(Target::Unavailable(reason)) => {
-                    return Port::missing(segments.len().min(2) + 1, reason);
+                    let note = match spelling {
+                        Spelling::Source => format!("`{name}` {reason}"),
+                        Spelling::Guidance => format!("this command {reason}"),
+                    };
+                    let mut port = Port::missing(segments.len().min(2) + 1, note);
+                    port.known_command = !name.starts_with("Script_");
+                    return port;
                 }
                 Some(Target::Action { id, .. }) => id,
+            };
+            // A zero clone suffix resolves to the base command.
+            let name = if spelling == Spelling::Guidance {
+                name.split_once(':').map_or(name, |(base, _)| base)
+            } else {
+                name
             };
             let identifier = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -746,35 +863,38 @@ fn command(segments: &[Segment], access: Access) -> Port {
             } else {
                 format!("nv.Command[{name:?}]")
             };
-            (path, format!("Leafturn command {id}"))
+            (path, format!("Leafturn command {id}"), true)
         }
     };
-    match segments.get(1) {
+    let mut port = match segments.get(1).map(Segment::name) {
         None => Port::noted(2, path, &action),
-        Some(Segment::Name("Execute")) if effective(access, 2, segments) == Access::Call => Port {
+        Some(Some("Execute")) if effective(access, 2, segments) == Access::Call => Port {
             consumed: 3,
             replacement: Some(format!("{path}:Execute()")),
             grant: Some(Grant::Command),
             note: Some(format!(
                 "{action}; it runs after the script ends, in order, and Execute returns nothing"
             )),
+            known_command,
         },
-        Some(Segment::Name("Patch")) => Port::missing(
+        Some(Some("Patch")) => Port::missing(
             3,
             "Port Patch by passing the accepted scalar or complete parameter table to :Execute(...). The SDK definitions list each command's supported parameters.",
         ),
-        Some(Segment::Name("Parameter")) => Port::missing(
+        Some(Some("Parameter")) => Port::missing(
             3,
             "command parameters live with the bindings; scripts cannot change them yet",
         ),
-        Some(Segment::Name("ShortCutKey" | "MouseGesture" | "TouchGesture" | "IsShowMessage")) => {
+        Some(Some("ShortCutKey" | "MouseGesture" | "TouchGesture" | "IsShowMessage")) => {
             Port::missing(
                 3,
                 "bindings change in keymap.toml; scripts cannot change them yet",
             )
         }
-        Some(_) => Port::missing(3, NOT_YET),
-    }
+        _ => Port::missing(3, NOT_YET),
+    };
+    port.known_command = known_command;
+    port
 }
 
 #[cfg(test)]
@@ -1075,6 +1195,128 @@ mod tests {
     }
 
     #[test]
+    fn guidance_resolves_original_keys_and_reports_unportable_config_properties() {
+        let report = Report::for_import(
+            "Script.nvjs",
+            "nv.Command['app.quick-open'].Execute();\n\
+             nv.Command['Script_PRIVATE name'].Execute();\n\
+             nv.Command['PRIVATE_UNKNOWN'].Execute();\n\
+             nv.Command['NextPage: -2'].Execute();\n\
+             nv.Config['View.Private path'] = 1;\n\
+             nv.Config.View[lookup('PRIVATE_INDEX')]++;\n\
+             nv.Config['lowercase'];\n\
+             nv.Config.view.BaseScale = 1;\n\
+             nv.Config?.[lookup('PRIVATE_OPTIONAL')].BaseScale;\n\
+             nv.Config['View']['BaseScale'] += 1;",
+        );
+        let [
+            action,
+            script,
+            unknown,
+            clone,
+            quoted,
+            computed,
+            lowercase,
+            dotted,
+            optional,
+            supported,
+        ] = report.findings.as_slice()
+        else {
+            panic!("expected ten findings");
+        };
+        assert_eq!(action.member, "nv.Command[\"app.quick-open\"].Execute");
+        assert_eq!(
+            action.replacement.as_deref(),
+            Some("nv.Command[\"app.quick-open\"]:Execute()")
+        );
+        assert!(
+            script
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("runs another script")
+        );
+        assert!(clone.note.as_deref().unwrap().contains("is a clone"));
+        assert_eq!(unknown.member, "nv.Command[\"…\"]");
+        assert_eq!(clone.member, "nv.Command[\"NextPage:-2\"].Execute");
+        for finding in [quoted, computed, lowercase, dotted, optional] {
+            assert!(finding.replacement.is_none());
+            assert!(finding.note.as_deref().unwrap().contains("config"));
+        }
+        assert_eq!(quoted.grant, Some(Grant::Config));
+        assert_eq!(computed.grant, Some(Grant::Config));
+        assert_eq!(lowercase.grant, None);
+        assert_eq!(dotted.grant, Some(Grant::Config));
+        assert_eq!(optional.member, "nv.Config[…]");
+        assert_eq!(
+            supported.replacement.as_deref(),
+            Some("nv.Config.View.BaseScale")
+        );
+        assert_eq!(supported.grant, Some(Grant::Config));
+        assert!(!report.to_string().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn guidance_keeps_the_config_path_when_javascript_calls_a_value_method() {
+        let report = Report::for_import(
+            "IncreaseCustomWidth.nvjs",
+            "var size = nv.Config.ImageCustomSize.Size.split(',');",
+        );
+        assert_eq!(
+            report.findings.iter().map(row).collect::<Vec<_>>(),
+            [(
+                1,
+                "nv.Config.ImageCustomSize.Size",
+                Some("nv.Config.ImageCustomSize.Size"),
+                None
+            )]
+        );
+        assert!(report.portable());
+    }
+
+    #[test]
+    fn guidance_lists_nested_api_uses_in_source_order_without_index_text() {
+        let report = Report::for_import(
+            "Script.nvjs",
+            "nv.Command[nv.Args[0]].Execute();\n\
+             nv.Args[nv.ShowToast('PRIVATE')];\n\
+             nv.Args[ /* comment */ 2 ];",
+        );
+        assert_eq!(
+            report.findings.iter().map(row).collect::<Vec<_>>(),
+            [
+                (
+                    1,
+                    "nv.Command[…].Execute",
+                    Some("nv.Command[…]:Execute()"),
+                    Some(Grant::Command)
+                ),
+                (1, "nv.Args[0]", Some("nv.Args[1]"), None),
+                (2, "nv.Args[…]", Some("nv.Args[… + 1]"), None),
+                (
+                    2,
+                    "nv.ShowToast",
+                    Some("nv.ShowToast"),
+                    Some(Grant::Message)
+                ),
+                (3, "nv.Args[2]", Some("nv.Args[3]"), None),
+            ]
+        );
+        assert!(!report.to_string().contains("PRIVATE"));
+
+        let depth = 2_048;
+        let nested = format!("{}0{}", "nv.Args[".repeat(depth), "]".repeat(depth));
+        let report = Report::for_import("Script.nvjs", &nested);
+        assert_eq!(report.findings.len(), depth);
+        assert!(
+            report.findings[..depth - 1]
+                .iter()
+                .all(|item| item.member == "nv.Args[…]")
+        );
+        assert_eq!(report.findings[depth - 1].member, "nv.Args[0]");
+    }
+
+    #[test]
     fn the_file_name_names_the_trigger() {
         for event in ScriptEvent::ALL {
             let report = Report::new(format!("Scripts/{}.nvjs", event.stem()), "");
@@ -1186,6 +1428,59 @@ mod tests {
         let report = Report::new("Scripts/Nested.nvjs", &source);
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].member, source);
+    }
+
+    #[test]
+    fn import_spelling_keeps_static_members_and_omits_expression_text() {
+        let report = Report::for_import(
+            r"Scripts/Leading\OnStartup.nvjs",
+            "nv /* private */ ['ShowToast']('private');\n\
+             nv.Command['page.next'].Execute();\n\
+             nv.Command['NextPage:2'].Execute();\n\
+             nv.Command[lookup('private')].Execute();\n\
+             nv['private key value'];\n\
+             nv.Args[4]; nv.Args[highlight('private')];",
+        );
+        assert_eq!(
+            report.trigger,
+            Trigger::Command(r"Leading\OnStartup".to_owned())
+        );
+        let rows: Vec<_> = report.findings.iter().map(row).collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    1,
+                    "nv.ShowToast",
+                    Some("nv.ShowToast"),
+                    Some(Grant::Message)
+                ),
+                (
+                    2,
+                    "nv.Command[\"page.next\"].Execute",
+                    Some("nv.Command[\"page.next\"]:Execute()"),
+                    Some(Grant::Command)
+                ),
+                (3, "nv.Command[\"NextPage:2\"].Execute", None, None),
+                (
+                    4,
+                    "nv.Command[…].Execute",
+                    Some("nv.Command[…]:Execute()"),
+                    Some(Grant::Command)
+                ),
+                (5, "nv[\"…\"]", None, None),
+                (6, "nv.Args[4]", Some("nv.Args[5]"), None),
+                (6, "nv.Args[…]", Some("nv.Args[… + 1]"), None),
+            ]
+        );
+        assert!(!report.to_string().contains("private"));
+        assert!(
+            report.findings[2]
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("clone")
+        );
     }
 
     #[test]
