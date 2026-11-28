@@ -5,7 +5,10 @@ use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 
-use lt_script::{CommandBinding, ExecuteParameter, NEEVIEW_COMPAT, ScalarParameter};
+use lt_script::{
+    CommandBinding, CommandParameter, ExecuteParameter, NEEVIEW_COMPAT, ParameterFieldType,
+    StructuredParameter,
+};
 use lt_settings::neeview::schema::{Kind, Schema};
 
 use crate::{TaskError, drift, io, read, write_file};
@@ -69,6 +72,7 @@ fn render_commands(output: &mut String) {
     let mut bindings: Vec<_> = lt_script::command_bindings().collect();
     bindings.sort_unstable_by_key(|binding| binding.name);
     let mut signatures = BTreeMap::new();
+    let mut records = BTreeMap::new();
     let mut fields = String::new();
     for CommandBinding { name, execute } in bindings {
         let Some(parameter) = execute else {
@@ -79,6 +83,11 @@ fn render_commands(output: &mut String) {
             .unwrap();
             continue;
         };
+        if let ExecuteParameter::Optional(CommandParameter::Structured(record))
+        | ExecuteParameter::Required(CommandParameter::Structured(record)) = parameter
+        {
+            records.insert(record.name, record);
+        }
         let (class, annotation) = signature(parameter);
         signatures.entry(class.clone()).or_insert(annotation);
         if name.contains('.') {
@@ -86,6 +95,9 @@ fn render_commands(output: &mut String) {
         } else {
             writeln!(fields, "    read {name}: {class}").unwrap();
         }
+    }
+    for record in records.into_values() {
+        render_record(output, record);
     }
     for (class, annotation) in signatures {
         writeln!(
@@ -101,19 +113,33 @@ fn render_commands(output: &mut String) {
     .unwrap();
 }
 
+fn render_record(output: &mut String, record: StructuredParameter) {
+    writeln!(output, "export type Leafturn{} = {{", record.name).unwrap();
+    for field in record.fields {
+        let annotation = match field.kind {
+            ParameterFieldType::Boolean => "boolean".to_owned(),
+            ParameterFieldType::Number { .. } => "number".to_owned(),
+            ParameterFieldType::Choice(members) => string_union(members.iter().copied()),
+        };
+        writeln!(output, "    read {}: {annotation},", field.name).unwrap();
+    }
+    output.push_str("}\n\n");
+}
+
 fn signature(parameter: ExecuteParameter) -> (String, String) {
-    let scalar = match parameter {
+    let explicit = match parameter {
         ExecuteParameter::DefaultOnly => {
             return ("LeafturnCommandDefault".to_owned(), "nil".to_owned());
         }
-        ExecuteParameter::Optional(scalar) | ExecuteParameter::Required(scalar) => scalar,
+        ExecuteParameter::Optional(explicit) | ExecuteParameter::Required(explicit) => explicit,
     };
-    let (name, annotation) = match scalar {
-        ScalarParameter::Boolean => ("Boolean", "boolean".to_owned()),
-        ScalarParameter::PageNumber => ("PageNumber", "number".to_owned()),
-        ScalarParameter::Choice { name, members } => {
+    let (name, annotation) = match explicit {
+        CommandParameter::Boolean => ("Boolean", "boolean".to_owned()),
+        CommandParameter::PageNumber => ("PageNumber", "number".to_owned()),
+        CommandParameter::Choice { name, members } => {
             (name, string_union(members.iter().map(|&(name, _)| name)))
         }
+        CommandParameter::Structured(record) => (record.name, format!("Leafturn{}", record.name)),
     };
     if matches!(parameter, ExecuteParameter::Optional(_)) {
         (
@@ -232,12 +258,21 @@ mod tests {
             "    read ToggleVisibleThumbnailList: LeafturnCommandToggleOptional",
             "    [\"reading.order.set\"]: LeafturnCommandReadOrder",
             "    read SetBookReadOrderLeft: LeafturnCommandReadOrderOptional",
-            "    read ViewScrollRight: LeafturnCommandDefault",
+            "    read ViewScrollRight: LeafturnCommandPanOptional",
             "    read SetPageOrientationVertical: LeafturnCommandDefault",
             "    read SetEffectProfile: LeafturnCommandDefault",
             "    read SetBackgroundCheck: LeafturnCommandBackgroundOptional",
             "    function Execute(self, parameter: (\"Themed\" | \"Black\" | \"White\" | \"Auto\")?): ()",
-            "    -- view.pan requires an argument the host cannot decode.",
+            "    [\"view.pan\"]: LeafturnCommandPan",
+            "    read NextScrollPage: LeafturnCommandScrollPageOptional",
+            "    read ToggleStretchMode: LeafturnCommandStretchCycleOptional",
+            "    read ViewScaleUp: LeafturnCommandZoomOptional",
+            "    read ViewRotateLeft: LeafturnCommandRotateOptional",
+            "    read FocusMainView: LeafturnCommandFocusOptional",
+            "export type LeafturnPan = {",
+            "    function Execute(self, parameter: LeafturnPan): ()",
+            "    function Execute(self, parameter: (LeafturnPan)?): ()",
+            "    read direction: \"Up\" | \"Down\" | \"Left\" | \"Right\",",
             "    Volume: number",
             "    BackgroundType: \"Black\" | \"White\" | \"Auto\" | \"Check\" | \"CheckDark\" | \"Custom\"",
             "    PageEndAction: \"None\" | \"NextBook\" | \"Loop\" | \"SeamlessLoop\" | \"Dialog\"",
@@ -254,7 +289,6 @@ mod tests {
             "ToggleVisibleTitleBar",
             "NextPage:2",
             "Script_Startup",
-            "[\"view.pan\"]",
             "[\"view.strip.orientation.set\"]",
             "\n    BaseScale:",
         ] {
