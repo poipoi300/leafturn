@@ -70,16 +70,19 @@ pub fn parse_activation(text: &str) -> Result<PathBuf, ActivationError> {
 /// A Windows drive path such as `C:\a` has a single-letter prefix and no
 /// slashes after the colon, so it is not mistaken for a scheme.
 fn uri_scheme(text: &str) -> Option<&str> {
+    let (scheme, rest) = scheme_prefix(text)?;
+    (rest.starts_with("//") || (rest.starts_with('/') && scheme.eq_ignore_ascii_case("file")))
+        .then_some(scheme)
+}
+
+fn scheme_prefix(text: &str) -> Option<(&str, &str)> {
     let (scheme, rest) = text.split_once(':')?;
     let valid = scheme.len() > 1
         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         && scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    (valid
-        && (rest.starts_with("//")
-            || (rest.starts_with('/') && scheme.eq_ignore_ascii_case("file"))))
-    .then_some(scheme)
+    valid.then_some((scheme, rest))
 }
 
 /// An ordered, duplicate-free batch of activated paths.
@@ -244,6 +247,33 @@ impl OpenRequest {
     }
 }
 
+/// Convert a Finder or other shell open event into a reader request.
+///
+/// File URLs are decoded and literal paths are resolved against `base`.
+/// Non-file schemes are reported alongside valid paths. The same request
+/// can start the reader or enter an already running session's open queue.
+pub fn open_request_from_shell_urls<I, S>(urls: I, base: &Path, new_window: bool) -> OpenRequest
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut queue = ActivationQueue::default();
+    for url in urls {
+        let text = url.as_ref();
+        if let Some((scheme, _)) = scheme_prefix(text)
+            && !scheme.eq_ignore_ascii_case("file")
+        {
+            queue.rejected.push((
+                text.to_owned(),
+                ActivationError::UnsupportedScheme(scheme.to_owned()),
+            ));
+        } else {
+            queue.push(text, base);
+        }
+    }
+    OpenRequest::new(OpenSource::Shell, queue, new_window)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +300,58 @@ mod tests {
 
     fn base() -> PathBuf {
         PathBuf::from(absolute("/work"))
+    }
+
+    #[test]
+    fn finder_events_use_the_same_ordered_paths_for_cold_and_warm_opens() {
+        use crate::instance::Handoff;
+
+        let book = file_uri("/%E6%BC%AB%E7%94%BB/a%20b.cbz");
+        let folder = file_uri("/%E6%BC%AB%E7%94%BB");
+        let urls = [
+            book.as_str(),
+            &folder,
+            &book,
+            "https://example.com/book.cbz",
+            "mailto:reader@example.com",
+            "-flag.cbz",
+        ];
+        let cold = open_request_from_shell_urls(urls, &base(), false);
+        let warm = open_request_from_shell_urls(urls, &base(), true);
+        let handoff = Handoff {
+            directory: base(),
+            arguments: [book.as_str(), &folder, &book, "-flag.cbz"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            new_window: true,
+        }
+        .into_request();
+        let paths = [
+            PathBuf::from(absolute("/漫画/a b.cbz")),
+            PathBuf::from(absolute("/漫画")),
+            base().join("-flag.cbz"),
+        ];
+        assert_eq!(warm.paths(), handoff.paths());
+        assert!(!cold.new_window());
+        assert!(warm.new_window());
+        for request in [cold, warm] {
+            assert_eq!(request.source(), OpenSource::Shell);
+            assert_eq!(request.paths(), paths);
+            assert_eq!(
+                request.rejected(),
+                [
+                    (
+                        urls[3].into(),
+                        ActivationError::UnsupportedScheme("https".into())
+                    ),
+                    (
+                        urls[4].into(),
+                        ActivationError::UnsupportedScheme("mailto".into())
+                    ),
+                ]
+            );
+        }
     }
 
     #[test]

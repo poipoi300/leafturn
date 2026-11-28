@@ -16,7 +16,7 @@ fn workspace_root() -> PathBuf {
 
 /// The files the Linux tasks read, copied into a scratch workspace that a
 /// test may break.
-const COPIED: [&str; 10] = [
+const COPIED: [&str; 11] = [
     "Cargo.toml",
     "Cargo.lock",
     "NOTICE",
@@ -27,6 +27,7 @@ const COPIED: [&str; 10] = [
     "packaging/linux/io.github.poipoi300.Leafturn.metainfo.xml",
     "packaging/linux/io.github.poipoi300.Leafturn.svg",
     "packaging/linux/io.github.poipoi300.Leafturn.json",
+    macos::INFO_PLIST_PATH,
 ];
 
 fn scratch() -> tempfile::TempDir {
@@ -426,6 +427,12 @@ fn metadata_drift_is_reported() {
         ),
         (
             INVENTORY_PATH,
+            "mime = [\"image/qoi\"]",
+            "mime = [\"image/x-qoi\"]",
+            "inventory formats differ from the file association catalog",
+        ),
+        (
+            INVENTORY_PATH,
             "reason = \"Native Wayland windows\"",
             "reason = \" \"",
             "`--socket=wayland` needs a reason",
@@ -459,6 +466,12 @@ fn metadata_drift_is_reported() {
             "<mediatype>image/qoi</mediatype>",
             "",
             "metainfo mediatypes",
+        ),
+        (
+            macos::INFO_PLIST_PATH,
+            "<string>Alternate</string>",
+            "<string>Owner</string>",
+            "packaging/macos/Info.plist differs from the catalog",
         ),
         (
             "packaging/linux/io.github.poipoi300.Leafturn.metainfo.xml",

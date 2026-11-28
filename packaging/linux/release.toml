@@ -110,8 +110,8 @@ arg = "--socket=pulseaudio"
 reason = "Sound for animated and media pages"
 
 # What the reader opens, which the desktop entry and the AppStream metadata
-# advertise. `still` extensions are the image providers' own lists, and `zip`
-# extensions are the ZIP book defaults, so a new format cannot be missed here.
+# advertise. Keep these rows in lt_platform::associations::catalog() order.
+# linux-check also compares extensions to the providers and ZIP book defaults.
 [[formats]]
 kind = "folder"
 extensions = []
@@ -131,6 +131,11 @@ mime = ["application/vnd.comicbook+zip", "application/x-cbz"]
 kind = "archive-worker"
 extensions = ["cbr"]
 mime = ["application/vnd.comicbook-rar", "application/x-cbr"]
+
+[[formats]]
+kind = "archive-worker"
+extensions = ["rar"]
+mime = ["application/vnd.rar", "application/x-rar"]
 
 [[formats]]
 kind = "archive-worker"

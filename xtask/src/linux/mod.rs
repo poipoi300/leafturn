@@ -14,6 +14,7 @@ use std::fs;
 use std::path::Path;
 
 use lt_format_api::FormatProvider as _;
+use lt_platform::associations::{self, AssociationKind, linux, macos};
 use serde::Deserialize;
 
 /// Where the inventory lives, relative to the workspace root.
@@ -277,8 +278,8 @@ impl Inventory {
 }
 
 /// Checks the inventory and the checked-in desktop entry, AppStream metadata,
-/// icon and Flatpak manifest under `root` against each other and against
-/// what the reader opens. Returns every problem found.
+/// icon and Flatpak manifest under `root` against the reader's formats.
+/// Also checks the macOS property list against the same catalog.
 pub fn check(root: &Path, inventory: &Inventory, package: &Package) -> Result<Vec<String>, Error> {
     let mut problems = Vec::new();
     check_inventory(root, inventory, &mut problems);
@@ -299,6 +300,12 @@ pub fn check(root: &Path, inventory: &Inventory, package: &Package) -> Result<Ve
         inventory,
         &mut problems,
     );
+    if !macos::info_plist_matches(&read(&root.join(macos::INFO_PLIST_PATH))?) {
+        problems.push(format!(
+            "{} differs from the catalog. Regenerate with lt_platform::associations::macos::info_plist_xml()",
+            macos::INFO_PLIST_PATH,
+        ));
+    }
     Ok(problems)
 }
 
@@ -442,7 +449,7 @@ fn check_formats(inventory: &Inventory, problems: &mut Vec<String>) {
         .iter()
         .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
         .collect();
-    let workers = ["cbr", "7z", "cb7", "tar", "cbt", "lha", "lzh"]
+    let workers = ["rar", "cbr", "7z", "cb7", "tar", "cbt", "lha", "lzh"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -468,6 +475,27 @@ fn check_formats(inventory: &Inventory, problems: &mut Vec<String>) {
     let mime = inventory.mime_types();
     if mime.iter().collect::<BTreeSet<_>>().len() != mime.len() {
         problems.push("a MIME type is listed twice".to_owned());
+    }
+    let listed = inventory.formats.iter().map(|format| {
+        let kind = match format.kind {
+            FormatKind::Folder => AssociationKind::Folder,
+            FormatKind::Zip | FormatKind::ArchiveWorker => AssociationKind::Archive,
+            FormatKind::Still => AssociationKind::Image,
+        };
+        (kind, format.extensions.as_slice(), format.mime.as_slice())
+    });
+    let catalog = associations::catalog();
+    if listed.len() != catalog.len()
+        || listed
+            .zip(catalog)
+            .any(|((kind, extensions, mime), expected)| {
+                kind != expected.kind
+                    || extensions != expected.extensions
+                    || mime != expected.mime_types
+            })
+    {
+        problems
+            .push("release inventory formats differ from the file association catalog".to_owned());
     }
 }
 
@@ -512,12 +540,18 @@ fn check_desktop_entry(text: &str, inventory: &Inventory, problems: &mut Vec<Str
     }
     let listed: Vec<&str> = keys
         .get("MimeType")
-        .map(|value| value.split(';').filter(|m| !m.is_empty()).collect())
+        .map(|value| {
+            value
+                .strip_suffix(';')
+                .unwrap_or(value)
+                .split(';')
+                .collect()
+        })
         .unwrap_or_default();
-    if listed != inventory.mime_types() {
+    if !linux::desktop_mime_types_match(&listed) {
         problems.push(format!(
-            "desktop entry MimeType {listed:?} differs from the inventory formats {:?}",
-            inventory.mime_types()
+            "desktop entry MimeType {listed:?} differs from the catalog: {}",
+            linux::desktop_mime_type_line()
         ));
     }
 }
@@ -577,9 +611,13 @@ fn check_metainfo(
     let media = provides
         .map(|p| children(p, "mediatype"))
         .unwrap_or_default();
-    if media != inventory.mime_types() {
+    if !media
+        .iter()
+        .map(String::as_str)
+        .eq(associations::supported_mime_types())
+    {
         problems.push(format!(
-            "metainfo mediatypes {media:?} differ from the inventory formats"
+            "metainfo mediatypes {media:?} differ from the file association catalog"
         ));
     }
     let newest = component
@@ -704,7 +742,8 @@ pub fn run(
     }
     match (task, options.positional.as_slice()) {
         ("linux-check", []) => Ok(format!(
-            "{INVENTORY_PATH}, the desktop entry, the AppStream metadata and the Flatpak manifest agree"
+            "{INVENTORY_PATH}, the desktop entry, the AppStream metadata, the Flatpak manifest and {} agree",
+            macos::INFO_PLIST_PATH
         )),
         ("linux-package", []) => {
             let bin = options.required("--bin-dir")?;
