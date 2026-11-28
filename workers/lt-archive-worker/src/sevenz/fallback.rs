@@ -100,7 +100,9 @@ pub(super) fn read_member(
     // Every coder's output is the block's size, once per pass; the probe
     // decodes up to the buffer boundary past the block.
     let decoded = if probe {
-        total.checked_add(aligned + BUFFER_BYTES)
+        aligned
+            .checked_add(BUFFER_BYTES)
+            .and_then(|boundary| total.checked_add(boundary))
     } else {
         Some(total)
     };

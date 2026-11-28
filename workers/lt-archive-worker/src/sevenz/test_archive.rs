@@ -52,6 +52,9 @@ pub(super) struct Folder {
     /// The size the header declares for the first coder, when it is not the
     /// block's.
     pub first_coder_size: Option<usize>,
+    /// Extra unpacked bytes claimed in the header for the block and its first
+    /// member, beyond the packed payload.
+    pub claimed_first_member_extra: u64,
 }
 
 impl Folder {
@@ -65,6 +68,7 @@ impl Folder {
             claimed_extra: 0,
             padded_properties: 0,
             first_coder_size: None,
+            claimed_first_member_extra: 0,
         }
     }
 }
@@ -171,6 +175,7 @@ pub(super) fn archive(specs: &[Spec], folders: &[Folder]) -> (Vec<u8>, Vec<Range
             }
         }
         // Every coder's output has the declared size; the surplus is not declared.
+        let declared_total = (declared as u64) + folder.claimed_first_member_extra;
         for coder in 0..if matches!(folder.chain, Chain::Deflate) {
             1
         } else {
@@ -179,12 +184,17 @@ pub(super) fn archive(specs: &[Spec], folders: &[Folder]) -> (Vec<u8>, Vec<Range
             let size = folder
                 .first_coder_size
                 .filter(|_| coder == 0)
-                .unwrap_or(declared);
-            number(&mut coder_sizes, size);
+                .map_or(declared_total, |size| size as u64);
+            super::envelope::number(&mut coder_sizes, size);
         }
         number(&mut counts, members.len());
-        for member in &members[..members.len() - 1] {
-            number(&mut sizes, member.len());
+        for (pos, member) in members[..members.len() - 1].iter().enumerate() {
+            let extra = if pos == 0 {
+                folder.claimed_first_member_extra
+            } else {
+                0
+            };
+            super::envelope::number(&mut sizes, member.len() as u64 + extra);
         }
         for member in &members {
             crcs.extend(crc32fast::hash(member).to_le_bytes());

@@ -2149,6 +2149,28 @@ mod tests {
     }
 
     #[test]
+    fn a_u64_max_solid_block_refuses_without_overflow_panic() {
+        use test_archive::{Chain, Folder, archive, file};
+
+        // Solid Deflate block declaring unpack size u64::MAX with a 1-byte
+        // final member (passes member-size cap, triggers probe boundary check).
+        let mut folder = Folder::new(Chain::Deflate, 2);
+        folder.claimed_first_member_extra = u64::MAX - 2;
+        let (bytes, _) = archive(&[file("a", b"A"), file("b", b"B")], &[folder]);
+        let source = owned(bytes);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        assert_eq!(session.archive.blocks[0].get_unpack_size(), u64::MAX);
+        assert_eq!(session.archive.files[1].size(), 1);
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        assert_eq!(
+            session.read_member(1, READ_CHUNK),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+        assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+    }
+
+    #[test]
     fn long_coder_properties_are_never_formatted_in_full() {
         use test_archive::{Chain, Folder, archive, file};
 
