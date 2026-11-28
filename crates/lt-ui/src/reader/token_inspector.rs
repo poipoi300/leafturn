@@ -12,8 +12,9 @@ use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::{
     AnyElement, Bounds, Context, DispatchPhase, ElementId, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels,
-    Point, Role, Stateful, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
+    ParentElement as _, Pixels, Point, Role, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Window, canvas, div, px,
 };
 use lt_command::{CommandId, Invocation};
 use lt_theme::{
@@ -634,6 +635,8 @@ impl ReaderView {
         let size = window.viewport_size();
         let mut panel = div()
             .id("token-inspector")
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::button_released_away))
             .role(Role::Dialog)
             .aria_label(format!("Token inspector: {}", region.name()))
             .track_focus(&self.inspector.focus)

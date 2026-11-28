@@ -3,8 +3,8 @@
 use super::tests::{indices, page};
 use super::{ReaderOptions, ReaderView};
 use gpui_kit::{
-    Modifiers, MouseButton, MouseMoveEvent, ScrollDelta, ScrollEvent, TestApp, TestAppWindow,
-    point, px,
+    AppContext, DispatchEventResult, InputEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestApp, TestAppWindow, point, px,
 };
 use lt_command::{Argument, CommandId, InputScheme, InputSettings, PageReadOrder, Preset};
 use lt_core::{
@@ -96,6 +96,19 @@ fn held_move(
         pressed_button: Some(button),
         modifiers: Modifiers::default(),
     });
+}
+
+fn dispatch_mouse(
+    app: &mut TestApp,
+    window: &TestAppWindow<ReaderView>,
+    event: impl InputEvent,
+) -> DispatchEventResult {
+    app.update(|cx| {
+        cx.update_window(window.handle().into(), |_, window, cx| {
+            window.dispatch_event(event.to_platform_input(), cx)
+        })
+        .unwrap()
+    })
 }
 
 fn open_unbounded(app: &mut TestApp) -> TestAppWindow<ReaderView> {
@@ -663,8 +676,9 @@ fn canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom() {
         (MouseButton::Left, START - 2),
     ] {
         window.simulate_mouse_down(at_canvas(), button);
-        held_move(&mut window, at_canvas() + point(px(40.0), px(10.0)), button);
-        window.simulate_mouse_up(point(px(CANVAS.0 + 40.0), px(CANVAS.1 + 10.0)), button);
+        let end = at_canvas() + point(px(20.0), px(10.0));
+        held_move(&mut window, end, button);
+        window.simulate_mouse_up(end, button);
         settle(&mut app, &mut window);
         assert_eq!(shown(&window), [expected], "{button:?} drag");
     }
@@ -684,6 +698,329 @@ fn canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom() {
     settle(&mut app, &mut window);
     assert_ne!(mode(&window), before, "the stretch cycled");
     assert_eq!(shown(&window), [START - 1]);
+}
+
+#[test]
+fn a_canvas_gesture_dispatches_once_on_release() {
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        options(
+            ReadOrder::RightToLeft,
+            settings(InputScheme::TypeA, PageReadOrder::RightToLeft),
+            &Overrides::default(),
+        ),
+    );
+    let end = at_canvas() - point(px(40.0), px(0.0));
+    window.simulate_mouse_down(at_canvas(), MouseButton::Right);
+    held_move(&mut window, end, MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START]);
+    window.simulate_mouse_up(end, MouseButton::Right);
+    window.simulate_mouse_up(end, MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START + 1]);
+}
+
+#[test]
+fn a_strip_gesture_counts_logical_pixels_on_a_hidpi_display() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    let strip = CommandId::ToggleStripMode.spec().invocation(None).unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_registered(strip, window, cx)));
+    window.simulate_scale_factor_change(2.0);
+    settle(&mut app, &mut window);
+    let offset =
+        |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.strip_scroll_offset());
+    let before = offset(&window);
+    assert_eq!(window.update(|_, window, _| window.scale_factor()), 2.0);
+    assert!(window.read(|view, _| view.is_strip_mode()));
+
+    for distance in [20.0, 30.0] {
+        let end = at_canvas() - point(px(distance), px(0.0));
+        window.simulate_mouse_down(at_canvas(), MouseButton::Right);
+        held_move(&mut window, end, MouseButton::Right);
+        assert_eq!(offset(&window), before, "a gesture runs on release");
+        window.simulate_mouse_up(end, MouseButton::Right);
+        settle(&mut app, &mut window);
+        if distance < 30.0 {
+            assert_eq!(offset(&window), before);
+        } else {
+            assert!(offset(&window) > before, "the gesture scrolls the strip");
+        }
+    }
+}
+
+fn secondary_press_over_slider(button: MouseButton, distance: f32) {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    let over_slider = window.read(|view, _| {
+        let track = view.page_slider.track.get().expect("the slider is visible");
+        point(track.left() + px(2.0), track.center().y)
+    });
+    let end = at_canvas() - point(px(distance), px(0.0));
+    window.simulate_mouse_down(at_canvas(), MouseButton::Right);
+    held_move(&mut window, end, MouseButton::Right);
+    let press = dispatch_mouse(
+        &mut app,
+        &window,
+        MouseDownEvent {
+            button,
+            position: over_slider,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        },
+    );
+    assert!(!window.read(|view, _| view.page_slider.dragging()));
+    assert!(!press.propagate, "the gesture owns the secondary press");
+    window.simulate_mouse_up(over_slider, button);
+    window.simulate_mouse_up(end, MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START]);
+    assert!(window.read(|view, _| view.input.held().is_empty()));
+
+    window.simulate_click(over_slider, MouseButton::Left);
+    settle(&mut app, &mut window);
+    assert_ne!(shown(&window), [START], "the slider still scrubs");
+}
+
+#[test]
+fn a_gesture_takes_the_left_press_before_the_slider_can_scrub() {
+    secondary_press_over_slider(MouseButton::Left, 40.0);
+}
+
+#[test]
+fn a_gesture_takes_a_middle_press_over_the_slider_and_cancels() {
+    secondary_press_over_slider(MouseButton::Middle, 40.0);
+}
+
+#[test]
+fn a_right_drag_without_a_full_stroke_still_takes_the_left_press() {
+    secondary_press_over_slider(MouseButton::Left, 10.0);
+}
+
+#[test]
+fn a_palette_scrim_receives_the_first_press_during_a_gesture() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    let end = at_canvas() - point(px(40.0), px(0.0));
+    window.simulate_mouse_down(at_canvas(), MouseButton::Right);
+    held_move(&mut window, end, MouseButton::Right);
+    window.simulate_keystroke("ctrl-shift-p");
+    settle(&mut app, &mut window);
+    assert!(window.read(|view, _| view.palette_open()));
+    assert!(window.read(|view, _| view.input.captures_mouse_press()));
+
+    window.simulate_click(point(px(4.0), px(4.0)), MouseButton::Left);
+    assert!(!window.read(|view, _| view.palette_open()));
+    window.simulate_mouse_up(end, MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START]);
+}
+
+#[test]
+fn a_gesture_takes_bound_wheel_input_over_the_slider() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    let over_slider = window.read(|view, _| view.page_slider.track.get().unwrap().center());
+    let zoom =
+        |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.transforms.manual.scale());
+    let before = zoom(&window);
+    let end = at_canvas() - point(px(40.0), px(0.0));
+    window.simulate_mouse_down(at_canvas(), MouseButton::Right);
+    held_move(&mut window, end, MouseButton::Right);
+    window.simulate_event(ScrollEvent {
+        position: over_slider,
+        delta: ScrollDelta::Lines(point(0.0, notch_lines())),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    });
+    assert!(zoom(&window) > before);
+    assert!(!window.read(|view, _| view.input.captures_mouse_press()));
+    window.simulate_mouse_up(end, MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START]);
+    assert!(window.read(|view, _| view.input.held().is_empty()));
+}
+
+#[test]
+fn right_releases_on_toolbar_and_inspector_end_canvas_presses() {
+    use super::token_inspector::Region;
+
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    for inspector in [false, true] {
+        let edge = if inspector {
+            let toggle = CommandId::TokenInspector.spec().invocation(None).unwrap();
+            window.update(|view, window, cx| assert!(view.dispatch_registered(toggle, window, cx)));
+            settle(&mut app, &mut window);
+            window.read(|view, _| {
+                let bounds = view
+                    .inspector
+                    .probes()
+                    .unwrap()
+                    .bounds(Region::Inspector)
+                    .unwrap();
+                point(bounds.right(), bounds.center().y)
+            })
+        } else {
+            window.read(|view, _| point(px(300.0), px(view.appearance.metrics().toolbar)))
+        };
+        let into_canvas = if inspector {
+            point(px(2.0), px(0.0))
+        } else {
+            point(px(0.0), px(2.0))
+        };
+        let start = edge + into_canvas;
+        let end = edge - into_canvas;
+        window.simulate_mouse_down(start, MouseButton::Right);
+        assert!(window.read(|view, _| view.input.held().contains(lt_input::Button::Right)));
+        held_move(&mut window, end, MouseButton::Right);
+        window.simulate_mouse_up(end, MouseButton::Right);
+        settle(&mut app, &mut window);
+        assert_eq!(shown(&window), [START], "inspector={inspector}");
+        assert!(window.read(|view, _| view.input.held().is_empty()));
+    }
+}
+
+#[test]
+fn a_right_drag_on_the_toolbar_does_not_start_a_gesture() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    let start =
+        window.read(|view, _| point(px(300.0), px(view.appearance.metrics().toolbar / 2.0)));
+    let end = start - point(px(40.0), px(0.0));
+    window.simulate_mouse_down(start, MouseButton::Right);
+    let held = window.read(|view, _| view.input.held());
+    held_move(&mut window, end, MouseButton::Right);
+    window.simulate_mouse_up(end, MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START]);
+    assert!(held.is_empty());
+}
+
+#[test]
+fn a_right_drag_from_the_token_inspector_does_not_start_a_gesture() {
+    use super::token_inspector::Region;
+
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    let toggle = CommandId::TokenInspector.spec().invocation(None).unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_registered(toggle, window, cx)));
+    window.draw();
+    let start = window.read(|view, _| {
+        let bounds = view
+            .inspector
+            .probes()
+            .unwrap()
+            .bounds(Region::Inspector)
+            .unwrap();
+        point(bounds.left() + px(35.0), bounds.center().y)
+    });
+    let end = point(px(3.0), start.y);
+    window.simulate_mouse_down(start, MouseButton::Right);
+    let held = window.read(|view, _| view.input.held());
+    held_move(&mut window, end, MouseButton::Right);
+    window.simulate_mouse_up(end, MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START]);
+    assert!(held.is_empty());
+}
+
+#[test]
+fn a_canvas_gesture_released_over_the_slider_reaches_the_command_host() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui_kit::{AnyWindowHandle, App, WindowId};
+    use lt_command::{Invocation, ReaderState};
+
+    struct Host(Rc<RefCell<Vec<CommandId>>>);
+    impl super::CommandHost for Host {
+        fn runs(&self, id: CommandId) -> bool {
+            id == CommandId::NextBook
+        }
+
+        fn describe(&self, _: WindowId, _: &mut ReaderState, _: &App) {}
+
+        fn run(&self, invocation: Invocation, _: AnyWindowHandle, _: &mut App) {
+            self.0.borrow_mut().push(invocation.id());
+        }
+    }
+
+    let mut app = TestApp::new();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    app.update(|cx| super::install_command_host(Host(Rc::clone(&calls)), cx));
+    let mut window = open(&mut app, ReaderOptions::default());
+    let left = at_canvas() - point(px(40.0), px(0.0));
+    let over_slider = window.update(|view, window, _| {
+        let height = view.slider_drawn_height(window);
+        assert!(height > 0.0);
+        let position = point(left.x, window.viewport_size().height - px(height * 0.5));
+        assert!(position.y - left.y >= px(30.0));
+        position
+    });
+
+    // LD opens the next book. The D arrives over a control that occludes
+    // the viewport, and the release there still completes the gesture.
+    window.simulate_mouse_down(at_canvas(), MouseButton::Right);
+    held_move(&mut window, left, MouseButton::Right);
+    held_move(&mut window, over_slider, MouseButton::Right);
+    assert!(calls.borrow().is_empty());
+    let release = dispatch_mouse(
+        &mut app,
+        &window,
+        MouseUpEvent {
+            button: MouseButton::Right,
+            position: over_slider,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        },
+    );
+    assert!(
+        !release.propagate,
+        "the gesture owns the release over chrome"
+    );
+    settle(&mut app, &mut window);
+    assert_eq!(*calls.borrow(), [CommandId::NextBook]);
+    assert_eq!(shown(&window), [START]);
+
+    // A press that starts over the slider belongs to the control.
+    window.simulate_mouse_down(over_slider, MouseButton::Right);
+    held_move(&mut window, left, MouseButton::Right);
+    window.simulate_mouse_up(left, MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(*calls.borrow(), [CommandId::NextBook]);
+    assert_eq!(shown(&window), [START]);
+    assert!(window.read(|view, _| view.input.held().is_empty()));
+}
+
+#[test]
+fn a_drawn_gesture_is_cancelled_by_focus_loss_or_a_move_without_a_button() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    let mut other = app.open_window(|_, _| gpui_kit::Empty);
+    let end = at_canvas() - point(px(40.0), px(0.0));
+
+    for lose_focus in [false, true] {
+        window.update(|_, window, _| window.activate_window());
+        settle(&mut app, &mut window);
+        window.simulate_mouse_down(at_canvas(), MouseButton::Right);
+        held_move(&mut window, end, MouseButton::Right);
+        assert!(window.read(|view, _| view.input.held().contains(lt_input::Button::Right)));
+        if lose_focus {
+            other.update(|_, window, _| window.activate_window());
+            settle(&mut app, &mut window);
+            assert!(!window.update(|_, window, _| window.is_window_active()));
+        } else {
+            window.simulate_mouse_move(end);
+        }
+        assert!(window.read(|view, _| view.input.held().is_empty()));
+        window.simulate_mouse_up(end, MouseButton::Right);
+        settle(&mut app, &mut window);
+        assert_eq!(shown(&window), [START]);
+    }
 }
 
 #[test]

@@ -202,6 +202,9 @@ impl GestureBuilder {
 
     /// The pointer moved to `at`.
     pub fn moved(&mut self, at: Point) {
+        if self.strokes.len() == MAX_STROKES {
+            return;
+        }
         let step = (at.x - self.origin.x, at.y - self.origin.y);
         if step.0.abs() < self.minimum && step.1.abs() < self.minimum {
             return;
@@ -220,18 +223,22 @@ impl GestureBuilder {
         self.origin = at;
     }
 
-    /// Another button clicked inside the gesture.
+    /// The left button was pressed inside the gesture.
     pub fn click(&mut self) {
-        if !self.strokes.is_empty() {
+        if !self.is_empty() && self.strokes.len() < MAX_STROKES {
             self.strokes.push(Stroke::Click);
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.strokes.is_empty()
     }
 
     /// The gesture drawn so far, if a stroke was. Strokes past
     /// [`MAX_STROKES`] are not part of it.
     #[must_use]
     pub fn gesture(&self) -> Option<Gesture> {
-        Gesture::new(&self.strokes[..self.strokes.len().min(MAX_STROKES)]).ok()
+        Gesture::new(&self.strokes).ok()
     }
 }
 
@@ -423,6 +430,8 @@ mod tests {
             let y = if step % 2 == 0 { 40.0 } else { 0.0 };
             long.moved(point(0.0, y));
         }
+        long.click();
+        assert_eq!(long.strokes.len(), MAX_STROKES);
         assert_eq!(
             long.gesture().map(|gesture| gesture.strokes().len()),
             Some(MAX_STROKES)

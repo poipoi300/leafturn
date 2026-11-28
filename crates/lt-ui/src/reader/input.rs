@@ -1,4 +1,4 @@
-//! Keys, mouse buttons, wheel and drag input over the reader.
+//! Keys, mouse buttons, gestures, wheel and drag input over the reader.
 //!
 //! Window events go to [`lt_input::InputRouter`], which applies the keymap, presets
 //! and the reversal and wheel settings. What comes back is a registered
@@ -457,6 +457,7 @@ impl ReaderView {
         let logical = point(event.position);
         let scale = f64::from(window.scale_factor());
         let device = DevicePoint::new(logical.x * scale, logical.y * scale);
+        let captured = self.input.captures_mouse_press() && !scene.context.in_text();
         let outcome = self.input.press(
             scene,
             button,
@@ -464,7 +465,7 @@ impl ReaderView {
             modifiers(event.modifiers),
             event.click_count,
         );
-        if self.apply_input(outcome, window, cx) {
+        if self.apply_input(outcome, window, cx) || captured {
             self.loupe.cancel_hold();
             cx.stop_propagation();
         } else if scene.context == lt_input::Context::Viewer && button == Button::Left {
@@ -502,7 +503,8 @@ impl ReaderView {
         }
     }
 
-    /// A button came up with the pointer off the page.
+    /// A button came up with the pointer off the page. A gesture that began
+    /// on the page still ends at the release.
     pub(super) fn button_released_away(
         &mut self,
         event: &MouseUpEvent,
@@ -514,20 +516,46 @@ impl ReaderView {
             && self.input.held().contains(button)
         {
             self.drag_pan_remainder = DevicePoint::default();
-            self.input.release_elsewhere(button);
+            let scene = self.scene(window, cx);
+            let outcome = self.input.release_elsewhere(scene, button);
+            self.apply_input(outcome, window, cx);
+            if outcome.consumed() {
+                cx.stop_propagation();
+            }
         }
         if self.loupe.is_hold() && !self.input.held().contains(Button::Left) {
             self.exit_loupe(window, cx);
         }
     }
 
-    /// Follow presses that began on the page even when later moves are over
-    /// a bar or panel that occludes the page's hitbox.
+    /// Follow presses that began on the page when the pointer crosses chrome,
+    /// and give a captured gesture first chance at presses and wheel turns.
     pub(super) fn reader_pointer_tracker(&self, cx: &Context<Self>) -> impl IntoElement {
         let reader = cx.entity().downgrade();
         canvas(
             |_, _, _| (),
             move |_, (), window, _| {
+                let pressed = reader.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = pressed.update(cx, |reader, cx| {
+                            if reader.input.captures_mouse_press() {
+                                reader.button_pressed(event, window, cx);
+                            }
+                        });
+                    }
+                });
+                let scrolled = reader.clone();
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = scrolled.update(cx, |reader, cx| {
+                            if reader.input.captures_mouse_press() && !reader.typing(window, cx) {
+                                reader.scroll_wheel(event, window, cx);
+                                cx.stop_propagation();
+                            }
+                        });
+                    }
+                });
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = reader.update(cx, |reader, cx| {

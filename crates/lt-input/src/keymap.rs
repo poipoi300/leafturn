@@ -493,6 +493,20 @@ impl Keymap {
         self
     }
 
+    /// Binds a gesture the default presets do not use.
+    #[cfg(test)]
+    pub(crate) fn with_gesture(mut self, gesture: &str, command: CommandId) -> Self {
+        let slot = Slot {
+            command,
+            variant: 0,
+        };
+        self.gestures.insert(
+            gesture.parse().expect("a test spells its gesture"),
+            slot.binding(None).expect("a test's command"),
+        );
+        self
+    }
+
     /// What the mouse gesture runs.
     pub fn gesture(&self, gesture: &Gesture) -> Option<&Binding> {
         self.gestures.get(gesture)
