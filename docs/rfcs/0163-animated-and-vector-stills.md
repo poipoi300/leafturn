@@ -438,7 +438,18 @@ would hold, and refuses the document as soon as the count passes the credit:
     against a 1 MB class in 100 copies had taken 9.4 s.
 - **References.** usvg breaks only reference cycles of one or two links, so a
   longer cycle would recurse until the stack overflowed. The survey refuses
-  every cycle usvg would not break as `corrupt`.
+  every cycle usvg would not break as `corrupt`. A price taken across a
+  link usvg drops depends on what is open around it, so the survey keeps
+  it only for reuse under the same open references; every other price is
+  kept for any reuse. An element's clip path, mask and filter lists are
+  read once for each element and what is open around it, however many
+  copies convert them. usvg looks up and converts the filter for every
+  name in a filter list, again for each copy, at 1,024 ns a name.
+  Measured: an element naming a filter 20,000 times, whose 100 `feImage`
+  elements link back to it, kept the survey busy past 30 s, re-pricing the
+  filter for every name; 2,000 copies, each its own context, of an element
+  naming an empty filter 20,000 times did too, and usvg took 3.4 s for
+  200 of them. Both are refused in under 40 ms.
 - **Recursive resources.** Once its tree is built, usvg breaks fills and
   strokes into patterns, and clip paths, masks and filters into their own
   kind, that lead back. For each, it walks every element of the tree for

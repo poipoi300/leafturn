@@ -851,7 +851,8 @@ fn reference_cycles_are_refused_unless_usvg_breaks_them() {
         // In place 1 + 2 + 1; the rect's filter: its image and the rect again.
         Ok(elements(4 + 1 + 1))
     );
-    // A price taken while a reference was dropped is not reused elsewhere:
+    // A price taken while a reference was dropped is reused only while
+    // what decided the drop stays open:
     // b seen from a lacks a, seen from the page it has it.
     let both = r#"<pattern id="a"><rect fill="url(#b)"/></pattern><pattern id="b"><rect fill="url(#a)"/></pattern>
         <rect fill="url(#a)"/><rect fill="url(#b)"/>"#;

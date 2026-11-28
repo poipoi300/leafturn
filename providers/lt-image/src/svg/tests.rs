@@ -1460,6 +1460,37 @@ fn an_inherit_keeps_the_importance_of_what_it_copies() {
 }
 
 #[test]
+fn a_reference_list_is_read_once_for_each_element_and_charged_for_each_copy() {
+    // An element whose filter list names a filter 20,000 times, and 100
+    // `feImage` elements in that filter linking back to it: usvg drops the
+    // links back, so no price within was kept, and the survey priced the
+    // filter again for every name, past 30 s.
+    let looped = svg_of(&format!(
+        r##"<defs><g id="r" filter="{}"/></defs><filter id="f">{}</filter>"##,
+        "url(#f) ".repeat(20_000),
+        r##"<feImage href="#r"/>"##.repeat(100),
+    ));
+    // 2,000 copies, each its own context, of an element naming an empty
+    // filter 20,000 times: the survey read the list again for each copy,
+    // past 30 s, and usvg looks up and converts the filter for every name
+    // of every copy, 850 ns each.
+    let copied = svg_of(&format!(
+        r##"<defs><filter id="f"/><g id="r"><rect width="1" height="1" filter="{}"/></g></defs>{}"##,
+        "url(#f) ".repeat(20_000),
+        (0..2000)
+            .map(|at| format!(r##"<use href="#r" stroke-width="{at}"/>"##))
+            .collect::<String>()
+    ));
+    for (name, svg) in [("looped", looped), ("copied", copied)] {
+        assert_eq!(
+            within(1.0, svg),
+            Some(Err(ProviderError::LimitExceeded(Limit::Deadline))),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn every_fe_image_reads_the_filter_list_of_what_it_names() {
     // 400 `feImage` elements in a filter no one uses, naming an element
     // with a 2 MB filter list: 200 took 12.5 s.

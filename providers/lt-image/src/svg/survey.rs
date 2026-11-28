@@ -155,6 +155,11 @@ const TEXT_NODE_BYTES: u64 = 128;
 /// its links, which it does for every copy of the span: 6,000 copies of a
 /// 2 MB id took 22.2 s in a debug build, 1.8 ns a byte.
 const LINK_NANOS: u64 = 4;
+/// Nanoseconds usvg takes for each name in an element's filter list, to
+/// look it up and convert the filter it names: 200 copies of an element
+/// naming an empty filter 20,000 times took 3.4 s in a debug build, 850 ns
+/// a name.
+const FILTER_REF_NANOS: u64 = 1024;
 /// Nanoseconds usvg takes to visit a node of the XML while it searches
 /// what a `use` names: 2,900 uses of 80,000 comments took 3.2 s in a debug
 /// build, 14 ns a node.
@@ -702,7 +707,7 @@ fn cycle() -> ProviderError {
 }
 
 /// How conversion reached an element it prices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Edge {
     Fill,
     Stroke,
@@ -744,6 +749,10 @@ impl Edge {
         )
     }
 }
+
+/// An element, a list of references it holds, and the edge it follows
+/// them by.
+type ListKey<'a> = (NodeId, Spelled<'a>, Edge);
 
 struct Survey<'a, 'input> {
     tree: Tree<'a, 'input>,
@@ -798,9 +807,23 @@ struct Survey<'a, 'input> {
     markers: HashSet<(NodeId, u32, u32)>,
     /// Elements being priced through a reference, and how each was reached.
     open: Vec<(NodeId, Edge)>,
-    /// References dropped because usvg drops them. A price taken while one
-    /// was dropped depends on what is open, so it is not kept for reuse.
-    dropped: u64,
+    /// A number for each of them, never given twice, so that while one is
+    /// open, everything below it is as it was when it opened.
+    frames: Vec<u64>,
+    framed: u64,
+    /// Whether a reference was dropped because usvg drops it, since the
+    /// price being taken started. Such a price depends on what is open,
+    /// so it is kept only for reuse under the same open frames.
+    dropped: bool,
+    /// Those prices of resources, of `use` and `feImage` targets, and of
+    /// reference lists, by what each is kept by and the innermost frame
+    /// open around it.
+    scoped: HashMap<(NodeId, u64), Resource>,
+    scoped_instances: HashMap<(NodeId, Inherited<'a>, u64), Instance>,
+    scoped_lists: HashMap<(ListKey<'a>, u64), Resource>,
+    /// What an element converts for a list of references, by element,
+    /// list and edge.
+    lists: HashMap<ListKey<'a>, Resource>,
     /// Elements priced so far.
     walked: u64,
     /// The largest outline usvg strokes to measure a shape.
@@ -852,7 +875,13 @@ impl<'a, 'input> Survey<'a, 'input> {
             stroked: 0,
             markers: HashSet::new(),
             open: Vec::new(),
-            dropped: 0,
+            frames: Vec::new(),
+            framed: 0,
+            dropped: false,
+            scoped: HashMap::new(),
+            scoped_instances: HashMap::new(),
+            lists: HashMap::new(),
+            scoped_lists: HashMap::new(),
             walked: 0,
             stroking: 0,
             matches: 0,
@@ -988,9 +1017,10 @@ impl<'a, 'input> Survey<'a, 'input> {
             return Err(cycle());
         }
         let (matches, nanos) = (self.matches, self.nanos);
-        self.open.push((target.id(), Edge::Use));
+        // Building a copy follows no reference, so drops nothing.
+        let outer = self.open_frame(target.id(), Edge::Use);
         let bytes = self.copied_tree(target, depth);
-        self.open.pop();
+        self.close_frame(outer);
         let bytes = bytes?;
         let copy = Instance {
             bytes,
@@ -1448,15 +1478,73 @@ impl<'a, 'input> Survey<'a, 'input> {
     ) -> Result<u64, ProviderError> {
         let mut bytes = 0u64;
         for (slot, edge) in Edge::OWN {
-            for id in handed.local[slot]
-                .iter()
-                .flat_map(|(value, _)| urls(value.0))
-            {
-                let resource = self.reference(id, node, edge, depth)?;
-                bytes = bytes.saturating_add(resource.bytes);
+            if let Some((list, _)) = handed.local[slot] {
+                bytes = bytes.saturating_add(self.listed(node, list, edge, depth)?);
             }
         }
         Ok(bytes)
+    }
+
+    /// What `node` converts for the references in `list` it follows by
+    /// `edge`, each again, and for a filter list the time usvg takes to
+    /// look each name up and convert what it names. The list is read once
+    /// for each element and what is open around it, however many copies
+    /// of the element convert it.
+    fn listed(
+        &mut self,
+        node: Node<'a, 'input>,
+        list: Spelled<'a>,
+        edge: Edge,
+        depth: usize,
+    ) -> Result<u64, ProviderError> {
+        let key = (node.id(), list, edge);
+        let around = self.frame();
+        let known = self.lists.get(&key).map(|&priced| (priced, false));
+        if let Some((priced, dropped)) = known.or_else(|| {
+            self.scoped_lists
+                .get(&(key, around))
+                .map(|&priced| (priced, true))
+        }) {
+            self.dropped |= dropped;
+            self.spend(priced.nanos)?;
+            return Ok(priced.bytes);
+        }
+        let (nanos, outer) = (self.nanos, std::mem::take(&mut self.dropped));
+        let priced = self.read_list(node, list.0, edge, depth);
+        let dropped = self.dropped;
+        self.dropped |= outer;
+        let priced = Resource {
+            nanos: self.nanos - nanos,
+            ..priced?
+        };
+        if dropped {
+            self.scoped_lists.insert((key, around), priced);
+        } else {
+            self.lists.insert(key, priced);
+        }
+        Ok(priced.bytes)
+    }
+
+    /// Reads `list` for [`Self::listed`], converting each reference again.
+    fn read_list(
+        &mut self,
+        node: Node<'a, 'input>,
+        list: &'a str,
+        edge: Edge,
+        depth: usize,
+    ) -> Result<Resource, ProviderError> {
+        let mut bytes = 0u64;
+        for id in urls(list) {
+            if edge == Edge::Filter {
+                self.spend(FILTER_REF_NANOS)?;
+            }
+            let resource = self.reference(id, node, edge, depth)?;
+            bytes = bytes.saturating_add(resource.bytes);
+        }
+        Ok(Resource {
+            bytes,
+            ..Resource::default()
+        })
     }
 
     /// The markers a shape copies at its vertices.
@@ -1567,25 +1655,57 @@ impl<'a, 'input> Survey<'a, 'input> {
             self.spend(resource.nanos)?;
             return Ok(resource);
         }
+        let around = self.frame();
+        if let Some(&resource) = self.scoped.get(&(node.id(), around)) {
+            self.dropped = true;
+            self.spend(resource.nanos)?;
+            return Ok(resource);
+        }
         if self.open.iter().any(|&(open, _)| open == node.id()) {
             if self.dropped_by_usvg(from.id(), node.id(), edge) {
-                self.dropped += 1;
+                self.dropped = true;
                 return Ok(Resource::default());
             }
             return Err(cycle());
         }
-        let (dropped, nanos) = (self.dropped, self.nanos);
-        self.open.push((node.id(), edge));
+        let nanos = self.nanos;
+        let outer = self.open_frame(node.id(), edge);
         let resource = self.content(node, depth + 1);
-        self.open.pop();
+        let dropped = self.close_frame(outer);
         let resource = Resource {
             nanos: self.nanos - nanos,
             ..resource?
         };
-        if self.dropped == dropped {
+        if dropped {
+            self.scoped.insert((node.id(), around), resource);
+        } else {
             self.resources.insert(node.id(), resource);
         }
         Ok(resource)
+    }
+
+    /// The number of the innermost open frame, or none's.
+    fn frame(&self) -> u64 {
+        self.frames.last().copied().unwrap_or(0)
+    }
+
+    /// Opens a frame for `node` reached by `edge`, answering whether a
+    /// reference was dropped before it, for [`Self::close_frame`].
+    fn open_frame(&mut self, node: NodeId, edge: Edge) -> bool {
+        self.framed += 1;
+        self.open.push((node, edge));
+        self.frames.push(self.framed);
+        std::mem::take(&mut self.dropped)
+    }
+
+    /// Closes the innermost frame, answering whether a reference was
+    /// dropped within it.
+    fn close_frame(&mut self, outer: bool) -> bool {
+        self.open.pop();
+        self.frames.pop();
+        let dropped = self.dropped;
+        self.dropped |= outer;
+        dropped
     }
 
     /// Whether usvg drops a reference to an element already being priced,
@@ -1735,8 +1855,15 @@ impl<'a, 'input> Survey<'a, 'input> {
             (_, None) => Inherited::default(),
         };
         let key = (node.id(), inherited);
-        if let Some(&instance) = self.instances.get(&key) {
+        let around = self.frame();
+        let known = self.instances.get(&key).map(|&instance| (instance, false));
+        if let Some((instance, dropped)) = known.or_else(|| {
+            self.scoped_instances
+                .get(&(node.id(), inherited, around))
+                .map(|&instance| (instance, true))
+        }) {
             // Each copy is parsed and converted again.
+            self.dropped |= dropped;
             self.work(instance.work)?;
             self.spend(instance.nanos)?;
             return Ok(instance.bytes);
@@ -1744,17 +1871,20 @@ impl<'a, 'input> Survey<'a, 'input> {
         if self.open.iter().any(|&(open, _)| open == node.id()) {
             return Err(cycle());
         }
-        let (dropped, matches, nanos) = (self.dropped, self.matches, self.nanos);
-        self.open.push((node.id(), edge));
+        let (matches, nanos) = (self.matches, self.nanos);
+        let outer = self.open_frame(node.id(), edge);
         let bytes = self.element(node, inherited, depth + 1);
-        self.open.pop();
+        let dropped = self.close_frame(outer);
         let bytes = bytes?;
-        if self.dropped == dropped {
-            let instance = Instance {
-                bytes,
-                work: self.matches - matches,
-                nanos: self.nanos - nanos,
-            };
+        let instance = Instance {
+            bytes,
+            work: self.matches - matches,
+            nanos: self.nanos - nanos,
+        };
+        if dropped {
+            self.scoped_instances
+                .insert((node.id(), inherited, around), instance);
+        } else {
             self.instances.insert(key, instance);
         }
         Ok(bytes)
