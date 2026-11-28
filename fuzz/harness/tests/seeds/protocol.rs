@@ -37,6 +37,7 @@ fn description(orientation: u8) -> Description {
         format: PixelFormat::Rgba8,
         alpha: AlphaMode::Straight,
         frames: Vec::new(),
+        plays: lt_format_api::PlayCount::ONCE,
         page_count: 0,
         orientation,
         icc_profile: Some(vec![0; 16]),
@@ -46,6 +47,7 @@ fn description(orientation: u8) -> Description {
             scaled: true,
             region: true,
         },
+        vector: false,
         peak_working_set: 1 << 20,
     }
 }

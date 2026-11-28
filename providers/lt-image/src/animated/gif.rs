@@ -1,0 +1,265 @@
+//! GIF frames through the `gif` crate.
+//!
+//! The scan reads every frame's metadata without running LZW. A NETSCAPE2.0
+//! loop count of 0 repeats forever and n repeats n times after the first
+//! play, so the animation plays n + 1 times, as Chromium and Firefox do; a
+//! GIF without one plays once. Delays are declared in centiseconds.
+//! Disposal "unspecified" and "keep" both leave the frame in place, and a
+//! transparent index is the only alpha, so frames always blend over.
+//!
+//! The gif crate gathers the XMP and ICC application extensions that
+//! precede the first image into buffers it keeps for the session, a
+//! sub-block at a time, so the scan prices them ([`Extensions`]).
+
+use std::io::{BufReader, Read, Seek};
+
+use gif::{
+    ColorOutput, DecodeOptions, Decoder, DecodingError, DisposalMethod, MemoryLimit, Repeat,
+};
+use lt_format_api::{Blend, Disposal, FrameTiming, MAX_FRAMES, PlayCount, ProviderError};
+
+use super::{Animation, FrameInfo, Frames, Layout, Shared, SharedReader};
+
+/// The application extension that carries XMP, as the gif crate names it.
+const XMP: &[u8; 11] = b"XMP DataXMP";
+
+/// The application extension that carries an ICC profile.
+const ICC: &[u8; 11] = b"ICCRGBG1012";
+
+/// The buffer an application extension's sub-blocks go to.
+#[derive(Clone, Copy)]
+enum Kind {
+    Xmp,
+    Icc,
+}
+
+/// A buffer the gif crate extends with each sub-block of an extension. It
+/// grows as `Vec::try_reserve` does, to at least twice its capacity.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Gathered {
+    len: u64,
+    capacity: u64,
+}
+
+impl Gathered {
+    /// Appends `additional` bytes. The old and new capacity, which a
+    /// growth holds together, when it grew.
+    pub(super) fn extend(&mut self, additional: u64) -> Option<(u64, u64)> {
+        self.len += additional;
+        if self.len <= self.capacity {
+            return None;
+        }
+        let old = self.capacity;
+        self.capacity = (old * 2).max(self.len).max(8);
+        Some((old, self.capacity))
+    }
+}
+
+/// What the gif crate holds for the application extensions ahead of the
+/// first image, where it reads them. A later one is skipped, and a second
+/// of a kind replaces the first, so the walk follows the same order.
+#[derive(Debug, Default)]
+pub(super) struct Extensions {
+    xmp: Gathered,
+    icc: Gathered,
+    peak: u64,
+}
+
+impl Extensions {
+    /// Walks the header and the extensions after it, as far as the stream
+    /// goes.
+    pub(super) fn walk(reader: &mut BufReader<impl Read + Seek>) -> Self {
+        let mut extensions = Self::default();
+        let _ = extensions.header(reader);
+        extensions
+    }
+
+    /// The most the decoder holds for them at once.
+    pub(super) const fn peak(&self) -> u64 {
+        self.peak
+    }
+
+    fn header(&mut self, reader: &mut BufReader<impl Read + Seek>) -> Option<()> {
+        let mut screen = [0; 13];
+        reader.read_exact(&mut screen).ok()?;
+        if screen[10] & 0x80 != 0 {
+            let colors = 2i64 << (screen[10] & 7);
+            reader.seek_relative(3 * colors).ok()?;
+        }
+        while byte(reader)? == 0x21 {
+            let label = byte(reader)?;
+            self.extension(reader, label == 0xff)?;
+        }
+        Some(())
+    }
+
+    /// One extension: its sub-blocks, up to the terminator. The first of
+    /// an application extension names it.
+    fn extension(
+        &mut self,
+        reader: &mut BufReader<impl Read + Seek>,
+        application: bool,
+    ) -> Option<()> {
+        let mut kind = None;
+        let mut named = !application;
+        loop {
+            let len = byte(reader)?;
+            if len == 0 {
+                return Some(());
+            }
+            if named {
+                if let Some(kind) = kind {
+                    self.gather(kind, u64::from(len));
+                }
+                reader.seek_relative(i64::from(len)).ok()?;
+                continue;
+            }
+            named = true;
+            let mut name = [0; 11];
+            if len == 11 {
+                reader.read_exact(&mut name).ok()?;
+            } else {
+                reader.seek_relative(i64::from(len)).ok()?;
+            }
+            kind = match &name {
+                XMP => {
+                    self.xmp = Gathered::default();
+                    Some(Kind::Xmp)
+                }
+                ICC => {
+                    self.icc = Gathered::default();
+                    Some(Kind::Icc)
+                }
+                _ => None,
+            };
+        }
+    }
+
+    /// Appends a sub-block of `len` bytes to the `kind` buffer. XMP keeps
+    /// each sub-block's length byte.
+    fn gather(&mut self, kind: Kind, len: u64) {
+        let (buffer, other, additional) = match kind {
+            Kind::Xmp => (&mut self.xmp, self.icc.capacity, len + 1),
+            Kind::Icc => (&mut self.icc, self.xmp.capacity, len),
+        };
+        if let Some((old, new)) = buffer.extend(additional) {
+            self.peak = self.peak.max(other + old + new);
+        }
+    }
+}
+
+fn byte(reader: &mut impl Read) -> Option<u8> {
+    let mut byte = [0];
+    reader.read_exact(&mut byte).ok()?;
+    Some(byte[0])
+}
+
+/// Reads the logical screen, frame metadata and loop count. `None` when a
+/// truncated or damaged stream leaves fewer than two whole frames: the
+/// still provider then decides what to show.
+pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> {
+    let mut options = options();
+    options.skip_frame_decoding(true);
+    let Ok(mut decoder) = options.read_info(source.reader()) else {
+        return Ok(None);
+    };
+    let (width, height) = (u32::from(decoder.width()), u32::from(decoder.height()));
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    let mut frames = Vec::new();
+    loop {
+        match decoder.next_frame_info() {
+            Ok(Some(frame)) => frames.push(FrameInfo {
+                x: u32::from(frame.left),
+                y: u32::from(frame.top),
+                width: u32::from(frame.width),
+                height: u32::from(frame.height),
+                timing: FrameTiming {
+                    delay_ms: u32::from(frame.delay) * 10,
+                    disposal: match frame.dispose {
+                        DisposalMethod::Any | DisposalMethod::Keep => Disposal::None,
+                        DisposalMethod::Background => Disposal::Background,
+                        DisposalMethod::Previous => Disposal::Previous,
+                    },
+                    blend: Blend::Over,
+                },
+            }),
+            Ok(None) => break,
+            // The frame being skipped when the stream broke is incomplete.
+            Err(_) => {
+                frames.pop();
+                break;
+            }
+        }
+        if frames.len() > MAX_FRAMES {
+            break;
+        }
+    }
+    // RGBA output decodes through a plane of palette indices, a byte a pixel.
+    let plane = frames
+        .iter()
+        .map(|frame| u64::from(frame.width) * u64::from(frame.height))
+        .max()
+        .unwrap_or(0);
+    let staging = plane.saturating_add(Extensions::walk(&mut source.reader()).peak());
+    Ok(Some(Animation {
+        width,
+        height,
+        frames,
+        plays: match decoder.repeat() {
+            Repeat::Infinite => PlayCount::Forever,
+            Repeat::Finite(repeats) => PlayCount::Times(u32::from(repeats) + 1),
+        },
+        orientation: 0,
+        staging,
+        layout: Layout::Gif,
+    }))
+}
+
+/// Decodes frames in stream order.
+pub(super) fn frames(source: &Shared) -> Result<Box<dyn Frames>, ProviderError> {
+    let decoder = options().read_info(source.reader()).map_err(gif_error)?;
+    Ok(Box::new(GifFrames(decoder)))
+}
+
+fn options() -> DecodeOptions {
+    let mut options = DecodeOptions::new();
+    options.set_color_output(ColorOutput::RGBA);
+    options.set_memory_limit(MemoryLimit::Bytes(
+        super::codec_limit().try_into().expect("a non-zero limit"),
+    ));
+    options
+}
+
+struct GifFrames(Decoder<BufReader<SharedReader>>);
+
+impl Frames for GifFrames {
+    /// Decodes straight into `out`, which holds the only copy of the frame:
+    /// its size was budgeted at open, and the scan checked it then.
+    fn next(&mut self, frame: &FrameInfo, out: &mut Vec<u8>) -> Result<usize, ProviderError> {
+        let decoded = self
+            .0
+            .next_frame_info()
+            .map_err(gif_error)?
+            .ok_or(ProviderError::Truncated)?;
+        if (u32::from(decoded.width), u32::from(decoded.height)) != (frame.width, frame.height) {
+            return Err(ProviderError::Corrupt(
+                "GIF frame changed after open".into(),
+            ));
+        }
+        out.clear();
+        out.resize(self.0.buffer_size(), 0);
+        self.0.read_into_buffer(out).map_err(gif_error)?;
+        Ok(frame.width as usize * 4)
+    }
+}
+
+fn gif_error(error: DecodingError) -> ProviderError {
+    match error {
+        DecodingError::Io(error) => super::super::io_error(error),
+        DecodingError::OutOfMemory | DecodingError::MemoryLimit => super::memory(),
+        DecodingError::UnexpectedEof => ProviderError::Truncated,
+        other => ProviderError::Corrupt(other.to_string()),
+    }
+}

@@ -1,0 +1,955 @@
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+
+use lt_format_api::{
+    AlphaMode, ByteSource, DecodeRequest, DecodeTarget, FormatProvider, Frame, FrameBuf, Limit,
+    MediaClass, OutputContract, PixelFormat, PlayCount, ProbeResult, ProviderError, ReadError,
+    Region, Session,
+};
+use resvg::tiny_skia::{Pixmap, Transform};
+use resvg::usvg::ImageKind;
+
+use super::{
+    BAND_BYTES, FIXED_BYTES, MAX_EDGE, MAX_SVG_BYTES, OPEN_BYTES, OPEN_FLOOR, SvgFonts,
+    SvgProvider, bounded, ceil_pixels, embedded_image, entity_expansion, parse, prolog,
+    root_is_svg, roxmltree,
+};
+use crate::tests::Bytes;
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const CLEAR: [u8; 4] = [0; 4];
+
+fn open(svg: &str) -> Result<Box<dyn Session>, ProviderError> {
+    SvgProvider::default().open(Box::new(Bytes(svg.as_bytes().to_vec())))
+}
+
+fn render(session: &mut dyn Session, target: DecodeTarget) -> Result<Frame, ProviderError> {
+    let description = session.describe()?;
+    let contract = OutputContract::for_request(&description, 0, target, 64 << 20)?;
+    let mut sink = FrameBuf::new(contract);
+    session.decode(&DecodeRequest { index: 0, target }, &mut sink)?;
+    sink.finish()
+}
+
+fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * frame.shape.width + x) * 4) as usize;
+    frame.pixels[at..at + 4].try_into().unwrap()
+}
+
+/// A red left half, sharp at the centre line, with a viewBox.
+const HALF: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="5" viewBox="0 0 100 50"><rect width="50" height="50" fill="#f00"/></svg>"##;
+
+#[test]
+fn svg_roots_are_recognised_after_any_prolog() {
+    let mut provider = SvgProvider::default();
+    assert_eq!(provider.info().id, SvgProvider::ID);
+    assert_eq!(provider.info().media, [MediaClass::Still]);
+    assert_eq!(provider.info().extensions, ["svg"]);
+    let claimed = |provider: &mut SvgProvider, head: &str| {
+        provider.probe(head.as_bytes(), None).unwrap() != ProbeResult::NOT_MINE
+    };
+    for head in [
+        HALF,
+        "\u{feff}  <?xml version=\"1.0\"?>\n<!-- a > comment -->\n<svg>",
+        "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"x>y\" [<!ENTITY a \"]>\">]><svg/>",
+        "<!DOCTYPE svg [<!-- don't ]> --><?pi it's ]>?><!ELEMENT svg ANY> ] ><svg/>",
+        "<svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\">",
+    ] {
+        assert!(claimed(&mut provider, head), "{head}");
+    }
+    for head in [
+        "<html><svg>",
+        "plain text",
+        "<?xml version=\"1.0\"?>",
+        "<!-- unterminated",
+        "<!DOCTYPE svg [",
+        "<!DOCTYPE svg [<!-- ]><svg> -->",
+        "<!DOCTYPE svg [%entities;]><svg/>",
+        "<!DOCTYPE svg [<!ATTLIST svg a CDATA \"x>y\">]><svg/>",
+        "<svg",
+        "<?xml",
+    ] {
+        assert!(!claimed(&mut provider, head), "{head}");
+    }
+}
+
+#[test]
+fn the_prolog_ends_where_roxmltree_starts_the_root() {
+    for text in [
+        "<!DOCTYPE svg [<!-- ]><svg> -->]><svg/>",
+        "<!DOCTYPE svg [<?pi ]><svg>?>]><svg/>",
+        "<!DOCTYPE svg [<!ENTITY a \"]><svg>\"><!ENTITY b '\"]>'>]><svg/>",
+        "<!DOCTYPE svg PUBLIC \"-//x//]>\" '[<svg>' [ ]><svg/>",
+        "<!DOCTYPE svg SYSTEM \"x>y\">  <!-- c --> <?p q?> <svg/>",
+        "<!DOCTYPE svg [<!ELEMENT svg ANY><!ATTLIST svg a CDATA #IMPLIED><!NOTATION n SYSTEM \"u\">]><svg/>",
+        "<!DOCTYPE svg [<!ENTITY % p \"x\"><!ENTITY e SYSTEM \"u\" NDATA n>]><svg/>",
+        "<!DOCTYPE svg [ <!-- don't --> ] ><svg/>",
+    ] {
+        let document = roxmltree::Document::parse_with_options(
+            text,
+            roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..roxmltree::ParsingOptions::default()
+            },
+        )
+        .unwrap();
+        let root = prolog(text.as_bytes()).unwrap().root;
+        assert_eq!(
+            text.len() - root.len(),
+            document.root_element().range().start,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn every_scale_renders_from_the_vectors_with_a_sharp_edge() {
+    let mut session = open(HALF).unwrap();
+    let description = session.describe().unwrap();
+    assert_eq!((description.width, description.height), (10, 5));
+    assert!(description.vector);
+    assert!(description.modes.full && description.modes.scaled && !description.modes.region);
+    assert_eq!(
+        (description.format, description.alpha),
+        (PixelFormat::Rgba8, AlphaMode::Straight)
+    );
+    assert_eq!(description.plays, PlayCount::ONCE);
+    assert!(description.frames.is_empty());
+    // The full render holds its band twice, drawn and written, and the
+    // scratch of drawing the rect.
+    assert_eq!(
+        Some(description.peak_working_set),
+        session.working_set(DecodeTarget::Full)
+    );
+    assert!((10 * 5 * 4 * 2..BAND_BYTES + FIXED_BYTES).contains(&description.peak_working_set));
+    assert_eq!(
+        session.working_set(DecodeTarget::Scaled(MAX_EDGE * 2)),
+        None
+    );
+    for target in [
+        DecodeTarget::Full,
+        DecodeTarget::Scaled(40),
+        DecodeTarget::Scaled(640),
+        DecodeTarget::Scaled(4),
+    ] {
+        let frame = render(&mut *session, target).unwrap();
+        let (width, height) = (frame.shape.width, frame.shape.height);
+        assert_eq!(width, 2 * height, "{target:?} keeps the aspect ratio");
+        // Above the native size too, the boundary columns are fully red and
+        // fully clear: a rendered edge, not an interpolated one.
+        assert_eq!(pixel(&frame, width / 2 - 1, height / 2), RED, "{target:?}");
+        assert_eq!(pixel(&frame, width / 2, height / 2), CLEAR, "{target:?}");
+    }
+    assert_eq!(
+        render(&mut *session, DecodeTarget::Scaled(640))
+            .unwrap()
+            .shape
+            .width,
+        640
+    );
+}
+
+#[test]
+fn intrinsic_sizes_round_up_and_huge_ones_are_bounded() {
+    let size = |svg: &str| {
+        let description = open(svg).unwrap().describe().unwrap();
+        (description.width, description.height)
+    };
+    let svg =
+        |attributes: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {attributes}/>"#);
+    assert_eq!(size(&svg(r#"width="10.2" height="3""#)), (11, 3));
+    assert_eq!(
+        size(&svg(r#"viewBox="0 0 30 20""#)),
+        (30, 20),
+        "the viewBox alone sizes it"
+    );
+    let (width, height) = size(&svg(r#"width="100000000" height="50000000""#));
+    assert_eq!((width, height), (5792, 2896));
+    assert!(u64::from(width) * u64::from(height) * 4 <= 64 << 20);
+    assert_eq!(size(&svg(r#"width="100000" height="1""#)), (MAX_EDGE, 1));
+    assert_eq!(bounded(4096, 4096), (4096, 4096));
+    assert_eq!(bounded(40_000, 30_000), (4729, 3547));
+    assert_eq!(bounded(1, u32::MAX), (1, MAX_EDGE));
+    assert_eq!(ceil_pixels(0.1), 1);
+    assert_eq!(ceil_pixels(f32::INFINITY), u32::MAX);
+    let mut session = open(HALF).unwrap();
+    assert_eq!(
+        render(&mut *session, DecodeTarget::Scaled(20_000)).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+    );
+    let request = |target| DecodeRequest { index: 0, target };
+    let mut sink = FrameBuf::new(
+        OutputContract::for_request(&session.describe().unwrap(), 0, DecodeTarget::Full, 1 << 20)
+            .unwrap(),
+    );
+    let edge = DecodeTarget::Scaled(MAX_EDGE * 2);
+    assert_eq!(
+        session.decode(&request(edge), &mut sink),
+        Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+    );
+    let region = DecodeTarget::Region(Region {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    });
+    assert_eq!(
+        session.decode(&request(region), &mut sink),
+        Err(ProviderError::Unsupported)
+    );
+    let second = DecodeRequest {
+        index: 1,
+        target: DecodeTarget::Full,
+    };
+    assert_eq!(
+        session.decode(&second, &mut sink),
+        Err(ProviderError::Unsupported)
+    );
+}
+
+/// What one pass of resvg draws, straight.
+fn one_pass(svg: &str, width: u32, height: u32) -> Vec<u8> {
+    let tree = parse(svg, SvgFonts::None).unwrap();
+    let mut whole = Pixmap::new(width, height).unwrap();
+    resvg::render(&tree, Transform::identity(), &mut whole.as_mut());
+    whole
+        .pixels()
+        .iter()
+        .flat_map(|pixel| {
+            let color = pixel.demultiply();
+            [color.red(), color.green(), color.blue(), color.alpha()]
+        })
+        .collect()
+}
+
+#[test]
+fn bands_render_the_same_pixels_as_one_pass() {
+    // Two bands of 1024 rows and one of 52: each row is drawn and written.
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="2100">
+        <defs><linearGradient id="g" x2="0" y2="1"><stop offset="0" stop-color="#08f"/><stop offset="1" stop-color="#f80" stop-opacity="0.5"/></linearGradient></defs>
+        <rect width="4096" height="2100" fill="url(#g)"/>
+        <circle cx="2048" cy="1024" r="900" fill="#0a0" fill-opacity="0.75"/>
+        <path d="M0 1023.5 L4096 1024.5" stroke="#000" stroke-width="3"/>
+    </svg>"##;
+    let mut session = open(svg).unwrap();
+    let working_set = session.working_set(DecodeTarget::Full).unwrap();
+    assert_eq!(working_set / (4096 * 4 * 2), 1024);
+    let frame = render(&mut *session, DecodeTarget::Full).unwrap();
+    assert!(
+        frame.pixels == one_pass(svg, 4096, 2100),
+        "banded output differs from one pass"
+    );
+    // Translucent groups draw through layers as large as their boxes, cut
+    // to five bands; these fit beside one band of all 1000 rows.
+    let layered = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1000">
+        <g opacity="0.5"><rect x="-500" y="-500" width="2200" height="2000" fill="#36c"/>
+        <circle cx="600" cy="500" r="450" fill="#c30"/></g>
+        <g opacity="0.25"><path d="M0 0 L1200 1000" stroke="#000" stroke-width="9"/></g></svg>"##;
+    assert_eq!(verdict(layered, DecodeTarget::Full), Ok(1000));
+    let mut session = open(layered).unwrap();
+    let frame = render(&mut *session, DecodeTarget::Full).unwrap();
+    assert!(
+        frame.pixels == one_pass(layered, 1200, 1000),
+        "layered bands differ from one pass"
+    );
+}
+
+/// The rows a band takes to render `svg` at `target`, or why it is
+/// refused, as decoding meets it before drawing anything.
+fn verdict(svg: &str, target: DecodeTarget) -> Result<u32, ProviderError> {
+    priced(svg, target).map(|(_, rows)| rows)
+}
+
+/// The nanoseconds rendering `svg` at `target` is priced at, however long,
+/// and the rows of its bands; refused only when its bands cannot fit.
+fn priced(svg: &str, target: DecodeTarget) -> Result<(u64, u32), ProviderError> {
+    let tree = super::deep(|| parse(svg, SvgFonts::None))?;
+    let (width, height) = super::intrinsic(&tree);
+    let size = match target {
+        DecodeTarget::Scaled(edge) => lt_format_api::vector_size(width, height, edge),
+        _ => (width, height),
+    };
+    let rows = super::deep(|| super::Render::plan(&tree, size).map(|render| render.rows));
+    if !matches!(rows, Err(ProviderError::LimitExceeded(Limit::Deadline))) {
+        let rows = rows?;
+        let nanos = super::deep(|| {
+            let transform = super::scale(&tree, size);
+            let mut plan = super::plan::plan(tree.root(), transform, size.0)?;
+            let bands = super::plan::Bands {
+                width: size.0,
+                rows,
+                count: size.1.div_ceil(rows),
+            };
+            plan.time(tree.root(), transform, bands, u64::MAX)
+        })?;
+        return Ok((nanos, rows));
+    }
+    Err(ProviderError::LimitExceeded(Limit::Deadline))
+}
+
+const DEADLINE: Result<u32, ProviderError> = Err(ProviderError::LimitExceeded(Limit::Deadline));
+
+#[test]
+fn layers_and_translucent_pixels_are_priced_past_the_deadline() {
+    // A thousand translucent groups over the whole target: each a layer
+    // allocated, cleared and composited, 16 s on one band.
+    let layers = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048">{}</svg>"#,
+        r#"<g opacity=".5"><rect width="2048" height="2048"/></g>"#.repeat(1000)
+    );
+    assert_eq!(verdict(&layers, DecodeTarget::Full), DEADLINE);
+    let mut session = open(&layers).unwrap();
+    assert_eq!(
+        render(&mut *session, DecodeTarget::Full).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::Deadline))
+    );
+    // A thousand translucent rectangles over it took 5.2 s: priced above
+    // that, within the budget.
+    let fills = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048">{}</svg>"#,
+        r#"<rect width="2048" height="2048" fill-opacity=".5"/>"#.repeat(1000)
+    );
+    let (nanos, rows) = priced(&fills, DecodeTarget::Full).unwrap();
+    assert_eq!(rows, 2048);
+    assert!(nanos >= 5_200_000_000, "{nanos}");
+}
+
+#[test]
+fn embedded_rasters_are_priced_for_every_use_that_decodes_them() {
+    // resvg decodes an embedded raster again for every use of it in every
+    // band: a thousand uses of a 1,024 pixel square PNG under 40 nested
+    // translucent groups took hours. Padding earns the document the open
+    // credit its raster needs.
+    let data = base64(&png(1024, 1024, RED));
+    let padding = format!(
+        "<!--{}-->",
+        "x".repeat(usize::try_from(MAX_SVG_BYTES / 4).unwrap())
+    );
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64">{padding}<defs><image id="i" width="64" height="64" xlink:href="data:image/png;base64,{data}"/></defs>{}{}{}</svg>"##,
+        r#"<g opacity=".99">"#.repeat(40),
+        r##"<use xlink:href="#i"/>"##.repeat(1000),
+        "</g>".repeat(40)
+    );
+    assert_eq!(verdict(&svg, DecodeTarget::Full), DEADLINE);
+    // One use decodes once a band.
+    let once = svg.replace(
+        &r##"<use xlink:href="#i"/>"##.repeat(1000),
+        r##"<use xlink:href="#i"/>"##,
+    );
+    let (nanos, _) = priced(&once, DecodeTarget::Full).unwrap();
+    assert!(nanos >= 1024 * 1024 * 4, "{nanos}");
+}
+
+#[test]
+fn merges_are_priced_for_each_input() {
+    // An `feMerge` copies and draws each input over the region: a thousand
+    // took 22 s at 1,024 pixels square.
+    let merge = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><filter id="m" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><feMerge>{}</feMerge></filter><rect width="1024" height="1024" filter="url(#m)"/></svg>"#,
+        r#"<feMergeNode in="SourceGraphic"/>"#.repeat(1000)
+    );
+    assert_eq!(verdict(&merge, DecodeTarget::Full), DEADLINE);
+}
+
+#[test]
+fn small_blurs_are_priced_as_the_iir_filter_resvg_runs() {
+    // A deviation below 2 runs as an IIR filter at about 450 ns a pixel:
+    // sixteen chained took 6 s at 1,024 pixels square.
+    let chain = |blurs: usize| r#"<feGaussianBlur stdDeviation="1"/>"#.repeat(blurs);
+    let one = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">{}</filter><rect width="1024" height="1024" fill="red" filter="url(#b)"/></svg>"#,
+        chain(16)
+    );
+    let (nanos, _) = priced(&one, DecodeTarget::Full).unwrap();
+    assert!(nanos >= 6_000_000_000, "{nanos}");
+    // Four squares of five down a tall page are blurred again by every band
+    // whose window reaches them: 15 s in the two bands they get, priced at
+    // 32 s. The old plan priced a blur at 64 ns a pixel and drew them in
+    // fourteen bands.
+    let groups: String = (0..4)
+        .map(|group| {
+            let top = group * 1024;
+            format!(
+                r#"<filter id="b{group}" filterUnits="userSpaceOnUse" x="0" y="{top}" width="1024" height="1024">{}</filter><rect y="{top}" width="1024" height="1024" fill="red" filter="url(#b{group})"/>"#,
+                chain(5)
+            )
+        })
+        .collect();
+    let tall = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="4096">{groups}</svg>"#
+    );
+    assert_eq!(verdict(&tall, DecodeTarget::Full), DEADLINE);
+}
+
+/// Three filters resvg 0.46 panics on when their layer is cut, each over a
+/// region of rows 700 to 900, behind a translucent group too large for one
+/// band: bands of 584 rows, whose windows never cut the filters.
+const FILTERS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2400">
+    <filter id="light" filterUnits="userSpaceOnUse" x="100" y="700" width="400" height="200"><feDiffuseLighting surfaceScale="8" lighting-color="#fd8"><fePointLight x="300" y="760" z="60"/></feDiffuseLighting></filter>
+    <filter id="shift" filterUnits="userSpaceOnUse" x="700" y="700" width="400" height="200"><feTurbulence baseFrequency="0.05" numOctaves="2" result="noise"/><feDisplacementMap in="SourceGraphic" in2="noise" scale="30" xChannelSelector="R" yChannelSelector="G"/></filter>
+    <filter id="sum" filterUnits="userSpaceOnUse" x="1300" y="700" width="400" height="200"><feFlood flood-color="#0c6" flood-opacity="0.6" result="flood"/><feComposite in="SourceGraphic" in2="flood" operator="arithmetic" k1="0.5" k2="0.5" k3="0.4" k4="0.1"/></filter>
+    <g opacity="0.5"><rect y="-2400" width="2048" height="7200" fill="#36c"/></g>
+    <g filter="url(#light)"><circle cx="300" cy="800" r="90" fill="#fff"/></g>
+    <g filter="url(#shift)"><rect x="760" y="730" width="280" height="140" fill="#c30"/></g>
+    <g filter="url(#sum)"><circle cx="1500" cy="800" r="90" fill="#93f"/></g>
+</svg>"##;
+
+#[test]
+fn filters_that_need_their_whole_region_render_in_bands_as_in_one_pass() {
+    // On a cut layer these primitives assert their inputs' sizes and the
+    // render panics; the bands are chosen so that no window cuts them.
+    assert_eq!(verdict(FILTERS, DecodeTarget::Full), Ok(584));
+    let mut session = open(FILTERS).unwrap();
+    let frame = render(&mut *session, DecodeTarget::Full).unwrap();
+    assert!(
+        frame.pixels == one_pass(FILTERS, 2048, 2400),
+        "banded filters differ from one pass"
+    );
+    // A region taller than bands within the band's budget hold uncut
+    // takes bands half its height, beside what the render leaves of the
+    // fixed budget. The band showing the region's bottom draws its layer
+    // from above the band, an offset tiny-skia 0.11 rounds a row low: the
+    // row below the region repeats its last, as one pass shows for a
+    // region starting above the target.
+    let tall = FILTERS.replace(
+        r#"x="100" y="700" width="400" height="200""#,
+        r#"x="100" y="100" width="400" height="2000""#,
+    );
+    assert_eq!(verdict(&tall, DecodeTarget::Full), Ok(1001));
+    let mut session = open(&tall).unwrap();
+    let frame = render(&mut *session, DecodeTarget::Full).unwrap();
+    let mut expected = one_pass(&tall, 2048, 2400);
+    let region = |row: usize| (row * 2048 + 100) * 4..(row * 2048 + 500) * 4;
+    expected.copy_within(region(2099), region(2100).start);
+    assert!(
+        frame.pixels == expected,
+        "banded tall filters differ from one pass"
+    );
+}
+
+#[test]
+fn nested_layers_keep_their_content_in_bands() {
+    // A layer two layers deep is fitted to a window from its parent's cut
+    // origin; cut twice, its content fell outside the band. Bands as tall
+    // as a third of the target hold every window: two bands here.
+    let nested = r##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="8000">
+        <g opacity="0.9"><g opacity="0.9"><g opacity="0.9">
+        <rect width="256" height="8000" fill="#36c"/>
+        <circle cx="128" cy="7000" r="100" fill="#c30"/>
+        <circle cx="128" cy="300" r="100" fill="#0a0"/>
+        </g></g></g></svg>"##;
+    let rows = verdict(nested, DecodeTarget::Full).unwrap();
+    assert!((2667..8000).contains(&rows), "{rows}");
+    let mut session = open(nested).unwrap();
+    let frame = render(&mut *session, DecodeTarget::Full).unwrap();
+    assert!(
+        frame.pixels == one_pass(nested, 256, 8000),
+        "nested layers differ from one pass"
+    );
+}
+
+#[test]
+fn bands_too_tall_for_their_budget_draw_on_the_fixed_budget() {
+    // Three nested translucent layers over a 2,048 pixel square hold
+    // 48 MiB uncut, more than the band's budget, and their windows need
+    // bands a third as tall as the layers and a row either side; such
+    // bands fit beside what the render leaves of the fixed budget.
+    let square = |edge: u32| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{edge}" height="{edge}">
+            <g opacity="0.9"><g opacity="0.9"><g opacity="0.9">
+            <rect width="{edge}" height="{edge}" fill="#36c"/>
+            <circle cx="{middle}" cy="{middle}" r="100" fill="#c30"/>
+            </g></g></g></svg>"##,
+            middle = edge / 2
+        )
+    };
+    let nested = square(2048);
+    assert_eq!(
+        verdict(&nested, DecodeTarget::Full),
+        Ok((2048 + 5_u32).div_ceil(3))
+    );
+    let mut session = open(&nested).unwrap();
+    let held = session.describe().unwrap().peak_working_set;
+    assert!(
+        (BAND_BYTES..BAND_BYTES + FIXED_BYTES).contains(&held),
+        "{held}"
+    );
+    let frame = render(&mut *session, DecodeTarget::Full).unwrap();
+    assert!(
+        frame.pixels == one_pass(&nested, 2048, 2048),
+        "nested layers differ from one pass"
+    );
+    // Twice as wide and as tall, its layers outgrow both budgets.
+    assert_eq!(
+        verdict(&square(4096), DecodeTarget::Full),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+}
+
+#[test]
+fn plots_and_dashed_grids_render_within_the_budget() {
+    // A waveform of 20,000 points two pixels wide crosses each row 10,000
+    // times; its sides are parallel, so it is priced at seconds, not the
+    // minutes every pair of its edges would cost.
+    let points: String = (0..20_000)
+        .map(|step| {
+            format!(
+                " L{:.2} {}",
+                10.0 + f64::from(step) * 0.1,
+                if step % 2 == 0 { 710 } else { 1290 }
+            )
+        })
+        .collect();
+    let wave = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048"><path d="M10 1000{points}" fill="none" stroke="navy" stroke-width="2"/></svg>"#
+    );
+    assert_eq!(verdict(&wave, DecodeTarget::Full), Ok(2048));
+    let lines: String = (0..100)
+        .map(|line| {
+            let at = (f64::from(line) + 0.5) * 20.48;
+            format!(r#"<path d="M{at:.2} 0V2048M0 {at:.2}H2048"/>"#)
+        })
+        .collect();
+    let grid = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048"><g stroke="#333" stroke-width="2" stroke-dasharray="4 4" fill="none">{lines}</g></svg>"##
+    );
+    assert_eq!(verdict(&grid, DecodeTarget::Full), Ok(2048));
+    // Hairlines draw without edges at all.
+    let hairlines = grid.replace(r#"stroke-width="2""#, r#"stroke-width="1""#);
+    assert!(
+        priced(&hairlines, DecodeTarget::Full).unwrap().0
+            < priced(&grid, DecodeTarget::Full).unwrap().0
+    );
+}
+
+fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::RgbaImage::from_pixel(width, height, image::Rgba(color))
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .unwrap();
+    bytes
+}
+
+pub(super) fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for group in bytes.chunks(3) {
+        let value = group.iter().enumerate().fold(0u32, |sum, (i, &byte)| {
+            sum | u32::from(byte) << (16 - 8 * i)
+        });
+        for i in 0..4 {
+            out.push(if i <= group.len() {
+                DIGITS[(value >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+fn image_svg(href: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="4"><image width="4" height="4" xlink:href="{href}"/></svg>"#
+    )
+}
+
+#[test]
+fn only_bounded_embedded_rasters_load_and_nothing_is_fetched() {
+    let directory = tempfile_dir();
+    let file = directory.join("page.png");
+    std::fs::write(&file, png(4, 4, RED)).unwrap();
+    let path = file.to_str().unwrap();
+    let nested = format!("data:image/svg+xml;base64,{}", base64(HALF.as_bytes()));
+    for href in [
+        path.to_owned(),
+        format!("file://{path}"),
+        "page.png".into(),
+        "https://example.invalid/page.png".into(),
+        nested,
+    ] {
+        let mut session = open(&image_svg(&href)).unwrap();
+        let frame = render(&mut *session, DecodeTarget::Full).unwrap();
+        assert!(
+            frame.pixels.iter().all(|&byte| byte == 0),
+            "{href} was loaded"
+        );
+    }
+    let inline = format!("data:image/png;base64,{}", base64(&png(4, 4, RED)));
+    let frame = render(&mut *open(&image_svg(&inline)).unwrap(), DecodeTarget::Full).unwrap();
+    assert_eq!(pixel(&frame, 1, 1), RED);
+    // A tiny PNG whose header claims a raster past the limits is dropped.
+    let mut bomb = png(1, 1, RED);
+    bomb[16..24].copy_from_slice(&[0, 0, 0x75, 0x30, 0, 0, 0x75, 0x30]);
+    let bomb = format!("data:image/png;base64,{}", base64(&bomb));
+    let frame = render(&mut *open(&image_svg(&bomb)).unwrap(), DecodeTarget::Full).unwrap();
+    assert!(frame.pixels.iter().all(|&byte| byte == 0));
+    let text = format!("data:text/plain;base64,{}", base64(b"not an image"));
+    assert!(render(&mut *open(&image_svg(&text)).unwrap(), DecodeTarget::Full).is_ok());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn embedded_rasters_are_sized_as_their_decoders_take_them() {
+    use crate::animated::fixtures::{self, Frame, LOSSY};
+    let kept = |bytes: Vec<u8>| embedded_image(Arc::new(bytes), &Mutex::default());
+    let raster = |kind: &ImageKind| {
+        let raster = super::plan::raster(kind).unwrap();
+        (raster.size, raster.bytes)
+    };
+    // A GIF decodes its first frame at that frame's size, whatever its
+    // screen's.
+    let frames = [
+        Frame::solid(0, 0, 64, 64, RED, 0),
+        Frame::solid(0, 0, 1, 1, RED, 0),
+    ];
+    let mut gif = fixtures::gif(1, 1, &frames, None);
+    assert_eq!(
+        raster(&kept(gif.clone()).unwrap()),
+        ((64, 64), 64 * 64 * 4 * 3 + super::plan::GIF_DECODER_BYTES)
+    );
+    let descriptor = gif
+        .windows(9)
+        .position(|bytes| bytes == [0x2c, 0, 0, 0, 0, 64, 0, 64, 0])
+        .unwrap();
+    gif[descriptor + 5..descriptor + 9].copy_from_slice(&[0x80, 0x3e, 0x80, 0x3e]);
+    assert!(kept(gif).is_none(), "a 16,000 pixel square first frame");
+    // A lossy WebP decodes its keyframe at the keyframe's own size, through
+    // planes and copies of its partitions.
+    let still = |keyframe: &[u8]| {
+        let mut body = b"WEBP".to_vec();
+        body.extend(fixtures::chunk(b"VP8X", &[0x10, 0, 0, 0, 2, 0, 0, 1, 0, 0]));
+        body.extend(fixtures::chunk(b"ALPH", &[0, 255, 255, 255, 255, 255, 255]));
+        body.extend_from_slice(keyframe);
+        fixtures::chunk(b"RIFF", &body)
+    };
+    let keyframe = crate::Keyframe {
+        size: (3, 2),
+        len: 24,
+        unbacked: 0,
+    };
+    assert_eq!(
+        raster(&kept(still(LOSSY)).unwrap()),
+        (
+            (3, 2),
+            3 * 2 * 4 * 5 + keyframe.decoding_bytes() + super::plan::WEBP_DECODER_BYTES
+        )
+    );
+    assert_eq!(
+        super::plan::raster(&kept(still(LOSSY)).unwrap()).map(|raster| raster.built),
+        Some(keyframe.decoding_bytes())
+    );
+    let mut huge = LOSSY.to_vec();
+    huge[14..18].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
+    assert!(
+        kept(still(&huge)).is_none(),
+        "a 16,383 pixel square keyframe"
+    );
+    // One declaring a partition its payload cannot fill holds that
+    // partition's buffer while decoding.
+    let starved = crate::vp8::tests::writer::declaring(3, 2, &[0xff_ffff], 0);
+    let starved = kept(still(&fixtures::chunk(b"VP8 ", &starved))).unwrap();
+    let built = super::plan::raster(&starved).unwrap().built;
+    assert!(built > 16 << 20, "{built}");
+    // A PNG loses the ICC profile png would inflate, and still draws.
+    let mut red = png(4, 4, RED);
+    let profile = [&9u32.to_be_bytes()[..], b"iCCP", b"profile\0\0", &[0; 4]].concat();
+    red.splice(33..33, profile);
+    let Some(ImageKind::PNG(data)) = kept(red.clone()) else {
+        panic!("the PNG was dropped");
+    };
+    assert_eq!(data.len(), red.len() - 21);
+    assert!(!data.windows(4).any(|window| window == b"iCCP"));
+    let inline = format!("data:image/png;base64,{}", base64(&red));
+    let frame = render(&mut *open(&image_svg(&inline)).unwrap(), DecodeTarget::Full).unwrap();
+    assert_eq!(pixel(&frame, 1, 1), RED);
+    let plain = png(4, 4, RED);
+    assert!(matches!(kept(plain.clone()), Some(ImageKind::PNG(data)) if *data == plain));
+}
+
+fn tempfile_dir() -> std::path::PathBuf {
+    let directory = std::env::temp_dir().join(format!("lt-svg-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+#[test]
+fn entity_and_reference_bombs_stop_before_they_grow() {
+    let laughs = r#"<?xml version="1.0"?><!DOCTYPE svg [
+        <!ENTITY a "lol"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;"><!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+        <!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;"><!ENTITY e "&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;">
+    ]><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><text>&e;</text></svg>"#;
+    assert!(matches!(open(laughs), Err(ProviderError::Corrupt(_))));
+    let wide = format!(
+        r#"<!DOCTYPE svg [<!ENTITY big "{}">]><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><desc>{}</desc></svg>"#,
+        "x".repeat(64 << 10),
+        "&big;".repeat(2048)
+    );
+    assert_eq!(
+        open(&wide).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+    // A comment in the internal subset may hold `]>` and an svg tag: the
+    // DOCTYPE still ends where roxmltree ends it, so the bound holds every
+    // entity and the document is refused before roxmltree expands any.
+    let commented = wide.replacen('[', "[<!-- ]><svg> -->", 1);
+    assert!(entity_expansion(commented.as_bytes()) > 2048 * (64 << 10));
+    assert_eq!(
+        open(&commented).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+    // Illustrator names its namespaces with entities; that stays readable.
+    let illustrator = r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [
+        <!ENTITY ns_svg "http://www.w3.org/2000/svg">]><svg xmlns="&ns_svg;" width="2" height="2"/>"#;
+    assert_eq!(open(illustrator).unwrap().describe().unwrap().width, 2);
+    assert_eq!(entity_expansion(b"<svg>&amp;&#38;</svg>"), 0);
+    // Two references to entities of a 23-byte DOCTYPE; `&amp;` is not one.
+    let flat = br#"<!DOCTYPE svg [<!ENTITY a "b">]><svg>&a;&amp;&a;</svg>"#;
+    assert_eq!(entity_expansion(flat), 2 * 23);
+    let nested = br#"<!DOCTYPE svg [<!ENTITY a "&b;">]><svg>&a;</svg>"#;
+    assert_eq!(entity_expansion(nested), 256 * 25);
+    // A quote in a comment opens no literal.
+    let quoted = br#"<!DOCTYPE svg [<!-- don't --><!ENTITY a "b">]><svg>&a;</svg>"#;
+    assert_eq!(entity_expansion(quoted), 37);
+    let mut uses = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1" height="1"><g id="l0"><rect width="1" height="1"/></g>"#,
+    );
+    for level in 1..=8 {
+        uses += &format!(r##"<g id="l{level}">"##);
+        uses += &format!(r##"<use xlink:href="#l{}"/>"##, level - 1).repeat(10);
+        uses += "</g>";
+    }
+    uses += "</svg>";
+    assert_eq!(
+        open(&uses).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+    // XML that would outgrow the credit is refused before it is built.
+    let dense = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg">{}</svg>"#,
+        "<g/>".repeat(1 << 20)
+    );
+    assert_eq!(
+        parse(&dense, SvgFonts::None).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+}
+
+/// A source of `len` bytes of spaces, or endless ones without a length.
+struct Spaces(Option<u64>);
+
+impl ByteSource for Spaces {
+    fn len(&self) -> Option<u64> {
+        self.0
+    }
+
+    fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        buf.fill(b' ');
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn documents_past_the_limits_or_outside_svg_are_refused() {
+    let mut provider = SvgProvider::default();
+    for source in [Spaces(Some(MAX_SVG_BYTES + 1)), Spaces(None)] {
+        assert!(matches!(
+            provider.open(Box::new(source)),
+            Err(ProviderError::LimitExceeded(Limit::ReadBytes))
+        ));
+    }
+    let invalid = provider.open(Box::new(Bytes(b"<svg \xff>".to_vec())));
+    assert!(matches!(invalid, Err(ProviderError::Corrupt(_))));
+    assert!(matches!(
+        open("<svg><g></svg>"),
+        Err(ProviderError::Corrupt(_))
+    ));
+    assert!(matches!(
+        open(r#"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="1"/>"#),
+        Err(ProviderError::Corrupt(_))
+    ));
+    assert!(matches!(open("<html/>"), Err(ProviderError::Unsupported)));
+    assert!(root_is_svg(HALF.as_bytes()));
+}
+
+#[test]
+fn text_draws_only_with_fonts_the_policy_allows() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><text x="2" y="28" font-size="30" font-family="serif">Ag</text></svg>"#;
+    let frame = render(&mut *open(svg).unwrap(), DecodeTarget::Full).unwrap();
+    assert!(
+        frame.pixels.iter().all(|&byte| byte == 0),
+        "no fonts, no text"
+    );
+    let system = SvgFonts::System.database();
+    assert!(
+        std::sync::Arc::ptr_eq(&system, &SvgFonts::System.database()),
+        "loaded once"
+    );
+    let mut session = SvgProvider::new(SvgFonts::System)
+        .open(Box::new(Bytes(svg.as_bytes().to_vec())))
+        .unwrap();
+    let frame = render(&mut *session, DecodeTarget::Full).unwrap();
+    assert_eq!(frame.pixels.len(), 64 * 32 * 4);
+    assert_eq!(SvgProvider::input_credit(10), OPEN_FLOOR + 80);
+    assert_eq!(SvgProvider::input_credit(MAX_SVG_BYTES), OPEN_BYTES);
+    assert_eq!(SvgProvider::input_credit(u64::MAX), OPEN_BYTES);
+}
+
+fn chain(levels: usize) -> String {
+    let mut svg =
+        String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs>"#);
+    for level in 0..levels {
+        svg += &format!(
+            r#"<pattern id="p{level}" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="url(#p{})"/></pattern>"#,
+            level + 1
+        );
+    }
+    svg + r#"</defs><rect width="64" height="64" fill="url(#p0)"/></svg>"#
+}
+
+#[test]
+fn documents_that_crash_usvg_or_resvg_are_refused_or_rendered_within_bounds() {
+    // usvg 0.46 recurses through a three-pattern cycle until the stack
+    // overflows, which aborts the process.
+    let cycle = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs>
+        <pattern id="a" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="url(#b)"/></pattern>
+        <pattern id="b" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="url(#c)"/></pattern>
+        <pattern id="c" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="url(#a)"/></pattern>
+        </defs><rect width="64" height="64" fill="url(#a)"/></svg>"#;
+    assert!(matches!(open(cycle), Err(ProviderError::Corrupt(_))));
+    // A chain of 500 patterns overflowed a 2 MiB stack in usvg; on its own
+    // thread it converts and renders. Past the nesting limit it is refused.
+    let mut session = open(&chain(500)).unwrap();
+    assert_eq!(
+        render(&mut *session, DecodeTarget::Full)
+            .unwrap()
+            .shape
+            .width,
+        64
+    );
+    drop(session);
+    assert_eq!(
+        open(&chain(520)).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+    // 1,000 nested isolated groups each hold a layer while drawing.
+    let nested = |depth: usize| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">{}<rect width="64" height="64"/>{}</svg>"#,
+            r#"<g isolation="isolate">"#.repeat(depth),
+            "</g>".repeat(depth)
+        )
+    };
+    let mut session = open(&nested(1000)).unwrap();
+    let frame = render(&mut *session, DecodeTarget::Full).unwrap();
+    assert!(pixel(&frame, 32, 32)[3] > 0);
+    assert_eq!(
+        open(&nested(1030)).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+    // A tile of a million pixels a side opens, but no render of it fits.
+    let tile = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs>
+        <pattern id="p" width="1000000" height="1000000" patternUnits="userSpaceOnUse"><rect width="1" height="1"/></pattern>
+        </defs><rect width="64" height="64" fill="url(#p)"/></svg>"#;
+    let mut session = open(tile).unwrap();
+    assert_eq!(
+        session.describe().unwrap().peak_working_set,
+        BAND_BYTES + FIXED_BYTES
+    );
+    assert_eq!(
+        session.working_set(DecodeTarget::Scaled(32)),
+        Some(BAND_BYTES + FIXED_BYTES)
+    );
+    assert_eq!(
+        render(&mut *session, DecodeTarget::Full).map(drop),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+}
+
+#[test]
+fn documents_whose_conversion_runs_away_are_refused_before_it_runs() {
+    let head = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100">"#;
+    let opened = |body: &str| open(&format!("{head}{body}</svg>")).err();
+    // usvg would follow these templates forever.
+    for body in [
+        r##"<pattern id="p1" xlink:href="#p2"/><pattern id="p2" xlink:href="#p3"/><pattern id="p3" xlink:href="#p2" width="2" height="2"><rect width="1" height="1"/></pattern><rect width="5" height="5" fill="url(#p1)"/>"##,
+        r##"<filter id="f1" xlink:href="#f2"><feFlood/></filter><filter id="f2" xlink:href="#f3"/><filter id="f3" xlink:href="#f2"><feFlood/></filter><rect width="5" height="5" filter="url(#f1)"/>"##,
+    ] {
+        assert_eq!(
+            opened(body),
+            Some(ProviderError::Corrupt("SVG references form a cycle".into()))
+        );
+    }
+    // A hundred copies of a thousand characters, from 3 KB of `tref`s.
+    let text = "ab ".repeat(333);
+    let trefs = r##"<tref xlink:href="#t"/>"##.repeat(100);
+    assert_eq!(
+        opened(&format!(
+            r#"<defs><text id="t">{text}</text></defs><text>{trefs}</text>"#
+        )),
+        Some(ProviderError::LimitExceeded(Limit::Memory))
+    );
+    // A cheap pattern ahead of a costly one with its id: usvg uses the last.
+    let cheap = r#"<pattern id="p" width="1" height="1"><rect width="1" height="1"/></pattern>"#;
+    let dear: String = (0..400)
+        .map(|x| format!(r#"<rect x="{x}" width="1" height="1"/>"#))
+        .collect();
+    let shapes: String = (0..800)
+        .map(|x| {
+            format!(
+                r#"<rect x="{}" width="1" height="1" fill="url(#p)"/>"#,
+                x % 100
+            )
+        })
+        .collect();
+    assert_eq!(
+        opened(&format!(
+            r#"<defs>{cheap}<pattern id="p" width="1" height="1">{dear}</pattern></defs>{shapes}"#
+        )),
+        Some(ProviderError::LimitExceeded(Limit::Memory))
+    );
+}
+
+#[test]
+fn text_usvg_could_never_finish_laying_out_is_refused_before_it_starts() {
+    // A glyph 5 * 10^20 along a segment 1.5 * 10^21 long: kurbo cannot narrow
+    // where it lies to the accuracy usvg 0.46 asks, and the conversion
+    // thread would never return.
+    let svg = |family: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" font-family="'{family}', serif"><defs><path id="p" d="M0 0 L1.5e21 0"/></defs><text font-size="10"><textPath href="#p" startOffset="5e20">a</textPath></text></svg>"##
+        )
+    };
+    let opened = |fonts: SvgFonts, family: &str| {
+        SvgProvider::new(fonts)
+            .open(Box::new(Bytes(svg(family).into_bytes())))
+            .map(drop)
+    };
+    // Without a face usvg places no glyph, so the document opens.
+    assert_eq!(opened(SvgFonts::None, "serif"), Ok(()));
+    // With a family of the system's that draws it, it is refused.
+    let system = SvgFonts::System.database();
+    let family = system
+        .faces()
+        .filter(|face| {
+            system
+                .with_face_data(face.id, |data, index| {
+                    ttf_parser::Face::parse(data, index)
+                        .is_ok_and(|face| face.glyph_index('a').is_some())
+                })
+                .unwrap_or(false)
+        })
+        .flat_map(|face| face.families.first())
+        .map(|(name, _)| name.clone())
+        .find(|name| !name.contains(['\'', '"', '&', '<']));
+    match family {
+        Some(family) => assert_eq!(
+            opened(SvgFonts::System, &family),
+            Err(ProviderError::LimitExceeded(Limit::Deadline)),
+            "{family}"
+        ),
+        None => assert_eq!(opened(SvgFonts::System, "serif"), Ok(())),
+    }
+}

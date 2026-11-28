@@ -182,11 +182,13 @@ mod tests {
             format: PixelFormat::Rgba8,
             alpha: AlphaMode::Opaque,
             frames: Vec::new(),
+            plays: lt_format_api::PlayCount::ONCE,
             page_count: 0,
             orientation: 0,
             icc_profile: None,
             color: lt_format_api::ColorInfo::default(),
             modes,
+            vector: false,
             peak_working_set: 0,
         }
     }

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use lt_core::pan_zoom::MovementConstraint;
 use lt_settings::native::{
-    DecodeError, LoadError, LoadOutcome, NativeSettings, SaveError, SettingIssue, SettingsFile,
-    UnreadableSettings,
+    DecodeError, ImageStandardSettings, LoadError, LoadOutcome, NativeSettings, SaveError,
+    SettingIssue, SettingsFile, UnreadableSettings,
 };
 use lt_settings::neeview::dry_run;
 use lt_settings::neeview::paths::{PathMap, PathStyle};
@@ -99,52 +99,19 @@ fn reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts() {
         (Kind::Bool, &json!(false), JsonAccess::Rw)
     );
     assert!(write.obsolete.is_none());
-    let animation = [
-        "Image.Standard.IsAnimatedGifEnabled",
-        "Image.Standard.IsAnimatedPngEnabled",
-        "Image.Standard.IsAnimatedWebpEnabled",
-    ];
-    for path in animation {
-        let flag = upstream(path);
-        assert_eq!(
-            (flag.value.kind, &flag.value.default, flag.json),
-            (Kind::Bool, &json!(true), JsonAccess::Rw),
-            "{path}"
-        );
-        assert!(flag.obsolete.is_none(), "{path}");
-    }
     assert_eq!(
         refused("[Archive.Zip]\nIsFileWriteAccessEnabled = true\n"),
         [unknown("Archive.Zip.IsFileWriteAccessEnabled")]
     );
-    let mut flags = refused(
-        "[Image.Standard]\nIsAnimatedGifEnabled = false\nIsAnimatedPngEnabled = false\nIsAnimatedWebpEnabled = false\n",
-    );
-    flags.sort();
-    let mut expected = animation.map(unknown);
-    expected.sort();
-    assert_eq!(flags, expected);
-    let plan = imported(&json!({
-        "Archive": { "Zip": { "IsFileWriteAccessEnabled": true } },
-        "Image": { "Standard": {
-            "IsAnimatedGifEnabled": false,
-            "IsAnimatedPngEnabled": false,
-            "IsAnimatedWebpEnabled": false
-        } }
-    }));
-    for path in ["Archive.Zip.IsFileWriteAccessEnabled"]
-        .into_iter()
-        .chain(animation)
-    {
-        assert!(plan.settings.values.contains_key(path), "{path}");
-        assert_eq!(reported(&plan, path), None, "{path}");
-    }
-    // The saved file never carries them, whatever else it holds.
+    let path = "Archive.Zip.IsFileWriteAccessEnabled";
+    let plan = imported(&json!({ "Archive": { "Zip": { "IsFileWriteAccessEnabled": true } } }));
+    assert!(plan.settings.values.contains_key(path));
+    assert_eq!(reported(&plan, path), None);
+    // The saved file never carries it, whatever else it holds.
     let mut changed = NativeSettings::default();
     changed.view_transforms.keep_scale = true;
     for settings in [NativeSettings::default(), changed] {
-        let file = saved(&settings);
-        assert!(!file.contains_key("Archive") && !file.contains_key("Image"));
+        assert!(!saved(&settings).contains_key("Archive"));
     }
 
     // Contract 2, read from old files and never written, with a setter that
@@ -273,4 +240,77 @@ fn reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts() {
         );
         assert!(!plan.settings.values.contains_key(path), "{path}");
     }
+}
+
+#[test]
+fn animation_switches_are_native_and_import_as_neeview_wrote_them() {
+    // Read and written upstream and on by default. Since #163 they are native
+    // settings too: `settings.toml` loads and saves them under their NeeView
+    // paths, and the import reads them as typed settings.
+    let animation = [
+        "Image.Standard.IsAnimatedGifEnabled",
+        "Image.Standard.IsAnimatedPngEnabled",
+        "Image.Standard.IsAnimatedWebpEnabled",
+    ];
+    for path in animation {
+        let flag = upstream(path);
+        assert_eq!(
+            (flag.value.kind, &flag.value.default, flag.json),
+            (Kind::Bool, &json!(true), JsonAccess::Rw),
+            "{path}"
+        );
+        assert!(flag.obsolete.is_none(), "{path}");
+    }
+    let on = ImageStandardSettings::default();
+    assert_eq!(NativeSettings::default().image_standard, on);
+    let off = ImageStandardSettings {
+        is_animated_gif_enabled: false,
+        is_animated_png_enabled: false,
+        is_animated_webp_enabled: false,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    std::fs::write(
+        &path,
+        "schema_version = 1\n[Image.Standard]\n\
+         default_source = 'neeview-46.3-image-standard-config'\n\
+         IsAnimatedGifEnabled = false\nIsAnimatedPngEnabled = false\nIsAnimatedWebpEnabled = false\n",
+    )
+    .unwrap();
+    let LoadOutcome::Primary(loaded) = SettingsFile::new(&path).load().unwrap() else {
+        panic!("the switches must load");
+    };
+    assert_eq!(loaded.image_standard, off);
+    let standard = saved(&loaded)["Image"]["Standard"].clone();
+    for path in animation {
+        let key = path.rsplit('.').next().unwrap();
+        assert_eq!(standard[key].as_bool(), Some(false), "{path}");
+    }
+    // Switched on, as by default, the file names none of them.
+    let standard = saved(&NativeSettings::default())["Image"]["Standard"].clone();
+    assert_eq!(
+        standard.as_table().unwrap().keys().collect::<Vec<_>>(),
+        ["default_source"]
+    );
+
+    let plan = imported(&json!({ "Image": { "Standard": {
+        "IsAnimatedGifEnabled": false,
+        "IsAnimatedPngEnabled": false,
+        "IsAnimatedWebpEnabled": false
+    } } }));
+    assert_eq!(plan.settings.image_standard(), off);
+    for path in animation {
+        assert!(plan.settings.values.contains_key(path), "{path}");
+        assert_eq!(reported(&plan, path), None, "{path}");
+    }
+    let plan = imported(&json!({ "Image": { "Standard": { "IsAnimatedPngEnabled": false } } }));
+    assert_eq!(
+        plan.settings.image_standard(),
+        ImageStandardSettings {
+            is_animated_png_enabled: false,
+            ..on
+        }
+    );
+    assert_eq!(imported(&json!({})).settings.image_standard(), on);
 }

@@ -213,24 +213,56 @@ impl FrameShape {
     }
 }
 
-/// GIF-style frame disposal.
+/// What happens to a frame's rectangle before the next frame draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Disposal {
     /// Leave the frame in place.
     None,
-    /// Clear to background.
+    /// Clear the rectangle to transparent black.
     Background,
-    /// Restore the previous frame.
+    /// Restore the rectangle as it was before the frame drew.
     Previous,
 }
 
-/// One animated-raster frame. The host clock advances frames.
+/// How a frame's pixels combine with the canvas below them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Blend {
+    /// Replace the canvas under the frame rectangle, alpha included.
+    Source,
+    /// Composite over the canvas with the frame's alpha.
+    Over,
+}
+
+/// One animated-raster frame as the provider composited it.
+///
+/// `decode` returns the whole canvas after the frame drew, so disposal and
+/// blend describe the source and the host never composites. The host clock
+/// advances frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FrameTiming {
-    /// Display time in milliseconds.
+    /// The delay the container declares, in milliseconds. The host applies
+    /// the display norms of RFC 163.
     pub delay_ms: u32,
     /// What happens before the next frame.
     pub disposal: Disposal,
+    /// How the frame combined with the canvas.
+    pub blend: Blend,
+}
+
+/// How many times an animation plays before it rests on its last frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlayCount {
+    /// Repeats until the host stops it.
+    Forever,
+    /// Plays this many times in total, at least once. A GIF loop count of
+    /// n plays n + 1 times; APNG `num_plays` and the WebP loop count are
+    /// already totals.
+    Times(u32),
+}
+
+impl PlayCount {
+    /// One play, the value a still reports.
+    pub const ONCE: Self = Self::Times(1);
 }
 
 /// Decode modes a session supports, mirroring the WIT `flags`.
@@ -269,6 +301,8 @@ pub struct Description {
     pub alpha: AlphaMode,
     /// Empty for a still; one entry per frame for animated raster.
     pub frames: Vec<FrameTiming>,
+    /// [`PlayCount::ONCE`] for a still.
+    pub plays: PlayCount,
     /// Zero unless the media class is `document`.
     pub page_count: u32,
     /// EXIF orientation 1..=8, or 0 when absent.
@@ -279,17 +313,25 @@ pub struct Description {
     pub color: ColorInfo,
     /// Supported decode targets.
     pub modes: DecodeModes,
+    /// Resolution-independent: a scaled target renders the whole image with
+    /// its longest edge at exactly the requested edge, above the native size
+    /// too. The native size is the intrinsic display size.
+    pub vector: bool,
     /// Peak bytes the provider needs beyond its output.
     pub peak_working_set: u64,
 }
+
+/// The most frames an animated raster may describe.
+pub const MAX_FRAMES: usize = 1 << 16;
 
 impl Description {
     /// Checks what an untrusted executor reported.
     ///
     /// # Errors
     ///
-    /// [`ProviderError::OutputRejected`] for an orientation outside 0..=8 or an
-    /// embedded ICC profile larger than [`MAX_ICC_PROFILE_BYTES`].
+    /// [`ProviderError::OutputRejected`] for an orientation outside 0..=8, an
+    /// embedded ICC profile larger than [`MAX_ICC_PROFILE_BYTES`], more than
+    /// [`MAX_FRAMES`] frames or a play count of zero.
     pub fn checked(self) -> Result<Self, ProviderError> {
         if self.orientation > 8 {
             return Err(ProviderError::OutputRejected(format!(
@@ -305,7 +347,22 @@ impl Description {
                 profile.len()
             )));
         }
+        if self.frames.len() > MAX_FRAMES {
+            return Err(ProviderError::OutputRejected(format!(
+                "{} frames exceed {MAX_FRAMES}",
+                self.frames.len()
+            )));
+        }
+        if self.plays == PlayCount::Times(0) {
+            return Err(ProviderError::OutputRejected("a play count of zero".into()));
+        }
         Ok(self)
+    }
+
+    /// Whether the host has more than one frame to advance through.
+    #[must_use]
+    pub fn is_animated(&self) -> bool {
+        self.frames.len() > 1
     }
 }
 
@@ -327,7 +384,8 @@ pub struct Region {
 pub enum DecodeTarget {
     /// The whole frame at native size.
     Full,
-    /// The whole frame with its longest edge at most this many pixels.
+    /// The whole frame with its longest edge at most this many pixels, or
+    /// exactly this many for a [`Description::vector`] source.
     Scaled(u32),
     /// A rectangle at native scale.
     Region(Region),
@@ -537,11 +595,13 @@ mod tests {
             format: PixelFormat::Rgba8,
             alpha: AlphaMode::Opaque,
             frames: Vec::new(),
+            plays: PlayCount::ONCE,
             page_count: 0,
             orientation,
             icc_profile,
             color: ColorInfo::default(),
             modes: DecodeModes::default(),
+            vector: false,
             peak_working_set: 0,
         };
         assert!(description(8, None).checked().is_ok());
@@ -559,5 +619,42 @@ mod tests {
             Err(ProviderError::OutputRejected(_))
         ));
         assert_eq!(PixelFormat::Cmyk8.bytes_per_pixel(), 4);
+    }
+
+    #[test]
+    fn frame_lists_and_play_counts_outside_the_contract_are_refused() {
+        let timing = FrameTiming {
+            delay_ms: 40,
+            disposal: Disposal::None,
+            blend: Blend::Over,
+        };
+        let description = |frames, plays| Description {
+            width: 1,
+            height: 1,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Straight,
+            frames: vec![timing; frames],
+            plays,
+            page_count: 0,
+            orientation: 0,
+            icc_profile: None,
+            color: ColorInfo::default(),
+            modes: DecodeModes::default(),
+            vector: false,
+            peak_working_set: 0,
+        };
+        let animated = description(MAX_FRAMES, PlayCount::Forever).checked();
+        assert!(animated.is_ok_and(|description| description.is_animated()));
+        assert!(!description(1, PlayCount::ONCE).is_animated());
+        assert!(description(2, PlayCount::Times(3)).checked().is_ok());
+        for refused in [
+            description(MAX_FRAMES + 1, PlayCount::Forever),
+            description(2, PlayCount::Times(0)),
+        ] {
+            assert!(matches!(
+                refused.checked(),
+                Err(ProviderError::OutputRejected(_))
+            ));
+        }
     }
 }

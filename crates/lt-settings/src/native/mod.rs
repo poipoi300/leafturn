@@ -78,6 +78,8 @@ pub struct NativeSettings {
     pub scroll_overlap_cue: bool,
     /// Slideshow playback settings (`[SlideShow]`).
     pub slide_show: SlideShowSettings,
+    /// Which animated image containers play.
+    pub image_standard: ImageStandardSettings,
 }
 
 /// Leafturn's `Look` table: the density preset and the look pack.
@@ -258,6 +260,31 @@ impl NestedArchiveSettings {
     }
 }
 
+/// NeeView's `Config.Image.Standard`, narrowed to what the reader honours.
+///
+/// A switched-off container shows its first frame and schedules no frame
+/// timer, which is `lt_format_host::animation::Playback::Still`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageStandardSettings {
+    /// `Image.Standard.IsAnimatedGifEnabled`: whether an animated GIF plays.
+    pub is_animated_gif_enabled: bool,
+    /// `Image.Standard.IsAnimatedPngEnabled`: whether an APNG plays.
+    pub is_animated_png_enabled: bool,
+    /// `Image.Standard.IsAnimatedWebpEnabled`: whether an animated WebP plays.
+    pub is_animated_webp_enabled: bool,
+}
+
+impl Default for ImageStandardSettings {
+    /// NeeView 46.3's `ImageStandardConfig` initialiser.
+    fn default() -> Self {
+        Self {
+            is_animated_gif_enabled: true,
+            is_animated_png_enabled: true,
+            is_animated_webp_enabled: true,
+        }
+    }
+}
+
 /// NeeView's `Config.Slider`, narrowed to what the reader honours.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SliderSettings {
@@ -366,6 +393,7 @@ impl Default for NativeSettings {
             strip: StripSettings::default(),
             scroll_overlap_cue: true,
             slide_show: SlideShowSettings::default(),
+            image_standard: ImageStandardSettings::default(),
         }
     }
 }

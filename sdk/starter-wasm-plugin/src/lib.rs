@@ -17,8 +17,8 @@ use lt::format::output::FrameSink;
 use lt::format::source::ByteSource;
 use lt::format::types::{
     AccessClass, AlphaMode, ColorInfo, ColorModel, DecodeModes, DecodeRequest, DecodeTarget,
-    Description, FrameShape, Limit, ListPage, MediaClass, PixelFormat, ProbeResult, ProviderError,
-    ProviderInfo, ReadError,
+    Description, FrameShape, Limit, ListPage, MediaClass, PixelFormat, PlayCount, ProbeResult,
+    ProviderError, ProviderInfo, ReadError,
 };
 
 /// The provider ID. It must equal `plugin.id` in `leafturn-plugin.toml`.
@@ -237,6 +237,7 @@ impl GuestSession for Image {
             format: header.format(),
             alpha: AlphaMode::Opaque,
             frames: Vec::new(),
+            plays: PlayCount::Times(1),
             page_count: 0,
             orientation: 0,
             icc_profile: None,
@@ -252,6 +253,7 @@ impl GuestSession for Image {
                 icc_cap_bytes: None,
             },
             modes: DecodeModes::FULL,
+            vector: false,
             peak_working_set: u64::from(CHUNK_BYTES) * 5,
         })
     }

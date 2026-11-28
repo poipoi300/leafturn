@@ -167,6 +167,7 @@ impl FaultSession {
             format: PixelFormat::Rgba8,
             alpha: AlphaMode::Opaque,
             frames: Vec::new(),
+            plays: lt_format_api::PlayCount::ONCE,
             page_count: 0,
             orientation: if self.mode == Mode::BadDescribe { 9 } else { 0 },
             icc_profile: None,
@@ -176,6 +177,7 @@ impl FaultSession {
                 scaled: false,
                 region: false,
             },
+            vector: false,
             peak_working_set: 0,
         }
     }

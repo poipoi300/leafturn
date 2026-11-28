@@ -1,0 +1,444 @@
+use std::cell::Cell;
+use std::sync::Arc;
+
+use lt_format_api::{AlphaMode, Blend, DecodeModes, Disposal, FrameShape, FrameSink, PixelFormat};
+
+use super::*;
+
+fn timing(delay_ms: u32) -> FrameTiming {
+    FrameTiming {
+        delay_ms,
+        disposal: Disposal::None,
+        blend: Blend::Over,
+    }
+}
+
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+fn description(delays: &[u32], plays: PlayCount) -> Description {
+    Description {
+        width: 2,
+        height: 2,
+        format: PixelFormat::Rgba8,
+        alpha: AlphaMode::Straight,
+        frames: delays.iter().copied().map(timing).collect(),
+        plays,
+        page_count: 0,
+        orientation: 0,
+        icc_profile: None,
+        color: lt_format_api::ColorInfo::default(),
+        modes: DecodeModes {
+            full: true,
+            ..DecodeModes::default()
+        },
+        vector: false,
+        peak_working_set: 0,
+    }
+}
+
+fn solid(index: usize) -> Frame {
+    Frame {
+        shape: FrameShape {
+            width: 2,
+            height: 2,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Straight,
+        },
+        pixels: vec![u8::try_from(index % 256).unwrap(); 16],
+    }
+}
+
+/// Follows every change from `start` and lists (instant, frame) pairs.
+fn changes(timeline: &Timeline, start: u64) -> Vec<(u64, usize)> {
+    let mut now = ms(start);
+    let mut seen = vec![(start, timeline.frame(now))];
+    while let Some(next) = timeline.next_change(now) {
+        now = next;
+        seen.push((millis(now), timeline.frame(now)));
+    }
+    seen
+}
+
+#[test]
+fn delays_at_or_below_ten_milliseconds_play_for_a_tenth_of_a_second() {
+    assert_eq!(display_delay(0), ms(100));
+    assert_eq!(display_delay(10), ms(100));
+    assert_eq!(display_delay(11), ms(11));
+    assert_eq!(display_delay(20), ms(20));
+    assert_eq!(display_delay(65_535), ms(65_535));
+}
+
+#[test]
+fn a_finite_animation_plays_its_count_then_rests_on_its_last_frame() {
+    let frames = [timing(100), timing(50), timing(200)];
+    let timeline = Timeline::new(&frames, PlayCount::Times(2), Playback::Playing, ms(1000));
+    assert_eq!(
+        changes(&timeline, 1000),
+        [
+            (1000, 0),
+            (1100, 1),
+            (1150, 2),
+            (1350, 0),
+            (1450, 1),
+            (1500, 2)
+        ]
+    );
+    assert_eq!(timeline.frame(ms(1099)), 0);
+    assert_eq!(timeline.frame(ms(1349)), 2);
+    assert!(!timeline.is_finished(ms(1699)));
+    assert!(timeline.is_finished(ms(1700)));
+    assert_eq!(
+        (timeline.frame(ms(99_999)), timeline.next_change(ms(99_999))),
+        (2, None)
+    );
+    assert_eq!(
+        timeline.frame(ms(0)),
+        0,
+        "before the start is the first frame"
+    );
+    assert_eq!(timeline.frame_count(), 3);
+    assert_eq!(timeline.playback(), Playback::Playing);
+}
+
+#[test]
+fn a_clock_near_its_end_saturates_instead_of_overflowing() {
+    let frames = [timing(20), timing(30)];
+    let end = ms(u64::MAX - 10);
+    let forever = Timeline::new(&frames, PlayCount::Forever, Playback::Playing, ms(0));
+    assert_eq!(forever.next_change(end), Some(ms(u64::MAX)));
+    assert_eq!(forever.upcoming(0, end, 3), [0, 1]);
+    let twice = Timeline::new(&frames, PlayCount::Times(2), Playback::Playing, ms(0));
+    assert_eq!(twice.next_change(end), None);
+    assert_eq!(twice.upcoming(1, end, 3), [1]);
+}
+
+#[test]
+fn a_forever_animation_wraps_with_the_display_norm_applied() {
+    let timeline = Timeline::new(
+        &[timing(0), timing(10)],
+        PlayCount::Forever,
+        Playback::Playing,
+        ms(0),
+    );
+    assert_eq!(timeline.frame(ms(99)), 0);
+    assert_eq!(timeline.frame(ms(100)), 1);
+    assert_eq!(timeline.frame(ms(200)), 0);
+    assert_eq!(timeline.next_change(ms(150)), Some(ms(200)));
+    assert_eq!(timeline.next_change(ms(1_000_050)), Some(ms(1_000_100)));
+    assert!(!timeline.is_finished(ms(u64::MAX / 2)));
+}
+
+#[test]
+fn pausing_holds_the_frame_and_playing_resumes_where_it_paused() {
+    let frames = [timing(100), timing(50), timing(200)];
+    let mut timeline = Timeline::new(&frames, PlayCount::ONCE, Playback::Playing, ms(0));
+    timeline.pause(ms(120));
+    assert_eq!(timeline.playback(), Playback::Paused);
+    assert_eq!(
+        (timeline.frame(ms(10_000)), timeline.next_change(ms(10_000))),
+        (1, None)
+    );
+    timeline.play(ms(10_000));
+    assert_eq!(timeline.next_change(ms(10_000)), Some(ms(10_030)));
+    assert_eq!(timeline.frame(ms(10_030)), 2);
+    timeline.toggle(ms(10_100));
+    assert_eq!(timeline.playback(), Playback::Paused);
+    timeline.pause(ms(10_200));
+    assert_eq!(
+        timeline.frame(ms(20_000)),
+        2,
+        "pausing twice holds the first pause"
+    );
+    timeline.toggle(ms(20_000));
+    assert_eq!(timeline.playback(), Playback::Playing);
+    assert!(timeline.is_finished(ms(30_000)));
+    timeline.pause(ms(30_000));
+    assert_eq!(
+        timeline.frame(ms(30_000)),
+        2,
+        "a finished pause rests on the last frame"
+    );
+    timeline.play(ms(40_000));
+    assert_eq!(
+        timeline.frame(ms(40_000)),
+        0,
+        "playing a finished animation starts over"
+    );
+}
+
+#[test]
+fn settings_and_reduced_motion_decide_how_a_page_starts() {
+    let on = AnimationSettings::default();
+    let gif_off = AnimationSettings { gif: false, ..on };
+    assert_eq!(
+        Playback::initial(on, Container::Gif, false),
+        Playback::Playing
+    );
+    assert_eq!(
+        Playback::initial(gif_off, Container::Gif, false),
+        Playback::Still
+    );
+    assert_eq!(
+        Playback::initial(on, Container::Gif, true),
+        Playback::Paused
+    );
+    assert_eq!(
+        Playback::initial(gif_off, Container::Gif, true),
+        Playback::Still
+    );
+    assert_eq!(
+        Playback::initial(gif_off, Container::Png, false),
+        Playback::Playing
+    );
+    let png_off = AnimationSettings { png: false, ..on };
+    let webp_off = AnimationSettings { webp: false, ..on };
+    assert!(!png_off.allows(Container::Png) && !webp_off.allows(Container::Webp));
+    let all_off = AnimationSettings {
+        gif: false,
+        png: false,
+        webp: false,
+    };
+    assert!(
+        all_off.allows(Container::Other),
+        "no setting names other containers"
+    );
+    assert_eq!(Container::sniff(b"GIF87a..."), Container::Gif);
+    assert_eq!(Container::sniff(b"GIF89a..."), Container::Gif);
+    assert_eq!(Container::sniff(b"\x89PNG\r\n\x1a\n...."), Container::Png);
+    assert_eq!(Container::sniff(b"RIFF\0\0\0\0WEBPVP8X"), Container::Webp);
+    assert_eq!(Container::sniff(b"RIFF\0\0\0\0AVI "), Container::Other);
+    assert_eq!(Container::sniff(b"RIFF"), Container::Other);
+
+    let frames = [timing(100), timing(100)];
+    let mut still = Timeline::new(&frames, PlayCount::Forever, Playback::Still, ms(0));
+    still.play(ms(5));
+    still.toggle(ms(5));
+    assert_eq!(
+        (
+            still.playback(),
+            still.frame(ms(500)),
+            still.next_change(ms(500))
+        ),
+        (Playback::Still, 0, None)
+    );
+    let mut paused = Timeline::new(&frames, PlayCount::Forever, Playback::Paused, ms(0));
+    assert_eq!(
+        (paused.frame(ms(500)), paused.next_change(ms(500))),
+        (0, None)
+    );
+    paused.play(ms(500));
+    assert_eq!(
+        paused.next_change(ms(500)),
+        Some(ms(600)),
+        "playing overrides reduced motion"
+    );
+    let single = Timeline::new(&frames[..1], PlayCount::Forever, Playback::Playing, ms(0));
+    assert_eq!(
+        single.playback(),
+        Playback::Still,
+        "one frame never animates"
+    );
+    assert_eq!(single.frame_count(), 1);
+    let empty = Timeline::new(&[], PlayCount::ONCE, Playback::Playing, ms(0));
+    assert_eq!((empty.frame_count(), empty.frame(ms(9))), (1, 0));
+}
+
+#[test]
+fn short_animations_are_indexed_and_long_or_large_ones_ring() {
+    assert_eq!(Residency::plan(INDEXED_FRAMES, 1 << 20), Residency::Indexed);
+    assert_eq!(Residency::plan(INDEXED_FRAMES + 1, 1), Residency::Ring);
+    assert_eq!(Residency::plan(2, 33 << 20), Residency::Ring);
+    assert_eq!(Residency::plan(usize::MAX, u64::MAX), Residency::Ring);
+}
+
+#[test]
+fn an_indexed_player_decodes_each_frame_once_and_keeps_every_frame() {
+    let clock = ManualClock::default();
+    let description = description(&[100, 100, 100], PlayCount::ONCE);
+    let mut player = Player::new(&description, Playback::Playing, &clock);
+    assert_eq!(player.store().residency(), Residency::Indexed);
+    let decoded = Cell::new(Vec::new());
+    let mut decode = |index| {
+        let mut seen = decoded.take();
+        seen.push(index);
+        decoded.set(seen);
+        Ok::<_, ProviderError>(solid(index))
+    };
+    let mut shown = Vec::new();
+    for _ in 0..5 {
+        let (index, frame) = player.frame(&mut decode).unwrap();
+        assert_eq!(frame.pixels[0], u8::try_from(index).unwrap());
+        shown.push(index);
+        clock.advance(ms(100));
+    }
+    assert_eq!(
+        shown,
+        [0, 1, 2, 2, 2],
+        "one play, then the last frame rests"
+    );
+    assert_eq!(
+        decoded.take(),
+        [0, 1, 2],
+        "the next frame decodes ahead, once"
+    );
+    assert_eq!(
+        (player.store().len(), player.store().resident_bytes()),
+        (3, 48)
+    );
+    assert!(player.take_released().is_empty());
+    assert_eq!(player.next_change(), None);
+    player.play();
+    assert_eq!(
+        player.frame(&mut decode).unwrap().0,
+        0,
+        "replays from resident frames"
+    );
+    assert!(decoded.take().is_empty());
+    let released = player.release();
+    assert_eq!(released.len(), 3);
+    assert!(player.store().is_empty());
+    assert_eq!(player.store().resident_bytes(), 0);
+}
+
+#[test]
+fn a_ring_player_keeps_its_slots_and_hands_back_evicted_frames() {
+    let clock = ManualClock::default();
+    let delays = [20; INDEXED_FRAMES + 6];
+    let description = description(&delays, PlayCount::Forever);
+    let mut player = Player::new(&description, Playback::Playing, &clock);
+    assert_eq!(player.store().residency(), Residency::Ring);
+    let decodes = Cell::new(0);
+    let mut returned = 0;
+    for step in 0..delays.len() + 2 {
+        let (index, _) = player
+            .frame(|index| {
+                decodes.set(decodes.get() + 1);
+                Ok::<_, ProviderError>(solid(index))
+            })
+            .unwrap();
+        assert_eq!(index, step % delays.len());
+        assert!(player.store().len() <= RING_SLOTS);
+        assert!(player.store().resident_bytes() <= RING_SLOTS as u64 * 16);
+        returned += player.take_released().len();
+        clock.advance(ms(20));
+    }
+    // Every frame once, the two after the start again when the loop wraps,
+    // and two decoded ahead of the last step.
+    assert_eq!(decodes.get(), delays.len() + 4);
+    assert_eq!(returned + player.store().len(), decodes.get());
+    assert_eq!(player.release().len(), RING_SLOTS);
+    assert_eq!(player.store().resident_bytes(), 0);
+}
+
+#[test]
+fn still_and_reduced_motion_players_request_frame_zero_without_a_timer() {
+    let clock = ManualClock::default();
+    let description = description(&[50, 50, 50], PlayCount::Forever);
+    let mut still = Player::new(&description, Playback::Still, &clock);
+    let mut paused = Player::new(&description, Playback::Paused, &clock);
+    for _ in 0..3 {
+        for player in [&mut still, &mut paused] {
+            let (index, _) = player
+                .frame(|index| {
+                    assert_eq!(index, 0, "only frame 0 is requested");
+                    Ok::<_, ProviderError>(solid(index))
+                })
+                .unwrap();
+            assert_eq!(index, 0);
+            assert_eq!(player.next_change(), None, "no timer to schedule");
+        }
+        clock.advance(ms(500));
+    }
+    still.play();
+    assert_eq!(still.next_change(), None, "the settings outrank a play");
+    paused.play();
+    assert_eq!(paused.next_change(), Some(clock.now() + ms(50)));
+    paused.toggle();
+    assert_eq!(paused.timeline().playback(), Playback::Paused);
+    paused.pause();
+    assert_eq!(paused.timeline().playback(), Playback::Paused);
+}
+
+#[test]
+fn a_failed_decode_keeps_the_frames_already_resident() {
+    let clock = ManualClock::default();
+    let description = description(&[50, 50, 50], PlayCount::Forever);
+    let mut player = Player::new(&description, Playback::Paused, &clock);
+    player
+        .frame(|index| Ok::<_, ProviderError>(solid(index)))
+        .unwrap();
+    player.play();
+    clock.advance(ms(50));
+    let failed = player.frame(|index| {
+        if index == 2 {
+            Err(ProviderError::Truncated)
+        } else {
+            Ok(solid(index))
+        }
+    });
+    assert_eq!(
+        failed.map(|(index, _)| index),
+        Err(ProviderError::Truncated)
+    );
+    assert!(player.store().get(0).is_some() && player.store().get(1).is_some());
+}
+
+#[test]
+fn stores_account_for_replaced_frames_and_shared_ones() {
+    let mut store = FrameStore::new(Residency::Ring);
+    assert!(store.insert(0, Arc::new(solid(0))).is_none());
+    assert!(store.insert(0, Arc::new(solid(1))).is_some());
+    assert_eq!(store.resident_bytes(), 16);
+    assert_eq!(store.retain(&[1]).len(), 1);
+    assert_eq!(store.resident_bytes(), 0);
+    let clock = SystemClock::default();
+    let first = clock.now();
+    assert!(clock.now() >= first);
+}
+
+struct Painted(u8);
+
+impl Session for Painted {
+    fn describe(&mut self) -> Result<Description, ProviderError> {
+        Ok(description(&[10, 10], PlayCount::Forever))
+    }
+
+    fn decode(
+        &mut self,
+        request: &DecodeRequest,
+        sink: &mut dyn FrameSink,
+    ) -> Result<(), ProviderError> {
+        sink.reserve(FrameShape {
+            width: 2,
+            height: 2,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Straight,
+        })?;
+        sink.write_rows(0, &[self.0 + u8::try_from(request.index).unwrap(); 16])?;
+        sink.commit()
+    }
+}
+
+#[test]
+fn frames_decode_against_their_description() {
+    let mut session = Painted(7);
+    let description = session.describe().unwrap();
+    let frame = decode_frame(&mut session, &description, 1, 16).unwrap();
+    assert_eq!(frame.pixels, [8; 16]);
+    assert!(matches!(
+        decode_frame(&mut session, &description, 2, 16),
+        Err(ProviderError::OutputRejected(_))
+    ));
+    assert!(matches!(
+        decode_frame(&mut session, &description, usize::MAX, 16),
+        Err(ProviderError::OutputRejected(_))
+    ));
+    assert_eq!(
+        decode_frame(&mut session, &description, 0, 15),
+        Err(ProviderError::LimitExceeded(
+            lt_format_api::Limit::OutputBytes
+        ))
+    );
+}

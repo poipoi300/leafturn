@@ -1,0 +1,227 @@
+//! The XML as usvg 0.46 builds its tree from it: the elements it keeps, the
+//! attributes it copies onto them, and the ids and `href` links it
+//! resolves between them.
+//!
+//! usvg keeps an element it knows, in no namespace or the SVG one, when it
+//! keeps the element's parent and reads its children: a `use` gets copies of
+//! what it names instead, and a `text` element reads only its spans
+//! (`tspan`, `a`, `tref` without its children, and `textPath` directly
+//! within the `text`). It copies an attribute in no namespace or the SVG,
+//! XLink or XML one, and reads the first of a name. Most links resolve by
+//! the last kept element with the id; a `use` or `tref` resolves by the
+//! first element of the XML with it, kept or not.
+
+use std::collections::{HashMap, HashSet};
+
+use lt_format_api::ProviderError;
+use resvg::usvg::roxmltree::{Document, Node, NodeId};
+
+use super::{SVG_NS, XLINK_NS, cycle};
+
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// The elements usvg 0.46 knows; it drops any other with its content.
+const ELEMENTS: [&str; 53] = [
+    "a",
+    "circle",
+    "clipPath",
+    "defs",
+    "ellipse",
+    "feBlend",
+    "feColorMatrix",
+    "feComponentTransfer",
+    "feComposite",
+    "feConvolveMatrix",
+    "feDiffuseLighting",
+    "feDisplacementMap",
+    "feDistantLight",
+    "feDropShadow",
+    "feFlood",
+    "feFuncA",
+    "feFuncB",
+    "feFuncG",
+    "feFuncR",
+    "feGaussianBlur",
+    "feImage",
+    "feMerge",
+    "feMergeNode",
+    "feMorphology",
+    "feOffset",
+    "fePointLight",
+    "feSpecularLighting",
+    "feSpotLight",
+    "feTile",
+    "feTurbulence",
+    "filter",
+    "g",
+    "image",
+    "line",
+    "linearGradient",
+    "marker",
+    "mask",
+    "path",
+    "pattern",
+    "polygon",
+    "polyline",
+    "radialGradient",
+    "rect",
+    "stop",
+    "style",
+    "svg",
+    "switch",
+    "symbol",
+    "text",
+    "textPath",
+    "tref",
+    "tspan",
+    "use",
+];
+
+/// Whether usvg copies an attribute in `namespace` onto its tree.
+pub(super) fn copied(namespace: Option<&str>) -> bool {
+    matches!(namespace, None | Some(SVG_NS | XLINK_NS | XML_NS))
+}
+
+/// An attribute as usvg reads it from its tree: the first in source order
+/// named `name` in no namespace or the SVG, XLink or XML one.
+pub(super) fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| attribute.name() == name && copied(attribute.namespace()))
+        .map(|attribute| attribute.value())
+}
+
+/// The name usvg parses `node` as, when it is an element usvg knows.
+pub(super) fn known<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    let name = node.tag_name().name();
+    (node.is_element()
+        && matches!(node.tag_name().namespace(), None | Some(SVG_NS))
+        && ELEMENTS.contains(&name))
+    .then_some(name)
+}
+
+/// The id a link names, read as usvg reads an IRI.
+fn iri(value: &str) -> Option<&str> {
+    svgtypes::IRI::from_str(value).ok().map(|iri| iri.0)
+}
+
+/// The id an element's `href` names in usvg's tree.
+pub(super) fn href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    iri(attribute(node, "href")?)
+}
+
+/// The id a `use` or `tref` names, which usvg reads from the XML,
+/// `xlink:href` before `href`.
+pub(super) fn xml_href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    iri(node
+        .attribute((XLINK_NS, "href"))
+        .or_else(|| node.attribute("href"))?)
+}
+
+/// What usvg's tree makes of a document.
+pub(super) struct Tree<'a, 'input> {
+    /// The elements usvg keeps.
+    pub kept: HashSet<NodeId>,
+    /// The `tref` elements usvg copies text into: those it keeps within a
+    /// `text` element.
+    pub trefs: HashSet<NodeId>,
+    /// usvg's links: each id to the last kept element with it.
+    pub links: HashMap<&'a str, Node<'a, 'input>>,
+    /// The first element of the XML with each id, which a `use` or `tref`
+    /// names, and the nodes usvg's search for it visits.
+    pub ids: HashMap<&'a str, (Node<'a, 'input>, u64)>,
+    /// Nodes in the XML, which a search for a missing id visits.
+    pub nodes: u64,
+}
+
+impl<'a, 'input> Tree<'a, 'input> {
+    pub(super) fn of(document: &'a Document<'input>) -> Self {
+        let mut kept = HashSet::new();
+        let mut trefs = HashSet::new();
+        // Each node with whether it lies within a `text` element.
+        let mut stack = vec![(document.root_element(), false)];
+        while let Some((node, textual)) = stack.pop() {
+            let Some(name) = known(node) else {
+                continue;
+            };
+            let span = matches!(name, "tspan" | "a" | "tref")
+                || (name == "textPath"
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parent.tag_name().name() == "text"));
+            if name == "style" || (textual && !span) {
+                continue;
+            }
+            kept.insert(node.id());
+            if textual && name == "tref" {
+                trefs.insert(node.id());
+            } else if name != "use" {
+                let textual = textual || name == "text";
+                stack.extend(node.children().map(|child| (child, textual)));
+            }
+        }
+        let mut links = HashMap::new();
+        let mut ids = HashMap::new();
+        let mut nodes = 0u64;
+        for node in document.descendants() {
+            nodes += 1;
+            if let Some(id) = node.attribute("id") {
+                ids.entry(id).or_insert((node, nodes));
+            }
+            if kept.contains(&node.id())
+                && let Some(id) = attribute(node, "id")
+            {
+                links.insert(id, node);
+            }
+        }
+        Self {
+            kept,
+            trefs,
+            links,
+            ids,
+            nodes,
+        }
+    }
+
+    /// Refuses a gradient, pattern or filter whose `href` templates loop.
+    ///
+    /// usvg follows a template chain while it stays within the element's
+    /// kind, and stops only at a link back to the element it started from
+    /// or to the element itself, so a chain that runs into a loop
+    /// elsewhere never ends. Every loop is refused; usvg could not use one
+    /// anyway. Only an element with an id can be named, or lie on a loop.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Corrupt`] for a chain that loops.
+    pub(super) fn templates_end(&self) -> Result<(), ProviderError> {
+        let kind = |node: Node| match node.tag_name().name() {
+            "linearGradient" | "radialGradient" => Some(0),
+            "pattern" => Some(1),
+            "filter" => Some(2),
+            _ => None,
+        };
+        // Elements whose chain is known to end.
+        let mut ending = HashSet::new();
+        for &start in self.links.values() {
+            let Some(own) = kind(start) else {
+                continue;
+            };
+            let mut walked = HashSet::from([start.id()]);
+            let mut node = start;
+            while let Some(&next) = href(node).and_then(|id| self.links.get(id)) {
+                if next == node || kind(next) != Some(own) || ending.contains(&next.id()) {
+                    break;
+                }
+                if !walked.insert(next.id()) {
+                    return Err(cycle());
+                }
+                node = next;
+            }
+            ending.extend(walked);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

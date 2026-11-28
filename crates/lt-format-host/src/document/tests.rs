@@ -150,6 +150,7 @@ impl Session for PagesSession {
             format: PixelFormat::Rgba8,
             alpha: AlphaMode::Opaque,
             frames: Vec::new(),
+            plays: lt_format_api::PlayCount::ONCE,
             page_count: self.0.count,
             orientation: 0,
             icc_profile: None,
@@ -159,6 +160,7 @@ impl Session for PagesSession {
                 scaled: true,
                 region: true,
             },
+            vector: false,
             peak_working_set: 0,
         })
     }

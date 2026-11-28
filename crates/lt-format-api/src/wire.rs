@@ -26,8 +26,9 @@ pub const WORKER_FD: i32 = 3;
 pub const WORKER_FD_ENV: &str = "LT_WORKER_FD";
 
 /// Native framing and format-message revision. Revision 4 adds scene grants
-/// and bounds. Peers must match this version even when using legacy messages.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// and bounds; revision 5 adds frame timing, play counts and vector stills.
+/// Peers must match this version even when using legacy messages.
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Bytes before the payload.
 pub const HEADER_BYTES: usize = 6;

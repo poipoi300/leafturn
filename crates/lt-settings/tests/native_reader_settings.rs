@@ -84,6 +84,10 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         strip: lt_settings::native::StripSettings::default(),
         scroll_overlap_cue: true,
         slide_show: lt_settings::native::SlideShowSettings::default(),
+        image_standard: lt_settings::native::ImageStandardSettings {
+            is_animated_png_enabled: false,
+            ..lt_settings::native::ImageStandardSettings::default()
+        },
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -1291,4 +1295,147 @@ fn settings_text_is_the_file_without_the_file_system() {
         NativeSettings::from_toml(&format!("{VERSION}[Unknown]\n")),
         Err(DecodeError::Validation(_))
     ));
+}
+
+#[test]
+fn native_animation_switches_are_sparse_and_nest_under_image() {
+    use lt_settings::native::ImageStandardSettings;
+
+    const SOURCE: &str = "default_source = 'neeview-46.3-image-standard-config'\n";
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    let load = |text: &str| {
+        fs::write(&path, format!("{VERSION}{text}")).unwrap();
+        file.load().map(|loaded| loaded.settings().image_standard)
+    };
+    // NeeView 46.3's `ImageStandardConfig` plays every container.
+    let defaults = ImageStandardSettings {
+        is_animated_gif_enabled: true,
+        is_animated_png_enabled: true,
+        is_animated_webp_enabled: true,
+    };
+    assert_eq!(ImageStandardSettings::default(), defaults);
+    assert_eq!(load("").unwrap(), defaults);
+    assert_eq!(
+        load(&format!("[Image.Standard]\n{SOURCE}")).unwrap(),
+        defaults
+    );
+    // An empty parent table is the parent of a known table, not a key.
+    assert_eq!(load("[Image]\n").unwrap(), defaults);
+
+    // The defaults leave the table with nothing but its source.
+    file.save(&NativeSettings::default()).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    let document: Table = text.parse().unwrap();
+    assert_eq!(
+        document["Image"]["Standard"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["default_source"]
+    );
+    assert_eq!(document["Image"].as_table().unwrap().len(), 1);
+
+    // Each switch is written alone, under its NeeView spelling, when it is off.
+    let off = |edit: fn(&mut ImageStandardSettings)| {
+        let mut flags = defaults;
+        edit(&mut flags);
+        flags
+    };
+    let cases: [(ImageStandardSettings, &str); 3] = [
+        (
+            off(|flags| flags.is_animated_gif_enabled = false),
+            "IsAnimatedGifEnabled",
+        ),
+        (
+            off(|flags| flags.is_animated_png_enabled = false),
+            "IsAnimatedPngEnabled",
+        ),
+        (
+            off(|flags| flags.is_animated_webp_enabled = false),
+            "IsAnimatedWebpEnabled",
+        ),
+    ];
+    for (image_standard, key) in cases {
+        let settings = NativeSettings {
+            image_standard,
+            ..NativeSettings::default()
+        };
+        file.save(&settings).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\n[Image.Standard]\n"), "{text}");
+        let document: Table = text.parse().unwrap();
+        let mut keys: Vec<_> = document["Image"]["Standard"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        let mut expected = vec!["default_source".to_owned(), key.to_owned()];
+        expected.sort();
+        assert_eq!(keys, expected, "{key}");
+        assert_eq!(
+            document["Image"]["Standard"][key],
+            Value::Boolean(false),
+            "{key}"
+        );
+        assert_eq!(file.load().unwrap().settings(), &settings, "{key}");
+    }
+
+    // Without the previous copy, a file that fails to load reports why.
+    fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    let issues = |text: &str| match load(text) {
+        Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) => issues,
+        other => panic!("{text:?} gave {other:?}"),
+    };
+    let unknown = |text: &str, expected: &str| {
+        let issues = issues(text);
+        assert!(
+            matches!(&issues[..], [SettingIssue::UnknownKey(key)] if key == expected),
+            "{text:?}: {issues:?}"
+        );
+    };
+    unknown(
+        &format!("[Image.Standard]\n{SOURCE}IsAspectRatioEnabled = true\n"),
+        "Image.Standard.IsAspectRatioEnabled",
+    );
+    unknown("[Image.Svg]\nIsEnabled = false\n", "Image.Svg.IsEnabled");
+    unknown(
+        &format!("[Image]\nIsMediaRepeat = false\n[Image.Standard]\n{SOURCE}"),
+        "Image.IsMediaRepeat",
+    );
+    for text in [
+        format!("[Image.Standard]\n{SOURCE}IsAnimatedGifEnabled = 1\n"),
+        "Image = 3\n".to_owned(),
+        "[Image]\nStandard = 'on'\n".to_owned(),
+    ] {
+        let issues = issues(&text);
+        assert!(
+            matches!(
+                &issues[..],
+                [SettingIssue::InvalidValue {
+                    table: "Image.Standard",
+                    ..
+                }]
+            ),
+            "{text:?}: {issues:?}"
+        );
+    }
+    let issues = issues("[Image.Standard]\nIsAnimatedGifEnabled = false\n");
+    assert!(
+        matches!(
+            &issues[..],
+            [SettingIssue::DefaultSource {
+                table: "Image.Standard",
+                expected: "neeview-46.3-image-standard-config"
+            }]
+        ),
+        "{issues:?}"
+    );
 }

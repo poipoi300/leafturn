@@ -1,10 +1,20 @@
-//! Built-in standard raster stills over the format provider contract.
+//! Built-in standard raster stills, animated rasters and SVG over the
+//! format provider contract.
 
+mod animated;
 mod ico;
 mod scaled_jpeg;
+mod svg;
 mod tiled_tiff;
+mod vp8;
+mod vp8l;
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+pub use animated::AnimatedProvider;
+#[cfg(feature = "fixtures")]
+pub use animated::fixtures;
+pub use svg::{MAX_SVG_BYTES, SvgFonts, SvgProvider};
+
+use std::io::{Read, Seek, SeekFrom};
 
 use image::metadata::Orientation;
 use image::{
@@ -211,9 +221,8 @@ impl FormatProvider for ImageProvider {
                 description
             }
             ImageFormat::WebP => {
-                let mut decoder = webp_decoder(&*source, MAX_METADATA_BYTES)?;
+                let (mut decoder, working) = webp_decoder(&*source, MAX_METADATA_BYTES)?;
                 let dimensions = decoder.dimensions();
-                let working = webp_working_set(dimensions, decoder.is_animated())?;
                 let orientation = orientation(decoder.exif_metadata().map_err(webp_error)?);
                 let (profile, icc_oversized) = if self.reader {
                     match decoder.icc_profile() {
@@ -420,6 +429,7 @@ fn describe(
             AlphaMode::Opaque
         },
         frames: Vec::new(),
+        plays: lt_format_api::PlayCount::ONCE,
         page_count: 0,
         orientation,
         icc_profile,
@@ -428,6 +438,7 @@ fn describe(
             full: true,
             ..DecodeModes::default()
         },
+        vector: false,
         peak_working_set,
     }
 }
@@ -468,38 +479,149 @@ fn raster_decoder(
     Ok(Box::new(decoder))
 }
 
-fn webp_working_set(dimensions: (u32, u32), animated: bool) -> Result<u64, ProviderError> {
-    // The animated decoder also holds a compositing canvas and decoded subframe.
-    let bytes = rgba_bytes(dimensions)? * if animated { 4 } else { 2 };
+/// What a WebP decode holds from start to end besides image-webp's buffers:
+/// the decoder's source reader, and image-webp's index of the known chunks,
+/// at most 11 entries in 416 bytes, 632 while it grows.
+const WEBP_READING_BYTES: u64 = CHUNK as u64 + (1 << 10);
+
+/// What the frame check or the lossless pre-scan holds beside that before
+/// the decode starts: a reader of its own, and the pre-scan's prefix codes,
+/// at most five of 3,136 symbols with the vectors holding them, 8,192 bytes.
+const WEBP_SCAN_BYTES: u64 = CHUNK as u64 + (12 << 10);
+
+/// What decoding a WebP still holds beyond its output. image-webp decodes
+/// into a buffer of its own: RGBA for an image with alpha, kept as the
+/// image, or three bytes a pixel, which an opaque image copies into RGBA;
+/// an animation's first frame decodes into RGBA of its own and onto a
+/// canvas beside that buffer. The lossless decoder adds its prefix codes. A
+/// `lossy` keyframe decodes beside that buffer, and its alpha after it,
+/// through RGBA kept as a plane beside the keyframe's YUV planes. Before
+/// the decode, the frame check and the pre-scan read beside the decoder.
+fn webp_working_set(
+    dimensions: (u32, u32),
+    animated: bool,
+    lossless: u64,
+    lossy: Option<Keyframe>,
+    alpha: bool,
+) -> Result<u64, ProviderError> {
+    let rgba = rgba_bytes(dimensions)?;
+    let buffers = if animated {
+        3 * rgba
+    } else if alpha {
+        rgba
+    } else {
+        rgba + rgba / 4 * 3
+    };
+    let mut bytes = buffers.saturating_add(lossless);
+    if let Some(keyframe) = lossy {
+        let pixels = keyframe.pixels();
+        let decoding = keyframe.decoding_bytes();
+        bytes = bytes.max(if animated {
+            // The canvas it composites onto, and the frame's alpha plane.
+            rgba + pixels + decoding
+        } else if alpha {
+            (4 * pixels + decoding).max(9 * pixels + keyframe.planes() + lossless)
+        } else {
+            3 * pixels + decoding
+        });
+    }
+    let bytes = WEBP_READING_BYTES.saturating_add(bytes.max(WEBP_SCAN_BYTES));
     if bytes > 128 << 20 {
         return Err(ProviderError::LimitExceeded(Limit::Memory));
     }
     Ok(bytes)
 }
 
+/// A lossy keyframe that image-webp decodes: its size, the length of its
+/// `VP8 ` payload, and the largest partition buffer it declares that the
+/// payload cannot fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Keyframe {
+    pub size: (u32, u32),
+    pub len: u32,
+    pub unbacked: u64,
+}
+
+/// image-webp's coefficient probability trees, 4,224 bytes, and its left
+/// borders, which it allocates again for every row.
+const VP8_FIXED_BYTES: u64 = 4_224 + 128;
+
+impl Keyframe {
+    fn pixels(self) -> u64 {
+        u64::from(self.size.0) * u64::from(self.size.1)
+    }
+
+    /// Its macroblocks across and down.
+    fn macroblocks(self) -> (u64, u64) {
+        (
+            u64::from(self.size.0.div_ceil(16)),
+            u64::from(self.size.1.div_ceil(16)),
+        )
+    }
+
+    /// The YUV planes image-webp decodes into, in whole macroblocks.
+    fn planes(self) -> u64 {
+        let (columns, rows) = self.macroblocks();
+        384 * columns * rows
+    }
+
+    /// image-webp's copies of the partitions. It reads the last into a
+    /// vector that doubles past its end, copies that into words and the
+    /// words again as it trims them, so they peak below twice the payload
+    /// beside the payload rounded up past a power of two. Or it allocates a
+    /// partition the payload cannot fill beside those before it, and fails.
+    pub(crate) fn partitions(self) -> u64 {
+        let len = u64::from(self.len);
+        (2 * len + (len + 1).next_power_of_two()).max(len + self.unbacked)
+    }
+
+    /// What image-webp 0.2.4 holds while it decodes the keyframe: fixed
+    /// tables, a macroblock state and border pixels a column, the planes, a
+    /// 30-byte state for every macroblock in a vector that doubles, the old
+    /// block beside the new as it grows, and the partitions.
+    pub(crate) fn decoding_bytes(self) -> u64 {
+        let (columns, rows) = self.macroblocks();
+        VP8_FIXED_BYTES
+            + u64::from(self.size.0)
+            + 46 * columns
+            + self.planes()
+            + 45 * (columns * rows).next_power_of_two().max(4)
+            + self.partitions()
+    }
+}
+
+/// A WebP decoder over `source` and the working set its decode needs.
 fn webp_decoder(
     source: &dyn ByteSource,
     limit: usize,
-) -> Result<WebPDecoder<SourceReader<'_>>, ProviderError> {
+) -> Result<(WebPDecoder<SourceReader<'_>>, u64), ProviderError> {
     let mut decoder = WebPDecoder::new(SourceReader::new(source, CHUNK)).map_err(webp_error)?;
     // image's ImageDecoder limits constrain dimensions only for WebP.
     // Set the codec's limit before asking it to allocate any metadata.
     decoder.set_memory_limit(limit);
-    webp_working_set(decoder.dimensions(), decoder.is_animated())?;
-    if decoder.is_animated() || decoder.is_lossy() {
-        check_webp_frame(source, decoder.dimensions(), decoder.is_animated())?;
-    }
-    Ok(decoder)
+    let (dimensions, animated) = (decoder.dimensions(), decoder.is_animated());
+    webp_working_set(dimensions, animated, 0, None, decoder.has_alpha())?;
+    let lossy = if animated || decoder.is_lossy() {
+        check_webp_frame(SourceReader::new(source, CHUNK), dimensions, animated)?
+    } else {
+        None
+    };
+    // That limit misses the lossless decoder, whose prefix codes a short
+    // stream can make huge, and the lossy one.
+    let lossless = vp8l::image_peak(SourceReader::new(source, CHUNK), dimensions)?;
+    let working = webp_working_set(dimensions, animated, lossless, lossy, decoder.has_alpha())?;
+    Ok((decoder, working))
 }
 
 /// The codec allocates the VP8 planes from the frame header before it checks
 /// that the frame agrees with the RIFF canvas used for the output budget.
-fn check_webp_frame(
-    source: &dyn ByteSource,
+/// Returns the keyframe it decodes, or nothing for an animation whose first
+/// frame is lossless.
+pub(crate) fn check_webp_frame(
+    mut input: impl Read + Seek,
     canvas: (u32, u32),
     animated: bool,
-) -> Result<(), ProviderError> {
-    let mut input = SourceReader::new(source, CHUNK);
+) -> Result<Option<Keyframe>, ProviderError> {
     let mut riff = [0; 12];
     input.read_exact(&mut riff).map_err(io_error)?;
     let mut end = 8 + u64::from(u32::from_le_bytes(riff[4..8].try_into().unwrap()));
@@ -510,7 +632,8 @@ fn check_webp_frame(
     while position + 8 <= end {
         let mut chunk = [0; 8];
         input.read_exact(&mut chunk).map_err(io_error)?;
-        let size = u64::from(u32::from_le_bytes(chunk[4..].try_into().unwrap()));
+        let len = u32::from_le_bytes(chunk[4..].try_into().unwrap());
+        let size = u64::from(len);
         position += 8 + size.next_multiple_of(2);
         if position > end {
             return Err(ProviderError::Truncated);
@@ -538,17 +661,21 @@ fn check_webp_frame(
         }
         if inside_frame && &chunk[..4] == b"VP8L" {
             // The lossless decoder validates the inner size before decoding.
-            return Ok(());
+            return Ok(None);
         }
         if (!animated || inside_frame) && &chunk[..4] == b"VP8 " {
             let mut header = [0; 10];
             if size < header.len() as u64 {
                 return Err(ProviderError::Truncated);
             }
+            let start = input.stream_position().map_err(io_error)?;
             input.read_exact(&mut header).map_err(io_error)?;
-            let extent = |at| u32::from(u16::from_le_bytes([header[at], header[at + 1]]) & 0x3fff);
-            return if (extent(6), extent(8)) == expected {
-                Ok(())
+            return if keyframe_size(&header) == Some(expected) {
+                Ok(Some(Keyframe {
+                    size: expected,
+                    len,
+                    unbacked: unbacked_partition(&mut input, start, len, &header)?,
+                }))
             } else {
                 Err(ProviderError::Corrupt(
                     "WebP frame and canvas dimensions differ".into(),
@@ -566,6 +693,48 @@ fn check_webp_frame(
         input.seek(SeekFrom::Start(position)).map_err(io_error)?;
     }
     Err(ProviderError::Corrupt("WebP has no VP8 frame".into()))
+}
+
+/// The largest partition buffer the `VP8 ` payload of `len` bytes at
+/// `start` in `input` declares but cannot fill, read on from its first
+/// bytes, `header`. As image-webp reads it, a payload cut short holds only
+/// what it holds.
+fn unbacked_partition(
+    input: &mut (impl Read + Seek),
+    start: u64,
+    len: u32,
+    header: &[u8],
+) -> Result<u64, ProviderError> {
+    let mut head = header.to_vec();
+    let rest = (vp8::HEAD_BYTES as u64).min(u64::from(len)) - head.len() as u64;
+    Read::take(&mut *input, rest)
+        .read_to_end(&mut head)
+        .map_err(io_error)?;
+    let Some(layout) = vp8::layout(&head) else {
+        return Ok(0);
+    };
+    let range = layout.sizes();
+    let mut sizes = Vec::new();
+    if !range.is_empty() && range.end <= u64::from(len) {
+        input
+            .seek(SeekFrom::Start(start + range.start))
+            .map_err(io_error)?;
+        Read::take(&mut *input, range.end - range.start)
+            .read_to_end(&mut sizes)
+            .map_err(io_error)?;
+    }
+    Ok(layout.unbacked(len, &sizes))
+}
+
+/// The size a lossy WebP keyframe declares in its `VP8 ` payload.
+/// image-webp sizes a frame's planes from it before comparing it with the
+/// size the container declared.
+fn keyframe_size(payload: &[u8]) -> Option<(u32, u32)> {
+    let extent = |at: usize| {
+        let bytes = payload.get(at..at + 2)?;
+        Some(u32::from(u16::from_le_bytes([bytes[0], bytes[1]]) & 0x3fff))
+    };
+    Some((extent(6)?, extent(8)?))
 }
 
 fn io_error(error: std::io::Error) -> ProviderError {
@@ -695,8 +864,11 @@ impl Session for ImageSession {
             return decode_jpeg_rows(decoder, width, sink);
         }
         let pixels = if self.format == ImageFormat::WebP {
-            let decoder = webp_decoder(&*self.source, MAX_METADATA_BYTES)?;
+            let (decoder, working) = webp_decoder(&*self.source, MAX_METADATA_BYTES)?;
             check_dimensions(decoder.dimensions(), expected)?;
+            if working > self.description.peak_working_set {
+                return Err(ProviderError::LimitExceeded(Limit::Memory));
+            }
             sink.reserve(shape)?;
             decode_webp(decoder)?
         } else {
@@ -844,12 +1016,97 @@ mod tests {
 
     #[test]
     fn first_frame_compositing_fits_the_working_set() {
+        let pixels = 4096 * 4096;
         assert_eq!(
-            webp_working_set((4096, 4096), true),
+            webp_working_set((4096, 4096), true, 0, None, false),
             Err(ProviderError::LimitExceeded(Limit::Memory))
         );
-        assert_eq!(webp_working_set((4096, 4096), false), Ok(128 << 20));
-        assert_eq!(webp_working_set((4096, 2048), true), Ok(128 << 20));
+        // An opaque still copies its three bytes a pixel into RGBA; one
+        // with alpha is decoded as RGBA and kept.
+        assert_eq!(
+            webp_working_set((4096, 4096), false, 0, None, false),
+            Ok(7 * pixels + WEBP_READING_BYTES)
+        );
+        assert_eq!(
+            webp_working_set((4096, 4096), false, 0, None, true),
+            Ok(4 * pixels + WEBP_READING_BYTES)
+        );
+        // An animation's first frame, its RGBA and the canvas.
+        assert_eq!(
+            webp_working_set((4096, 2048), true, 0, None, false),
+            Ok(12 * pixels / 2 + WEBP_READING_BYTES)
+        );
+        // A small image holds most while the pre-scan reads beside the
+        // decoder.
+        assert_eq!(
+            webp_working_set((1, 1), false, 77, None, true),
+            Ok(WEBP_READING_BYTES + WEBP_SCAN_BYTES)
+        );
+    }
+
+    #[test]
+    fn lossy_stills_count_what_decoding_them_holds() {
+        let keyframe = |size: (u32, u32), len| {
+            Some(Keyframe {
+                size,
+                len,
+                unbacked: 0,
+            })
+        };
+        // A 16-megapixel photo decodes within its two RGBA buffers, but its
+        // alpha, decoded beside the YUV planes, takes more than the limit.
+        let photo = keyframe((4096, 4096), 3_000_000);
+        assert_eq!(
+            webp_working_set((4096, 4096), false, 0, photo, false),
+            Ok(7 * 4096 * 4096 + WEBP_READING_BYTES)
+        );
+        assert_eq!(
+            webp_working_set((4096, 4096), false, 0, photo, true),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        );
+        // 30 by 20 pixels: two macroblocks a side.
+        let small = Keyframe {
+            size: (30, 20),
+            len: 1000,
+            unbacked: 0,
+        };
+        assert_eq!(small.planes(), 4 * 384);
+        assert_eq!(small.partitions(), 2000 + 1024);
+        assert_eq!(
+            small.decoding_bytes(),
+            VP8_FIXED_BYTES + 30 + 2 * 46 + 4 * 384 + 45 * 4 + 2000 + 1024
+        );
+        // A partition of a power of two grows its vector once more.
+        assert_eq!(keyframe((1, 1), 1024).unwrap().partitions(), 2048 + 2048);
+        // A partition the payload cannot fill is held beside the payload.
+        let starved = Keyframe {
+            unbacked: 16 << 20,
+            ..small
+        };
+        assert_eq!(starved.partitions(), 1000 + (16 << 20));
+        // 300 by 200 pixels, which hold more than the pre-scan does.
+        let large = Keyframe {
+            size: (300, 200),
+            len: 100_000,
+            unbacked: 0,
+        };
+        let (pixels, rgba) = (300 * 200, 300 * 200 * 4);
+        let decoding = large.decoding_bytes();
+        for (alpha, animated, keyframe, buffers) in [
+            (false, false, 3 * pixels + decoding, rgba + 3 * pixels),
+            (
+                true,
+                false,
+                (4 * pixels + decoding).max(9 * pixels + large.planes() + 77),
+                rgba,
+            ),
+            (true, true, rgba + pixels + decoding, 3 * rgba),
+        ] {
+            assert_eq!(
+                webp_working_set((300, 200), animated, 77, Some(large), alpha),
+                Ok(WEBP_READING_BYTES + keyframe.max(buffers + 77))
+            );
+        }
     }
 
     #[test]
@@ -883,12 +1140,19 @@ mod tests {
     fn lossy_webp_frames_must_match_the_budgeted_canvas() {
         // A generated flat 3 by 2 gray bitmap encoded as lossy WebP.
         let record = Bytes(b"RIFF\x24\0\0\0WEBPVP8 \x18\0\0\0\x30\x01\0\x9d\x01\x2a\x03\0\x02\0\0\xc0\x12\x25\xa4\0\x03\x70\0\xfe\xf1\xd3\x80\0".to_vec());
-        assert_eq!(check_webp_frame(&record, (3, 2), false), Ok(()));
+        assert_eq!(
+            check_webp_frame(Cursor::new(&record.0), (3, 2), false),
+            Ok(Some(Keyframe {
+                size: (3, 2),
+                len: 0x18,
+                unbacked: 0
+            }))
+        );
         assert!(matches!(
-            check_webp_frame(&record, (2, 2), false),
+            check_webp_frame(Cursor::new(&record.0), (2, 2), false),
             Err(ProviderError::Corrupt(_))
         ));
-        let image = decode_webp(webp_decoder(&record, MAX_METADATA_BYTES).unwrap()).unwrap();
+        let image = decode_webp(webp_decoder(&record, MAX_METADATA_BYTES).unwrap().0).unwrap();
         assert_eq!(image.dimensions(), (3, 2));
     }
 
@@ -1223,5 +1487,36 @@ mod tests {
                 "JPEG coding changed after open".into()
             ))
         );
+    }
+
+    #[test]
+    fn lossy_frames_declaring_partitions_past_their_payload_count_them() {
+        use crate::vp8::tests::writer::declaring;
+        let still = |payload: &[u8]| {
+            let mut chunk = b"VP8 ".to_vec();
+            chunk.extend(u32::try_from(payload.len()).unwrap().to_le_bytes());
+            chunk.extend(payload);
+            if payload.len() % 2 == 1 {
+                chunk.push(0);
+            }
+            let mut riff = b"RIFF".to_vec();
+            riff.extend(u32::try_from(chunk.len() + 4).unwrap().to_le_bytes());
+            riff.extend(b"WEBP");
+            riff.extend(chunk);
+            riff
+        };
+        let unbacked = |payload: &[u8]| {
+            check_webp_frame(Cursor::new(still(payload)), (16, 16), false)
+                .unwrap()
+                .unwrap()
+                .unbacked
+        };
+        // image-webp allocates seven partitions' worth of a 16 MiB size
+        // one at a time, failing at the first.
+        assert_eq!(unbacked(&declaring(16, 16, &[0xff_ffff; 7], 4)), 16 << 20);
+        assert_eq!(unbacked(&declaring(16, 16, &[2, 2, 2], 6)), 0);
+        // A payload whose sizes run past its end allocates none of them.
+        let cut = declaring(16, 16, &[0xff_ffff; 7], 0);
+        assert_eq!(unbacked(&cut[..cut.len() - 2]), 0);
     }
 }

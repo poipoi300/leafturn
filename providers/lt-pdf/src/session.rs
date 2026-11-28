@@ -195,6 +195,7 @@ impl Session for PdfSession {
             format: PixelFormat::Rgba8,
             alpha: AlphaMode::Opaque,
             frames: Vec::new(),
+            plays: lt_format_api::PlayCount::ONCE,
             page_count: self.pages,
             orientation: 0,
             icc_profile: None,
@@ -204,6 +205,7 @@ impl Session for PdfSession {
                 scaled: true,
                 region: true,
             },
+            vector: false,
             peak_working_set: u64::from(first.width)
                 .saturating_mul(u64::from(first.height))
                 .saturating_mul(8),

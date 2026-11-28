@@ -129,7 +129,11 @@ pub fn shape_into(value: api::FrameShape) -> wit::FrameShape {
 }
 
 fn timing_into(value: api::FrameTiming) -> wit::FrameTiming {
-    let api::FrameTiming { delay_ms, disposal } = value;
+    let api::FrameTiming {
+        delay_ms,
+        disposal,
+        blend,
+    } = value;
     wit::FrameTiming {
         delay_ms,
         disposal: match disposal {
@@ -137,6 +141,17 @@ fn timing_into(value: api::FrameTiming) -> wit::FrameTiming {
             api::Disposal::Background => wit::Disposal::Background,
             api::Disposal::Previous => wit::Disposal::Previous,
         },
+        blend: match blend {
+            api::Blend::Source => wit::Blend::Source,
+            api::Blend::Over => wit::Blend::Over,
+        },
+    }
+}
+
+fn plays_into(value: api::PlayCount) -> wit::PlayCount {
+    match value {
+        api::PlayCount::Forever => wit::PlayCount::Forever,
+        api::PlayCount::Times(times) => wit::PlayCount::Times(times),
     }
 }
 
@@ -147,11 +162,13 @@ pub fn description_into(value: api::Description) -> wit::Description {
         format,
         alpha,
         frames,
+        plays,
         page_count,
         orientation,
         icc_profile,
         color,
         modes,
+        vector,
         peak_working_set,
     } = value;
     let api::DecodeModes {
@@ -169,11 +186,13 @@ pub fn description_into(value: api::Description) -> wit::Description {
         format: format_into(format),
         alpha: alpha_into(alpha),
         frames: frames.into_iter().map(timing_into).collect(),
+        plays: plays_into(plays),
         page_count,
         orientation,
         icc_profile,
         color: color_info_into(color),
         modes: flags,
+        vector,
         peak_working_set,
     }
 }
@@ -372,16 +391,20 @@ mod tests {
                 api::FrameTiming {
                     delay_ms: 10,
                     disposal: api::Disposal::None,
+                    blend: api::Blend::Over,
                 },
                 api::FrameTiming {
                     delay_ms: 20,
                     disposal: api::Disposal::Background,
+                    blend: api::Blend::Source,
                 },
                 api::FrameTiming {
                     delay_ms: 30,
                     disposal: api::Disposal::Previous,
+                    blend: api::Blend::Over,
                 },
             ],
+            plays: api::PlayCount::Times(4),
             page_count: 5,
             orientation: 6,
             icc_profile: Some(vec![1, 2]),
@@ -397,9 +420,10 @@ mod tests {
                 scaled: false,
                 region: true,
             },
+            vector: false,
             peak_working_set: 7,
         };
-        let wit = description_into(description);
+        let wit = description_into(description.clone());
         assert_eq!(
             (
                 wit.width,
@@ -434,6 +458,19 @@ mod tests {
             color_model_into(api::ColorModel::Gray),
             wit::ColorModel::Gray
         ));
+        let blends: Vec<_> = wit.frames.iter().map(|frame| frame.blend as u8).collect();
+        assert_eq!(blends, [1, 0, 1]);
+        assert!(matches!(wit.plays, wit::PlayCount::Times(4)));
+        assert!(matches!(
+            plays_into(api::PlayCount::Forever),
+            wit::PlayCount::Forever
+        ));
+        assert!(!wit.vector);
+        let vector = description_into(api::Description {
+            vector: true,
+            ..description
+        });
+        assert!(vector.vector);
         for (format, alpha) in [
             (api::PixelFormat::Rgba8, api::AlphaMode::Opaque),
             (api::PixelFormat::Bgra8, api::AlphaMode::Straight),

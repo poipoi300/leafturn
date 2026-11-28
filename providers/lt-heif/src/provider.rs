@@ -469,6 +469,7 @@ impl FormatProvider for HeifProvider {
             format: PixelFormat::Rgba8,
             alpha,
             frames: Vec::new(),
+            plays: lt_format_api::PlayCount::ONCE,
             page_count: 0,
             orientation: 0,
             icc_profile,
@@ -486,6 +487,7 @@ impl FormatProvider for HeifProvider {
                 scaled: false,
                 region: true,
             },
+            vector: false,
             peak_working_set: peak_working_set(width, height),
         };
         Ok(Box::new(HeifSession {

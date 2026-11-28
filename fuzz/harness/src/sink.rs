@@ -9,7 +9,7 @@
 //! written, sampled when the buffer keeps a preview.
 
 use lt_format_api::{
-    AlphaMode, DecodeModes, DecodeTarget, Description, Disposal, ExpectedSize, FrameBuf,
+    AlphaMode, Blend, DecodeModes, DecodeTarget, Description, Disposal, ExpectedSize, FrameBuf,
     FrameShape, FrameSink, FrameTiming, OutputContract, PixelFormat, Region,
 };
 
@@ -56,9 +56,11 @@ fn description(input: &mut Input<'_>) -> Description {
             FrameTiming {
                 delay_ms: 100,
                 disposal: Disposal::None,
+                blend: Blend::Over,
             };
             usize::from(input.u8() % 4)
         ],
+        plays: lt_format_api::PlayCount::ONCE,
         page_count: u32::from(input.u8() % 4),
         orientation: input.u8() % 10,
         icc_profile: None,
@@ -68,6 +70,8 @@ fn description(input: &mut Input<'_>) -> Description {
             scaled: modes & 2 != 0,
             region: modes & 4 != 0,
         },
+        // A spare mode bit, so existing seeds keep their meaning.
+        vector: modes & 8 != 0,
         peak_working_set: 0,
     }
 }
