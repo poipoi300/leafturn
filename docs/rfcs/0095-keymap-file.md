@@ -228,22 +228,39 @@ reverses with the book. The editor checks that what it holds can be written
 before it takes the switch. Everything else is kept as saved: drag actions,
 tap-zone grid geometry, and the tap zones and gestures the user changed.
 
-*What a reading order changes.* The reading order a preset assumes trades each
-pair of page commands' keys, wheel directions and mouse-gesture defaults, so a
-saved gesture change that equals the other order's default is dropped as
-redundant, as a key is. Tap-zone defaults stay with their commands in both
-orders; tap assignments and the grid's geometry stay as saved. A zone bound to
-a reversible command, `page.next` for one, runs the opposite page command on a
-book that reads the other way when reversal is on, from the book's order at the
-time of the tap, as every reversible key does.
+*What a reading order changes.* The reading order a preset assumes trades the
+keys, wheel directions and mouse-gesture defaults that the preset gives to the
+two commands of a pair, the directional ones: Left and Right on the page turns,
+Type A's wheel and clicks, and the side keys of Leafturn's schemes. Keys that
+name a place or a step stay with their commands, among them the native
+Page Up and Page Down and the non-directional Space and Shift+Space. A saved
+gesture change that equals the other order's default is dropped as redundant,
+as a key is. Tap-zone defaults stay with their commands in both orders; tap
+assignments and the grid's geometry stay as saved. A zone bound to a reversible
+command, `page.next` for one, runs the opposite page command on a book that
+reads the other way when reversal is on, from the book's order at the time of
+the tap, as every reversible key does.
 
 *A look pack's keymap.* While a look pack's keymap is on (RFC 0170's
-`Look.ApplyKeymap`), the pack's keymap is the base: its preset sets the reading
-order and the scheme readers start from. The scheme chosen here applies over
-the pack's scheme wherever the pack's keymap names nothing, unless it is Type A,
-which is what a file with no choice means, and the user's own changes apply
-over both. The Settings page says so while the pack's keymap is on, so a
-choice that readers do not follow whole is not a surprise.
+`Look.ApplyKeymap`), readers build their keymap on one preset: the pack's
+reading order, and the scheme chosen here unless it is Type A, which is what a
+file with no choice means, in which case the pack's scheme. Three layers then
+decide a key, strongest first: the user's own entries, the pack's entries,
+and the preset's keys, whatever order the commands come in. A scheme's key
+never takes a trigger from a slot the pack's keymap or the user lists. The
+binding inspector credits a scheme's key to the preset, never to a file. The
+Settings page says so while the pack's keymap is on.
+
+*A choice the pack would take back.* A user entry for a slot that the pack's
+keymap also lists is kept when a preset switch makes it equal to the new
+preset's keys, as an entry of its own in `[Shortcuts]`, because dropping it
+would hand the slot to the pack. A `[Shortcuts]` slot a file lists stays as
+listed when it is read and written, even when it equals the preset's keys;
+`[DragActions]`, `[Gestures]`, `[TapZones]` and `[TapGrid]` still leave out
+what matches the defaults. Editing or switching drops an entry that equals the
+preset's keys and that no pack shadows, and Reset or Reset all removes it, which
+gives the slot to the pack. The binding inspector credits a listed slot's keys
+to the user's `keymap.toml` and the line that lists them.
 
 *Saving.* A write of `keymap.toml` that fails is reported in the footer, which
 then says "Not saved to" the file and why, instead of "Saved to". Choosing the

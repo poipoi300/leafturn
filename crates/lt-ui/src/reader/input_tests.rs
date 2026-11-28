@@ -2182,3 +2182,32 @@ fn sampling_toggles_on_n_and_on_shift_s_where_a_scheme_gives_n_away() {
     window.simulate_keystroke("n");
     window.read(|view, _| assert_eq!(view.transforms.filter, start));
 }
+
+#[test]
+fn a_bound_shift_s_is_left_to_its_command_even_when_that_runs_nowhere() {
+    use lt_input::{Resolution, ShortcutEditor, editor::first_slot};
+    let mut editor = ShortcutEditor::new(&Overrides::new(Preset::default())).unwrap();
+    editor
+        .bind(
+            first_slot(CommandId::NextBook),
+            "Shift+S".parse().unwrap(),
+            Resolution::Refuse,
+        )
+        .unwrap();
+    let mut app = TestApp::new();
+    // A reader with no other book declines the key, which must not switch
+    // the sampling instead.
+    let mut window = open(
+        &mut app,
+        options(
+            ReadOrder::RightToLeft,
+            settings(InputScheme::TypeA, PageReadOrder::RightToLeft),
+            editor.overrides(),
+        ),
+    );
+    let start = window.read(|view, _| view.transforms.filter);
+    window.simulate_keystroke("shift-s");
+    window.read(|view, _| assert_eq!(view.transforms.filter, start));
+    window.simulate_keystroke("n");
+    window.read(|view, _| assert_ne!(view.transforms.filter, start));
+}

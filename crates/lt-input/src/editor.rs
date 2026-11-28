@@ -9,6 +9,8 @@
 //! input that another slot or drag action lists is refused unless the caller
 //! resolves the conflict explicitly; nothing is ever moved silently.
 
+use std::collections::BTreeSet;
+
 use lt_command::{CommandId, CommandSpec, Preset, RetiredAlias};
 
 use crate::{
@@ -388,7 +390,9 @@ impl ShortcutEditor {
     /// An editor over `overrides`, validated and pruned against their preset.
     pub fn new(overrides: &Overrides) -> Result<Self, KeymapError> {
         let keymap = Keymap::new(overrides.base, overrides)?;
-        let overrides = overrides.pruned(&keymap);
+        // A shortcut slot the file lists stays: it may be one a look pack
+        // would take back.
+        let overrides = overrides.pruned_keeping(&keymap, |_| true);
         Ok(Self { overrides, keymap })
     }
 
@@ -625,11 +629,46 @@ impl ShortcutEditor {
     ///
     /// Returns the keymap's error and leaves the editor unchanged.
     pub fn set_preset(&mut self, preset: Preset) -> Result<bool, KeymapError> {
+        self.set_preset_preserving(preset, None)
+    }
+
+    /// [`Self::set_preset`] for a user whose readers also follow a look pack's
+    /// keymap, `pack`. A change to a slot that the pack changes too stays even
+    /// when it equals what the new preset gives, because dropping it would let
+    /// the pack take the slot back from a key the user chose. It is kept as an
+    /// entry of its own, which `keymap.toml` lists and Reset removes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the keymap's error and leaves the editor unchanged.
+    pub fn set_preset_preserving(
+        &mut self,
+        preset: Preset,
+        pack: Option<&Overrides>,
+    ) -> Result<bool, KeymapError> {
         if self.overrides.base == preset {
             return Ok(false);
         }
         let defaults = Keymap::preset(preset)?;
-        let overrides = self.overrides.clone().rebased(preset).pruned(&defaults);
+        let shadowed = |slot: Slot, mine: &[Assignment]| {
+            pack.and_then(|pack| pack.get(slot)).is_some_and(|theirs| {
+                theirs.len() != mine.len()
+                    || theirs
+                        .iter()
+                        .any(|other| mine.iter().all(|own| own.trigger != other.trigger))
+            })
+        };
+        let kept: BTreeSet<Slot> = self
+            .overrides
+            .iter()
+            .filter(|(slot, mine)| self.is_kept(*slot) || shadowed(*slot, mine))
+            .map(|(slot, _)| slot)
+            .collect();
+        let overrides = self
+            .overrides
+            .clone()
+            .rebased(preset)
+            .pruned_keeping(&defaults, |slot| kept.contains(&slot));
         let keymap = Keymap::new(preset, &overrides)?;
         // What the editor holds is what `keymap.toml` must be able to say.
         keymap_file::encode(&overrides)
@@ -637,6 +676,14 @@ impl ShortcutEditor {
         self.keymap = keymap;
         self.overrides = overrides;
         Ok(true)
+    }
+
+    /// Whether the user's entry for `slot` equals the preset's and is kept: a
+    /// choice a look pack's keymap could take back, as written in the file.
+    fn is_kept(&self, slot: Slot) -> bool {
+        self.overrides
+            .get(slot)
+            .is_some_and(|mine| self.keymap.is_default(slot, mine))
     }
 
     /// The preset the editor's changes are from.
@@ -1144,7 +1191,7 @@ impl ShortcutEditor {
 
     /// Takes `changed`, pruned, if its keymap builds.
     fn replace(&mut self, changed: &Overrides) -> Result<bool, KeymapError> {
-        let changed = changed.pruned(&self.keymap);
+        let changed = changed.pruned_keeping(&self.keymap, |slot| self.is_kept(slot));
         if changed == self.overrides {
             return Ok(false);
         }
@@ -1684,6 +1731,86 @@ mod tests {
                 assert_saves(&editor, &format!("{from:?} to {to:?}"));
             }
         }
+    }
+
+    /// A pack that gives `ZoomIn` a key of its own.
+    fn zoom_pack() -> Overrides {
+        let mut pack = Overrides::new(Preset::default());
+        pack.set(
+            first_slot(CommandId::ZoomIn),
+            vec![Assignment {
+                trigger: trigger("F9"),
+                argument: None,
+            }],
+        );
+        pack
+    }
+
+    #[test]
+    fn a_change_a_pack_shadows_stays_through_a_switch_the_file_and_edits() {
+        let zoom = first_slot(CommandId::ZoomIn);
+        let rotate = first_slot(CommandId::RotateRight);
+        let modern = preset(InputScheme::Modern, PageReadOrder::RightToLeft);
+        let mut editor = editor();
+        editor
+            .bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+            .unwrap();
+        assert!(
+            editor
+                .set_preset_preserving(modern, Some(&zoom_pack()))
+                .unwrap()
+        );
+        // The slot now equals Modern's, and stays as the user's entry.
+        assert!(editor.shortcut(zoom).modified);
+        assert!(editor.has_shortcut_changes());
+        assert_saves(&editor, "kept");
+        let text = keymap_file::encode(editor.overrides()).unwrap();
+        assert!(text.contains("view.zoom.in"), "{text}");
+        // A file with the entry loads with it.
+        let mut reloaded = ShortcutEditor::new(&keymap_file::decode(&text).unwrap()).unwrap();
+        assert!(reloaded.shortcut(zoom).modified);
+        // Other edits leave it.
+        reloaded
+            .bind(rotate, trigger("Shift+Q"), Resolution::Refuse)
+            .unwrap();
+        assert!(reloaded.shortcut(zoom).modified);
+        assert!(reloaded.reset(rotate).unwrap());
+        assert!(reloaded.shortcut(zoom).modified);
+        // Reset removes it, and the pack takes the slot back.
+        assert!(reloaded.reset(zoom).unwrap());
+        assert!(!reloaded.has_shortcut_changes());
+        assert!(
+            !keymap_file::encode(reloaded.overrides())
+                .unwrap()
+                .contains("view.zoom.in")
+        );
+        // So does Reset all.
+        assert!(editor.reset_all().unwrap());
+        assert!(!editor.has_shortcut_changes());
+    }
+
+    #[test]
+    fn without_a_shadowing_pack_a_redundant_change_still_goes() {
+        let zoom = first_slot(CommandId::ZoomIn);
+        let modern = preset(InputScheme::Modern, PageReadOrder::RightToLeft);
+        let silent = Overrides::new(Preset::default());
+        for pack in [None, Some(&silent)] {
+            let mut editor = editor();
+            editor
+                .bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+                .unwrap();
+            editor.set_preset_preserving(modern, pack).unwrap();
+            assert!(!editor.has_shortcut_changes());
+        }
+        // A pack that sets the slot to the same keys shadows nothing.
+        let mut same = Overrides::new(Preset::default());
+        let mut editor = editor();
+        editor
+            .bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+            .unwrap();
+        same.set(zoom, editor.keymap().assignments(zoom).to_vec());
+        editor.set_preset_preserving(modern, Some(&same)).unwrap();
+        assert!(!editor.has_shortcut_changes());
     }
 
     #[test]

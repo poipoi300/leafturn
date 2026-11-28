@@ -256,7 +256,8 @@ impl KeymapLocations {
     }
 }
 
-/// The document for `overrides`, without entries that match the defaults.
+/// The document for `overrides`, without drag actions, gestures, tap zones
+/// and a grid that match the defaults. A shortcut slot is written as it is.
 ///
 /// # Errors
 ///
@@ -273,7 +274,9 @@ pub fn encode(overrides: &Overrides) -> Result<String, EncodeError> {
         }
         other => EncodeError::Keymap(other),
     })?;
-    let pruned = overrides.pruned(&defaults);
+    // A shortcut slot written stays, even when it equals the preset: it says
+    // the user chose it, which a look pack's keymap would otherwise undo.
+    let pruned = overrides.pruned_keeping(&defaults, |_| true);
 
     let mut shortcuts = Table::new();
     for (slot, assignments) in pruned.iter() {
@@ -401,7 +404,8 @@ fn insert_slot_array(section: &mut Table, slot: Slot, values: Vec<Value>) {
     }
 }
 
-/// The overrides a document holds, pruned against its preset.
+/// The overrides a document holds, drag actions, gestures, tap zones and grid
+/// pruned against its preset. A shortcut slot it lists stays as listed.
 ///
 /// # Errors
 ///
@@ -489,7 +493,7 @@ pub fn decode(text: &str) -> Result<Overrides, DecodeError> {
     }
 
     Keymap::new(base, &overrides)?;
-    Ok(overrides.pruned(&defaults))
+    Ok(overrides.pruned_keeping(&defaults, |_| true))
 }
 
 fn optional_table(document: &mut Table, key: &str) -> Result<Option<Table>, DecodeError> {

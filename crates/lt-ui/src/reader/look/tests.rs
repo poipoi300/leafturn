@@ -17,7 +17,7 @@ use super::*;
 use crate::reader::{
     ReaderOptions,
     settings::SettingsModel,
-    tests::{listed, page},
+    tests::{indices, listed, page},
     theme::BUILT_IN_FILE,
     token_inspector::Region,
 };
@@ -717,4 +717,97 @@ fn a_personal_key_survives_switching_to_a_scheme_that_gives_it_under_a_type_a_pa
     let window = layer(&mut app, Overrides::new(pack), Overrides::new(type_a));
     assert_eq!(runs(&window, "WheelDown"), Some(CommandId::NextPage));
     assert_eq!(runs(&window, "Ctrl+WheelUp"), None);
+}
+
+#[test]
+fn a_pack_binding_outranks_the_chosen_schemes_default_whatever_the_roster_order() {
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::editor::first_slot;
+    let key = |text: &str| Assignment {
+        trigger: text.parse().unwrap(),
+        argument: None,
+    };
+    // Vim gives H to the left turn, which comes before the history panel in
+    // the roster, and the pack gives H and F9 to the history panel.
+    let mut pack = Overrides::new(Preset::default());
+    pack.set(
+        first_slot(CommandId::ToggleHistory),
+        vec![key("H"), key("F9")],
+    );
+    let vim = Preset {
+        scheme: InputScheme::Vim,
+        order: PageReadOrder::RightToLeft,
+    };
+    let mut app = TestApp::new();
+    let window = layer(&mut app, pack.clone(), Overrides::new(vim));
+    assert_eq!(runs(&window, "H"), Some(CommandId::ToggleHistory));
+    assert_eq!(runs(&window, "F9"), Some(CommandId::ToggleHistory));
+    // The scheme's other keys are in force, and the reader's preset is the
+    // scheme's, in the pack's reading order.
+    assert_eq!(runs(&window, "L"), Some(CommandId::PageRight));
+    assert_eq!(runs(&window, "Left"), Some(CommandId::PageLeft));
+    assert_eq!(runs(&window, "Ctrl+H"), None);
+    window.read(|view, _| assert_eq!(view.input().settings().preset, vim));
+
+    // A pack of another scheme and order: the order is the pack's, the
+    // scheme the user's, and the pack's own entry still wins.
+    let mut pack = Overrides::new(Preset {
+        scheme: InputScheme::TypeB,
+        order: PageReadOrder::LeftToRight,
+    });
+    pack.set(first_slot(CommandId::ToggleHistory), vec![key("H")]);
+    let mpv = Preset {
+        scheme: InputScheme::Mpv,
+        order: PageReadOrder::RightToLeft,
+    };
+    let window = layer(&mut app, pack, Overrides::new(mpv));
+    window.read(|view, _| {
+        assert_eq!(
+            view.input().settings().preset,
+            Preset {
+                scheme: InputScheme::Mpv,
+                order: PageReadOrder::LeftToRight,
+            }
+        );
+    });
+    assert_eq!(runs(&window, "H"), Some(CommandId::ToggleHistory));
+    assert_eq!(runs(&window, "Backspace"), Some(CommandId::ResetView));
+}
+
+#[test]
+fn an_unbound_shift_arrow_stays_unbound_under_a_type_a_pack() {
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::{ShortcutEditor, editor::first_slot};
+    for scheme in [InputScheme::Modern, InputScheme::Mpv] {
+        let preset = Preset {
+            scheme,
+            order: PageReadOrder::RightToLeft,
+        };
+        let mut editor = ShortcutEditor::new(&Overrides::new(preset)).unwrap();
+        editor
+            .unbind(
+                first_slot(CommandId::NextOnePage),
+                "Shift+Left".parse().unwrap(),
+            )
+            .unwrap();
+        let mut app = TestApp::new();
+        let mut window = layer(
+            &mut app,
+            Overrides::new(Preset::default()),
+            editor.overrides().clone(),
+        );
+        window.read(|view, _| assert_eq!(view.input().settings().preset.scheme, scheme));
+        let before = window.read(|view, _| indices(view));
+        window.simulate_keystroke("shift-left");
+        app.run_until_parked();
+        assert_eq!(window.read(|view, _| indices(view)), before, "{scheme:?}");
+        // Its partner is still the keymap's.
+        window.simulate_keystroke("shift-right");
+        app.run_until_parked();
+        assert_eq!(window.read(|view, _| indices(view)), before, "{scheme:?}");
+        assert_eq!(
+            runs(&window, "Shift+Right"),
+            Some(CommandId::PreviousOnePage)
+        );
+    }
 }

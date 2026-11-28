@@ -5042,7 +5042,16 @@ fn a_failed_keymap_write_is_reported_and_retried_by_choosing_again() {
     let (line, alert) = footer(&window);
     assert!(line.starts_with("Not saved to"), "{line}");
     let alert = alert.expect("an alert");
-    assert!(alert.contains("Could not save the shortcuts"), "{alert}");
+    // The alert as drawn says it once: what failed, why, and how to retry.
+    let drawn = window.update(|view, _, cx| {
+        let palette = Palette::new(&view.theme);
+        node(view.save_alert(palette, cx).expect("the footer draws it"))
+    });
+    assert_eq!(drawn.role, Some(Role::Alert));
+    assert_eq!(drawn.name, alert);
+    for part in ["Could not save the shortcuts", "Choose again to retry"] {
+        assert_eq!(alert.matches(part).count(), 1, "{alert}");
+    }
     assert!(alert.contains(&failure), "{alert}");
     assert_eq!(preset_of(&window), vim);
 
@@ -5179,7 +5188,182 @@ fn a_look_pack_keymap_is_named_on_the_shortcuts_page_while_it_is_on() {
         let shown = notice(&window);
         assert_eq!(shown.is_some(), named, "{pack:?} {keymap}");
         if let Some(shown) = shown {
-            assert!(shown.contains("pack's preset"), "{shown}");
+            assert!(shown.contains("Type A"), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_key_a_pack_would_take_back_survives_a_preset_switch_a_save_and_a_reload() {
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    use lt_input::{Resolution, ShortcutEditor, editor::first_slot, keymap_file};
+    use lt_settings::native::LookSettings;
+    use lt_theme::{Density, OptIn};
+
+    let pack = tempfile::tempdir().unwrap();
+    std::fs::write(
+        pack.path().join("theme.json"),
+        r##"{"name": "Paper", "themes": [
+            {"name": "Paper dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+    std::fs::write(
+        pack.path().join("keymap.toml"),
+        "schema_version = 1\n[Shortcuts]\n\"view.zoom.in\" = [\"F9\"]\n",
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let keymap = directory.path().join("keymap.toml");
+    let settings = NativeSettings {
+        look: LookSettings {
+            density: Density::Comfortable,
+            pack: Some(pack.path().to_path_buf()),
+            opt_in: OptIn {
+                keymap: true,
+                layout: false,
+            },
+        },
+        ..NativeSettings::default()
+    };
+    let mut app = TestApp::new();
+    let (reader, mut window) = open(&mut app, settings, None);
+    let model = app.read(|cx| SettingsModel::global(cx).unwrap());
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&lt_input::Overrides::default()).unwrap();
+            model.use_keymap(editor, Some(keymap.clone()), cx);
+        });
+    });
+    window.update(|view, window, cx| view.select_page(Section::Shortcuts, window, cx));
+    app.run_until_parked();
+    window.draw();
+    let zoom = first_slot(CommandId::ZoomIn);
+    let runs = |reader: &TestAppWindow<ReaderView>, text: &str| {
+        let wanted = trigger(text);
+        reader.read(|view, _| {
+            view.input()
+                .keymap()
+                .lookup(&wanted)
+                .map(|binding| binding.slot.command)
+        })
+    };
+    // The pack gives zooming in F9, and the pack's keymap is in force.
+    assert_eq!(runs(&reader, "F9"), Some(CommandId::ZoomIn));
+    assert_eq!(runs(&reader, "Ctrl+WheelUp"), None);
+
+    // The user adds Ctrl+WheelUp, then moves to Modern, which gives it too.
+    edit_shortcuts(&mut app, |editor| {
+        editor.bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+    });
+    assert_eq!(runs(&reader, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    let modern = Preset {
+        scheme: InputScheme::Modern,
+        order: PageReadOrder::RightToLeft,
+    };
+    window.update(|view, _, cx| view.set_preset(modern, cx));
+    app.run_until_parked();
+    assert_eq!(runs(&reader, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    assert_eq!(runs(&reader, "Space"), Some(CommandId::NextPage));
+    assert_eq!(current(&window).preset(), modern);
+    assert!(current(&window).shortcut(zoom).modified);
+    let text = written_keymap(&keymap);
+    assert!(text.contains("PresetInputScheme = \"Modern\""), "{text}");
+    assert!(text.contains("view.zoom.in"), "{text}");
+
+    // After a restart: the saved file, read again, keeps it.
+    let loaded = keymap_file::decode(&text).unwrap();
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model.use_keymap(
+                ShortcutEditor::new(&loaded).unwrap(),
+                Some(keymap.clone()),
+                cx,
+            );
+        });
+    });
+    app.run_until_parked();
+    assert_eq!(runs(&reader, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+
+    // Reset gives the slot back to the pack.
+    window.update(|view, window, cx| view.reset_shortcut(zoom, window, cx));
+    app.run_until_parked();
+    assert_eq!(runs(&reader, "Ctrl+WheelUp"), None);
+    assert_eq!(runs(&reader, "F9"), Some(CommandId::ZoomIn));
+    assert!(!written_keymap(&keymap).contains("view.zoom.in"));
+}
+
+#[test]
+fn the_checked_choice_of_the_focused_preset_group_is_the_active_descendant() {
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    let ringed = |window: &mut TestAppWindow<SettingsWindow>| {
+        window.update(|view, window, cx| view.ringed_preset_choices(window, cx))
+    };
+    assert_eq!(
+        ringed(&mut window),
+        (None, None),
+        "no group has the keyboard"
+    );
+    window.update(|view, window, cx| view.shortcuts.preset_scheme.focus(window, cx));
+    assert_eq!(ringed(&mut window), (Some(0), None));
+    // The arrows move the choice, and the ring and the descendant with it.
+    window.simulate_keystroke("right");
+    assert_eq!(ringed(&mut window), (Some(1), None));
+    window.simulate_keystroke("end");
+    assert_eq!(ringed(&mut window), (Some(5), None));
+    window.update(|view, window, cx| view.shortcuts.preset_order.focus(window, cx));
+    assert_eq!(ringed(&mut window), (None, Some(0)));
+    window.simulate_keystroke("right");
+    assert_eq!(ringed(&mut window), (None, Some(1)));
+    // The groups still draw with it.
+    window.draw();
+}
+
+#[test]
+fn an_arrow_in_a_preset_group_brings_it_back_into_view() {
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    smallest(&mut window);
+    show(&mut window, SubTab::Keys);
+    frame(&mut window);
+    for (group, keys) in [
+        (Group::Scheme, ["right", "home"]),
+        (Group::Order, ["right", "left"]),
+    ] {
+        window.update(|view, window, cx| group_focus(view, group).focus(window, cx));
+        for key in keys {
+            // The panel scrolls away while the group keeps the keyboard.
+            window.update(|view, _, _| view.scroll.set_offset(point(px(0.0), px(-800.0))));
+            frame(&mut window);
+            let away = window.update(|view, _, _| {
+                let focus = group_focus(view, group);
+                view.shortcuts
+                    .reveal
+                    .bounds_of(&focus)
+                    .map(|bounds| bounds.bottom())
+                    .is_none_or(|bottom| bottom <= view.scroll.bounds().top())
+            });
+            assert!(away, "the group left the panel");
+            window.simulate_keystroke(key);
+            for _ in 0..4 {
+                frame(&mut window);
+            }
+            let (focused, control, panel) = window.update(|view, window, _| {
+                let focus = group_focus(view, group);
+                (
+                    focus.is_focused(window),
+                    view.shortcuts.reveal.bounds_of(&focus),
+                    view.scroll.bounds(),
+                )
+            });
+            assert!(focused);
+            let control = control.expect("laid out");
+            assert!(
+                control.top() >= panel.top() && control.bottom() <= panel.bottom(),
+                "after {key}: {control:?} in {panel:?}"
+            );
         }
     }
 }

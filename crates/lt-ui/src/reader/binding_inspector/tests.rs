@@ -1288,3 +1288,125 @@ fn surviving_look_pack_binding_keeps_pack_provenance_when_trimmed_to_preset() {
         "{origin}"
     );
 }
+
+#[test]
+fn a_chosen_scheme_under_a_pack_is_the_presets_and_a_kept_choice_is_the_users() {
+    use std::num::NonZeroUsize;
+
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::{Resolution, ShortcutEditor, editor::first_slot};
+    use lt_settings::native::{LookSettings, NativeSettings};
+    use lt_theme::OptIn;
+
+    use crate::reader::tests::listed;
+
+    let pack_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        pack_dir.path().join("theme.json"),
+        r##"{"name": "Paper", "themes": [
+            {"name": "Paper dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+    // A Type A pack that gives zooming in a key of its own.
+    let pack_text = "schema_version = 1\n[Shortcuts]\n\"view.zoom.in\" = [\"F9\"]\n";
+    std::fs::write(pack_dir.path().join("keymap.toml"), pack_text).unwrap();
+    let pack = lt_input::keymap_file::decode(pack_text).unwrap();
+
+    // The user adds Ctrl+WheelUp under Type A, then moves to Modern, which
+    // gives it too. The pack shadows the slot, so the choice is kept.
+    let zoom = first_slot(CommandId::ZoomIn);
+    let mut editor = ShortcutEditor::new(&Overrides::new(Preset::default())).unwrap();
+    editor
+        .bind(zoom, "Ctrl+WheelUp".parse().unwrap(), Resolution::Refuse)
+        .unwrap();
+    let modern = Preset {
+        scheme: InputScheme::Modern,
+        order: PageReadOrder::RightToLeft,
+    };
+    assert!(editor.set_preset_preserving(modern, Some(&pack)).unwrap());
+    assert!(editor.shortcut(zoom).modified);
+    let user_dir = tempfile::tempdir().unwrap();
+    let user_keymap = user_dir.path().join("keymap.toml");
+    std::fs::write(
+        &user_keymap,
+        lt_input::keymap_file::encode(editor.overrides()).unwrap(),
+    )
+    .unwrap();
+    let editor = ShortcutEditor::new(
+        &lt_input::keymap_file::decode(&std::fs::read_to_string(&user_keymap).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(editor.shortcut(zoom).modified, "the file keeps the slot");
+
+    let look = LookSettings {
+        pack: Some(pack_dir.path().to_path_buf()),
+        opt_in: OptIn {
+            layout: false,
+            keymap: true,
+        },
+        ..LookSettings::default()
+    };
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        let settings = NativeSettings {
+            look: look.clone(),
+            ..NativeSettings::default()
+        };
+        SettingsModel::install(settings, None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Scheme".into(),
+            ReaderOptions {
+                look,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    window.update(|_, window, _| window.activate_window());
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model.use_keymap(editor, Some(user_keymap.clone()), cx);
+        });
+    });
+    settle(&mut app, &mut window);
+    window.simulate_keystrokes("ctrl-k i");
+    settle(&mut app, &mut window);
+
+    // Modern's Space is the preset's own, never a line of any file.
+    type_input(&mut window, "Space");
+    let space = report(&window);
+    assert_eq!(space.command, Some(CommandId::NextPage));
+    assert_eq!(
+        space.origin.as_deref(),
+        Some("Leafturn's preset (Modern, right to left)")
+    );
+    // The kept choice is the user's, with the line that lists it.
+    type_input(&mut window, "Ctrl+WheelUp");
+    let kept = report(&window);
+    assert_eq!(kept.command, Some(CommandId::ZoomIn));
+    let origin = kept.origin.unwrap();
+    let prefix = format!("your change in {}, line ", user_keymap.display());
+    assert!(origin.starts_with(&prefix), "{origin}");
+    let line: usize = origin[prefix.len()..].parse().unwrap();
+    let saved = std::fs::read_to_string(&user_keymap).unwrap();
+    assert!(
+        saved
+            .lines()
+            .nth(line - 1)
+            .unwrap()
+            .contains("view.zoom.in"),
+        "line {line} of\n{saved}"
+    );
+    // The user's list for the slot replaced the pack's, F9 included.
+    type_input(&mut window, "F9");
+    assert_eq!(report(&window).command, None);
+}

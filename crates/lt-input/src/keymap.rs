@@ -369,16 +369,25 @@ impl Overrides {
     /// differences. The order of a slot's bindings does not matter.
     #[must_use]
     pub fn pruned(&self, defaults: &Keymap) -> Self {
+        self.pruned_keeping(defaults, |_| false)
+    }
+
+    /// [`Self::pruned`], except that a shortcut slot `keep` names stays even
+    /// when it equals the defaults. Such an entry is a choice the user made
+    /// that something else, a look pack's keymap, would otherwise take back.
+    #[must_use]
+    pub fn pruned_keeping(&self, defaults: &Keymap, keep: impl Fn(Slot) -> bool) -> Self {
         Self {
             base: self.base,
             slots: self
                 .slots
                 .iter()
                 .filter(|(slot, assignments)| {
-                    !defaults
-                        .defaults
-                        .get(slot)
-                        .is_some_and(|default| same_set(default, assignments))
+                    keep(**slot)
+                        || !defaults
+                            .defaults
+                            .get(slot)
+                            .is_some_and(|default| same_set(default, assignments))
                 })
                 .map(|(slot, assignments)| (*slot, assignments.clone()))
                 .collect(),
@@ -804,6 +813,13 @@ impl Keymap {
     /// The triggers a slot answers to before the user's changes.
     pub fn default_assignments(&self, slot: Slot) -> &[Assignment] {
         self.defaults.get(&slot).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `assignments` are what the preset gives `slot`, in any order.
+    pub(crate) fn is_default(&self, slot: Slot, assignments: &[Assignment]) -> bool {
+        self.defaults
+            .get(&slot)
+            .is_some_and(|default| same_set(default, assignments))
     }
 
     /// The assignment `trigger` stands for in `slot` in a document or an

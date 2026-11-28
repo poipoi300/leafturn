@@ -29,7 +29,7 @@ use gpui_kit::{
 };
 use lt_command::{InputScheme, PageReadOrder, Preset};
 use lt_input::{
-    Chord, EditError, Keymap, Proposal, Resolution, Shortcut, Slot, Trigger,
+    Chord, EditError, Keymap, Overrides, Proposal, Resolution, Shortcut, Slot, Trigger,
     mouse::MouseRecognizer,
     trigger::{MouseAction, MouseTrigger, Wheel},
 };
@@ -985,8 +985,12 @@ impl SettingsWindow {
     /// about to change.
     pub fn set_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
         self.shortcuts.drop_recording();
+        let pack = self.look_pack_keymap(cx);
         let result = self.model.update(cx, |model, cx| {
-            model.edit_shortcuts(|editor| editor.set_preset(preset), cx)
+            model.edit_shortcuts(
+                |editor| editor.set_preset_preserving(preset, pack.as_ref()),
+                cx,
+            )
         });
         self.error = result.as_ref().err().map(|error| error.to_string());
         self.shortcuts.notice = result.ok().map(|changed| {
@@ -1005,15 +1009,50 @@ impl SettingsWindow {
         self.model.read(cx).shortcuts().preset()
     }
 
+    /// The choice of each preset group that holds the group's keyboard ring,
+    /// and is what assistive technology reads as focused: the checked one,
+    /// while the group has the keyboard.
+    #[must_use]
+    pub fn ringed_preset_choices(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (Option<usize>, Option<usize>) {
+        let current = self.preset(cx);
+        let scheme = self
+            .shortcuts
+            .preset_scheme
+            .is_focused(window)
+            .then(|| InputScheme::ALL.iter().position(|s| *s == current.scheme))
+            .flatten();
+        let order = self
+            .shortcuts
+            .preset_order
+            .is_focused(window)
+            .then(|| PageReadOrder::ALL.iter().position(|o| *o == current.order))
+            .flatten();
+        (scheme, order)
+    }
+
+    /// The keymap of the look pack the settings opt in to, if one applies and
+    /// reads: what a change of preset must not let take back a key the user
+    /// chose.
+    fn look_pack_keymap(&self, cx: &App) -> Option<Overrides> {
+        let look = &self.model.read(cx).settings().look;
+        let pack = lt_theme::LookPack::open(look.pack.as_deref()?).ok()?;
+        lt_input::keymap_file::decode(pack.keymap(look.opt_in)?).ok()
+    }
+
     /// What to tell the user while a look pack's keymap is on, which decides
     /// the preset the readers start from.
     #[must_use]
     pub fn look_pack_notice(&self, cx: &App) -> Option<&'static str> {
         let look = &self.model.read(cx).settings().look;
         (look.pack.is_some() && look.opt_in.keymap).then_some(
-            "A look pack's keymap is on, so readers start from the pack's preset \
-             and reading order. The scheme chosen here still gives its keys \
-             wherever the pack's keymap is silent, and your changes apply over both.",
+            "A look pack's keymap is on. Readers use the pack's reading order and \
+             its own bindings. Choosing a scheme other than Type A supplies that \
+             scheme's keys wherever the pack's keymap is silent; Type A leaves the \
+             pack's scheme in place. Your changes apply over both.",
         )
     }
 
@@ -1052,7 +1091,7 @@ impl SettingsWindow {
                       of: usize| {
             let ink = palette.ink;
             let rows = palette.rows;
-            div()
+            let chip = div()
                 .id(id)
                 .role(Role::RadioButton)
                 .aria_label(label)
@@ -1090,8 +1129,16 @@ impl SettingsWindow {
                 })
                 .hover(move |style| style.bg(rows.hover))
                 .active(move |style| style.bg(rows.pressed))
-                .child(label)
+                .child(label);
+            // The focused group's checked choice is what assistive technology
+            // reads as focused.
+            if ring {
+                chip.aria_active_descendant()
+            } else {
+                chip
+            }
         };
+        let (ringed_scheme, ringed_order) = self.ringed_preset_choices(window, cx);
         let focus = &self.shortcuts.preset_scheme;
         let mut schemes = group("preset-schemes", "Preset", focus, PresetPart::Scheme);
         for (position, scheme) in InputScheme::ALL.into_iter().enumerate() {
@@ -1101,7 +1148,7 @@ impl SettingsWindow {
                     ("preset-scheme", position),
                     scheme.label(),
                     selected,
-                    selected && focus.is_focused(window),
+                    ringed_scheme == Some(position),
                     position,
                     InputScheme::ALL.len(),
                 )
@@ -1126,7 +1173,7 @@ impl SettingsWindow {
                     ("preset-order", position),
                     order_title(order),
                     selected,
-                    selected && focus.is_focused(window),
+                    ringed_order == Some(position),
                     position,
                     PageReadOrder::ALL.len(),
                 )
@@ -1171,12 +1218,12 @@ impl SettingsWindow {
         &mut self,
         part: PresetPart,
         event: &KeyDownEvent,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let focus = match part {
-            PresetPart::Scheme => &self.shortcuts.preset_scheme,
-            PresetPart::Order => &self.shortcuts.preset_order,
+            PresetPart::Scheme => self.shortcuts.preset_scheme.clone(),
+            PresetPart::Order => self.shortcuts.preset_order.clone(),
         };
         if event.keystroke.modifiers.modified() || !focus.is_focused(window) {
             return;
@@ -1216,6 +1263,8 @@ impl SettingsWindow {
             },
         };
         self.set_preset(chosen, cx);
+        // The group may have been scrolled away while it held the keyboard.
+        self.shortcuts.reveal.focus(&focus, window, cx);
         cx.stop_propagation();
     }
 

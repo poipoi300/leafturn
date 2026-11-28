@@ -476,9 +476,13 @@ impl ReaderView {
         let step = match (key, shift) {
             ("{", _) | ("[", true) => -90.0,
             ("}", _) | ("]", true) => 90.0,
-            // N, and Shift+S for the schemes that give N to something else.
-            // A bound N belongs to its command even when it ran nowhere.
-            ("n", false) if self.input.keymap().lookup(&sampling_n()).is_some() => return false,
+            // N, and Shift+S for the schemes that give N to something else. A
+            // bound key belongs to its command, even when that ran nowhere.
+            ("n", false) | ("s", true)
+                if self.input.keymap().lookup(&sampling_key(shift)).is_some() =>
+            {
+                return false;
+            }
             ("n", false) | ("s", true) => {
                 self.transforms.filter = if self.transforms.filter == Filter::Nearest {
                     Filter::Bilinear
@@ -510,7 +514,9 @@ impl ReaderView {
     }
 }
 
-/// The N key as a trigger.
-fn sampling_n() -> lt_input::Trigger {
-    "N".parse().expect("N is a key")
+/// The sampling switch's key as a trigger: Shift+S, or N.
+fn sampling_key(shift: bool) -> lt_input::Trigger {
+    if shift { "Shift+S" } else { "N" }
+        .parse()
+        .expect("the sampling keys are keys")
 }

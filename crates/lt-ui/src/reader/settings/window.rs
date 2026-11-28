@@ -1952,9 +1952,21 @@ impl SettingsWindow {
         }
     }
 
+    /// The footer's alert for a failed write of the shortcuts, if there is one.
+    fn save_alert(&self, palette: Palette, cx: &App) -> Option<Stateful<Div>> {
+        let message = self.save_failure(cx)?;
+        Some(
+            div()
+                .id("settings-save-error")
+                .role(Role::Alert)
+                .aria_label(message.clone())
+                .text_color(palette.ink)
+                .child(message),
+        )
+    }
+
     fn footer(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let saved = self.saved_line(cx);
-        let failure = self.save_failure(cx);
         let mut footer = div()
             .flex()
             .flex_col()
@@ -1965,17 +1977,8 @@ impl SettingsWindow {
             .border_color(palette.rule())
             .text_size(px(12.0))
             .text_color(palette.muted());
-        if let Some(failure) = failure {
-            let message =
-                format!("Could not save the shortcuts: {failure}. Choose again to retry.");
-            footer = footer.child(
-                div()
-                    .id("settings-save-error")
-                    .role(Role::Alert)
-                    .aria_label(message.clone())
-                    .text_color(palette.ink)
-                    .child(message),
-            );
+        if let Some(alert) = self.save_alert(palette, cx) {
+            footer = footer.child(alert);
         }
         if let Some(error) = &self.error {
             footer = footer.child(
