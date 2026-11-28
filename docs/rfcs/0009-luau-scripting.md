@@ -16,8 +16,8 @@ script API, and no `.d.ts` file as a scripting contract. Scripts are
 0.12 with its `luau` feature. The intended workflow lets a reader edit a
 five-line script, get completion for Leafturn's commands and settings, and
 reload it without a build tool. The headless host lives in `lt-script`.
-Reader integration and generated editor definitions are pending. Existing
-NeeView `.nvjs` files are read for migration only.
+Reader integration is pending. Existing NeeView `.nvjs` files are read for
+migration only.
 
 | Rejected | Why |
 | --- | --- |
@@ -205,56 +205,45 @@ raises the reason: a later phase, a clone, or a script command.
 
 ## Typings
 
-Luau's gradual types and the luau-lsp language server accept a definition
-file. The planned generator will build `leafturn.d.luau` from the sources
-the runtime binds, including the command roster in `lt-command` (Leafturn
-IDs, NeeView names, parameter schemas), the settings schema in `lt-settings`
-and the facade's classes. Editors will load it with luau-lsp's
-`--definitions`. Scripts may opt into `--!strict`. The planned shape:
+Load [`leafturn.d.luau`](../../sdk/luau/leafturn.d.luau) into luau-lsp as a
+global definitions file. Use luau-lsp 1.70.1 with its new type solver, and
+add `--!strict` to a script for strict checking. From a Leafturn checkout:
 
-```luau
-declare class Page
-    Index: number
-    Path: string
-    RawPath: string
-    Size: number
-    IsBook: boolean
-end
-
-declare class ViewPage extends Page
-    Width: number
-    Height: number
-end
-
-declare class PageList
-    function __len(self): number
-    function __index(self, position: number): Page?
-    function __iter(self): (PageList, number) -> (number?, Page?)
-end
-
-declare class ViewPageList
-    function __len(self): number
-    function __index(self, position: number): ViewPage?
-    function __iter(self): (ViewPageList, number) -> (number?, ViewPage?)
-end
-
-declare class Command
-    function Execute(self, parameter: (boolean | number | string)?): ()
-end
-
-declare nv: {
-    Book: { Path: string?, IsNew: boolean, Pages: PageList, ViewPages: ViewPageList },
-    Command: { NextPage: Command, ["page.next"]: Command },
-    Config: { Archive: { Media: { Volume: number } } },
-    ShowMessage: (text: string) -> (),
-    Args: { boolean | number | string },
-    Environment: { NeeViewCompat: "46.3" },
-}
+```sh
+luau-lsp lsp --flag:LuauSolverV2=true --definitions:@leafturn=sdk/luau/leafturn.d.luau
+cargo run --locked -p xtask -- luau-definitions
+cargo run --locked -p xtask -- luau-definitions --check
 ```
 
-The generator lands in `xtask` with the settings bindings, and runs as part
-of the build so a new command or setting appears in completion without an
-edit.
+The last two commands regenerate the checked-in file and check it for drift,
+respectively. The generator uses the `lt-command` roster, the script host's
+resolver and scalar decoder, and the NeeView schema in `lt-settings`.
+
+- Command completion offers Leafturn IDs and runnable NeeView spellings,
+  including supported retired aliases. A required scalar must be supplied
+  unless the spelling supplies a preset. A structured parameter can use a
+  preset or default where one exists. `ViewScrollRight:Execute()` and
+  `SetPageOrientationVertical:Execute()` use presets. Their canonical IDs,
+  `view.pan` and `view.strip.orientation.set`, require arguments the host
+  cannot decode. The declarations omit those IDs, disposed commands such
+  as `ToggleMediaPlay`, cloned commands and `Script_<stem>` commands.
+- `nv.Config` describes only the paths exercised by typed snapshots in the
+  headless facade and port tests. For example, `ImageCustomSize.Size` is
+  comma-separated text in those snapshots and an opaque `Size` in the
+  importer schema. `View.BaseScale` is in the importer schema and has no
+  declaration because the snapshots omit it. Access raises an error if the
+  coordinator leaves a path out. The reader has yet to supply a production
+  script snapshot.
+- `Book.Page` and `Book.ViewPage` always raise their obsolete-member errors
+  and have no editor declarations. Use the indexed page lists and check
+  for `nil` on out-of-range reads.
+
+The host checks grants, command availability is checked at commit, and
+the editor cannot enforce every runtime condition. These include numeric
+bounds and whole numbers, UTF-8 input, and read-only numeric page indices
+and dotted command keys, which luau-lsp 1.70.1 lets scripts assign. The
+definition file adds `nv` to the editor's standard Luau environment. The
+runtime applies the library and global restrictions listed above.
 
 ## Importing `.nvjs`
 

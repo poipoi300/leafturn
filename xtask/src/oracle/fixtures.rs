@@ -339,7 +339,6 @@ pub(crate) fn page_image(id: u16, width: u32, height: u32) -> RgbImage {
         pixel.copy_from_slice(&RIGHT.0);
     }
     for line in img
-        .as_mut()
         .chunks_exact_mut(row.len())
         .skip(4)
         .take(height as usize - 8)
