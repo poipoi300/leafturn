@@ -31,13 +31,19 @@ use lt_source::{FolderSnapshot, SnapshotError};
 use regex::{RegexSet, RegexSetBuilder};
 
 pub use lt_source::{FolderLimits, FolderRecursion};
+use solid_spool::SolidSpool;
 pub(crate) use zip::ZipIndexing;
 pub use zip::ZipOptions;
 use zip::{FinishOutcome, ZipBook, ZipOpen};
 
 mod decode;
 mod nested;
+mod solid_spool;
+#[cfg(test)]
+mod solid_tests;
 mod zip;
+
+pub use solid_spool::DEFAULT_SOLID_SPOOL_BYTES;
 
 pub use decode::{
     CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES, PageDecode, RegionDecode,
@@ -145,7 +151,7 @@ impl Default for FolderOptions {
 }
 
 /// Options for opening a book, including folder traversal and nested-archive budgets.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BookOptions {
     /// Folder scan, recursion and exclusion policy.
     pub folder: FolderOptions,
@@ -153,6 +159,23 @@ pub struct BookOptions {
     pub nested: NestedArchiveLimits,
     /// Optional parent directory for private spools; defaults to the OS temp directory.
     pub spool_root: Option<PathBuf>,
+    /// Disk quota for decoded members of solid and forward-only archives, so a
+    /// backward page turn reads the spooled bytes instead of decompressing
+    /// again from the restart point. `0` disables it. The spool directory is
+    /// created on the first spooled member, under `spool_root`. For a nested
+    /// book the bytes also count against `nested.max_spool_bytes`.
+    pub solid_spool_bytes: u64,
+}
+
+impl Default for BookOptions {
+    fn default() -> Self {
+        Self {
+            folder: FolderOptions::default(),
+            nested: NestedArchiveLimits::default(),
+            spool_root: None,
+            solid_spool_bytes: DEFAULT_SOLID_SPOOL_BYTES,
+        }
+    }
 }
 
 impl FolderOptions {
@@ -220,6 +243,8 @@ struct Page {
     member: u64,
     name: String,
     locator: OccurrenceLocator,
+    /// Whether rereading the member restarts a solid group or a forward scan.
+    spoolable: bool,
 }
 
 type ZipFallbackIndex = OnceLock<Result<Option<Arc<ZipIndex>>, BudgetLimit>>;
@@ -231,6 +256,7 @@ enum Contents {
         source: Arc<FileSource>,
         provider: Arc<str>,
         zip_fallback: Arc<ZipFallbackIndex>,
+        solid: Arc<SolidSpool>,
     },
     Folder(Arc<FolderSnapshot>),
     Loose(Arc<FileSource>),
@@ -276,7 +302,9 @@ impl Contents {
                 source,
                 provider,
                 zip_fallback,
+                solid,
             } => Self::Archive {
+                solid: Arc::clone(solid),
                 session: Arc::clone(session),
                 source: Arc::clone(source),
                 provider: Arc::clone(provider),
@@ -413,6 +441,7 @@ impl Book {
                         selector: PageSelector::Loose,
                         evidence: PageEvidence::File(root.stamp),
                     },
+                    spoolable: false,
                 }],
                 PageOrdering::Entry,
             ));
@@ -492,6 +521,7 @@ impl Book {
                     indexing: archives.zip_indexing.clone().unwrap_or_default(),
                     nested: options.nested,
                     spool_root: options.spool_root.clone(),
+                    solid_spool_bytes: options.solid_spool_bytes,
                     archives: archives.archive_snapshot(),
                 },
                 &stills,
@@ -592,6 +622,10 @@ impl Book {
                         source,
                         provider,
                         zip_fallback: Arc::new(OnceLock::new()),
+                        solid: SolidSpool::standalone(
+                            options.solid_spool_bytes,
+                            options.spool_root.clone(),
+                        ),
                     },
                     stills,
                     listed.pages,
@@ -619,7 +653,7 @@ impl Book {
         let book_options = BookOptions {
             folder: options.clone(),
             nested: options.nested,
-            spool_root: None,
+            ..BookOptions::default()
         };
         Self::open_folder_inner(path, None, stills, &book_options)
     }
@@ -639,7 +673,7 @@ impl Book {
         let book_options = BookOptions {
             folder: options.clone(),
             nested: options.nested,
-            spool_root: None,
+            ..BookOptions::default()
         };
         Self::open_folder_inner(path, Some(archives), stills, &book_options)
     }
@@ -714,11 +748,13 @@ impl Book {
         Self::open_with_options(path, &mut archives, stills, &book_options)
     }
 
-    /// Path of this book's private spool directory, if any compressed inner archive was spooled.
+    /// Path of this book's private spool directory, if a compressed inner
+    /// archive or a solid or forward-only member was spooled.
     #[must_use]
     pub fn spool_directory(&self) -> Option<PathBuf> {
         match &self.contents {
             Contents::Nested(book) => book.spool_directory(),
+            Contents::Archive { solid, .. } => solid.directory(),
             _ => None,
         }
     }
@@ -728,6 +764,7 @@ impl Book {
     pub fn spool_file_count(&self) -> usize {
         match &self.contents {
             Contents::Nested(book) => book.spool_file_count(),
+            Contents::Archive { solid, .. } => solid.file_count(),
             _ => 0,
         }
     }
@@ -795,6 +832,7 @@ impl Book {
                 source,
                 provider: identity,
                 zip_fallback: Arc::new(OnceLock::new()),
+                solid: SolidSpool::standalone(DEFAULT_SOLID_SPOOL_BYTES, None),
             },
             stills,
             listed.pages,
@@ -921,6 +959,7 @@ impl Book {
         let medium = current.medium().cloned();
         let nested_limits = current.nested();
         let spool_root = current.spool_root().map(Path::to_path_buf);
+        let solid_spool_bytes = current.solid_spool_bytes();
         let opened = ZipBook::open(
             &root,
             Arc::clone(&source),
@@ -930,6 +969,7 @@ impl Book {
                 indexing: current.indexing(),
                 nested: nested_limits,
                 spool_root: spool_root.clone(),
+                solid_spool_bytes,
                 archives: current.archive_snapshot(),
             },
             &self.stills,
@@ -961,6 +1001,7 @@ impl Book {
                 let options = BookOptions {
                     nested: nested_limits,
                     spool_root,
+                    solid_spool_bytes,
                     ..BookOptions::default()
                 };
                 let (nested_book, pages) = nested::open_archive_file(
@@ -1265,6 +1306,7 @@ fn pages_from_snapshot(snapshot: &FolderSnapshot, stills: &Registry) -> Vec<Page
                 selector: PageSelector::File(file.relative().to_owned()),
                 evidence: PageEvidence::File(file.stamp()),
             },
+            spoolable: false,
         })
         .collect()
 }
@@ -1389,6 +1431,7 @@ struct Listed {
     duplicate: u32,
     hint: Option<String>,
     size: Option<u64>,
+    spoolable: bool,
 }
 
 /// Whether a recovered member name stays inside the book and shows as what
@@ -1484,6 +1527,7 @@ fn list_pages(
                 duplicate,
                 hint: entry.encoding_hint,
                 size: entry.size,
+                spoolable: solid_spool::spoolable(entry.access),
             });
         }
         let Some(next) = batch.next else {
@@ -1554,6 +1598,7 @@ fn list_pages(
                 duplicate: entry.duplicate,
                 name: name.into(),
                 size: entry.size,
+                spoolable: entry.spoolable,
             });
         }
         if nested_candidate {
@@ -1575,6 +1620,7 @@ fn list_pages(
                     digest: None,
                 },
             },
+            spoolable: entry.spoolable,
         });
     }
     let chapters = raw_chapters

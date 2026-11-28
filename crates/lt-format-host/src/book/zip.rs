@@ -100,6 +100,7 @@ pub(super) struct ZipBook {
     medium: Option<Medium>,
     nested: NestedArchiveLimits,
     spool_root: Option<PathBuf>,
+    solid_spool_bytes: u64,
     archives: Registry,
     /// Resident bytes for the index and the page order together.
     budget: usize,
@@ -120,6 +121,7 @@ pub(super) struct ZipOpenConfig {
     pub(super) indexing: ZipIndexing,
     pub(super) nested: NestedArchiveLimits,
     pub(super) spool_root: Option<PathBuf>,
+    pub(super) solid_spool_bytes: u64,
     pub(super) archives: Registry,
 }
 
@@ -130,6 +132,7 @@ pub(super) struct PromotedZip {
     pub(super) archives: Registry,
     pub(super) nested: NestedArchiveLimits,
     pub(super) spool_root: Option<PathBuf>,
+    pub(super) solid_spool_bytes: u64,
 }
 
 pub(super) enum FinishOutcome {
@@ -151,6 +154,7 @@ impl ZipBook {
             indexing,
             nested,
             spool_root,
+            solid_spool_bytes,
             archives,
         } = config;
         let archive_extensions = archives.archive_extensions();
@@ -229,6 +233,7 @@ impl ZipBook {
             medium,
             nested,
             spool_root,
+            solid_spool_bytes,
             archives,
             budget,
             spill_dir,
@@ -293,6 +298,7 @@ impl ZipBook {
                 archives: self.archives.archive_snapshot(),
                 nested: self.nested,
                 spool_root: self.spool_root.clone(),
+                solid_spool_bytes: self.solid_spool_bytes,
             })));
         }
         let order = zip_order(
@@ -436,6 +442,10 @@ impl ZipBook {
 
     pub(super) const fn nested(&self) -> NestedArchiveLimits {
         self.nested
+    }
+
+    pub(super) const fn solid_spool_bytes(&self) -> u64 {
+        self.solid_spool_bytes
     }
 
     pub(super) fn spool_root(&self) -> Option<&Path> {

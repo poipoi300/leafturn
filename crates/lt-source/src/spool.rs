@@ -406,6 +406,52 @@ impl Spool {
         })
     }
 
+    /// Writes `bytes` to a fresh opaque spool file and returns its path.
+    ///
+    /// The file is complete before it is registered with this spool, so a
+    /// caller never sees a partial file: on any write failure the file is
+    /// unlinked and nothing is registered. The file stays until
+    /// [`Self::remove_file`] or until the spool drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns the directory, create or write failure.
+    pub fn write_file(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let dir_path = self.ensure_dir()?;
+        let cap_dir = Dir::open_ambient_dir(&dir_path, ambient_authority())?;
+        let (_, path, mut file) = self.create_file(&cap_dir, &dir_path)?;
+        let written = file.write_all(bytes).and_then(|()| file.flush());
+        drop(file);
+        if let Err(error) = written {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        self.files
+            .lock()
+            .expect("spool files lock")
+            .push(path.clone());
+        Ok(path)
+    }
+
+    /// Unlinks one file written by [`Self::write_file`] or
+    /// [`Self::spool_reader`] and stops owning it. A file that is already gone
+    /// counts as removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unlink failure. The file stays owned, so the spool's drop
+    /// retries it.
+    pub fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let mut files = self.files.lock().expect("spool files lock");
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        files.retain(|owned| owned != path);
+        Ok(())
+    }
+
     fn ensure_dir(&self) -> io::Result<PathBuf> {
         let mut guard = self.dir.lock().expect("spool dir lock");
         if let Some(existing) = guard.as_ref() {
@@ -765,5 +811,52 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         drop(spool);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn write_file_registers_complete_files_and_remove_file_unlinks_them() {
+        let base = tempfile::tempdir().unwrap();
+        let spool = Spool::new(Some(base.path().to_path_buf()));
+        assert!(spool.directory().is_none());
+        let first = spool.write_file(b"first").unwrap();
+        let second = spool.write_file(b"second").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(spool.file_count(), 2);
+        let dir = spool.directory().unwrap();
+        assert_eq!(first.parent(), Some(dir.as_path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        spool.remove_file(&first).unwrap();
+        assert!(!first.exists());
+        assert_eq!(spool.file_count(), 1);
+        // A file that is already gone is removed, not an error.
+        spool.remove_file(&first).unwrap();
+        assert_eq!(spool.file_count(), 1);
+        drop(spool);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn write_file_failure_leaves_no_file_registered() {
+        let base = tempfile::tempdir().unwrap();
+        let blocked = base.path().join("file");
+        fs::write(&blocked, b"x").unwrap();
+        // The base directory cannot be created below a regular file.
+        let spool = Spool::new(Some(blocked.join("under")));
+        assert!(spool.write_file(b"data").is_err());
+        assert_eq!(spool.file_count(), 0);
+        assert!(spool.directory().is_none());
     }
 }
