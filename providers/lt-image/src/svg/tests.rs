@@ -1583,6 +1583,84 @@ fn a_use_paints_what_it_copies_with_its_own_paint() {
 }
 
 #[test]
+fn a_pattern_cycle_declared_outside_the_pattern_is_refused() {
+    // usvg breaks a pattern's link to itself only where an element within
+    // the pattern declares it; inherited from a group around it, its stack
+    // overflowed on 239 bytes.
+    let inherited = svg_of(
+        r##"<g fill="url(#p1)"><pattern id="p1" width="1" height="1"><rect width="1" height="1"/></pattern><rect width="1" height="1"/></g>"##,
+    );
+    assert!(matches!(
+        within(3.0, inherited),
+        Some(Err(ProviderError::Corrupt(_)))
+    ));
+    let declared = svg_of(
+        r##"<defs><pattern id="p1" width="1" height="1"><rect width="1" height="1" fill="url(#p1)"/></pattern></defs><rect width="1" height="1" fill="url(#p1)"/>"##,
+    );
+    assert_eq!(within(3.0, declared), Some(Ok(())));
+}
+
+#[test]
+fn every_use_parses_its_dash_list_again() {
+    // 11,111 copies of empty groups, four levels of ten, under a dash list
+    // of 200 KB: usvg parsed it for each, 13.7 s.
+    let levels: String = (1..=4)
+        .map(|level| {
+            format!(
+                r##"<g id="u{level}">{}</g>"##,
+                format!(r##"<use href="#u{}"/>"##, level - 1).repeat(10)
+            )
+        })
+        .collect();
+    let svg = svg_of(&format!(
+        r##"<defs><g id="u0"/>{levels}</defs><g stroke="red" stroke-dasharray="{}"><use href="#u4"/></g>"##,
+        "1 ".repeat(100_000)
+    ));
+    assert_eq!(
+        within(5.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn input_names_are_compared_with_results_byte_by_byte() {
+    // 5,000 inputs naming no result, each compared with 5,000 results of
+    // its length, 2,000 bytes, that differ only at their ends, for each of
+    // two rects.
+    let stem = "a".repeat(1996);
+    let results: String = (0..5000)
+        .map(|at| format!(r#"<feFlood result="{stem}{at:04}"/>"#))
+        .collect();
+    let inputs = format!(r#"<feOffset in="{stem}none"/>"#).repeat(5000);
+    let svg = svg_of(&format!(
+        r#"<defs><filter id="f">{results}{inputs}</filter></defs>{}"#,
+        r#"<rect width="5" height="5" filter="url(#f)"/>"#.repeat(2)
+    ));
+    assert_eq!(
+        within(5.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_filter_template_is_priced_and_its_cycles_refused() {
+    // usvg breaks a cycle through an `feImage` only when its own filter is
+    // named; through a template's, its stack overflowed on 258 bytes.
+    let looped = svg_of(
+        r##"<defs><filter id="tpl"><feImage href="#g"/></filter><filter id="f" href="#tpl"/></defs><g id="g" filter="url(#f)"><rect width="1" height="1"/></g>"##,
+    );
+    assert!(matches!(
+        within(3.0, looped),
+        Some(Err(ProviderError::Corrupt(_)))
+    ));
+    // Named directly, the cycle is broken and the document opens.
+    let broken = svg_of(
+        r##"<defs><filter id="f"><feImage href="#g"/></filter></defs><g id="g" filter="url(#f)"><rect width="1" height="1"/></g>"##,
+    );
+    assert_eq!(within(3.0, broken), Some(Ok(())));
+}
+
+#[test]
 fn every_copy_of_a_pattern_visits_its_shared_filters_as_usvg_collects() {
     // 80 filters within a pattern 1,800 rects paint, after 50,000 others:
     // the copies share the 80, but usvg compares each copy's with every

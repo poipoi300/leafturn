@@ -173,7 +173,7 @@ fn every_parse_copies_its_attributes_declarations_geometry_and_data() {
 const PATTERN: &str = r#"<defs><pattern id="p"><rect/><rect/><rect/></pattern></defs>"#;
 
 #[test]
-fn paints_are_copied_per_shape_and_per_glyph_as_usvg_cascades_them() {
+fn paints_are_copied_per_shape_and_per_span_as_usvg_cascades_them() {
     let base = elements(6);
     let painted = |body: &str| price_of(&format!("{PATTERN}{body}")).map(|price| price - base);
     assert_eq!(painted(r#"<rect fill="url(#p)"/>"#), Ok(elements(1 + 3)));
@@ -182,9 +182,10 @@ fn paints_are_copied_per_shape_and_per_glyph_as_usvg_cascades_them() {
         painted(r#"<g stroke="url('#p')"><rect/><rect/></g>"#),
         Ok(elements(1 + 2 * 4))
     );
+    // The `use` converts its own fill, which usvg keeps in its cache.
     assert_eq!(
         painted(r##"<rect id="r"/><use href="#r" fill="url(#p)"/>"##),
-        Ok(elements(1 + 1 + 4))
+        Ok(elements(1 + 1 + 4 + 3))
     );
     // `style` beats the attribute, `!important` beats `style`, `none` and
     // `inherit` work as usvg reads them.
@@ -203,14 +204,10 @@ fn paints_are_copied_per_shape_and_per_glyph_as_usvg_cascades_them() {
         painted(r#"<g fill="url(#p)"><rect fill="none"/><rect fill="inherit"/></g>"#),
         Ok(elements(1 + 1 + 4))
     );
-    // A text may copy the paint for every glyph, besides its layout.
+    // With no faces usvg keeps a text's paint only in its chunks, here one.
     assert_eq!(
         painted(r#"<text fill="url(#p)">abcd</text>"#),
-        Ok(elements(1 + 4 * 3)
-            + TEXT_BYTES
-            + 4 * CLUSTER_BYTES
-            + DEFAULT_LIST
-            + text_nodes(&["abcd"]))
+        Ok(elements(1 + 3) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_LIST + text_nodes(&["abcd"]))
     );
     // A gradient copies its stops, or its template's.
     let gradients = r##"<defs><linearGradient id="g"><stop/><stop/></linearGradient>
@@ -219,6 +216,70 @@ fn paints_are_copied_per_shape_and_per_glyph_as_usvg_cascades_them() {
     let template = r##"<defs><pattern id="t"><rect/><rect/></pattern><pattern id="u" href="#t"/></defs>
         <rect fill="url(#u)"/>"##;
     assert_eq!(price_of(template), Ok(elements(7 + 2)));
+}
+
+#[test]
+fn text_paints_are_copied_per_span_decoration_and_outline() {
+    let alpha = database(
+        vec![font(
+            "Alpha",
+            &[('a', Outline::Polygon(6)), ('b', Outline::Round(8))],
+            &[],
+        )],
+        "Alpha",
+    );
+    // The copies of a three-rect pattern a text holds, against a paint
+    // that links nothing.
+    let copies = |fonts: &Arc<Database>, around: &str, text: &str| {
+        let of = |paint: &str| {
+            converting_with(
+                &document(&format!(
+                    r#"{PATTERN}<g {around}><text fill="{paint}" {text}</text></g>"#
+                )),
+                fonts,
+            )
+            .unwrap()
+        };
+        let extra = of("url(#p)") - of("url(#z)");
+        assert_eq!(extra % elements(3), 0, "{around} {text}");
+        extra / elements(3)
+    };
+    // Each span's chunk and laid-out span, its outlines, which may be a
+    // path per glyph, and each decoration's style twice and path once.
+    assert_eq!(copies(&alpha, "", ">abab"), 2 + 4);
+    assert_eq!(copies(&alpha, "", r#"x="0 1 2 3">abab"#), 2 * 4 + 4);
+    assert_eq!(
+        copies(&alpha, r#"text-decoration="underline""#, ">abab"),
+        2 * 2 + 4 + 1
+    );
+    assert_eq!(
+        copies(&alpha, r#"text-decoration="underlines""#, ">abab"),
+        2 + 4
+    );
+    assert_eq!(
+        copies(
+            &alpha,
+            r#"style="text-decoration:underline overline line-through""#,
+            r#"x="0 1">abab"#
+        ),
+        2 * 2 * 4 + 4 + 2 * 3
+    );
+    // A span copies what it inherits, and its text holds it again.
+    assert_eq!(
+        copies(&alpha, "", ">ab<tspan>ab</tspan>"),
+        (2 * 2 + 4) + (2 + 2)
+    );
+    // With no faces, only each chunk and its decorations' styles.
+    assert_eq!(copies(&none(), "", ">abab"), 1);
+    assert_eq!(copies(&none(), "", r#"x="0 1 2 3">abab"#), 4);
+    assert_eq!(
+        copies(
+            &none(),
+            r#"text-decoration="underline""#,
+            r#"x="0 1 2 3">abab"#
+        ),
+        2 * 4
+    );
 }
 
 #[test]
@@ -2257,7 +2318,7 @@ fn a_clip_path_links_its_own_clip_path_as_usvg_reads_one_link() {
 }
 
 #[test]
-fn a_list_that_fails_to_parse_keeps_only_the_filters_usvg_caches() {
+fn a_list_that_fails_to_parse_keeps_the_filters_it_names() {
     let filters = r#"<defs><filter id="o"><feFlood/></filter><filter id="u" filterUnits="userSpaceOnUse"><feFlood/></filter></defs>"#;
     let base = price_of(filters).unwrap();
     let twice = |list: &str| {
@@ -2269,12 +2330,12 @@ fn a_list_that_fails_to_parse_keeps_only_the_filters_usvg_caches() {
     let held = twice("url(#o)").unwrap();
     assert_eq!(twice("url(#u)"), Ok(held));
     let groups = twice("none").unwrap();
-    let filter = (held - groups) / 2;
-    // A filter usvg caches stays after the list fails, as in a list that
-    // parses; a bounding-box one, and a function, are held only while each
-    // element converts, never both at once.
-    assert_eq!(twice("url(#u) bad()"), Ok(held));
-    assert_eq!(twice("url(#o) bad()"), Ok(groups + filter));
+    // Every filter a list names stays in usvg's cache after the list
+    // fails, as in a list that parses, a bounding-box one under an id of
+    // its own; a function, and the list's slot for each, are held only
+    // while each element converts, never both at once.
+    assert_eq!(twice("url(#u) bad()"), Ok(held + LIST_SLOT_BYTES));
+    assert_eq!(twice("url(#o) bad()"), Ok(held + LIST_SLOT_BYTES));
     assert_eq!(twice("invert(1) bad()"), Ok(groups + FILTER_FUNCTION_BYTES));
     // Nothing of a list that fails is collected.
     let text = document(&format!(
@@ -2309,4 +2370,85 @@ fn every_copy_of_a_marker_shape_painting_with_the_marked_paint_is_collected() {
         collected(r##"<use href="#k" fill="context-fill"/>"##),
         1 + 5 * 3
     );
+}
+
+#[test]
+fn a_paint_is_read_as_svgtypes_parses_one() {
+    let pattern = r#"<defs><pattern id="p"><rect/><rect/></pattern><rect id="r" fill="context-fill"/></defs>"#;
+    for body in [
+        r##"<rect fill="url(#p)"/>"##,
+        r##"<use href="#r" fill="url(#p)"/>"##,
+    ] {
+        let plain = price_of(&format!("{pattern}{body}")).unwrap();
+        let quoted = price_of(&format!(
+            "{pattern}{}",
+            body.replace("url(#p)", "url(' #p ')")
+        ));
+        assert_eq!(quoted, Ok(plain), "{body}");
+        let none = price_of(&format!("{pattern}{}", body.replace("url(#p)", "none"))).unwrap();
+        assert!(plain > none, "{body}");
+    }
+}
+
+#[test]
+fn a_paint_a_use_converts_first_is_collected_once_a_shape_holds_it() {
+    let filters = |body: &str| {
+        let text = document(&format!(
+            r##"<defs><pattern id="p"><rect filter="invert(1)"/></pattern><g id="e"/></defs>{body}"##
+        ));
+        let document = parsed(&text);
+        let mut survey = surveying(&document);
+        survey
+            .element(document.root_element(), Inherited::default(), 0)
+            .unwrap();
+        survey.built[Collected::Filter as usize]
+    };
+    assert_eq!(filters(r##"<use href="#e" fill="url(#p)"/>"##), 0);
+    assert_eq!(filters(r##"<rect fill="url(#p)"/>"##), 1);
+    assert_eq!(
+        filters(r##"<use href="#e" fill="url(#p)"/><rect fill="url(#p)"/>"##),
+        1
+    );
+}
+
+#[test]
+fn overflow_inherits_from_the_parent_and_is_read_as_written() {
+    let text = document(
+        r#"<g overflow="visible"><svg id="a" overflow="inherit"/></g><g overflow="hidden"><svg id="b" overflow="inherit"/></g><g><svg id="c" overflow="inherit"/></g><svg id="d" overflow=" visible"/><svg id="e"/>"#,
+    );
+    let document = parsed(&text);
+    let mut survey = surveying(&document);
+    let mut overflow = |id: &str| {
+        let node = document
+            .descendants()
+            .find(|node| node.attribute("id") == Some(id))
+            .unwrap();
+        survey.overflow(node).unwrap()
+    };
+    assert_eq!(overflow("a"), Some("visible"));
+    assert_eq!(overflow("b"), Some("hidden"));
+    assert_eq!(overflow("c"), Some("visible"));
+    assert_eq!(overflow("d"), Some(" visible"));
+    assert_eq!(overflow("e"), None);
+}
+
+#[test]
+fn data_urls_and_sliced_aspects_are_read_as_usvg_reads_them() {
+    let text = document(
+        r#"<image id="a" href=" da&#9;t&#10;a:image/png;base64,AA" preserveAspectRatio="xMidYMid slice"/><image id="b" href="DATA:image/png;base64,AA" preserveAspectRatio="xMidYMid slicer"/><image id="c" href="d ata:image/png;base64,AA" preserveAspectRatio="xMidYMid slice"/>"#,
+    );
+    let document = parsed(&text);
+    let node = |id: &str| {
+        document
+            .descendants()
+            .find(|node| node.attribute("id") == Some(id))
+            .unwrap()
+    };
+    let sliced = |id: &str| clips_viewport(node(id), "image", &Inherited::default(), None);
+    assert!(data_url(node("a")).is_some());
+    assert!(sliced("a"));
+    assert!(data_url(node("b")).is_some());
+    assert!(!sliced("b"));
+    assert!(data_url(node("c")).is_none());
+    assert!(!sliced("c"));
 }

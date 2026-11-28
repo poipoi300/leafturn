@@ -281,8 +281,10 @@ pub(super) struct Laid<'a, 'input> {
     breaks: Vec<usize>,
     /// Each `textPath` usvg follows and the characters within it, in order.
     paths: Vec<(Node<'a, 'input>, Range<usize>)>,
-    /// Characters within each element, its descendants' included.
-    pub within: HashMap<NodeId, u64>,
+    /// The characters within each element, its descendants' included.
+    extents: HashMap<NodeId, Range<usize>>,
+    /// The spans usvg makes of the runs before each, and of them all.
+    spans: Vec<u64>,
     /// The characters each element holds itself.
     pub own: HashMap<NodeId, Vec<Range<usize>>>,
 }
@@ -305,12 +307,28 @@ impl Laid<'_, '_> {
             .get(&node)
             .into_iter()
             .flatten()
-            .map(|range| {
-                let starts = self.breaks.partition_point(|&start| start <= range.start);
-                let within = self.breaks.partition_point(|&start| start < range.end) - starts;
-                1 + within as u64
-            })
+            .map(|range| self.split(range))
             .sum()
+    }
+
+    /// The characters within `node`, its descendants' included, and the
+    /// spans usvg makes of them.
+    pub fn within(&self, node: NodeId) -> (u64, u64) {
+        let Some(extent) = self.extents.get(&node) else {
+            return (0, 0);
+        };
+        let first = self
+            .runs
+            .partition_point(|(_, run)| run.start < extent.start);
+        let last = self.runs.partition_point(|(_, run)| run.start < extent.end);
+        (extent.len() as u64, self.spans[last] - self.spans[first])
+    }
+
+    /// The spans usvg makes of `range`: one for each chunk it runs into.
+    fn split(&self, range: &Range<usize>) -> u64 {
+        let starts = self.breaks.partition_point(|&start| start <= range.start);
+        let within = self.breaks.partition_point(|&start| start < range.end) - starts;
+        1 + within as u64
     }
 }
 
@@ -340,7 +358,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         let mut runs = Vec::new();
         let mut breaks = vec![0];
         let mut paths = Vec::new();
-        let mut within = HashMap::new();
+        let mut extents = HashMap::new();
         let mut own: HashMap<NodeId, Vec<Range<usize>>> = HashMap::new();
         let mut steps = vec![Step::Enter(text)];
         while let Some(step) = steps.pop() {
@@ -405,7 +423,7 @@ impl<'a, 'input> Survey<'a, 'input> {
                 }
                 Step::Leave(node, start) => {
                     let count = chars.len() - start;
-                    within.insert(node.id(), count as u64);
+                    extents.insert(node.id(), start..chars.len());
                     if node.tag_name().name() == "textPath" {
                         breaks.push(chars.len());
                         // usvg follows only a text element's own text paths.
@@ -427,14 +445,22 @@ impl<'a, 'input> Survey<'a, 'input> {
         breaks.sort_unstable();
         breaks.dedup();
         breaks.retain(|&start| start < chars.len());
-        let laid = Arc::new(Laid {
+        let mut laid = Laid {
             chars: chars.into(),
             runs,
             breaks,
             paths,
-            within,
+            extents,
+            spans: Vec::new(),
             own,
-        });
+        };
+        laid.spans = std::iter::once(0)
+            .chain(laid.runs.iter().scan(0u64, |spans, (_, run)| {
+                *spans = spans.saturating_add(laid.split(run));
+                Some(*spans)
+            }))
+            .collect();
+        let laid = Arc::new(laid);
         self.laid.insert(text.id(), Arc::clone(&laid));
         Ok(laid)
     }

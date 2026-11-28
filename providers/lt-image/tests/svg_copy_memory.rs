@@ -355,21 +355,27 @@ fn a_copied_span_inherits_each_property_apart() {
     );
 }
 
-/// Opens `svg`, answering how it opened, what it held at most and its
-/// credit.
-fn opened(svg: String) -> (Result<(), ProviderError>, u64, u64) {
+/// Opens `svg` with `fonts`, answering how it opened, what it held at most
+/// and its credit.
+fn opened_with(svg: String, fonts: SvgFonts) -> (Result<(), ProviderError>, u64, u64) {
     let credit = SvgProvider::input_credit(svg.len() as u64);
     let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
     let baseline = LIVE.load(Ordering::Relaxed);
     PEAK.store(baseline, Ordering::Relaxed);
-    let opened = SvgProvider::default().open(source).map(|_| ());
+    let opened = SvgProvider::new(fonts).open(source).map(|_| ());
     let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
     (opened, held, credit)
 }
 
 /// Asserts `svg` is refused for a limit, holding no more than its credit.
 fn refused_within_credit(label: &str, svg: String) {
-    let (opened, held, credit) = opened(svg);
+    refused_within_credit_with(label, svg, SvgFonts::None);
+}
+
+/// Asserts `svg` opened with `fonts` is refused, as
+/// [`refused_within_credit`].
+fn refused_within_credit_with(label: &str, svg: String, fonts: SvgFonts) {
+    let (opened, held, credit) = opened_with(svg, fonts);
     println!("{label}: {opened:?}, held {held} against a credit of {credit}");
     assert!(
         matches!(opened, Err(ProviderError::LimitExceeded(_))) && held <= credit,
@@ -515,5 +521,184 @@ fn context_paint_through_a_use_is_copied_for_every_shape() {
             r#"<rect width="1" height="1" fill="context-fill"/>"#.repeat(300),
             " L1 1".repeat(10)
         )),
+    );
+}
+
+/// A filter without primitives takes its template's, each time it
+/// converts: 200 rects with a filter whose template holds a table of
+/// 250,000 values held 10.1 times the credit.
+#[test]
+fn a_filter_template_is_priced_per_conversion() {
+    refused_within_credit(
+        "template",
+        svg_of(&format!(
+            r##"<defs><filter id="t"><feComponentTransfer><feFuncR type="table" tableValues="{}"/></feComponentTransfer></filter><filter id="f" href="#t"/></defs>{}"##,
+            "0 ".repeat(250_000),
+            r#"<rect width="5" height="5" filter="url(#f)"/>"#.repeat(200)
+        )),
+    );
+}
+
+/// usvg keeps every filter a list names in its cache, a bounding-box one
+/// under an id of its own each time, even when the list then fails to
+/// parse: 2,000 elements naming a filter of 100 primitives so had their
+/// filters priced as one.
+#[test]
+fn every_filter_a_failed_list_names_stays_cached() {
+    refused_within_credit(
+        "cached",
+        svg_of(&format!(
+            r##"<defs><filter id="big">{}</filter></defs>{}"##,
+            "<feFlood/>".repeat(100),
+            r#"<rect width="5" height="5" filter="url(#big) bad()"/>"#.repeat(2000)
+        )),
+    );
+}
+
+/// usvg keeps the paint a `use` converts for its own fill in its cache,
+/// whatever it copies: a pattern of 200 rects with a filter whose table
+/// holds 250,000 values, given to a `use` of an empty group, held 201.5
+/// MiB.
+#[test]
+fn the_paint_a_use_converts_for_itself_stays_cached() {
+    refused_within_credit(
+        "use paint",
+        svg_of(&format!(
+            r##"<defs><filter id="f"><feComponentTransfer><feFuncR type="table" tableValues="{}"/></feComponentTransfer></filter><pattern id="p" width="1" height="1">{}</pattern><g id="empty"/></defs><use href="#empty" fill="url(#p)"/>"##,
+            "0 ".repeat(250_000),
+            r#"<rect width="1" height="1" filter="url(#f)"/>"#.repeat(200)
+        )),
+    );
+}
+
+/// Each `use` resolves its stroke, parsing the dash list again and holding
+/// it while it converts its copy: 80 copies nested under a list of 50,000
+/// values, the targets out of the way in `metadata`, held 21.4 MB against
+/// a credit of 17.6 MB.
+#[test]
+fn a_use_holds_its_dash_list_while_its_copy_converts() {
+    let chain: String = (1..80)
+        .map(|at| format!(r##"<g id="u{at}"><use href="#u{}"/></g>"##, at - 1))
+        .collect();
+    refused_within_credit(
+        "dashes",
+        svg_of(&format!(
+            r##"<metadata><g id="u0"/>{chain}</metadata><g stroke="red" stroke-dasharray="{}"><use href="#u79"/></g>"##,
+            "1 ".repeat(50_000)
+        )),
+    );
+}
+
+/// usvg converts only the filter primitives it knows, and a merge takes an
+/// input from every child it keeps, the previous result's when it names
+/// none: 400 groups in a merge after a 500 KB result held 192.2 MiB, and so
+/// did merge nodes after a stray one had hidden that result.
+#[test]
+fn every_child_of_a_merge_copies_the_previous_result() {
+    let name = "r".repeat(500_000);
+    refused_within_credit(
+        "groups",
+        svg_of(&format!(
+            r#"<defs><filter id="f"><feFlood result="{name}"/><feMerge>{}</feMerge></filter></defs><rect width="5" height="5" filter="url(#f)"/>"#,
+            "<g/>".repeat(400)
+        )),
+    );
+    refused_within_credit(
+        "nodes",
+        svg_of(&format!(
+            r#"<defs><filter id="f"><feFlood result="{name}"/><feMergeNode/><feMerge>{}</feMerge></filter></defs><rect width="5" height="5" filter="url(#f)"/>"#,
+            "<feMergeNode/>".repeat(400)
+        )),
+    );
+}
+
+/// A pattern of 400 rects, `p`.
+fn pattern() -> String {
+    format!(
+        r#"<pattern id="p" width="1" height="1">{}</pattern>"#,
+        r#"<rect width="1" height="1"/>"#.repeat(400)
+    )
+}
+
+/// 1,200 rects painting with `context-fill`.
+fn context_rects() -> String {
+    r#"<rect width="1" height="1" fill="context-fill"/>"#.repeat(1200)
+}
+
+/// usvg converts a mask, a pattern, and what an `feImage` names with the
+/// state of what converts it, so `context-fill` within them paints with
+/// the paint of the `use` or marked shape around: through a mask, a
+/// filter's image and a pattern within a marker, 1,200 rects each held
+/// 148.5 MiB.
+#[test]
+fn context_paint_reaches_into_resources() {
+    let (pattern, rects) = (pattern(), context_rects());
+    refused_within_credit(
+        "mask",
+        svg_of(&format!(
+            r##"<defs>{pattern}<mask id="m">{rects}</mask><g id="g"><rect width="5" height="5" mask="url(#m)"/></g></defs><use href="#g" fill="url(#p)"/>"##
+        )),
+    );
+    refused_within_credit(
+        "image",
+        svg_of(&format!(
+            r##"<defs>{pattern}<filter id="f"><feImage href="#k"/></filter><g id="k">{rects}</g><g id="g"><rect width="5" height="5" filter="url(#f)"/></g></defs><use href="#g" fill="url(#p)"/>"##
+        )),
+    );
+    refused_within_credit(
+        "marker",
+        svg_of(&format!(
+            r##"<defs>{pattern}<pattern id="q" width="1" height="1">{rects}</pattern><marker id="m"><rect width="1" height="1" fill="url(#q)"/></marker></defs><path fill="url(#p)" marker-mid="url(#m)" d="M0 0 L1 1 L2 0"/>"##
+        )),
+    );
+}
+
+/// A shape within a marker painting with the marked shape's paint, and
+/// marked in turn, hands that paint to its own markers' shapes: 300 in a
+/// marker within a marker held 203.8 MiB.
+#[test]
+fn context_paint_passes_through_nested_markers() {
+    let pattern = pattern();
+    refused_within_credit(
+        "nested",
+        svg_of(&format!(
+            r##"<defs>{pattern}<marker id="m2">{}</marker><marker id="m1"><path fill="context-fill" marker-mid="url(#m2)" d="M0 0 L1 1 L2 0"/></marker></defs><path fill="url(#p)" marker-mid="url(#m1)" d="M0 0 L1 1 L2 0"/>"##,
+            r#"<rect width="1" height="1" fill="context-fill"/>"#.repeat(300)
+        )),
+    );
+}
+
+/// usvg keeps a text's paints in each span's chunk, laid-out span and
+/// outline, and in each decoration's style and path: 500 glyphs placed one
+/// by one, painting with a marked shape's paint, held 194.9 MB, and 100
+/// placed glyphs filled and stroked with a pattern under three decorations
+/// 32.1 MB, against credits of 16.9 and 16.8 MB.
+#[test]
+fn text_paints_are_copied_for_every_span_and_decoration() {
+    let pattern = pattern();
+    let placed = |count: usize| {
+        (0..count)
+            .map(|at| at.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let positions = placed(500);
+    refused_within_credit_with(
+        "marked text",
+        svg_of(&format!(
+            r##"<defs>{pattern}<marker id="m"><text fill="context-fill" x="{positions}">{}</text></marker></defs><path fill="url(#p)" marker-mid="url(#m)" d="M0 0 L1 1 L2 0"/>"##,
+            "a".repeat(500)
+        )),
+        SvgFonts::System,
+    );
+    refused_within_credit_with(
+        "decorated text",
+        svg_of(&format!(
+            r##"<defs><pattern id="q" width="1" height="1">{}</pattern></defs><text fill="url(#q)" stroke="url(#q)" text-decoration="underline overline line-through" x="{}">{}</text>"##,
+            r#"<rect width="1" height="1"/>"#.repeat(40),
+            placed(100),
+            "a".repeat(100)
+        )),
+        SvgFonts::System,
     );
 }

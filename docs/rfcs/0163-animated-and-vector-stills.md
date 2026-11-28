@@ -385,10 +385,27 @@ would hold, and refuses the document as soon as the count passes the credit:
   cycles, and counts every such copy. Before, 1,200 rects copying a
   pattern of 400 held 148.5 MiB; 300 shapes of a `use` in a marker held
   516.6 MiB; and three patterns looping through `use` fills overflowed
-  usvg's stack on 250 bytes.
+  usvg's stack on 250 bytes. usvg keeps the paint a `use` converts for
+  itself in its cache, whether or not what it copies paints with it: a
+  pattern given to a `use` of an empty group had held 201.5 MiB, counted
+  once however many `use` elements convert it. A mask, a pattern and what
+  an `feImage` names convert with the state of what converts them, so
+  `context-fill` within them paints with the paint of the `use` or marked
+  shape around, and a nested `svg` within them stays sized by the `use`
+  above: through a mask, a filter's image and a pattern within a marker,
+  1,200 rects had each held 148.5 MiB. A marker within a marker passes the
+  marked shape's paint on: 39.3 MB against 17.0 MB.
   A gradient or pattern copies its content for each shape it paints, and a
   clip path, mask or filter is converted again for each element it serves.
-  Text may copy a paint for each glyph.
+  Text copies a span's paints into its chunk and its laid-out span, into
+  the style of each decoration of either, and onto its outlines: a path
+  for each run of glyphs between colour glyphs, which the survey takes to
+  be every glyph, and one for each decoration line that the span or any
+  ancestor, through a `use` too, names in its cascaded `text-decoration`.
+  With no faces usvg keeps only the chunks. 500 glyphs placed one by one
+  in a marker, painting with the marked shape's pattern, had held 194.9 MB
+  against 16.9 MB, and 100 placed glyphs filled and stroked with a pattern
+  under three decorations 32.1 MB against 16.8 MB.
 - **Styles.** The survey cascades presentation attributes, the document's CSS
   in usvg's order and `style` attributes, expanding `marker` and `font` only
   in styles, as usvg does, and inherits fill, stroke, markers,
@@ -408,7 +425,10 @@ would hold, and refuses the document as soon as the count passes the credit:
   counts the longest list an element or its ancestors declare, and 16 ns per
   byte parsed for each stroke, four for each span (10.3 ns measured). 2,000
   paths inheriting a list of 100,000 values held 800 MB after opening 238 KB
-  in 4.1 s; they are now refused in 5 ms.
+  in 4.1 s; they are now refused in 5 ms. A `use` resolves its stroke too,
+  parsing the list and holding it while it converts its copy, so nested
+  copies hold one each: 80 under a list of 50,000 values had held 21.4 MB
+  against 17.6 MB.
 - **Geometry.** An arc becomes cubic curves through kurbo, more of them the
   larger its radii. The survey counts them with kurbo's own formula before
   anything converts them, and refuses an arc of more than 1,024 curves: a
@@ -455,7 +475,14 @@ would hold, and refuses the document as soon as the count passes the credit:
     against a 1 MB class in 100 copies had taken 9.4 s.
 - **References.** usvg breaks only reference cycles of one or two links, so a
   longer cycle would recurse until the stack overflowed. The survey refuses
-  every cycle usvg would not break as `corrupt`. A price taken across a
+  every cycle usvg would not break as `corrupt`. usvg breaks a cycle only
+  as its passes see it: a fill or stroke into a pattern only where the
+  element declaring the paint, read as `svgtypes` reads a paint, lies
+  within the pattern; a clip path, mask or filter only where the element
+  declaring it links one, and an `feImage` back to a filter only where its
+  own parent is that filter. A group declaring a pattern that holds it,
+  and a template whose `feImage` links back to the filter using it, are
+  refused. A price taken across a
   link usvg drops depends on what is open around it, so the survey keeps
   it only for reuse under the same open references; every other price is
   kept for any reuse. An element's clip path, mask and filter lists are
@@ -480,7 +507,10 @@ would hold, and refuses the document as soon as the count passes the credit:
   the survey prices the time each copy takes to build them, and what such
   lists hold as held only while they convert, added up through every list
   being read at once, the most of it at any time, but collects none of
-  them. A filter in user space, which usvg caches, stays to the end.
+  them. A filter a `url()` names stays in usvg's cache to the end, in
+  user space or not, whether its list parses or not: 2,000 lists naming
+  a filter of 100 primitives in bounding-box units before a bad value had
+  held 78.5 MB against 17.6 MB.
   Before, 30 copies of 100,000 `invert()` and a bad value had held
   44.3 MB against 24.8 MB, and 80 nested lists, each converting the next
   through an `feImage`, 407.4 MiB against 16.4 MiB. Each filter
@@ -490,7 +520,11 @@ would hold, and refuses the document as soon as the count passes the credit:
   name twice, and each input name, an input missing or naming no earlier
   result taking a copy of the previous result: 200 rects with a table of
   250,000 values had held 201.2 MiB, and 250 with a 500 KB result name
-  239.7 MiB. usvg then collects its tree's clip
+  239.7 MiB. Only the 17 primitives usvg knows convert, an `feMerge`
+  reads the `in` of every child it keeps, not only its `feMergeNode`
+  elements, and each input name is compared with every earlier result
+  of its length byte by byte, at 8 bytes a nanosecond: a merge of 400
+  groups had held 201.6 MB against 20.8 MB. usvg then collects its tree's clip
   paths, masks, filters, linear and radial gradients and patterns into a
   list of each kind, comparing each one its tree holds with those
   collected before it, at 2 ns a pair; the survey counts every one
@@ -512,9 +546,12 @@ would hold, and refuses the document as soon as the count passes the credit:
   overflow, once for each shape and visited at each vertex, and an image,
   or an `feImage` of one, whose aspect slices it, each time its filter
   converts. `overflow` is read as cascaded, a rule or `style` over the
-  attribute: rules hiding the overflow of viewports and markers visible
-  by attribute had held 142.0 MiB, and 40,000 sliced filter images
-  141.4 MiB.
+  attribute, `inherit` taking the parent's value or `visible`, and
+  compared as written: rules hiding the overflow of viewports and markers
+  visible by attribute had held 142.0 MiB, and 40,000 sliced filter
+  images 141.4 MiB. An aspect is read as `svgtypes` reads it, and a data
+  URL as `data-url` reads its scheme, past leading spaces and control
+  characters and with tabs and line breaks skipped.
   Uncounted, 37,000 rects clipped by a clip path clipped in turn took
   6.71 s, and 55,000 copied viewports opened in 3.9 s; 110,000 had held
   141.89 MiB against 128 MiB. What a priced copy, marker,
@@ -570,7 +607,17 @@ would hold, and refuses the document as soon as the count passes the credit:
   template chain while the chain stays within that kind. It stops only at a
   link back to where it started or to the element itself, so a chain that
   runs into a loop elsewhere spins forever. The survey refuses every
-  template loop as `corrupt`.
+  template loop as `corrupt`. A filter with no primitives of its own
+  converts its template's, with its template's units, at every
+  conversion: 200 rects of a filter whose template's table holds 250,000
+  values had held 211.3 MB against 20.9 MB.
+- **Where usvg copies.** A sweep of usvg 0.46's parser found these sites,
+  each priced as above: templates are followed only for gradients,
+  patterns and filters; fills and strokes are resolved for shapes, for a
+  `use`'s own paint, for text spans and for their decorations; and every
+  conversion usvg caches (paints by id with the first caller's state, and
+  every clip path, mask and filter, with generated ids in bounding-box
+  units) stays to the end.
 - **What usvg keeps.** The survey reads the XML as usvg's tree keeps it:
   - It keeps elements usvg knows, in no namespace or the SVG one, within
     parents usvg reads. Within text, only spans count, and a `use` gets
@@ -932,6 +979,12 @@ rendered in 0.07 s and was priced at 15 s.
   refused, although usvg would lay it out in about a second. Text that falls
   back to another script is counted for up to as many fallback faces as
   hold its characters, about 20 per script on the measured system.
+- A text's outlines are counted as a path for every glyph, as colour
+  glyphs would split them, although outline glyphs share one path a span:
+  long text without positions, painted with a large pattern, may be
+  refused although usvg holds a fraction of its price. A copy of a path
+  shares its geometry in usvg, but the survey counts each copy's
+  geometry again.
 - kurbo's node counts are the most a search found, doubled. A curve that
   takes more than twice as many would be under-priced.
 - Every curve along a path is counted as the worst found for its size, so
