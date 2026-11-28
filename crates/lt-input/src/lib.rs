@@ -7,6 +7,7 @@
 //! - [`trigger`]: keys, clicks and wheel turns in NeeView's shortcut grammar.
 //! - [`keymap`]: the preset defaults under sparse user overrides.
 //! - [`keymap_file`]: those overrides as a sparse `keymap.toml` document.
+//! - [`layer`]: a look pack's keymap with the user's changes over it.
 //! - [`editor`]: the shortcut editor's rows, filter and one-trigger changes.
 //! - [`mouse`]: clicks, double clicks and drags recognised from button events.
 //! - [`drag`]: NeeView's drag actions, the keys that start them, and the
@@ -33,6 +34,7 @@ pub mod gesture;
 pub mod inspect;
 pub mod keymap;
 pub mod keymap_file;
+pub mod layer;
 pub mod mouse;
 pub mod pinch;
 pub mod router;
@@ -64,6 +66,7 @@ pub use keymap::{
     Assignment, Binding, Conflict, GestureConflict, GestureStep, Keymap, KeymapError, Overrides,
     Slot, TapConflict,
 };
+pub use layer::layered;
 pub use router::{Context, InputRouter, Outcome, Scene};
 pub use sequence::{KeySequence, SequenceError};
 pub use tap_grid::{TapArea, TapRect, TapZoneGrid, TapZoneGridError};

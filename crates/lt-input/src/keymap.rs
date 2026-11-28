@@ -83,6 +83,9 @@ pub enum KeymapError {
         /// Why it cannot be used.
         reason: String,
     },
+    /// The changes cannot be written to `keymap.toml`.
+    #[error("the changes cannot be saved: {0}")]
+    Unsavable(String),
     /// The override names a slot the command does not have.
     #[error("{0} has no upstream name number {1}")]
     UnknownSlot(CommandId, u8),
@@ -333,12 +336,30 @@ impl Overrides {
             && self.tap_grid.is_none()
     }
 
-    /// Moves the overrides onto another preset without changing what they
-    /// bind: the entries stay, and the base is the new preset. A caller that
-    /// wants the old preset's defaults to survive a preset change would first
-    /// [`Self::pruned`] against the new preset and then set what differs.
+    /// Moves the overrides onto another preset without changing which
+    /// triggers they bind: the entries stay, and the base is the new preset. A
+    /// caller that wants the old preset's defaults to survive a preset change
+    /// would first [`Self::pruned`] against the new preset and then set what
+    /// differs.
+    ///
+    /// A trigger's parameter is the one the new preset gives it in that slot,
+    /// or the slot's own when the preset does not bind it. The old preset's
+    /// parameter does not travel: `Space` on `page.next` never reverses under
+    /// Modern, but a user's `Space` under Type A would, and a file can say
+    /// only the second.
+    ///
+    /// # Panics
+    ///
+    /// Never, unless a preset's default shortcuts are not triggers, which the
+    /// roster's tests rule out.
     #[must_use]
     pub fn rebased(mut self, base: Preset) -> Self {
+        let defaults = Keymap::preset(base).expect("the preset's shortcuts are triggers");
+        for (slot, assignments) in &mut self.slots {
+            for assignment in assignments {
+                *assignment = defaults.restored(*slot, assignment.trigger);
+            }
+        }
         self.base = base;
         self
     }
@@ -348,16 +369,25 @@ impl Overrides {
     /// differences. The order of a slot's bindings does not matter.
     #[must_use]
     pub fn pruned(&self, defaults: &Keymap) -> Self {
+        self.pruned_keeping(defaults, |_| false)
+    }
+
+    /// [`Self::pruned`], except that a shortcut slot `keep` names stays even
+    /// when it equals the defaults. Such an entry is a choice the user made
+    /// that something else, a look pack's keymap, would otherwise take back.
+    #[must_use]
+    pub fn pruned_keeping(&self, defaults: &Keymap, keep: impl Fn(Slot) -> bool) -> Self {
         Self {
             base: self.base,
             slots: self
                 .slots
                 .iter()
                 .filter(|(slot, assignments)| {
-                    !defaults
-                        .defaults
-                        .get(slot)
-                        .is_some_and(|default| same_set(default, assignments))
+                    keep(**slot)
+                        || !defaults
+                            .defaults
+                            .get(slot)
+                            .is_some_and(|default| same_set(default, assignments))
                 })
                 .map(|(slot, assignments)| (*slot, assignments.clone()))
                 .collect(),
@@ -441,6 +471,9 @@ pub struct Keymap {
     native: HashSet<(Slot, Trigger)>,
     /// The shortcut slots the user changed.
     overridden: BTreeSet<Slot>,
+    /// The shortcut slots explicitly listed in the input overrides, including
+    /// entries whose triggers match the preset's defaults.
+    explicit_slots: BTreeSet<Slot>,
     /// Leafturn's key sequences. A prefix sorts before the sequences that
     /// extend it, so those under one prefix are neighbours.
     sequences: BTreeMap<KeySequence, Binding>,
@@ -645,7 +678,11 @@ impl Keymap {
 
         let mut index = HashMap::new();
         let mut conflicts = Vec::new();
-        let changed = |slot: &Slot| overridden.contains(slot);
+        // A slot an override lists claims its triggers first, even when it
+        // lists the preset's own keys: a file that says so means it, and a
+        // preset change must not move the slot behind the others that
+        // say so too. Origin still calls such keys the preset's.
+        let changed = |slot: &Slot| overrides.slots.contains_key(slot);
         // The user's slots claim their triggers first.
         let order = effective
             .keys()
@@ -749,6 +786,7 @@ impl Keymap {
             conflicts,
             native,
             overridden,
+            explicit_slots: overrides.slots.keys().copied().collect(),
             sequences,
             default_gestures,
             effective_gestures,
@@ -783,6 +821,33 @@ impl Keymap {
     /// The triggers a slot answers to before the user's changes.
     pub fn default_assignments(&self, slot: Slot) -> &[Assignment] {
         self.defaults.get(&slot).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `slot` was explicitly listed in the overrides that built this
+    /// keymap, even if its triggers match the preset's defaults.
+    #[must_use]
+    pub fn is_explicit_shortcut(&self, slot: Slot) -> bool {
+        self.explicit_slots.contains(&slot)
+    }
+
+    /// Whether `assignments` are what the preset gives `slot`, in any order.
+    pub(crate) fn is_default(&self, slot: Slot, assignments: &[Assignment]) -> bool {
+        self.defaults
+            .get(&slot)
+            .is_some_and(|default| same_set(default, assignments))
+    }
+
+    /// The assignment `trigger` stands for in `slot` in a document or an
+    /// editor: the preset's own, parameter included, or the slot's.
+    pub(crate) fn restored(&self, slot: Slot, trigger: Trigger) -> Assignment {
+        self.default_assignments(slot)
+            .iter()
+            .find(|assignment| assignment.trigger == trigger)
+            .copied()
+            .unwrap_or(Assignment {
+                trigger,
+                argument: None,
+            })
     }
 
     /// Triggers claimed twice, in a fixed order.
@@ -1383,6 +1448,24 @@ mod tests {
     }
 
     #[test]
+    fn the_readers_fixed_keys_are_free_in_every_preset() {
+        // The reader runs these after the keymap declines them: a quarter
+        // turn, and the sampling switch on N and, where N is taken, Shift+S.
+        for preset in Preset::ALL {
+            let keymap = Keymap::preset(preset).unwrap();
+            for key in ["Shift+[", "Shift+]", "{", "}", "Shift+S"] {
+                assert_eq!(runs(&keymap, key), None, "{preset:?}: {key}");
+            }
+            let n = runs(&keymap, "N");
+            assert_eq!(
+                n.is_some(),
+                preset.scheme == InputScheme::Vim,
+                "{preset:?}: only Vim gives N away"
+            );
+        }
+    }
+
+    #[test]
     fn every_preset_parses_and_binds_no_trigger_twice() {
         for preset in Preset::ALL {
             let keymap = Keymap::preset(preset).unwrap();
@@ -1797,7 +1880,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_matching_entries_in_overrides_never_steal_priority_or_user_origin() {
+    fn preset_matching_gestures_and_taps_never_steal_priority_and_no_entry_takes_user_origin() {
         let preset = Preset::default();
         let defaults = Keymap::preset(preset).unwrap();
         let mut overrides = Overrides::new(preset);
@@ -1817,7 +1900,8 @@ mod tests {
         overrides.set_taps(slot(CommandId::RotateRight), vec![TapZone::L1]);
 
         // NextPage comes before RotateRight in the roster; NextPage's preset
-        // triggers listed identically do not steal LeftClick from RotateRight.
+        // triggers listed identically are still listed, so NextPage keeps
+        // LeftClick. They are the preset's, though, for origin.
         overrides.set(
             slot(CommandId::NextPage),
             defaults
@@ -1851,7 +1935,7 @@ mod tests {
             keymap.origin(slot(CommandId::NextPage), "TouchL1".parse().unwrap()),
             Origin::Preset(preset)
         );
-        assert_eq!(runs(&keymap, "LeftClick"), Some(CommandId::RotateRight));
+        assert_eq!(runs(&keymap, "LeftClick"), Some(CommandId::NextPage));
         assert!(!keymap.is_overridden(slot(CommandId::NextPage)));
         assert_eq!(
             keymap.origin(slot(CommandId::NextPage), "LeftClick".parse().unwrap()),

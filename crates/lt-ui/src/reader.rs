@@ -1454,7 +1454,11 @@ impl ReaderView {
             spread_shift_dirty: false,
         };
         // A look pack's keymap goes beneath the user's own changes.
-        view.look.user_shortcuts = look::user_overrides(options.input.keymap());
+        let saved = settings::SettingsModel::global(cx);
+        view.look.user_shortcuts = look::startup_overrides(
+            options.input.keymap(),
+            saved.as_ref().map(|model| model.read(cx).shortcuts()),
+        );
         view.set_look(&options.look, window, cx);
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);
@@ -2375,7 +2379,10 @@ impl ReaderView {
     }
 
     /// The keys the keymap does not bind: Shift with a turning key steps one
-    /// page.
+    /// page. Leafturn's schemes bind Shift with an arrow in the keymap, where
+    /// a user can unbind it and the reading-order setting decides its
+    /// direction, so for them only Shift with Page Up and Page Down is left
+    /// here.
     fn step_key(
         &mut self,
         key: &str,
@@ -2385,7 +2392,9 @@ impl ReaderView {
     ) {
         let modifiers = event.keystroke.modifiers;
         let command = match key {
-            "left" | "right" if modifiers.shift => {
+            "left" | "right"
+                if modifiers.shift && self.input.settings().preset.scheme.is_neeview() =>
+            {
                 let direction = if key == "left" {
                     TurnDirection::Left
                 } else {

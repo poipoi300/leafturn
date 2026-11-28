@@ -25,9 +25,9 @@ use gpui_kit::{
     App, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight, InteractiveElement as _,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, NavigationDirection,
     ParentElement as _, Role, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Task, Window, div, px, transparent_black,
+    Styled as _, Task, Toggled, Window, div, px, transparent_black,
 };
-use lt_command::Preset;
+use lt_command::{InputScheme, PageReadOrder, Preset};
 use lt_input::{
     Chord, EditError, Keymap, Proposal, Resolution, Shortcut, Slot, Trigger,
     mouse::MouseRecognizer,
@@ -90,6 +90,34 @@ impl SubTab {
     }
 }
 
+/// A row's line under its title: its command ID, and whether the user changed
+/// it, kept it as it is over a look pack, or left it to the preset.
+pub(super) fn row_note(row: &Shortcut) -> String {
+    let id = row.slot.command.as_str();
+    if row.kept {
+        format!("{id} · Saved, matches the preset (kept over a look pack)")
+    } else if row.modified {
+        format!("{id} · Changed from the preset")
+    } else {
+        format!("{id} · Preset")
+    }
+}
+
+/// The two parts of a preset the switcher chooses.
+#[derive(Clone, Copy)]
+enum PresetPart {
+    Scheme,
+    Order,
+}
+
+/// A reading order as the switcher's choice names it.
+const fn order_title(order: PageReadOrder) -> &'static str {
+    match order {
+        PageReadOrder::RightToLeft => "Right to left",
+        PageReadOrder::LeftToRight => "Left to right",
+    }
+}
+
 /// The page's focusable controls and the binding being recorded.
 pub(super) struct State {
     /// The sub-tab shown.
@@ -101,6 +129,10 @@ pub(super) struct State {
     pub(super) taps: taps::State,
     /// Every slot, in roster order; a row's position names its elements.
     pub(super) slots: Vec<Slot>,
+    /// The preset switcher's two radio groups: the input scheme and the
+    /// reading order. Each is one Tab stop.
+    pub(super) preset_scheme: FocusHandle,
+    pub(super) preset_order: FocusHandle,
     pub(super) add: Vec<FocusHandle>,
     pub(super) reset: Vec<FocusHandle>,
     pub(super) remove: HashMap<(Slot, Trigger), FocusHandle>,
@@ -142,6 +174,8 @@ impl State {
             drags,
             gestures,
             taps,
+            preset_scheme: stop(),
+            preset_order: stop(),
             add: slots.iter().map(|_| stop()).collect(),
             reset: slots.iter().map(|_| stop()).collect(),
             slots,
@@ -454,6 +488,21 @@ impl SettingsWindow {
         window: &Window,
         cx: &Context<Self>,
     ) -> Frame {
+        self.shortcuts_frame_leading(summary, None, reset_all, palette, window, cx)
+    }
+
+    /// [`Self::shortcuts_frame`] with `controls` under the summary. They
+    /// scroll with it, as one of the panel's first LEAD children, so the
+    /// fixed heading stays as small as it is on every sub-tab.
+    pub(super) fn shortcuts_frame_leading(
+        &self,
+        summary: &str,
+        controls: Option<Div>,
+        reset_all: Option<Stateful<Div>>,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Frame {
         let mut heading = div().flex().items_start().gap_3().child(
             div().flex_1().min_w_0().flex().flex_col().gap_1().child(
                 div()
@@ -499,8 +548,15 @@ impl SettingsWindow {
                 div()
                     .px_3()
                     .pb_2()
-                    .text_color(palette.muted())
-                    .child(SharedString::from(summary.to_owned())),
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(palette.muted())
+                            .child(SharedString::from(summary.to_owned())),
+                    )
+                    .children(controls),
             );
         Frame { header, panel }
     }
@@ -937,6 +993,293 @@ impl SettingsWindow {
         self.finish(slot, window, cx);
     }
 
+    /// Starts every command from `preset`, keeping what the user changed. An
+    /// open recording ends, because the keys it was recording against are
+    /// about to change.
+    pub fn set_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
+        self.shortcuts.drop_recording();
+        let pack = self.model.read(cx).pack_keymap_state().clone();
+        let result = self.model.update(cx, |model, cx| {
+            model.edit_shortcuts(
+                |editor| match &pack {
+                    super::super::PackKeymap::None => editor.set_preset_preserving(preset, None),
+                    super::super::PackKeymap::Pending => {
+                        editor.set_preset_with_pending_pack(preset)
+                    }
+                    super::super::PackKeymap::Loaded(overrides) => {
+                        editor.set_preset_preserving(preset, Some(overrides))
+                    }
+                },
+                cx,
+            )
+        });
+        self.error = result.as_ref().err().map(|error| error.to_string());
+        self.shortcuts.notice = result.ok().map(|changed| {
+            if changed {
+                format!("Preset set to {}.", preset.label())
+            } else {
+                format!("The preset is already {}.", preset.label())
+            }
+        });
+        cx.notify();
+    }
+
+    /// The preset the shortcuts start from.
+    #[must_use]
+    pub fn preset(&self, cx: &App) -> Preset {
+        self.model.read(cx).shortcuts().preset()
+    }
+
+    /// The choice of each preset group that holds the group's keyboard ring,
+    /// and is what assistive technology reads as focused: the checked one,
+    /// while the group has the keyboard.
+    #[must_use]
+    pub fn ringed_preset_choices(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (Option<usize>, Option<usize>) {
+        let current = self.preset(cx);
+        let scheme = self
+            .shortcuts
+            .preset_scheme
+            .is_focused(window)
+            .then(|| InputScheme::ALL.iter().position(|s| *s == current.scheme))
+            .flatten();
+        let order = self
+            .shortcuts
+            .preset_order
+            .is_focused(window)
+            .then(|| PageReadOrder::ALL.iter().position(|o| *o == current.order))
+            .flatten();
+        (scheme, order)
+    }
+
+    /// What to tell the user while a look pack's keymap is on, which decides
+    /// the preset the readers start from.
+    #[must_use]
+    pub fn look_pack_notice(&self, cx: &App) -> Option<&'static str> {
+        let look = &self.model.read(cx).settings().look;
+        (look.pack.is_some() && look.opt_in.keymap).then_some(
+            "A look pack's keymap is on. Readers use the pack's reading order and \
+             its own bindings. Choosing a scheme other than Type A supplies that \
+             scheme's keys wherever the pack's keymap is silent; Type A leaves the \
+             pack's scheme in place. Your changes apply over both.",
+        )
+    }
+
+    /// The preset's two parts as radio groups: the input scheme, then the
+    /// reading order its page keys assume. They sit in the scrolling panel so
+    /// that the fixed heading stays compact in a small window. Each group is
+    /// one Tab stop, as the Settings pages' groups are, and the arrows, Home
+    /// and End move its choice.
+    pub(super) fn preset_switcher(
+        &self,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let current = self.preset(cx);
+        let group =
+            |id: &'static str, label: &'static str, focus: &FocusHandle, kind: PresetPart| {
+                div()
+                    .id(id)
+                    .track_focus(focus)
+                    .role(Role::RadioGroup)
+                    .aria_label(label)
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                        view.preset_key(kind, event, window, cx);
+                    }))
+                    .child(self.shortcuts.reveal.probe(focus, px(RING)))
+            };
+        let choice = |id: (&'static str, usize),
+                      label: &'static str,
+                      selected: bool,
+                      ring: bool,
+                      position: usize,
+                      of: usize| {
+            let ink = palette.ink;
+            let rows = palette.rows;
+            let chip = div()
+                .id(id)
+                .role(Role::RadioButton)
+                .aria_label(label)
+                .aria_toggled(if selected {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .aria_position_in_set(position + 1)
+                .aria_size_of_set(of)
+                .cursor(CursorStyle::PointingHand)
+                .flex_shrink_0()
+                .h_7()
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border(px(RING))
+                .border_color(if ring {
+                    ink
+                } else if selected {
+                    palette.boundary()
+                } else {
+                    transparent_black()
+                })
+                .bg(if selected {
+                    rows.current
+                } else {
+                    transparent_black()
+                })
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .hover(move |style| style.bg(rows.hover))
+                .active(move |style| style.bg(rows.pressed))
+                .child(label);
+            // The focused group's checked choice is what assistive technology
+            // reads as focused.
+            if ring {
+                chip.aria_active_descendant()
+            } else {
+                chip
+            }
+        };
+        let (ringed_scheme, ringed_order) = self.ringed_preset_choices(window, cx);
+        let focus = &self.shortcuts.preset_scheme;
+        let mut schemes = group("preset-schemes", "Preset", focus, PresetPart::Scheme);
+        for (position, scheme) in InputScheme::ALL.into_iter().enumerate() {
+            let selected = scheme == current.scheme;
+            schemes = schemes.child(
+                choice(
+                    ("preset-scheme", position),
+                    scheme.label(),
+                    selected,
+                    ringed_scheme == Some(position),
+                    position,
+                    InputScheme::ALL.len(),
+                )
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.shortcuts.preset_scheme.focus(window, cx);
+                    let order = view.preset(cx).order;
+                    view.set_preset(Preset { scheme, order }, cx);
+                })),
+            );
+        }
+        let focus = &self.shortcuts.preset_order;
+        let mut orders = group(
+            "preset-orders",
+            "Preset reading order",
+            focus,
+            PresetPart::Order,
+        );
+        for (position, order) in PageReadOrder::ALL.into_iter().enumerate() {
+            let selected = order == current.order;
+            orders = orders.child(
+                choice(
+                    ("preset-order", position),
+                    order_title(order),
+                    selected,
+                    ringed_order == Some(position),
+                    position,
+                    PageReadOrder::ALL.len(),
+                )
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.shortcuts.preset_order.focus(window, cx);
+                    let scheme = view.preset(cx).scheme;
+                    view.set_preset(Preset { scheme, order }, cx);
+                })),
+            );
+        }
+        let heading = |text: &'static str| {
+            div()
+                .text_size(px(12.0))
+                .text_color(palette.muted())
+                .child(text)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(heading(
+                "Preset: the keys every command starts with. What you changed stays.",
+            ))
+            .children(self.look_pack_notice(cx).map(|notice| {
+                div()
+                    .id("preset-look-pack")
+                    .role(Role::Note)
+                    .aria_label(notice)
+                    .text_size(px(12.0))
+                    .text_color(palette.ink)
+                    .child(notice)
+            }))
+            .child(schemes)
+            .child(heading("Reading order the preset's page keys assume"))
+            .child(orders)
+    }
+
+    /// Arrows and Home and End move a preset group's choice, wrapping at the
+    /// ends; Enter and Space choose what is chosen again, which saves a
+    /// preset the last write lost. Keys with a modifier are not the group's.
+    fn preset_key(
+        &mut self,
+        part: PresetPart,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = match part {
+            PresetPart::Scheme => self.shortcuts.preset_scheme.clone(),
+            PresetPart::Order => self.shortcuts.preset_order.clone(),
+        };
+        if event.keystroke.modifiers.modified() || !focus.is_focused(window) {
+            return;
+        }
+        let current = self.preset(cx);
+        let (position, last) = match part {
+            PresetPart::Scheme => (
+                InputScheme::ALL
+                    .iter()
+                    .position(|scheme| *scheme == current.scheme),
+                InputScheme::ALL.len() - 1,
+            ),
+            PresetPart::Order => (
+                PageReadOrder::ALL
+                    .iter()
+                    .position(|order| *order == current.order),
+                PageReadOrder::ALL.len() - 1,
+            ),
+        };
+        let position = position.expect("every choice is listed");
+        let next = match event.keystroke.key.as_str() {
+            "enter" | "space" => position,
+            "left" | "up" => position.checked_sub(1).unwrap_or(last),
+            "right" | "down" if position < last => position + 1,
+            "right" | "down" | "home" => 0,
+            "end" => last,
+            _ => return,
+        };
+        let chosen = match part {
+            PresetPart::Scheme => Preset {
+                scheme: InputScheme::ALL[next],
+                ..current
+            },
+            PresetPart::Order => Preset {
+                order: PageReadOrder::ALL[next],
+                ..current
+            },
+        };
+        self.set_preset(chosen, cx);
+        // The group may have been scrolled away while it held the keyboard.
+        self.shortcuts.reveal.focus(&focus, window, cx);
+        cx.stop_propagation();
+    }
+
     /// Returns every shortcut slot to the preset, leaving drag actions,
     /// gestures, tap zones and the tap-zone grid as they are.
     pub fn reset_all_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1040,9 +1383,13 @@ impl SettingsWindow {
                     view.reset_all_shortcuts(window, cx);
                 }))
             });
-        let mut panel = self.shortcuts_frame(
+        let mut panel = self.shortcuts_frame_leading(
             "What keys, clicks and the wheel do in the reader. Search by command \
              or by key, such as Shift+R or WheelUp.",
+            // A search shows the rows that answer it and nothing else.
+            self.query
+                .is_empty()
+                .then(|| self.preset_switcher(palette, window, cx)),
             reset_all,
             palette,
             window,
@@ -1075,28 +1422,30 @@ impl SettingsWindow {
         let position = self.shortcuts.position(slot);
         let title = row.title();
         let id = slot.command.as_str();
-        let state = if row.modified { "changed" } else { "preset" };
+        let state = match (row.kept, row.modified) {
+            (true, _) => "kept",
+            (false, true) => "changed",
+            (false, false) => "preset",
+        };
         let mut description = format!("{id}, {state}.");
-        let mut text =
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title.clone()),
-                )
-                .child(div().text_size(px(12.0)).text_color(palette.muted()).child(
-                    if row.modified {
-                        format!("{id} · Changed from the preset")
-                    } else {
-                        format!("{id} · Preset")
-                    },
-                ));
+        let mut text = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(palette.muted())
+                    .child(row_note(row)),
+            );
         for (trigger, runner) in &row.shadowed {
             let note = format!("{trigger} runs {} instead.", self.title(*runner, cx));
             description.push(' ');

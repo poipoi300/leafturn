@@ -1067,7 +1067,7 @@ fn the_slider_auto_hide_toggle_needs_the_slider_and_reports_its_setting() {
 
 #[test]
 fn view_and_transform_keys_bind_the_same_commands_in_all_six_presets() {
-    for preset in Preset::ALL {
+    for preset in Preset::NEEVIEW {
         let mut holders: BTreeMap<String, CommandId> = BTreeMap::new();
         for spec in CommandId::all() {
             for shortcut in spec.preset_shortcuts(preset) {
@@ -1445,4 +1445,168 @@ fn strip_spread_shift_and_slideshow_commands_resolve_and_report_state() {
         .unwrap();
     assert_eq!(vert.checked(&state), Some(true));
     assert_eq!(horiz.checked(&state), Some(false));
+}
+
+#[test]
+fn the_schemes_name_themselves_once_and_split_neeviews_from_leafturns() {
+    assert_eq!(InputScheme::ALL.len(), 6);
+    let names: BTreeSet<_> = InputScheme::ALL.map(InputScheme::name).into();
+    assert_eq!(names.len(), 6);
+    let labels: BTreeSet<_> = InputScheme::ALL.map(InputScheme::label).into();
+    assert_eq!(labels.len(), 6);
+    for scheme in InputScheme::ALL {
+        assert_eq!(InputScheme::from_name(scheme.name()), Some(scheme));
+    }
+    assert_eq!(InputScheme::from_name("TypeD"), None);
+    assert_eq!(InputScheme::from_name("vim"), None);
+    let neeview: Vec<_> = InputScheme::ALL
+        .into_iter()
+        .filter(|scheme| scheme.is_neeview())
+        .collect();
+    assert_eq!(
+        neeview,
+        [InputScheme::TypeA, InputScheme::TypeB, InputScheme::TypeC]
+    );
+    assert_eq!(InputScheme::Mpv.label(), "mpv");
+    assert_eq!(Preset::ALL.len(), 12);
+    assert_eq!(
+        Preset::ALL
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        12
+    );
+    assert_eq!(&Preset::ALL[..6], &Preset::NEEVIEW[..]);
+}
+
+/// The triggers each scheme gives a command, as written in the roster.
+fn triggers(preset: Preset, id: CommandId) -> Vec<String> {
+    id.spec()
+        .preset_shortcuts(preset)
+        .into_iter()
+        .map(|shortcut| shortcut.trigger)
+        .collect()
+}
+
+fn has(preset: Preset, id: CommandId, trigger: &str) -> bool {
+    triggers(preset, id).iter().any(|have| have == trigger)
+}
+
+#[test]
+fn leafturns_schemes_leave_neeviews_presets_and_gestures_alone() {
+    for order in [PageReadOrder::RightToLeft, PageReadOrder::LeftToRight] {
+        let type_a = Preset {
+            scheme: InputScheme::TypeA,
+            order,
+        };
+        for scheme in [InputScheme::Modern, InputScheme::Vim, InputScheme::Mpv] {
+            let own = Preset { scheme, order };
+            for spec in CommandId::all() {
+                assert_eq!(
+                    spec.preset_gestures(own),
+                    spec.preset_gestures(type_a),
+                    "{own:?}"
+                );
+            }
+        }
+    }
+    // The three NeeView schemes take none of Leafturn's keys.
+    for preset in Preset::NEEVIEW {
+        for spec in CommandId::all() {
+            for shortcut in spec.preset_shortcuts(preset) {
+                assert!(
+                    ![
+                        "Space",
+                        "Shift+Space",
+                        "Backspace",
+                        "Ctrl+WheelUp",
+                        "Shift+G"
+                    ]
+                    .contains(&shortcut.trigger.as_str()),
+                    "{preset:?} {}",
+                    spec.id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn leafturns_schemes_bind_their_own_keys_and_free_the_ones_they_take() {
+    use CommandId::*;
+    use InputScheme::{Modern, Mpv, Vim};
+    let rtl = |scheme| Preset {
+        scheme,
+        order: PageReadOrder::RightToLeft,
+    };
+    for (scheme, id, trigger) in [
+        (Modern, NextPage, "Space"),
+        (Modern, ZoomIn, "Ctrl+WheelUp"),
+        (Modern, ZoomOut, "Ctrl+WheelDown"),
+        (Modern, ToggleHistory, "H"),
+        (Vim, PageLeft, "H"),
+        (Vim, PageRight, "L"),
+        (Vim, FirstPage, "G"),
+        (Vim, LastPage, "Shift+G"),
+        (Vim, ToggleHistory, "Ctrl+H"),
+        (Mpv, NextOnePage, "."),
+        (Mpv, PreviousOnePage, "OemComma"),
+        (Mpv, ResetView, "Backspace"),
+        (Mpv, Fullscreen, "F"),
+        (Mpv, FitToWindow, "Shift+F"),
+        (Mpv, RotateRight, "R"),
+        (Mpv, RotateLeft, "Shift+R"),
+        (Mpv, RefitView, "Ctrl+R"),
+    ] {
+        assert!(has(rtl(scheme), id, trigger), "{scheme:?} {id} {trigger}");
+    }
+    assert!(!has(rtl(Vim), ToggleHistory, "H"));
+    assert!(!has(rtl(Mpv), FitToWindow, "F"));
+    assert!(!has(rtl(Mpv), RefitView, "R"));
+    assert!(!has(rtl(Mpv), ResetView, "Shift+R"));
+}
+
+#[test]
+fn leafturns_directional_keys_swap_with_the_reading_order() {
+    use CommandId::*;
+    for scheme in [InputScheme::Modern, InputScheme::Vim, InputScheme::Mpv] {
+        let rtl = Preset {
+            scheme,
+            order: PageReadOrder::RightToLeft,
+        };
+        let ltr = Preset {
+            scheme,
+            order: PageReadOrder::LeftToRight,
+        };
+        let (left, right) = if scheme == InputScheme::Vim {
+            ("Shift+H", "Shift+L")
+        } else {
+            ("Shift+Left", "Shift+Right")
+        };
+        assert!(has(rtl, NextOnePage, left), "{scheme:?}");
+        assert!(has(rtl, PreviousOnePage, right), "{scheme:?}");
+        assert!(has(ltr, PreviousOnePage, left), "{scheme:?}");
+        assert!(has(ltr, NextOnePage, right), "{scheme:?}");
+        assert!(!has(ltr, NextOnePage, left), "{scheme:?}");
+        // A side's key runs the command with the default, reversible, argument.
+        let side = NextOnePage
+            .spec()
+            .preset_shortcuts(rtl)
+            .into_iter()
+            .find(|shortcut| shortcut.trigger == left)
+            .unwrap();
+        assert_eq!(side.argument, None);
+        // A key that names a step or a place never reverses, and stays put.
+        for (id, trigger) in [(NextPage, "Space"), (PreviousPage, "Shift+Space")] {
+            assert!(has(rtl, id, trigger) && has(ltr, id, trigger), "{scheme:?}");
+            let shortcut = id
+                .spec()
+                .preset_shortcuts(rtl)
+                .into_iter()
+                .find(|shortcut| shortcut.trigger == trigger)
+                .unwrap();
+            assert_eq!(shortcut.argument, Some(Argument::Reversible(false)));
+        }
+    }
 }

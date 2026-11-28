@@ -40,6 +40,9 @@
 //! bottom = 0.75
 //! ```
 //!
+//! `PresetInputScheme` is one of NeeView's `TypeA`, `TypeB` and `TypeC`, or
+//! Leafturn's `Modern`, `Vim` and `Mpv`.
+//!
 //! A command with one upstream name takes a list. A command with several,
 //! such as `view.pan`, takes a table keyed by the upstream names it has.
 //! A trigger carries no parameter of its own: one the preset gives that slot
@@ -80,11 +83,16 @@ const MIRROR_RTL: &str = "mirror_rtl";
 const MIRRORED: &str = "mirrored";
 const CENTER: &str = "center";
 
-const SCHEMES: [(InputScheme, &str); 3] = [
-    (InputScheme::TypeA, "TypeA"),
-    (InputScheme::TypeB, "TypeB"),
-    (InputScheme::TypeC, "TypeC"),
-];
+const SCHEMES: [(InputScheme, &str); 6] = {
+    let mut schemes = [(InputScheme::TypeA, ""); 6];
+    let mut index = 0;
+    while index < schemes.len() {
+        let scheme = InputScheme::ALL[index];
+        schemes[index] = (scheme, scheme.name());
+        index += 1;
+    }
+    schemes
+};
 const ORDERS: [(PageReadOrder, &str); 2] = [
     (PageReadOrder::RightToLeft, "RightToLeft"),
     (PageReadOrder::LeftToRight, "LeftToRight"),
@@ -248,7 +256,8 @@ impl KeymapLocations {
     }
 }
 
-/// The document for `overrides`, without entries that match the defaults.
+/// The document for `overrides`, without drag actions, gestures, tap zones
+/// and a grid that match the defaults. A shortcut slot is written as it is.
 ///
 /// # Errors
 ///
@@ -265,7 +274,9 @@ pub fn encode(overrides: &Overrides) -> Result<String, EncodeError> {
         }
         other => EncodeError::Keymap(other),
     })?;
-    let pruned = overrides.pruned(&defaults);
+    // A shortcut slot written stays, even when it equals the preset: it says
+    // the user chose it, which a look pack's keymap would otherwise undo.
+    let pruned = overrides.pruned_keeping(&defaults, |_| true);
 
     let mut shortcuts = Table::new();
     for (slot, assignments) in pruned.iter() {
@@ -278,7 +289,7 @@ pub fn encode(overrides: &Overrides) -> Result<String, EncodeError> {
             {
                 return Err(EncodeError::Duplicate { slot, trigger });
             }
-            if *assignment != restored(&defaults, slot, trigger) {
+            if *assignment != defaults.restored(slot, trigger) {
                 return Err(EncodeError::Argument { slot, trigger });
             }
             triggers.push(Value::String(trigger.to_string()));
@@ -393,7 +404,8 @@ fn insert_slot_array(section: &mut Table, slot: Slot, values: Vec<Value>) {
     }
 }
 
-/// The overrides a document holds, pruned against its preset.
+/// The overrides a document holds, drag actions, gestures, tap zones and grid
+/// pruned against its preset. A shortcut slot it lists stays as listed.
 ///
 /// # Errors
 ///
@@ -481,7 +493,7 @@ pub fn decode(text: &str) -> Result<Overrides, DecodeError> {
     }
 
     Keymap::new(base, &overrides)?;
-    Ok(overrides.pruned(&defaults))
+    Ok(overrides.pruned_keeping(&defaults, |_| true))
 }
 
 fn optional_table(document: &mut Table, key: &str) -> Result<Option<Table>, DecodeError> {
@@ -740,19 +752,6 @@ fn locate_slots(table: &DeTable<'_>, line: &impl Fn(usize) -> usize) -> BTreeMap
     lines
 }
 
-/// The assignment a document's trigger stands for in `slot`.
-fn restored(defaults: &Keymap, slot: Slot, trigger: Trigger) -> Assignment {
-    defaults
-        .default_assignments(slot)
-        .iter()
-        .find(|assignment| assignment.trigger == trigger)
-        .copied()
-        .unwrap_or(Assignment {
-            trigger,
-            argument: None,
-        })
-}
-
 fn assignments(
     defaults: &Keymap,
     slot: Slot,
@@ -779,7 +778,7 @@ fn assignments(
                 trigger,
             });
         }
-        assignments.push(restored(defaults, slot, trigger));
+        assignments.push(defaults.restored(slot, trigger));
     }
     Ok(assignments)
 }
@@ -935,7 +934,10 @@ ViewScrollSideways = []
             ),
             (
                 "schema_version = 1\n[Command]\nPresetInputScheme = \"TypeD\"",
-                expected("Command.PresetInputScheme", "one of TypeA, TypeB, TypeC"),
+                expected(
+                    "Command.PresetInputScheme",
+                    "one of TypeA, TypeB, TypeC, Modern, Vim, Mpv",
+                ),
             ),
             (
                 "schema_version = 1\n[Shortcuts]\n\"page.nope\" = []",

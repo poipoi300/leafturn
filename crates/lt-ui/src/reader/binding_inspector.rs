@@ -30,9 +30,9 @@ use gpui_kit::{
     },
     div, px,
 };
-use lt_command::{CommandId, InputScheme, Invocation, PageReadOrder, Preset};
+use lt_command::{CommandId, Invocation, Preset};
 use lt_input::{
-    Bound, Button, Chord, Explanation, GestureBuilder, Input, KeySequence, Keymap, MouseAction,
+    Bound, Button, Chord, Explanation, GestureBuilder, Input, KeySequence, MouseAction,
     MouseTrigger, Origin, Overrides, Scene, ScopeState, Shadowed, ShadowedBy, TapZone, Trigger,
     Verdict, Wheel,
     gesture::MINIMUM_GESTURE_DISTANCE,
@@ -185,16 +185,7 @@ impl Inspector {
 
 /// The preset's name, as the settings window names its two parts.
 fn preset_name(preset: Preset) -> String {
-    let scheme = match preset.scheme {
-        InputScheme::TypeA => "Type A",
-        InputScheme::TypeB => "Type B",
-        InputScheme::TypeC => "Type C",
-    };
-    let order = match preset.order {
-        PageReadOrder::RightToLeft => "right to left",
-        PageReadOrder::LeftToRight => "left to right",
-    };
-    format!("{scheme}, {order}")
+    preset.label()
 }
 
 /// The line of `keymap.toml` that lists each changed entry: in the file
@@ -228,10 +219,10 @@ fn overrides_binds(overrides: &Overrides, slot: lt_input::Slot, input: Input) ->
 /// own base preset, even if another active preset (such as a Look Pack's base
 /// preset) happens to share that same default binding.
 fn overrides_own_binding(overrides: &Overrides, slot: lt_input::Slot, input: Input) -> bool {
+    // A slot the file lists is the file's, even when it lists what the
+    // file's own preset gives: the entry is a choice, kept so that another
+    // keymap layered under it cannot take the slot back.
     overrides_binds(overrides, slot, input)
-        && Keymap::new(overrides.base, overrides)
-            .ok()
-            .is_some_and(|keymap| keymap.origin(slot, input) == Origin::User)
 }
 
 fn title(id: CommandId) -> &'static str {
@@ -809,7 +800,14 @@ impl ReaderView {
             return self.pack_origin_text(bound);
         }
         match bound.origin {
-            Origin::Preset(preset) => format!("NeeView's preset ({})", preset_name(preset)),
+            Origin::Preset(preset) => {
+                let maker = if preset.scheme.is_neeview() {
+                    "NeeView"
+                } else {
+                    "Leafturn"
+                };
+                format!("{maker}'s preset ({})", preset_name(preset))
+            }
             Origin::Leafturn => "Leafturn's default".to_owned(),
             Origin::User => Self::personal_origin_text(bound, session),
         }

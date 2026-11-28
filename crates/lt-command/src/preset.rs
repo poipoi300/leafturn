@@ -23,6 +23,17 @@ pub enum PageReadOrder {
 }
 
 impl PageReadOrder {
+    /// Both orders, right to left first.
+    pub const ALL: [Self; 2] = [Self::RightToLeft, Self::LeftToRight];
+
+    /// The order as a person reads it, in lower case.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RightToLeft => "right to left",
+            Self::LeftToRight => "left to right",
+        }
+    }
+
     /// The preset's order as a book reading order.
     pub const fn read_order(self) -> ReadOrder {
         match self {
@@ -42,8 +53,13 @@ pub struct Preset {
 }
 
 impl Preset {
+    /// The preset as a person reads it: `Vim, left to right`.
+    pub fn label(self) -> String {
+        format!("{}, {}", self.scheme.label(), self.order.label())
+    }
+
     /// The six combinations NeeView offers, in a fixed order.
-    pub const ALL: [Self; 6] = {
+    pub const NEEVIEW: [Self; 6] = {
         const fn at(scheme: InputScheme, order: PageReadOrder) -> Preset {
             Preset { scheme, order }
         }
@@ -57,6 +73,25 @@ impl Preset {
             at(TypeC, RightToLeft),
             at(TypeC, LeftToRight),
         ]
+    };
+
+    /// Every scheme in both reading orders, NeeView's first, in a fixed
+    /// order.
+    pub const ALL: [Self; 12] = {
+        let mut all = [Self::NEEVIEW[0]; 12];
+        let mut scheme = 0;
+        while scheme < InputScheme::ALL.len() {
+            all[scheme * 2] = Self {
+                scheme: InputScheme::ALL[scheme],
+                order: PageReadOrder::RightToLeft,
+            };
+            all[scheme * 2 + 1] = Self {
+                scheme: InputScheme::ALL[scheme],
+                order: PageReadOrder::LeftToRight,
+            };
+            scheme += 1;
+        }
+        all
     };
 }
 
@@ -182,16 +217,21 @@ impl CommandSpec {
     /// [`crate::LegacyBinding::reader_drop`], which `page.left` and
     /// `page.right` own, and adds its native shortcuts, which come first and
     /// may be key sequences. Native shortcuts name a place, not a direction,
-    /// so a reversible command's never reverses.
+    /// so a reversible command's never reverses. Under one of Leafturn's own
+    /// schemes the upstream shortcuts are Type A's, less the tokens the scheme
+    /// removes from both lists, followed by the scheme's keys.
     pub fn preset_shortcuts(&self, preset: Preset) -> Vec<PresetShortcut> {
         let native_argument = match self.parameters {
             ParameterSchema::Optional(Argument::Reversible(_)) => Some(Argument::Reversible(false)),
             _ => None,
         };
+        let overlay = preset.scheme.overlay();
+        let dropped = |trigger: &str| overlay.is_some_and(|overlay| overlay.drops(trigger));
         let mut shortcuts: Vec<PresetShortcut> = self
             .native_shortcut
             .into_iter()
             .flat_map(|shortcut| shortcut.split(','))
+            .filter(|trigger| !dropped(trigger))
             .map(|trigger| PresetShortcut {
                 variant: 0,
                 trigger: trigger.to_owned(),
@@ -202,7 +242,7 @@ impl CommandSpec {
         let swapped = preset.order == PageReadOrder::LeftToRight;
         for (variant, binding) in self.legacy.iter().enumerate() {
             let source = self.preset_source(binding, preset);
-            let upstream = source.preset_shortcut(preset.scheme);
+            let upstream = source.preset_shortcut(preset.scheme.upstream());
             let upstream = if swapped && self.pair.is_some() {
                 swap_wheel(upstream)
             } else {
@@ -213,6 +253,7 @@ impl CommandSpec {
                     .split(',')
                     .filter(|trigger| !trigger.is_empty())
                     .filter(|trigger| !binding.reader_drop.split(',').any(|drop| drop == *trigger))
+                    .filter(|trigger| !dropped(trigger))
                     .map(|trigger| PresetShortcut {
                         variant: u8::try_from(variant).expect("a command has few upstream names"),
                         trigger: trigger.to_owned(),
@@ -221,13 +262,17 @@ impl CommandSpec {
                     }),
             );
         }
+        if let Some(overlay) = overlay {
+            overlay.extend(self, preset.order, &mut shortcuts);
+        }
         shortcuts
     }
 
     /// The mouse gestures the command has under `preset`, as NeeView's
     /// stroke letters (`UD`). The input scheme leaves gestures alone; a
     /// left-to-right preset gives a command in a pair its partner's, as
-    /// `CommandTable.CreateDefaultMemento` does.
+    /// `CommandTable.CreateDefaultMemento` does. Leafturn's schemes keep
+    /// Type A's gestures.
     pub fn preset_gestures(&self, preset: Preset) -> Vec<PresetShortcut> {
         self.legacy
             .iter()

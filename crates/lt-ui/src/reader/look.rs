@@ -11,7 +11,7 @@ use std::{
 
 use gpui_kit::{App, AppContext as _, Context, Global, Task, Window};
 use lt_command::{Argument, CommandId, InputSettings, ToggleMode};
-use lt_input::{Keymap, Overrides, keymap_file};
+use lt_input::{Keymap, Overrides, ShortcutEditor, keymap_file, layered};
 use lt_settings::native::LookSettings;
 use lt_theme::{Density, FontFile, Layout, LookPack, OptIn};
 
@@ -75,7 +75,7 @@ pub(super) fn user_overrides(keymap: &Keymap) -> Overrides {
     let mut overrides = Overrides::new(keymap.base());
     for slot in keymap.slots() {
         let assignments = keymap.assignments(slot);
-        if assignments != keymap.default_assignments(slot) {
+        if keymap.is_explicit_shortcut(slot) || assignments != keymap.default_assignments(slot) {
             overrides.set(slot, assignments.to_vec());
         }
         let gestures = keymap.gestures_for(slot);
@@ -96,79 +96,31 @@ pub(super) fn user_overrides(keymap: &Keymap) -> Overrides {
     overrides
 }
 
-/// A pack's keymap with the user's own changes on top. Any trigger, drag key,
-/// mouse gesture or tap zone the user bound leaves every pack entry that held
-/// it, so the user's binding wins regardless of roster or table order.
-pub(super) fn layered(pack: &Overrides, user: &Overrides) -> Overrides {
-    let taken_triggers: Vec<_> = user
-        .iter()
-        .flat_map(|(_, assignments)| assignments.iter().map(|assignment| assignment.trigger))
-        .collect();
-    let taken_gestures: Vec<_> = user
-        .gesture_overrides()
-        .flat_map(|(_, gestures)| gestures.iter().copied())
-        .collect();
-    let taken_taps: Vec<_> = user
-        .tap_overrides()
-        .flat_map(|(_, zones)| zones.iter().copied())
-        .collect();
-    let taken_drags: Vec<_> = user
-        .drag_overrides()
-        .filter_map(|(_, key)| key.is_valid().then_some(key))
-        .collect();
-
-    let mut layered = Overrides::new(pack.base);
-    for (slot, assignments) in pack.iter() {
-        let kept = assignments
-            .iter()
-            .filter(|assignment| !taken_triggers.contains(&assignment.trigger))
-            .copied()
-            .collect();
-        layered.set(slot, kept);
+/// The user's changes a reader starts with: those the settings model holds,
+/// as saved, when the reader's keymap is the keymap they make, else the
+/// changes `keymap` differs from its defaults by. The model's own list keeps
+/// an entry that equals the preset's keys, which a look pack's keymap would
+/// otherwise take back, and a difference from the defaults cannot show it.
+pub(super) fn startup_overrides(keymap: &Keymap, saved: Option<&ShortcutEditor>) -> Overrides {
+    let same = |other: &Keymap| {
+        keymap.base() == other.base()
+            && keymap.slots().all(|slot| {
+                keymap.is_explicit_shortcut(slot) == other.is_explicit_shortcut(slot)
+                    && keymap.assignments(slot) == other.assignments(slot)
+                    && keymap.gestures_for(slot) == other.gestures_for(slot)
+                    && keymap.taps_for(slot) == other.taps_for(slot)
+            })
+            && keymap.conflicts() == other.conflicts()
+            && keymap
+                .drag_keymap()
+                .overrides()
+                .eq(other.drag_keymap().overrides())
+            && keymap.tap_grid() == other.tap_grid()
+    };
+    match saved {
+        Some(editor) if same(editor.keymap()) => editor.overrides().clone(),
+        _ => user_overrides(keymap),
     }
-    for (slot, assignments) in user.iter() {
-        layered.set(slot, assignments.to_vec());
-    }
-
-    for (action, key) in pack.drag_overrides() {
-        if key.is_valid() && taken_drags.contains(&key) {
-            layered.unbind_drag(action);
-        } else {
-            layered.set_drag(action, key);
-        }
-    }
-    for (action, key) in user.drag_overrides() {
-        layered.set_drag(action, key);
-    }
-
-    for (slot, gestures) in pack.gesture_overrides() {
-        let kept = gestures
-            .iter()
-            .filter(|gesture| !taken_gestures.contains(gesture))
-            .copied()
-            .collect();
-        layered.set_gestures(slot, kept);
-    }
-    for (slot, gestures) in user.gesture_overrides() {
-        layered.set_gestures(slot, gestures.to_vec());
-    }
-
-    for (slot, zones) in pack.tap_overrides() {
-        let kept = zones
-            .iter()
-            .filter(|zone| !taken_taps.contains(zone))
-            .copied()
-            .collect();
-        layered.set_taps(slot, kept);
-    }
-    for (slot, zones) in user.tap_overrides() {
-        layered.set_taps(slot, zones.to_vec());
-    }
-
-    if let Some(grid) = user.tap_grid().or_else(|| pack.tap_grid()) {
-        layered.set_tap_grid(grid);
-    }
-    layered
 }
 
 impl ReaderView {
@@ -202,14 +154,46 @@ impl ReaderView {
             self.adopt_pack(None, window, cx);
             return;
         };
+        if let Some(model) = super::settings::SettingsModel::global(cx) {
+            if let Some(cached) = model.read(cx).cached_pack(&root) {
+                self.look.loading = None;
+                self.adopt_pack(Some(cached), window, cx);
+                return;
+            }
+            let path = root.clone();
+            model.update(cx, |model, cx| model.mark_pack_load_pending(&path, cx));
+        }
         self.look.loading = Some(cx.spawn_in(window, async move |view, cx| {
+            let path = root.clone();
             let opened = cx
-                .background_spawn(async move { LookPack::open(&root) })
+                .background_spawn(async move { LookPack::open(&path) })
                 .await;
             let _ = view.update_in(cx, |view, window, cx| match opened {
-                Ok(pack) => view.adopt_pack(Some(Arc::new(pack)), window, cx),
-                // The reader keeps the look it has.
+                Ok(pack) => {
+                    let pack = Arc::new(pack);
+                    let shared = match super::settings::SettingsModel::global(cx) {
+                        Some(model) => {
+                            model.update(cx, |model, cx| model.cache_pack(root.clone(), pack, cx))
+                        }
+                        None => pack,
+                    };
+                    view.adopt_pack(Some(shared), window, cx);
+                }
+                // The reader keeps the look it has, unless another reader
+                // already cached a snapshot for this path.
                 Err(error) => {
+                    if let Some(cached) = super::settings::SettingsModel::global(cx)
+                        .and_then(|model| model.read(cx).cached_pack(&root))
+                    {
+                        view.adopt_pack(Some(cached), window, cx);
+                        return;
+                    }
+                    if let Some(model) = super::settings::SettingsModel::global(cx) {
+                        let fallback = view.look.pack_shortcuts.clone();
+                        model.update(cx, |model, cx| {
+                            model.record_pack_load_failed(&root, fallback, cx);
+                        });
+                    }
                     view.appearance.diagnostic = Some(format!("Look pack {error}"));
                     cx.notify();
                 }

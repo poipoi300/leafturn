@@ -277,6 +277,9 @@ impl SettingsWindow {
             ),
             // A shortcut changed elsewhere, or by this window, redraws it.
             cx.subscribe(&model, |_, _, KeymapEdited, cx| cx.notify()),
+            // A write of the shortcuts finished, well or badly: the footer
+            // says which.
+            cx.observe(&model, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |view, window, cx| {
                 let theme = view.model.read(cx).settings().theme;
                 if view.opener.upgrade().is_none() && theme == ThemeType::System {
@@ -1919,18 +1922,51 @@ impl SettingsWindow {
             .child(format!("Reset to {name}"))
     }
 
-    fn footer(&self, palette: Palette, cx: &Context<Self>) -> Div {
+    /// The footer's line about where changes go: the file they were saved to,
+    /// or that they were not.
+    pub(super) fn saved_line(&self, cx: &App) -> String {
         let model = self.model.read(cx);
         let file = match self.section {
             Section::Settings(_) => model.file(),
             Section::Shortcuts => model.keymap_file(),
         };
-        let saved = match file {
+        match file {
+            Some(path) if self.save_failure(cx).is_some() => {
+                format!("Not saved to {}", path.display())
+            }
             Some(path) => format!("Saved to {}", path.display()),
             None => {
                 "Changes last until Leafturn closes. Start it with --settings to keep them.".into()
             }
-        };
+        }
+    }
+
+    /// The alert for a write of `keymap.toml` that failed, on the page that
+    /// edits it.
+    pub(super) fn save_failure(&self, cx: &App) -> Option<String> {
+        match self.section {
+            Section::Shortcuts => self.model.read(cx).keymap_save_error().map(|failure| {
+                format!("Could not save the shortcuts: {failure}. Choose again to retry.")
+            }),
+            Section::Settings(_) => None,
+        }
+    }
+
+    /// The footer's alert for a failed write of the shortcuts, if there is one.
+    fn save_alert(&self, palette: Palette, cx: &App) -> Option<Stateful<Div>> {
+        let message = self.save_failure(cx)?;
+        Some(
+            div()
+                .id("settings-save-error")
+                .role(Role::Alert)
+                .aria_label(message.clone())
+                .text_color(palette.ink)
+                .child(message),
+        )
+    }
+
+    fn footer(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let saved = self.saved_line(cx);
         let mut footer = div()
             .flex()
             .flex_col()
@@ -1941,6 +1977,9 @@ impl SettingsWindow {
             .border_color(palette.rule())
             .text_size(px(12.0))
             .text_color(palette.muted());
+        if let Some(alert) = self.save_alert(palette, cx) {
+            footer = footer.child(alert);
+        }
         if let Some(error) = &self.error {
             footer = footer.child(
                 div()
