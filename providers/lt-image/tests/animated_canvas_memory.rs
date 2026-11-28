@@ -297,3 +297,110 @@ fn a_gif_frame_no_longer_interlaced_is_refused_before_its_plane_grows() {
         "{refused:?}, held {held}"
     );
 }
+
+/// Opens `before` from a source that holds `after` once open, and decodes
+/// frame 0: what it answered and the most it held while it decoded.
+fn changed_after_open(before: Vec<u8>, after: Vec<u8>) -> (Result<(), ProviderError>, u64, u64) {
+    let bytes = Arc::new(Mutex::new(before));
+    let mut session = AnimatedProvider::default()
+        .open(Box::new(Memory(Arc::clone(&bytes))))
+        .unwrap();
+    let declared = session.describe().unwrap().peak_working_set;
+    *bytes.lock().unwrap() = after;
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let decoded = session.decode(&request(0), &mut Discard);
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    (decoded, declared, held)
+}
+
+/// An application extension named `name` of `len` bytes in sub-blocks.
+fn application(name: &[u8; 11], len: usize) -> Vec<u8> {
+    let mut out = vec![0x21, 0xff, 11];
+    out.extend_from_slice(name);
+    for block in vec![b'x'; len].chunks(255) {
+        out.push(u8::try_from(block.len()).unwrap());
+        out.extend_from_slice(block);
+    }
+    out.push(0);
+    out
+}
+
+/// Metadata a codec gathers that appears after open is refused before the
+/// codec reads it: 40 MiB each of XMP and ICC in a GIF had held 159.7 MiB,
+/// and a 65 MiB `eXIf` in an APNG 193.1 MiB, against 1 MiB declared.
+#[test]
+fn metadata_added_after_open_is_refused_before_it_is_gathered() {
+    let _turn = serial();
+    let mut report = String::new();
+    let small = growing_gif((4, 4), &[(4, 4), (4, 4)]);
+    // After the screen and its two-color table.
+    let mut gathered = small[..13 + 6].to_vec();
+    gathered.extend(application(b"XMP DataXMP", 40 << 20));
+    gathered.extend(application(b"ICCRGBG1012", 40 << 20));
+    gathered.extend_from_slice(&small[13 + 6..]);
+    let mut apng = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut apng, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for _ in 0..2 {
+            writer.write_image_data(&[7; 64]).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let mut exif = b"MM\0\x2a\0\0\0\x08".to_vec();
+    exif.resize(65 << 20, 0);
+    let mut tagged = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut tagged, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)
+            .unwrap();
+        for _ in 0..2 {
+            writer.write_image_data(&[7; 64]).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    for (name, before, after) in [("GIF", small, gathered), ("APNG", apng, tagged)] {
+        let (decoded, declared, held) = changed_after_open(before, after);
+        println!("{name}: {decoded:?}, declared {declared}, held {held}");
+        if !matches!(decoded, Err(ProviderError::Corrupt(_))) || held > declared {
+            report.push_str(&format!(
+                "{name}: {decoded:?}, declared {declared}, held {held}\n"
+            ));
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
+
+/// The decoder reads the header of a chunk after the last frame's data,
+/// but nothing of it, so an `eXIf` there that the scan never priced still
+/// lets the last frame decode.
+#[test]
+fn an_exif_after_the_last_frame_never_stops_it_decoding() {
+    let _turn = serial();
+    let mut file = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut file, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for _ in 0..2 {
+            writer.write_image_data(&[7; 64]).unwrap();
+        }
+        let mut exif = b"MM\0\x2a\0\0\0\x08".to_vec();
+        exif.resize(65 << 20, 0);
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let (declared, held) = measure(file);
+    println!("an eXIf after the frames: declared {declared}, held {held}");
+    assert!(held <= declared, "declared {declared}, held {held}");
+}

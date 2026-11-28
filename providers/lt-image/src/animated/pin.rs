@@ -1,0 +1,144 @@
+//! The head of a source as it read at open, held to that by its hashes.
+//!
+//! A codec that gathers what a head holds, as the gif crate gathers the
+//! XMP and ICC extensions before the first image, holds what the scan
+//! priced only while the head reads as it did then. [`Pin`] keeps a keyed
+//! hash of each block of the head, and [`Pinned`] serves a block only once
+//! it hashes the same, so a head changed since open fails before the codec
+//! sees a byte of it.
+
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::sync::Arc;
+
+use lt_format_api::ProviderError;
+
+use super::{Shared, SharedReader};
+
+/// The bytes hashed together, which a pinned reader holds at once.
+const BLOCK: usize = 64 << 10;
+
+/// The hashes of a source's first `len` bytes, a block at a time, under a
+/// key no file can know.
+#[derive(Debug)]
+pub(super) struct Pin {
+    len: u64,
+    blocks: Vec<u64>,
+    keys: RandomState,
+}
+
+impl Pin {
+    /// Hashes the first `len` bytes of `source`.
+    ///
+    /// # Errors
+    ///
+    /// The source's failure, or [`ProviderError::Truncated`] when it ends
+    /// first.
+    pub(super) fn of(source: &Shared, len: u64) -> Result<Arc<Self>, ProviderError> {
+        let keys = RandomState::new();
+        let mut blocks = Vec::new();
+        let mut block = vec![0; BLOCK];
+        let mut at = 0;
+        while at < len {
+            let take = usize::try_from(len - at).map_or(BLOCK, |left| left.min(BLOCK));
+            source.read_exact_at(at, &mut block[..take])?;
+            blocks.push(hash(&keys, &block[..take]));
+            at += take as u64;
+        }
+        Ok(Arc::new(Self { len, blocks, keys }))
+    }
+
+    /// A reader of `source` from its start that holds its head to the pin.
+    pub(super) fn reader(self: &Arc<Self>, source: &Shared) -> BufReader<Pinned> {
+        BufReader::with_capacity(
+            super::CHUNK,
+            Pinned {
+                pin: Arc::clone(self),
+                inner: source.reader().into_inner(),
+                block: Vec::new(),
+                served: 0,
+                loaded: 0,
+            },
+        )
+    }
+}
+
+fn hash(keys: &RandomState, bytes: &[u8]) -> u64 {
+    let mut hasher = keys.build_hasher();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// A source read from its start, a block at a time over the pinned head and
+/// straight through after it.
+pub(super) struct Pinned {
+    pin: Arc<Pin>,
+    inner: SharedReader,
+    /// The block being served, and how much of it has been.
+    block: Vec<u8>,
+    served: usize,
+    /// Blocks of the head checked so far.
+    loaded: usize,
+}
+
+impl Pinned {
+    /// Reads and checks the next block of the head.
+    fn load(&mut self) -> io::Result<()> {
+        let start = (self.loaded * BLOCK) as u64;
+        let take = usize::try_from(self.pin.len - start).map_or(BLOCK, |left| left.min(BLOCK));
+        self.block.resize(take, 0);
+        self.inner.read_exact(&mut self.block)?;
+        if hash(&self.pin.keys, &self.block) != self.pin.blocks[self.loaded] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the file changed after it opened",
+            ));
+        }
+        self.loaded += 1;
+        self.served = 0;
+        Ok(())
+    }
+
+    fn position(&self) -> u64 {
+        self.inner.position - (self.block.len() - self.served) as u64
+    }
+}
+
+impl Read for Pinned {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.served == self.block.len() {
+            if self.loaded == self.pin.blocks.len() {
+                return self.inner.read(buf);
+            }
+            self.load()?;
+        }
+        let take = buf.len().min(self.block.len() - self.served);
+        buf[..take].copy_from_slice(&self.block[self.served..self.served + take]);
+        self.served += take;
+        Ok(take)
+    }
+}
+
+/// Moves forward only, reading what it passes so that the head is checked
+/// all the same.
+impl Seek for Pinned {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let SeekFrom::Current(delta) = target else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a pinned source reads forward",
+            ));
+        };
+        let delta = u64::try_from(delta).map_err(|_| {
+            io::Error::new(io::ErrorKind::Unsupported, "a pinned source reads forward")
+        })?;
+        let skipped = io::copy(&mut self.by_ref().take(delta), &mut io::sink())?;
+        if skipped < delta {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(self.position())
+    }
+}
+
+#[cfg(test)]
+mod tests;

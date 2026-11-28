@@ -330,10 +330,10 @@ fn a_second_ihdr_is_refused_and_frames_decode_on_the_priced_canvas() {
     assert!(matches!(open(doubled), Err(ProviderError::Corrupt(_))));
     // A decoder whose canvas is not the one priced allocates no rows.
     assert!(matches!(
-        super::apng::frames(&shared(apng.clone()), (2, 2)),
+        super::apng::frames(&shared(apng.clone()), (2, 2), u64::MAX),
         Err(ProviderError::Corrupt(_))
     ));
-    assert!(super::apng::frames(&shared(apng), (4, 2)).is_ok());
+    assert!(super::apng::frames(&shared(apng), (4, 2), u64::MAX).is_ok());
 }
 
 /// A 1 by 1 APNG of `count` frames whose `acTL` declares `declared`, for

@@ -61,7 +61,10 @@ lower that count after the controls the first allowed were kept, so such a
 file is not a valid APNG and opens as a still. Nor is one with two frame
 controls in a row: the decoder keeps only the second, so the scan's frames
 no longer matched its own, and an `eXIf` before the second frame's data
-went unpriced, 193.1 MiB held against 1.0 MiB declared. The scan stops
+went unpriced, 193.1 MiB held against 1.0 MiB declared. A frame control
+without data is no frame either: decoding it, the decoder read on to
+`IEND` through any `eXIf` on the way, 193.1 MiB again, so the scan drops
+it. The scan stops
 at the frame past the cap and answers `unsupported`, rather than reading
 the stop as a cut stream. A GIF frame may be larger
 than its screen, so its largest frame counts, with the plane of palette
@@ -73,7 +76,13 @@ Frames that each needed a little more than the last had held 132.1 MiB
 against 109.0 MiB declared; such a file now opens as a still. Each decode
 follows the plane's growth again and refuses a frame that would outgrow
 its price before the plane grows, such as one no longer interlaced since
-the file opened. The png crate expands each APNG frame into a buffer the size of the
+the file opened. The gif crate gathers XMP and ICC extensions from the
+bytes ahead of the first image, so the scan hashes those bytes, a 64 KiB
+block at a time under a key of the process's, walks them again through the
+hashes, and every decoder reads them through the hashes: a block that
+changed since open fails before the decoder reads a byte of it. 40 MiB
+each of XMP and ICC added after open had held 159.7 MiB against 1.0 MiB
+declared. The png crate expands each APNG frame into a buffer the size of the
 whole image, sized from the first `IHDR`, so a second `IHDR` is `corrupt`
 and the decoder's header must give the priced canvas before it allocates
 any rows. Every container's frame buffer, and the area a
@@ -146,7 +155,15 @@ allocator (`tests/animated_metadata_memory.rs`):
   chunk lengths in stream order. The decoder reads a chunk only on its way
   to image data, so each `eXIf` counts once data follows it, and one after
   the last frame's data never does. It prices each doubling with the old
-  and the new buffer together, and the copy beside the final buffer. It
+  and the new buffer together, and the copy beside the final buffer, as
+  large as the largest chunk: the decoder skips one whose CRC fails once
+  it has buffered it, then keeps a later one, and a damaged 1 MiB `eXIf`
+  before a 30 MiB one had held 65.1 MB against 52.4 MB declared. Every
+  decode reads through a chunk walk that follows the same buffer and
+  refuses an `eXIf` past the price before the decoder reads a byte of it;
+  its header alone passes, as the decoder reads the header after the last
+  frame's data and nothing more. A 65 MiB `eXIf` added after open had held
+  193.1 MiB against 1.0 MiB declared. It
   now declares 55,578,624 B for the 20 MiB file and 17,829,888 B for the
   8 MiB one, within 1 MiB of what each held. Text and `iCCP` chunks are
   skipped, because the decoder is told to ignore them, and so is every
@@ -307,7 +324,10 @@ nodes per `<`, an attribute per `=`, and each entity reference expanding to
 at most 256 times the internal DTD subset. The DOCTYPE is read as roxmltree
 reads it, quoted literals, comments and processing instructions included, so
 the subset measured holds every entity value. A document whose bound exceeds
-the credit is refused unparsed. After parsing, `survey` prices what usvg's conversion
+the credit is refused unparsed. roxmltree compares each attribute of an
+element with every one before it, so a document is refused unparsed, as
+taking too long, once those comparisons would pass 2^33 ns at 32 ns a pair,
+every `=` of a tag counted: 40,000 attributes on one element took 20.3 s. After parsing, `survey` prices what usvg's conversion
 would hold, and refuses the document as soon as the count passes the credit:
 
 - **Copies.** A `use` copies what it names, and usvg parses the copy again.
@@ -371,9 +391,28 @@ would hold, and refuses the document as soon as the count passes the credit:
     resolves the link of every `use` it finds there. The survey counts
     16 ns a node and 8 ns a byte of link: 2,000 searches past a 2 MB link
     had taken 25.8 s.
+  - Every parse of an element, copies included, reads each of its
+    attributes, at 8 ns each, and a `use` looks its link up by two names
+    and resolves it, whether or not it names anything: 1,000 copies of a
+    `use` whose 2 MB link named nothing had taken 13.6 s.
+  - Every selector test reads the attributes for the name and the value
+    whole, so a test counts one more for every 8 bytes: ten class rules
+    against a 1 MB class in 100 copies had taken 9.4 s.
 - **References.** usvg breaks only reference cycles of one or two links, so a
   longer cycle would recurse until the stack overflowed. The survey refuses
   every cycle usvg would not break as `corrupt`.
+- **Recursive resources.** Once its tree is built, usvg breaks fills and
+  strokes into patterns, and clip paths, masks and filters into their own
+  kind, that lead back. For each, it walks every element of the tree for
+  the resources, then every element within each, copies included, and for
+  each whose property links anywhere, every element of what it names. It
+  starts over from the first resource after each link back it sets to
+  `none`, so it makes a pass for every one. The survey counts a pass over
+  usvg's tree at 48 ns an element, and bounds the passes by the elements
+  within the resources, or within what their links name, that link to a
+  resource of the kind. A pattern of 200 links to a group of 1,000
+  elements took 7 ms a pass in a debug build, and 0.73 s with 100 links to
+  itself; one pass alone grows with the links times the group.
 - **Templates.** usvg follows a gradient's, pattern's or filter's `href`
   template chain while the chain stays within that kind. It stops only at a
   link back to where it started or to the element itself, so a chain that

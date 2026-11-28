@@ -61,6 +61,7 @@ use super::css;
 use super::fonts::{Glyph, Glyphs, Listed};
 use super::stroke::{self, Pen, Place, STROKE_BYTES, VERB_BYTES};
 
+mod fixes;
 mod shapes;
 mod text;
 mod tree;
@@ -157,10 +158,23 @@ const LINK_NANOS: u64 = 4;
 /// what a `use` names: 2,900 uses of 80,000 comments took 3.2 s in a debug
 /// build, 14 ns a node.
 pub(super) const SEARCH_NANOS: u64 = 16;
-/// Nanoseconds usvg takes per byte of the link of a `use` it finds in that
-/// search to resolve it: 5,000 searches past a 2 MB link took 64.5 s in a
-/// debug build, 6.4 ns a byte.
+/// Nanoseconds usvg takes per byte of the link of a `use` to resolve it,
+/// whenever it parses the `use` or finds it in that search: 5,000 searches
+/// past a 2 MB link took 64.5 s in a debug build, 6.4 ns a byte, and 1,000
+/// copies of a `use` with a 1 MB link that names nothing 7.2 s.
 pub(super) const HREF_NANOS: u64 = 8;
+/// Nanoseconds usvg takes per attribute of an element each time it parses
+/// it, reading each in turn, and again for each of the two names a `use`
+/// looks its link up by.
+pub(super) const ATTRIBUTE_NANOS: u64 = 8;
+/// Bytes of an attribute's value, or attributes, a selector reads in one
+/// test of the cascade's: 1,000 copies of a 1 MB class tested by ten rules
+/// took 9.4 s in a debug build, 9.4 ns a byte against 128 ns a test.
+const SELECTOR_BYTES: u64 = 8;
+/// Nanoseconds roxmltree takes per pair of attributes on one element, each
+/// compared with every one before it: 20,000 took 2.3 s in a debug build,
+/// and 5.3 s with a namespace, 26 ns a pair.
+const ATTRIBUTE_PAIR_NANOS: u64 = 32;
 /// Copies of a span's stroke usvg keeps: the span's, its laid-out span's
 /// and its path's, and two of each of three text decorations' strokes.
 const SPAN_STROKES: u64 = 9;
@@ -197,6 +211,9 @@ const PROPERTIES: [&str; 19] = [
 ];
 const FILL: usize = 0;
 const STROKE: usize = 1;
+const CLIP_PATH: usize = 5;
+const MASK: usize = 6;
+const FILTER: usize = 7;
 const MARKER_START: usize = 2;
 const MARKER_MID: usize = 3;
 const MARKER_END: usize = 4;
@@ -562,6 +579,7 @@ fn price_within(
     // usvg parses each sheet once.
     survey.spend(counted.scanned.saturating_mul(SCAN_NANOS))?;
     let walk = survey.element(document.root_element(), Inherited::default(), 0)?;
+    survey.fixes(document.root_element())?;
     let text = if survey.shaped { SHAPING_BYTES } else { 0 }.saturating_add(survey.glyph_cache);
     let bytes = fixed
         .saturating_add(walk)
@@ -760,6 +778,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             return self.copied_tree(node, depth);
         }
         self.style(node)?;
+        self.spend(tree::parse_nanos(node))?;
         let cascade = self.cascade(node)?;
         self.work(cascade.work)?;
         let inherited = self.hands(parent, &cascade.declared);
@@ -897,6 +916,7 @@ impl<'a, 'input> Survey<'a, 'input> {
                 return Err(too_big());
             }
             self.style(node)?;
+            self.spend(tree::parse_nanos(node))?;
             let cascade = self.cascade(node)?;
             self.work(cascade.work)?;
             bytes = bytes
@@ -2214,11 +2234,15 @@ impl Element for Css<'_, '_, '_> {
     }
 
     fn attribute_matches(&self, local_name: &str, operator: AttributeOperator) -> bool {
-        self.step()
-            && self
-                .node
-                .attribute(local_name)
-                .is_some_and(|value| operator.matches(value))
+        if !self.step() {
+            return false;
+        }
+        // The test reads the attributes for the name, and the value whole.
+        let value = self.node.attribute(local_name);
+        let read = self.node.attributes().len() + value.map_or(0, str::len);
+        self.work
+            .set(self.work.get().saturating_add(read as u64 / SELECTOR_BYTES));
+        value.is_some_and(|value| operator.matches(value))
     }
 
     fn pseudo_class_matches(&self, class: PseudoClass) -> bool {
@@ -2226,6 +2250,54 @@ impl Element for Css<'_, '_, '_> {
             && matches!(class, PseudoClass::FirstChild)
             && self.node.prev_sibling_element().is_none()
     }
+}
+
+/// Refuses XML whose parse would take too long: roxmltree compares each
+/// attribute of an element with every one before it, so its time grows
+/// with the square of an element's attributes. Every `=` in a tag is
+/// counted as an attribute.
+///
+/// # Errors
+///
+/// [`Limit::Deadline`] once the comparisons would pass the limit.
+pub(super) fn parse_time(text: &[u8]) -> Result<(), ProviderError> {
+    let mut pairs = 0u64;
+    let mut rest = text;
+    while let Some(start) = rest.iter().position(|&byte| byte == b'<') {
+        rest = &rest[start + 1..];
+        // Comments, character data and declarations hold no attributes.
+        let close: &[u8] = match rest {
+            [b'!', b'-', b'-', ..] => b"-->",
+            [b'!', b'[', ..] => b"]]>",
+            [b'?', ..] => b"?>",
+            _ => b">",
+        };
+        let mut quote = None;
+        let mut attributes = 0u64;
+        let mut end = rest.len();
+        for (at, &byte) in rest.iter().enumerate() {
+            match (quote, byte) {
+                (Some(open), _) if byte == open => quote = None,
+                (Some(_), _) => {}
+                (None, b'"' | b'\'') if close == b">" => quote = Some(byte),
+                (None, b'=') => attributes += 1,
+                (None, _) if rest[at..].starts_with(close) => {
+                    end = at;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if close == b">" {
+            pairs =
+                pairs.saturating_add(attributes.saturating_mul(attributes.saturating_sub(1)) / 2);
+        }
+        rest = &rest[end.min(rest.len())..];
+    }
+    if pairs.saturating_mul(ATTRIBUTE_PAIR_NANOS) > MAX_NANOS {
+        return Err(ProviderError::LimitExceeded(Limit::Deadline));
+    }
+    Ok(())
 }
 
 /// Bytes roxmltree holds per node or attribute: 72 measured.

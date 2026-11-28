@@ -617,14 +617,16 @@ fn apng_of(chunks: &str) -> Vec<u8> {
     out
 }
 
-/// The decoder keeps only the last of two frame controls in a row, so the
-/// scan's frames no longer matched its own: it had counted the second
-/// frame done at the first data, then skipped an `eXIf` the decoder
-/// buffered on its way to the second frame's data.
+/// Where the png crate would read an `eXIf` that its buffers could not
+/// hold within the working set, the APNG opens as a still.
 #[test]
-fn every_exif_the_decoder_passes_on_its_way_to_frame_data_counts() {
+fn every_exif_the_decoder_may_read_counts() {
     let _turn = serial();
     check(vec![
+        // The decoder keeps only the last of two frame controls in a row,
+        // so the scan's frames no longer matched its own: it had counted
+        // the second frame done at the first data, then skipped an `eXIf`
+        // the decoder buffered on its way to the second frame's data.
         (
             "two controls in a row".into(),
             apng_of("CCICF"),
@@ -635,7 +637,39 @@ fn every_exif_the_decoder_passes_on_its_way_to_frame_data_counts() {
             apng_of("CCIECF"),
             Expect::Still,
         ),
+        // A control without data is no frame: decoding it read on to
+        // `IEND`, through any `eXIf` on the way, and held 193.1 MiB.
+        (
+            "a control without data".into(),
+            apng_of("CIC"),
+            Expect::Still,
+        ),
+        (
+            "an eXIf after a control without data".into(),
+            apng_of("CICE"),
+            Expect::Still,
+        ),
+        (
+            "an eXIf before a control without data".into(),
+            apng_of("CIEC"),
+            Expect::Still,
+        ),
         // After the last frame's data, it is never read.
         ("after the frames".into(), apng_of("CICFE"), Expect::Plays),
     ]);
+}
+
+/// The png crate skips an `eXIf` whose CRC fails once it has buffered it,
+/// then keeps a later one, so the copy it keeps may be the larger.
+#[test]
+fn a_larger_exif_after_one_whose_crc_fails_counts_as_the_copy() {
+    let _turn = serial();
+    let mut damaged = exif(MIB);
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0xff;
+    check(vec![(
+        "a damaged eXIf, then a larger one".into(),
+        apng(&[(Place::Head, damaged), (Place::Head, exif(30 * MIB))]),
+        Expect::Plays,
+    )]);
 }

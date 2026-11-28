@@ -9,16 +9,19 @@
 //!
 //! The gif crate gathers the XMP and ICC application extensions that
 //! precede the first image into buffers it keeps for the session, a
-//! sub-block at a time, so the scan prices them ([`Extensions`]).
+//! sub-block at a time, so the scan prices them ([`Extensions`]), and
+//! every decoder reads them through a [`Pin`] of the bytes priced.
 
 use std::io::{BufReader, Read, Seek};
+use std::sync::Arc;
 
 use gif::{
     ColorOutput, DecodeOptions, Decoder, DecodingError, DisposalMethod, MemoryLimit, Repeat,
 };
 use lt_format_api::{Blend, Disposal, FrameTiming, MAX_FRAMES, PlayCount, ProviderError};
 
-use super::{Animation, FrameInfo, Frames, Layout, Shared, SharedReader};
+use super::pin::{Pin, Pinned};
+use super::{Animation, FrameInfo, Frames, Layout, Shared};
 
 /// The application extension that carries XMP, as the gif crate names it.
 const XMP: &[u8; 11] = b"XMP DataXMP";
@@ -63,6 +66,8 @@ pub(super) struct Extensions {
     xmp: Gathered,
     icc: Gathered,
     peak: u64,
+    /// Where the walk stopped: past the byte that ends the extensions.
+    end: u64,
 }
 
 impl Extensions {
@@ -71,6 +76,7 @@ impl Extensions {
     pub(super) fn walk(reader: &mut BufReader<impl Read + Seek>) -> Self {
         let mut extensions = Self::default();
         let _ = extensions.header(reader);
+        extensions.end = reader.stream_position().unwrap_or(u64::MAX);
         extensions
     }
 
@@ -197,13 +203,22 @@ fn byte(reader: &mut impl Read) -> Option<u8> {
 pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> {
     // The decoder gathers these as it opens, so a GIF whose buffers alone
     // pass the budget opens as a still before they are allocated.
-    let extensions = Extensions::walk(&mut source.reader()).peak();
-    if extensions.saturating_add(super::MARGIN) > super::MAX_WORKING_SET {
+    let walked = Extensions::walk(&mut source.reader());
+    if walked.peak().saturating_add(super::MARGIN) > super::MAX_WORKING_SET {
         return Ok(None);
     }
+    // Every decoder reads the bytes walked as they were, here too.
+    let pin = Pin::of(source, walked.end.min(source.len().unwrap_or(0)))?;
+    let extensions = Extensions::walk(&mut pin.reader(source));
+    if (extensions.peak(), extensions.end) != (walked.peak(), walked.end) {
+        return Err(ProviderError::Corrupt(
+            "the GIF changed as it opened".into(),
+        ));
+    }
+    let extensions = extensions.peak();
     let mut options = options();
     options.skip_frame_decoding(true);
-    let Ok(mut decoder) = options.read_info(source.reader()) else {
+    let Ok(mut decoder) = options.read_info(pin.reader(source)) else {
         return Ok(None);
     };
     let (width, height) = (u32::from(decoder.width()), u32::from(decoder.height()));
@@ -255,14 +270,18 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         },
         orientation: 0,
         staging,
-        layout: Layout::Gif(plane),
+        layout: Layout::Gif(plane, pin),
     }))
 }
 
-/// Decodes frames in stream order, while the plane of palette indices
-/// stays within the `plane` the scan priced.
-pub(super) fn frames(source: &Shared, plane: u64) -> Result<Box<dyn Frames>, ProviderError> {
-    let decoder = options().read_info(source.reader()).map_err(gif_error)?;
+/// Decodes frames in stream order from the bytes `pin` holds, while the
+/// plane of palette indices stays within the `plane` the scan priced.
+pub(super) fn frames(
+    source: &Shared,
+    plane: u64,
+    pin: &Arc<Pin>,
+) -> Result<Box<dyn Frames>, ProviderError> {
+    let decoder = options().read_info(pin.reader(source)).map_err(gif_error)?;
     Ok(Box::new(GifFrames {
         decoder,
         plane: Plane::default(),
@@ -280,7 +299,7 @@ fn options() -> DecodeOptions {
 }
 
 struct GifFrames {
-    decoder: Decoder<BufReader<SharedReader>>,
+    decoder: Decoder<BufReader<Pinned>>,
     /// The decoder's plane as it grows here, and the most the scan priced.
     plane: Plane,
     priced: u64,

@@ -764,9 +764,10 @@ fn entity_and_reference_bombs_stop_before_they_grow() {
         uses += "</g>";
     }
     uses += "</svg>";
+    // Parsing every copy passes the deadline before the copies add up.
     assert_eq!(
         open(&uses).map(drop),
-        Err(ProviderError::LimitExceeded(Limit::Memory))
+        Err(ProviderError::LimitExceeded(Limit::Deadline))
     );
     // XML that would outgrow the credit is refused before it is built.
     let dense = format!(
@@ -1265,4 +1266,105 @@ fn a_use_searches_everything_its_target_holds_every_time() {
         within(2.0, svg),
         Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
     );
+}
+
+#[test]
+fn every_copy_of_a_use_resolves_its_link_whether_or_not_it_names_anything() {
+    // 1,000 copies of a `use` whose 2 MB link names nothing: 13.6 s.
+    let mut body = format!(
+        r##"<pattern id="unused"><use id="l0" href="#{}"/>"##,
+        "x".repeat(2_000_000)
+    );
+    for (level, copies) in [10, 10, 10].into_iter().enumerate() {
+        body += &format!(
+            r#"<g id="l{}">{}</g>"#,
+            level + 1,
+            format!(r##"<use href="#l{level}"/>"##).repeat(copies)
+        );
+    }
+    assert_eq!(
+        within(2.0, svg_of(&(body + "</pattern>"))),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_selector_reads_the_whole_value_it_tests_in_every_copy() {
+    // Ten class rules tested against a 1 MB class in 100 copies: 9.4 s.
+    let rules: String = (0..10)
+        .map(|rule| format!(".z{rule}{{fill:red}}"))
+        .collect();
+    let classed = format!(r#"<rect class="{}"/>"#, "a ".repeat(500_000));
+    let svg = unused_fan_out("pattern", &classed, &[10, 10]).replacen(
+        r#"<pattern"#,
+        &format!("<style>{rules}</style><pattern"),
+        1,
+    );
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn breaking_recursive_resources_is_counted_pass_by_pass() {
+    // A resource links 200 times to a group of 1,000 elements, and 300
+    // times to itself: usvg walks it all again for every link back, 2.2 s
+    // for 100 of them.
+    let big = format!(r#"<g id="big">{}</g>"#, "<g/>".repeat(1000));
+    for (kind, property) in [
+        ("pattern", "fill"),
+        ("pattern", "stroke"),
+        ("clipPath", "clip-path"),
+        ("mask", "mask"),
+        ("filter", "filter"),
+    ] {
+        let svg = svg_of(&format!(
+            r##"{big}<{kind} id="r">{}{}</{kind}>"##,
+            format!(r##"<rect {property}="url(#big)"/>"##).repeat(200),
+            format!(r##"<rect {property}="url(#r)"/>"##).repeat(300),
+        ));
+        assert_eq!(
+            within(2.0, svg),
+            Some(Err(ProviderError::LimitExceeded(Limit::Deadline))),
+            "{kind} {property}"
+        );
+    }
+    // Without a link back, one pass still walks the group once for every
+    // link to it: 16,000 links to 16,000 elements, with a comment that
+    // lends the document the credit to hold them.
+    let svg = svg_of(&format!(
+        r##"<!--{}--><g id="big">{}</g><pattern id="p">{}</pattern>"##,
+        "x".repeat(3 << 20),
+        "<g/>".repeat(16_000),
+        r##"<rect fill="url(#big)"/>"##.repeat(16_000),
+    ));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn an_element_of_many_attributes_is_refused_before_roxmltree_compares_them() {
+    // roxmltree compares each attribute with those before it: 40,000 on
+    // one element took 20.3 s.
+    let attributes: String = (0..40_000).map(|at| format!(r#" x:a{at}="""#)).collect();
+    let svg = svg_of(&format!(r#"<g xmlns:x="urn:x"{attributes}/>"#));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+    // Quoted, commented or declared `=` are not attributes.
+    let quoted: String = (0..40_000).map(|at| format!("a{at}=")).collect();
+    for body in [
+        format!(r#"<g data="{quoted}"/>"#),
+        format!("<!--{quoted}-->"),
+        format!("<![CDATA[{quoted}]]>"),
+    ] {
+        assert!(
+            super::survey::parse_time(svg_of(&body).as_bytes()).is_ok(),
+            "{body:.40}"
+        );
+    }
 }

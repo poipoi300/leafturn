@@ -17,6 +17,7 @@ mod canvas;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 mod gif;
+mod pin;
 #[cfg(test)]
 mod tests;
 mod webp;
@@ -160,9 +161,11 @@ struct Animation {
 
 /// Where a container's frames come from.
 enum Layout {
-    /// With the most the gif crate's plane of palette indices holds.
-    Gif(u64),
-    Png,
+    /// With the most the gif crate's plane of palette indices holds, and
+    /// the head its extensions were priced from.
+    Gif(u64, Arc<pin::Pin>),
+    /// With the most the png crate's `eXIf` buffers hold.
+    Png(u64),
     Webp(Arc<[webp::Bitstream]>),
 }
 
@@ -204,7 +207,7 @@ impl Animation {
     fn tables(&self) -> u64 {
         let streams = match self.layout {
             Layout::Webp(_) => size_of::<webp::Bitstream>(),
-            Layout::Gif(_) | Layout::Png => 0,
+            Layout::Gif(..) | Layout::Png(_) => 0,
         };
         let entry = 3 * (size_of::<apng::ScanEntry>() + streams)
             + size_of::<FrameInfo>()
@@ -270,8 +273,8 @@ impl AnimatedSession {
         self.canvas.reset();
         self.drawn = 0;
         self.decoder = Some(match &self.layout {
-            &Layout::Gif(plane) => gif::frames(&self.source, plane)?,
-            Layout::Png => apng::frames(&self.source, self.canvas.size())?,
+            Layout::Gif(plane, pin) => gif::frames(&self.source, *plane, pin)?,
+            &Layout::Png(exif) => apng::frames(&self.source, self.canvas.size(), exif)?,
             Layout::Webp(streams) => webp::frames(&self.source, Arc::clone(streams)),
         });
         Ok(())

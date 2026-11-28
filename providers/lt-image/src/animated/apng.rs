@@ -7,15 +7,17 @@
 //! the specification says. When the first `fcTL` follows the `IDAT`, the
 //! default image is not part of the animation and is skipped.
 //!
-//! The png crate buffers every `eXIf` chunk whole, keeps the first in its
-//! `Info` for the session, and never shrinks the buffer it read it
-//! through, so the scan prices them from the chunk headers ([`Exif`]), up
-//! to the end of the last frame's image data, where the decoder stops. It
-//! is told to skip text and `iCCP` chunks, and it skips every other
-//! chunk it does not know; the bounded chunks it keeps, at most 1.1 KiB
-//! together, fall within the session's margin.
+//! The png crate buffers every `eXIf` chunk whole, keeps one in its `Info`
+//! for the session, and never shrinks the buffer it read it through, so
+//! the scan prices them from the chunk headers ([`Exif`]), up to the last
+//! image data, as the decoder reads a chunk only on its way to some. Every
+//! decode reads through [`Chunks`], which refuses an `eXIf` past that
+//! price before the decoder reads it. It is told to skip text and `iCCP`
+//! chunks, and it skips every other chunk it does not know; the bounded
+//! chunks it keeps, at most 1.1 KiB together, fall within the session's
+//! margin.
 
-use std::io::{BufReader, Read as _};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 use lt_format_api::{Blend, Disposal, FrameTiming, MAX_FRAMES, PlayCount, ProviderError};
 use png::{ColorType, DecodingError, Limits, Reader, Transformations};
@@ -31,13 +33,16 @@ const CHUNK_BUFFER: u64 = 128;
 /// What the png crate holds for the `eXIf` chunks of a stream. It reads a
 /// chunk into one buffer that doubles from [`CHUNK_BUFFER`] until the
 /// chunk fits, keeps the largest size it reached for the whole session,
-/// and copies the first chunk into `Info` at its exact length. A later
-/// `eXIf` is refused as a duplicate, but only once it has been buffered.
-/// Growing the buffer holds the old one and the new one together.
+/// and copies the first chunk it accepts into `Info` at its exact length.
+/// It skips a chunk whose CRC fails after buffering it, so the copy may be
+/// of any chunk, and refuses a later one as a duplicate, but only once it
+/// has been buffered. Growing the buffer holds the old one and the new one
+/// together.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Exif {
     buffer: u64,
-    copy: Option<u64>,
+    /// The largest chunk so far, which the copy may be of.
+    copy: u64,
     peak: u64,
 }
 
@@ -45,7 +50,7 @@ impl Exif {
     pub(super) const fn new() -> Self {
         Self {
             buffer: CHUNK_BUFFER,
-            copy: None,
+            copy: 0,
             peak: 0,
         }
     }
@@ -56,14 +61,12 @@ impl Exif {
         let buffer = length.max(CHUNK_BUFFER).next_power_of_two();
         if buffer > self.buffer {
             // The last doubling copies half the new size into it.
-            let held = self.copy.unwrap_or(0) + buffer / 2 + buffer;
+            let held = self.copy + buffer / 2 + buffer;
             self.peak = self.peak.max(held);
             self.buffer = buffer;
         }
-        if self.copy.is_none() {
-            self.copy = Some(length);
-            self.peak = self.peak.max(self.buffer + length);
-        }
+        self.copy = self.copy.max(length);
+        self.peak = self.peak.max(self.buffer + self.copy);
     }
 
     /// The most the decoder holds for them at once, which its session
@@ -118,8 +121,8 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     // those it passes count once data follows them.
     let (mut exif, mut passed) = (Exif::new(), Exif::new());
     // Whether a frame control waits for its data: the decoder keeps only
-    // the last of two in a row.
-    let mut awaiting = false;
+    // the last of two in a row. And whether the last one was kept.
+    let (mut awaiting, mut kept) = (false, false);
     while frames.len() <= MAX_FRAMES {
         let mut header = [0; 8];
         if reader.read_exact(&mut header).is_err() {
@@ -192,6 +195,7 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
                 if wanted {
                     frames.push((frame, !image_data));
                 }
+                kept = wanted;
             }
             _ => {}
         }
@@ -207,7 +211,13 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     if frames.len() > MAX_FRAMES && declared as usize > MAX_FRAMES {
         return Err(ProviderError::Unsupported);
     }
-    if !complete && seen == frames.len() {
+    if awaiting {
+        // A frame without data: decoding it would read on to `IEND`,
+        // through every chunk on the way.
+        if kept {
+            frames.pop();
+        }
+    } else if !complete && seen == frames.len() {
         // The frame whose data the stream cut is incomplete, unless another
         // control followed it.
         frames.pop();
@@ -244,7 +254,7 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         // The png crate expands each frame into a buffer the size of the
         // whole image, and buffers the `eXIf` chunks.
         staging: super::rgba_bytes(width, height).saturating_add(exif.peak()),
-        layout: Layout::Png,
+        layout: Layout::Png(exif.peak()),
     }))
 }
 
@@ -278,16 +288,30 @@ fn frame_control(payload: &[u8; 26]) -> Result<FrameInfo, ProviderError> {
     })
 }
 
-/// Decodes frames in stream order on the `canvas` the scan priced.
+/// Decodes frames in stream order on the `canvas` the scan priced, and
+/// within the `eXIf` buffers it priced at `exif`.
 pub(super) fn frames(
     source: &Shared,
     canvas: (u32, u32),
+    exif: u64,
 ) -> Result<Box<dyn Frames>, ProviderError> {
     // The png crate takes each frame's output line from its byte limit and
     // never gives it back, so a long animation would exhaust any limit. The
-    // scan has priced the one buffer it leaves unbounded.
+    // scan has priced the one buffer it leaves unbounded, and the reader
+    // holds it to that price.
     let limits = Limits { bytes: usize::MAX };
-    let mut decoder = png::Decoder::new_with_limits(source.reader(), limits);
+    let chunks = Chunks {
+        inner: source.reader().into_inner(),
+        exif: Exif::new(),
+        priced: exif,
+        header: [0; 8],
+        held: 0,
+        served: 0,
+        body: SIGNATURE.len() as u64,
+        refused: false,
+    };
+    let reader = BufReader::with_capacity(super::CHUNK, chunks);
+    let mut decoder = png::Decoder::new_with_limits(reader, limits);
     decoder.set_transformations(
         Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA,
     );
@@ -308,8 +332,95 @@ pub(super) fn frames(
     }))
 }
 
+/// The stream as the png crate reads it, a chunk at a time: an `eXIf`
+/// chunk that would take its buffers past the price is refused before the
+/// decoder reads a byte of it. Its header alone passes, as the decoder
+/// reads the header after the last frame's data without the chunk.
+struct Chunks {
+    inner: SharedReader,
+    exif: Exif,
+    priced: u64,
+    /// A chunk header read ahead, and how much of it has been served.
+    header: [u8; 8],
+    held: usize,
+    served: usize,
+    /// Bytes left of the signature or of the chunk being read, its CRC
+    /// included.
+    body: u64,
+    /// Whether the chunk being read is an `eXIf` past the price.
+    refused: bool,
+}
+
+impl Chunks {
+    /// Reads the next chunk header and checks it.
+    fn next_header(&mut self) -> io::Result<()> {
+        let mut held = 0;
+        while held < self.header.len() {
+            match self.inner.read(&mut self.header[held..])? {
+                0 => break,
+                read => held += read,
+            }
+        }
+        (self.held, self.served) = (held, 0);
+        if held < self.header.len() {
+            // The stream ends here, which the decoder reports.
+            self.body = u64::MAX;
+            return Ok(());
+        }
+        let length = u32::from_be_bytes(self.header[..4].try_into().expect("four bytes"));
+        if &self.header[4..] == b"eXIf" {
+            let mut exif = self.exif;
+            exif.chunk(length);
+            self.refused = exif.peak() > self.priced;
+            self.exif = exif;
+        } else {
+            self.refused = false;
+        }
+        self.body = u64::from(length) + 4;
+        Ok(())
+    }
+}
+
+impl Read for Chunks {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.served == self.held && self.body == 0 {
+            self.next_header()?;
+        }
+        if self.served < self.held {
+            let take = buf.len().min(self.held - self.served);
+            buf[..take].copy_from_slice(&self.header[self.served..self.served + take]);
+            self.served += take;
+            return Ok(take);
+        }
+        if self.refused {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "APNG metadata changed after open",
+            ));
+        }
+        let take = usize::try_from(self.body).map_or(buf.len(), |body| buf.len().min(body));
+        let read = self.inner.read(&mut buf[..take])?;
+        self.body -= read as u64;
+        Ok(read)
+    }
+}
+
+/// The png crate asks for `Seek` but reads in order; only the position
+/// is answered.
+impl Seek for Chunks {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        match target {
+            SeekFrom::Current(0) => Ok(self.inner.position - (self.held - self.served) as u64),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "an APNG decode reads in order",
+            )),
+        }
+    }
+}
+
 struct PngFrames {
-    reader: Reader<BufReader<SharedReader>>,
+    reader: Reader<BufReader<Chunks>>,
     skip_default: bool,
     rows: Vec<u8>,
 }

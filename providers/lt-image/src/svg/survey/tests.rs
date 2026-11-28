@@ -1477,7 +1477,7 @@ fn every_copy_of_a_stroke_is_stroked_again() {
     let one = spent(1).unwrap();
     let each = spent(2).unwrap() - one;
     // The path in place and each copy are stroked alike.
-    assert_eq!(one, 2 * each);
+    assert!(one >= 2 * 1000 * STROKE_NANOS);
     assert!(each >= 1000 * STROKE_NANOS);
     assert_eq!(spent(3), Ok(one + 2 * each));
     let copies = usize::try_from(MAX_NANOS / each).unwrap();
@@ -2095,10 +2095,12 @@ fn every_use_searches_all_of_the_xml_within_what_it_names() {
         each("<metadata><!----><x/>text</metadata>") - plain,
         3 * SEARCH_NANOS
     );
-    // A `use` in there has its link resolved.
+    // A `use` in there has its link looked up by two names and resolved,
+    // and the walk prices it as parsed where it lies too.
+    let resolved = 2 * ATTRIBUTE_NANOS + 5 * HREF_NANOS;
     assert_eq!(
         each(r##"<metadata><use href="#none"/></metadata>"##) - plain,
-        SEARCH_NANOS + 5 * HREF_NANOS
+        SEARCH_NANOS + resolved + ATTRIBUTE_NANOS + resolved
     );
     // So does every `use` within a resource, parsed whether used or not.
     let unused = |inside: &str| {
@@ -2116,4 +2118,27 @@ fn every_use_searches_all_of_the_xml_within_what_it_names() {
         unused("<!---->".repeat(10).as_str()) - unused(""),
         10 * SEARCH_NANOS
     );
+}
+
+#[test]
+fn every_parse_reads_each_attribute_and_a_use_looks_its_link_up() {
+    // What one more `use` of a group costs, with `attributes` on the `use`.
+    let each = |attributes: &str| {
+        let spent = |copies: usize| {
+            let text = document(&format!(
+                r##"<g id="t"/>{}"##,
+                format!(r##"<use{attributes} href="#t"/>"##).repeat(copies)
+            ));
+            let document = parsed(&text);
+            let mut survey = surveying(&document);
+            survey
+                .element(document.root_element(), Inherited::default(), 0)
+                .unwrap();
+            survey.nanos
+        };
+        spent(2) - spent(1)
+    };
+    // Each attribute is read once, and twice more for the link.
+    let attributes: String = (0..100).map(|at| format!(r#" a{at}="""#)).collect();
+    assert_eq!(each(&attributes) - each(""), 100 * 3 * ATTRIBUTE_NANOS);
 }

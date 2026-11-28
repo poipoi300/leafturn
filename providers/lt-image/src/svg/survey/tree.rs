@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use lt_format_api::ProviderError;
 use resvg::usvg::roxmltree::{Document, Node, NodeId};
 
-use super::{HREF_NANOS, SEARCH_NANOS, SVG_NS, XLINK_NS, cycle};
+use super::{ATTRIBUTE_NANOS, HREF_NANOS, SEARCH_NANOS, SVG_NS, XLINK_NS, cycle};
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
@@ -112,6 +112,31 @@ pub(super) fn span(node: Node, name: &str) -> bool {
                 .is_some_and(|parent| parent.tag_name().name() == "text"))
 }
 
+/// The time usvg takes to parse `node` once: to read each of its
+/// attributes, and for a `use`, to look its link up by two names and
+/// resolve it.
+pub(super) fn parse_nanos(node: Node) -> u64 {
+    let attributes = node.attributes().len() as u64;
+    let mut nanos = attributes.saturating_mul(ATTRIBUTE_NANOS);
+    if node.has_tag_name("use") {
+        nanos = nanos.saturating_add(link_nanos(node));
+    }
+    nanos
+}
+
+/// The time usvg takes to look up and resolve the link of the `use` element
+/// `node`, whether or not it names anything.
+fn link_nanos(node: Node) -> u64 {
+    let attributes = node.attributes().len() as u64;
+    let link = node
+        .attribute((XLINK_NS, "href"))
+        .or_else(|| node.attribute("href"))
+        .map_or(0, |link| link.len() as u64);
+    attributes
+        .saturating_mul(2 * ATTRIBUTE_NANOS)
+        .saturating_add(link.saturating_mul(HREF_NANOS))
+}
+
 /// The id a link names, read as usvg reads an IRI.
 fn iri(value: &str) -> Option<&str> {
     svgtypes::IRI::from_str(value).ok().map(|iri| iri.0)
@@ -162,18 +187,13 @@ impl<'a, 'input> Tree<'a, 'input> {
             if let Some(id) = node.attribute("id") {
                 ids.entry(id).or_insert((node, nodes));
             }
-            // usvg visits every node, and reads the link of every `use`.
-            let link = node
-                .has_tag_name("use")
-                .then(|| {
-                    node.attribute((XLINK_NS, "href"))
-                        .or_else(|| node.attribute("href"))
-                })
-                .flatten()
-                .map_or(0, |link| link.len() as u64);
-            total = total
-                .saturating_add(SEARCH_NANOS)
-                .saturating_add(link.saturating_mul(HREF_NANOS));
+            // usvg visits every node, and resolves the link of every `use`.
+            let link = if node.has_tag_name("use") {
+                link_nanos(node)
+            } else {
+                0
+            };
+            total = total.saturating_add(SEARCH_NANOS).saturating_add(link);
             searched.push(total);
         }
         let mut kept = HashSet::new();
