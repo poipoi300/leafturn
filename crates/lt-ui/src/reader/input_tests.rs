@@ -3,10 +3,16 @@
 use super::tests::{indices, page};
 use super::{ReaderOptions, ReaderView};
 use gpui_kit::{
-    Modifiers, MouseButton, ScrollDelta, ScrollEvent, TestApp, TestAppWindow, point, px,
+    Modifiers, MouseButton, MouseMoveEvent, ScrollDelta, ScrollEvent, TestApp, TestAppWindow,
+    point, px,
 };
 use lt_command::{Argument, CommandId, InputScheme, InputSettings, PageReadOrder, Preset};
-use lt_core::book_setting::{BookSetting, PageMode, ReadOrder};
+use lt_core::{
+    book_setting::{BookSetting, PageMode, ReadOrder},
+    geom::Point,
+    pan_zoom::{Geometry, MovementConstraint},
+    view_transform::TransformPreferences,
+};
 use lt_input::{Assignment, InputRouter, Overrides, Slot};
 
 const PAGES: usize = 5;
@@ -74,6 +80,278 @@ fn at_canvas() -> gpui_kit::Point<gpui_kit::Pixels> {
 fn click(window: &mut TestAppWindow<ReaderView>, button: MouseButton) {
     window.simulate_mouse_down(at_canvas(), button);
     window.simulate_mouse_up(at_canvas(), button);
+}
+
+fn drag_move(window: &mut TestAppWindow<ReaderView>, x: f32, y: f32) {
+    held_move(window, at_canvas() + point(px(x), px(y)), MouseButton::Left);
+}
+
+fn held_move(
+    window: &mut TestAppWindow<ReaderView>,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+    button: MouseButton,
+) {
+    window.simulate_event(MouseMoveEvent {
+        position,
+        pressed_button: Some(button),
+        modifiers: Modifiers::default(),
+    });
+}
+
+fn open_unbounded(app: &mut TestApp) -> TestAppWindow<ReaderView> {
+    open(
+        app,
+        ReaderOptions {
+            transforms: TransformPreferences {
+                movement: MovementConstraint::None,
+                ..TransformPreferences::default()
+            },
+            ..ReaderOptions::default()
+        },
+    )
+}
+
+fn offset(window: &TestAppWindow<ReaderView>) -> Point {
+    window.read(|view, _| view.transforms.manual.offset())
+}
+
+fn geometry(window: &TestAppWindow<ReaderView>) -> Geometry {
+    window.read(|view, _| view.transforms.geometry.expect("a placed frame"))
+}
+
+#[test]
+fn canvas_left_drag_pans_past_the_threshold_and_spends_the_click() {
+    let mut app = TestApp::new();
+    let mut window = open_unbounded(&mut app);
+    let before = offset(&window);
+    let scale = window.update(|_, window, _| f64::from(window.scale_factor()));
+    let expected = |x, y| Point::new(before.x + x * scale, before.y + y * scale);
+    window.simulate_mouse_down(at_canvas(), MouseButton::Left);
+    drag_move(&mut window, 5.0, -5.0);
+    assert_eq!(
+        offset(&window),
+        before,
+        "the threshold still allows a click"
+    );
+    drag_move(&mut window, 20.0, -12.0);
+    assert_eq!(offset(&window), expected(20.0, -12.0));
+    drag_move(&mut window, 12.0, -24.0);
+    assert_eq!(offset(&window), expected(12.0, -24.0));
+    window.simulate_mouse_up(at_canvas() + point(px(12.0), px(-24.0)), MouseButton::Left);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START], "drag release spent the click");
+
+    window.simulate_mouse_down(at_canvas(), MouseButton::Left);
+    drag_move(&mut window, -32.0, 4.0);
+    let moved = offset(&window);
+    assert_ne!(moved, before);
+    window.simulate_mouse_up(point(px(-20.0), px(-20.0)), MouseButton::Left);
+    drag_move(&mut window, 26.0, 6.0);
+    assert_eq!(offset(&window), moved, "a release away ends the drag");
+
+    window.simulate_mouse_down(at_canvas(), MouseButton::Left);
+    drag_move(&mut window, 5.0, -5.0);
+    window.simulate_mouse_up(at_canvas() + point(px(5.0), px(-5.0)), MouseButton::Left);
+    settle(&mut app, &mut window);
+    assert_eq!(
+        shown(&window),
+        [START + 1],
+        "a fresh short move still clicks"
+    );
+}
+
+#[test]
+fn drag_pan_accumulates_signed_subpixels_at_fractional_display_scale() {
+    let mut app = TestApp::new();
+    let mut window = open_unbounded(&mut app);
+    window.update(|_, window, _| window.set_scale_factor(1.25));
+    window.draw();
+    let origin = offset(&window);
+    window.simulate_mouse_down(at_canvas(), MouseButton::Left);
+    for step in 0..=32_u16 {
+        let step = f32::from(step);
+        drag_move(&mut window, 20.0 + step * 0.25, -12.0 - step * 0.5);
+    }
+    let expected = Point::new(origin.x + 35.0, origin.y - 35.0);
+    assert_eq!(offset(&window), expected, "tiny moves add up on both axes");
+
+    drag_move(&mut window, 28.5, -28.5);
+    let final_position = at_canvas() + point(px(28.5), px(-28.5));
+    window.simulate_mouse_up(final_position, MouseButton::Left);
+    assert_eq!(offset(&window), expected);
+    window.simulate_mouse_down(at_canvas(), MouseButton::Left);
+    drag_move(&mut window, 20.5, -12.5);
+    assert_eq!(
+        offset(&window),
+        Point::new(expected.x + 25.0, expected.y - 15.0),
+        "a fresh drag starts without the previous fraction"
+    );
+    window.simulate_mouse_up(at_canvas(), MouseButton::Left);
+}
+
+#[test]
+fn a_reader_drag_tracks_over_the_occluding_slider_and_returns_without_clicking() {
+    let mut app = TestApp::new();
+    let mut window = open_unbounded(&mut app);
+    let (bar, scale) = window.update(|view, window, _| {
+        let height = view.slider_drawn_height(window);
+        assert!(height > 0.0, "the slider covers the bottom of the viewport");
+        let bar = point(
+            at_canvas().x,
+            window.viewport_size().height - px(height * 0.5),
+        );
+        (bar, f64::from(window.scale_factor()))
+    });
+    let before = offset(&window);
+    window.simulate_mouse_down(at_canvas(), MouseButton::Left);
+    held_move(&mut window, bar, MouseButton::Left);
+    let at_bar = offset(&window);
+    held_move(&mut window, at_canvas(), MouseButton::Left);
+    window.simulate_mouse_up(at_canvas(), MouseButton::Left);
+    settle(&mut app, &mut window);
+    assert_eq!(
+        at_bar,
+        Point::new(
+            before.x,
+            before.y + (f64::from(f32::from(bar.y - at_canvas().y)) * scale).trunc()
+        ),
+        "the first move crosses the drag threshold over the bar"
+    );
+    assert_eq!(
+        offset(&window),
+        before,
+        "the reverse movement reaches the reader"
+    );
+    assert_eq!(
+        shown(&window),
+        [START],
+        "returning to the press does not click"
+    );
+}
+
+#[test]
+fn default_reader_drag_consumes_the_click_and_clamps_zoomed_page_placement() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    window.update(|_, window, _| window.set_scale_factor(1.25));
+    window.draw();
+    let fitted = geometry(&window);
+    let lock = window.read(|view, _| view.transforms.pan_zoom.lock().locked());
+    assert_eq!(lock, (true, true));
+    let moved = at_canvas() + point(px(80.0), px(40.0));
+    window.simulate_mouse_down(at_canvas(), MouseButton::Left);
+    held_move(&mut window, moved, MouseButton::Left);
+    window.simulate_mouse_up(moved, MouseButton::Left);
+    settle(&mut app, &mut window);
+    assert_eq!(geometry(&window), fitted);
+    assert_eq!(shown(&window), [START], "a fitted drag spends the click");
+
+    // Zoom until both axes overflow by a distance the pointer can travel.
+    let fraction = (fitted.view.width() + 37.5) / fitted.content.width() - 1.0;
+    let zoom = |window: &mut TestAppWindow<ReaderView>, fraction| {
+        let zoom = CommandId::ZoomIn
+            .spec()
+            .invocation(Some(Argument::Zoom {
+                fraction,
+                snap_to_default: false,
+            }))
+            .unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_view(zoom, window, cx)));
+        window.draw();
+    };
+    let factor = (1.0 + fraction).sqrt();
+    assert!(factor <= 2.0);
+    zoom(&mut window, factor - 1.0);
+    zoom(&mut window, factor - 1.0);
+    let zoomed = geometry(&window);
+    assert!(zoomed.content.width() > zoomed.view.width());
+    assert!(zoomed.content.height() > zoomed.view.height());
+    let right =
+        window.update(|_, window, _| point(window.viewport_size().width - px(1.0), at_canvas().y));
+    let left = point(px(1.0), at_canvas().y);
+    window.simulate_mouse_down(right, MouseButton::Left);
+    held_move(&mut window, left, MouseButton::Left);
+    let left_edge = geometry(&window);
+    assert!((0.0..1.000001).contains(&(left_edge.content.max.x - left_edge.view.max.x)));
+    assert_eq!(left_edge.content.min.y, zoomed.content.min.y);
+    held_move(&mut window, right, MouseButton::Left);
+    let right_edge = geometry(&window);
+    let gap = right_edge.view.min.x - right_edge.content.min.x;
+    assert!((0.625..1.0).contains(&gap));
+    // The outward nudge is too small to hit the clamp, but there is
+    // no room for a whole pixel. The next inward move must take effect.
+    held_move(
+        &mut window,
+        right + point(px(0.5), px(0.0)),
+        MouseButton::Left,
+    );
+    assert_eq!(geometry(&window), right_edge);
+    held_move(
+        &mut window,
+        right - point(px(0.5), px(0.0)),
+        MouseButton::Left,
+    );
+    let reversed = geometry(&window);
+    assert_eq!(reversed.content.min.x, right_edge.content.min.x - 1.0);
+    assert_eq!(reversed.content.min.y, right_edge.content.min.y);
+    window.simulate_mouse_up(right, MouseButton::Left);
+    settle(&mut app, &mut window);
+    let painted = window.read(|view, cx| {
+        let page = view.visible_page(0).expect("a visible page");
+        let drawn = page.drawn.expect("a drawn page");
+        drawn
+            .view
+            .source_to_device
+            .map_rect_bounds(&page.geometry(view.frames, false, cx).source)
+    });
+    assert_eq!(painted.round_edges(), reversed.content.round_edges());
+    assert_eq!(shown(&window), [START]);
+}
+
+#[test]
+fn a_locked_drag_redraws_only_when_clearing_visible_motion_or_a_cue() {
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    use lt_core::pan_zoom::{OverlapBand, OverlapEdge};
+
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    let notifications = Rc::new(Cell::new(0));
+    let _observation = window.update(|_, _, cx| {
+        let notifications = Rc::clone(&notifications);
+        cx.observe_self(move |_, _| notifications.set(notifications.get() + 1))
+    });
+    let delta = Point::new(12.0, 16.0);
+    window.update(|view, _, cx| assert!(view.pan_drag(delta, cx)));
+    assert_eq!(notifications.get(), 0);
+
+    window.update(|view, _, cx| {
+        let now = view.transforms.now();
+        view.transforms
+            .glide
+            .glide(delta, now, Duration::from_secs(1));
+        assert!(view.transforms.is_gliding());
+        assert!(view.pan_drag(delta, cx));
+        assert!(!view.transforms.is_gliding());
+    });
+    assert_eq!(notifications.get(), 1);
+
+    window.update(|view, _, cx| {
+        let rect = view.transforms.geometry.unwrap().view;
+        view.show_overlap_cue(
+            OverlapBand {
+                rect,
+                frontier: OverlapEdge::Bottom,
+            },
+            cx,
+        );
+        assert!(view.has_active_overlap_cue());
+        assert!(view.pan_drag(delta, cx));
+        assert!(!view.has_active_overlap_cue());
+    });
+    assert_eq!(notifications.get(), 2);
+    window.update(|view, _, cx| assert!(view.pan_drag(delta, cx)));
+    assert_eq!(notifications.get(), 2);
 }
 
 fn notch_lines() -> f32 {
@@ -385,7 +663,7 @@ fn canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom() {
         (MouseButton::Left, START - 2),
     ] {
         window.simulate_mouse_down(at_canvas(), button);
-        window.simulate_mouse_move(point(px(CANVAS.0 + 40.0), px(CANVAS.1 + 10.0)));
+        held_move(&mut window, at_canvas() + point(px(40.0), px(10.0)), button);
         window.simulate_mouse_up(point(px(CANVAS.0 + 40.0), px(CANVAS.1 + 10.0)), button);
         settle(&mut app, &mut window);
         assert_eq!(shown(&window), [expected], "{button:?} drag");

@@ -1139,6 +1139,64 @@ impl PanZoom {
         transform.offset() != start
     }
 
+    /// Moves the frame by a pointer delta in device pixels, without
+    /// cross-scroll. Carries subpixel motion until the next drag event.
+    pub fn drag(
+        &mut self,
+        context: ViewContext,
+        transform: &mut ViewTransform,
+        delta: Point,
+        remainder: &mut Point,
+    ) -> bool {
+        let ViewContext {
+            preferences,
+            geometry,
+            ..
+        } = context;
+        let accumulated = Point::new(delta.x + remainder.x, delta.y + remainder.y);
+        let allowed = self.revise(preferences, geometry, accumulated);
+        // Round towards zero so a fractional clamp never crosses the wall.
+        let whole = Point::new(allowed.x.trunc(), allowed.y.trunc());
+        let before = transform.offset();
+        transform.shift(whole);
+        self.adjust(preferences, transform, geometry.moved(whole));
+        let after = transform.offset();
+        let applied = Point::new(after.x - before.x, after.y - before.y);
+        let carry = |accumulated, allowed, whole, applied| {
+            if accumulated == allowed && applied == whole {
+                allowed - whole
+            } else {
+                0.0
+            }
+        };
+        let mut next_remainder = Point::new(
+            carry(accumulated.x, allowed.x, whole.x, applied.x),
+            carry(accumulated.y, allowed.y, whole.y, applied.y),
+        );
+        // Keep a fraction only where it can become a whole step. A gap
+        // smaller than one device pixel or a snap back cannot use it.
+        if preferences.movement.is_limited() && next_remainder != Point::default() {
+            let at = geometry.moved(applied);
+            let unit = Point::new(next_remainder.x.signum(), next_remainder.y.signum());
+            let mut probe_state = *self;
+            let step = probe_state.revise(preferences, at, unit);
+            let step = Point::new(step.x.trunc(), step.y.trunc());
+            let mut probe = *transform;
+            probe.shift(step);
+            self.adjust(preferences, &mut probe, at.moved(step));
+            if probe.offset().x - after.x != unit.x {
+                next_remainder.x = 0.0;
+            }
+            if probe.offset().y - after.y != unit.y {
+                next_remainder.y = 0.0;
+            }
+        }
+        *remainder = next_remainder;
+        let changed = after != before;
+        self.anchored &= !changed;
+        changed
+    }
+
     /// A zoom command. `pointer` is the cursor in view coordinates. Returns
     /// whether the scale changed.
     pub fn zoom(

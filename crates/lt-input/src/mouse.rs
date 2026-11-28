@@ -3,9 +3,9 @@
 //! This follows NeeView's `MouseInputNormal`. A press arms the recogniser. A
 //! release fires the click, from the button that was released, with the
 //! buttons still down as its modifiers, and disarms it, so the second
-//! release of a chord fires nothing. Anything that takes the gesture over
-//! disarms it too: moving past the drag distance, or a wheel turn that ran a
-//! command. A second press within the system's double-click time fires its
+//! release of a chord fires nothing. Movement past the drag distance starts
+//! a drag, and a wheel turn that runs a command cancels both clicks and drags.
+//! A second press within the system's double-click time fires its
 //! double click on the press, as upstream does. If a binding takes it, the
 //! press and its release are spent; if not, the release is a click.
 
@@ -26,13 +26,20 @@ pub struct Point {
 /// NeeView's `Mouse.MinimumDragDistance`, in pixels.
 pub const MINIMUM_DRAG_DISTANCE: f64 = 5.0;
 
-/// The buttons held and whether a click is still possible.
+#[derive(Clone, Copy, Debug, Default)]
+enum Motion {
+    #[default]
+    Idle,
+    Pressed(Point),
+    Dragging(Point),
+}
+
+/// The buttons held and the click or drag in progress.
 #[derive(Clone, Debug)]
 pub struct MouseRecognizer {
     drag_distance: f64,
     held: Buttons,
-    armed: bool,
-    start: Point,
+    motion: Motion,
 }
 
 impl Default for MouseRecognizer {
@@ -49,8 +56,7 @@ impl MouseRecognizer {
         Self {
             drag_distance,
             held: Buttons::NONE,
-            armed: false,
-            start: Point { x: 0.0, y: 0.0 },
+            motion: Motion::Idle,
         }
     }
 
@@ -61,7 +67,7 @@ impl MouseRecognizer {
 
     /// Whether a release would fire a click.
     pub const fn armed(&self) -> bool {
-        self.armed
+        matches!(self.motion, Motion::Pressed(_))
     }
 
     /// A button went down. `click_count` is the system's count of presses in
@@ -76,8 +82,7 @@ impl MouseRecognizer {
         click_count: usize,
     ) -> Option<MouseTrigger> {
         self.held.insert(button);
-        self.armed = true;
-        self.start = at;
+        self.motion = Motion::Pressed(at);
         (click_count >= 2).then_some(MouseTrigger {
             modifiers,
             held: self.held.without(button),
@@ -93,7 +98,7 @@ impl MouseRecognizer {
             return None;
         }
         self.held.remove(button);
-        if !std::mem::take(&mut self.armed) {
+        if !matches!(std::mem::take(&mut self.motion), Motion::Pressed(_)) {
             return None;
         }
         // A release is always a click: WPF reports it with a click count of
@@ -113,24 +118,43 @@ impl MouseRecognizer {
             return;
         }
         self.held.remove(button);
-        self.armed = false;
+        self.cancel();
     }
 
-    /// The pointer moved. Far enough from where the button went down, that is
-    /// a drag and the click is gone.
-    pub fn moved(&mut self, at: Point) {
-        if self.armed
-            && ((at.x - self.start.x).abs() > self.drag_distance
-                || (at.y - self.start.y).abs() > self.drag_distance)
-        {
-            self.armed = false;
-        }
+    /// Returns the drag displacement in logical pixels. The first delta is
+    /// from the press, and subsequent deltas are from the last move.
+    pub fn moved(&mut self, at: Point) -> Option<Point> {
+        let delta = |from: Point| Point {
+            x: at.x - from.x,
+            y: at.y - from.y,
+        };
+        let movement = match self.motion {
+            Motion::Idle => return None,
+            Motion::Pressed(start) => {
+                let movement = delta(start);
+                if !(movement.x.abs() > self.drag_distance || movement.y.abs() > self.drag_distance)
+                {
+                    return None;
+                }
+                movement
+            }
+            Motion::Dragging(last) => delta(last),
+        };
+        self.motion = Motion::Dragging(at);
+        Some(movement)
     }
 
     /// Something else took the gesture, such as a wheel turn that ran a
     /// command. Releasing the buttons then fires no click.
     pub const fn cancel(&mut self) {
-        self.armed = false;
+        self.motion = Motion::Idle;
+    }
+
+    /// Stops a drag whose target disappeared, preserving a pending click.
+    pub(crate) fn cancel_drag(&mut self) {
+        if matches!(self.motion, Motion::Dragging(_)) {
+            self.cancel();
+        }
     }
 
     /// Forgets every button, as when the window loses focus.

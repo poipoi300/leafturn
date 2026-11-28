@@ -44,6 +44,39 @@ impl Transforms {
 }
 
 impl ReaderView {
+    /// Moves the visible spread by a pointer delta in device pixels.
+    pub(super) fn pan_drag(&mut self, delta: Point, cx: &mut Context<Self>) -> bool {
+        if self.strip.enabled || !self.frame_drawable {
+            return false;
+        }
+        let transforms = &mut self.transforms;
+        let Some(geometry) = transforms.geometry else {
+            return false;
+        };
+        let was_gliding = transforms.is_gliding();
+        transforms.glide.cancel();
+        transforms.slide.cancel();
+        let moved = transforms.pan_zoom.drag(
+            ViewContext {
+                preferences: &transforms.preferences,
+                order: transforms.book.read_order,
+                geometry,
+            },
+            &mut transforms.manual,
+            delta,
+            &mut self.drag_pan_remainder,
+        );
+        if moved {
+            transforms.refresh_geometry();
+        }
+        let had_cue = self.has_active_overlap_cue();
+        self.clear_overlap_cue();
+        if moved || was_gliding || had_cue {
+            cx.notify();
+        }
+        true
+    }
+
     /// Dispatches a registered pan, zoom, reset or scroll-then-turn command to
     /// the visible frame. Returns whether the reader handled it.
     pub fn dispatch_view(

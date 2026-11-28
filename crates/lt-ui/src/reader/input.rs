@@ -1,17 +1,16 @@
-//! Keys, mouse buttons and the wheel, as registered reader commands.
+//! Keys, mouse buttons, wheel and drag input over the reader.
 //!
-//! The window system's events are reduced to chords, buttons and rotation and
-//! given to [`lt_input::InputRouter`], which applies the keymap, the presets
+//! Window events go to [`lt_input::InputRouter`], which applies the keymap, presets
 //! and the reversal and wheel settings. What comes back is a registered
-//! command, and the reader runs it through the same dispatchers a palette or
-//! script would use.
+//! command or a pan delta. Commands run through the same dispatchers a
+//! palette or script would use.
 
 use gpui_kit::{
-    App, Context, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, ScrollDelta, ScrollEvent, Window,
+    App, Context, DispatchPhase, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, ScrollDelta, ScrollEvent, Window, canvas,
 };
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
-use lt_core::{reading::Turn, spread::TurnUnit, stretch::StretchCycle};
+use lt_core::{geom::Point as DevicePoint, reading::Turn, spread::TurnUnit, stretch::StretchCycle};
 use lt_input::{
     Button, Chord, InputRouter, MouseAction, MouseTrigger, Outcome, Scene, Trigger, Wheel,
     mouse::Point,
@@ -448,6 +447,7 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
+        self.drag_pan_remainder = DevicePoint::default();
         let scene = self.scene(window, cx);
         if scene.context.in_viewer() {
             // A click on the page puts the keyboard there, as NeeView does.
@@ -456,7 +456,7 @@ impl ReaderView {
         }
         let logical = point(event.position);
         let scale = f64::from(window.scale_factor());
-        let device = lt_core::geom::Point::new(logical.x * scale, logical.y * scale);
+        let device = DevicePoint::new(logical.x * scale, logical.y * scale);
         let outcome = self.input.press(
             scene,
             button,
@@ -481,6 +481,9 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
+        if self.input.held().contains(button) {
+            self.drag_pan_remainder = DevicePoint::default();
+        }
         self.loupe.cancel_hold();
         let was_hold = self.loupe.is_hold();
         let scene = self.scene(window, cx);
@@ -507,7 +510,10 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         self.loupe.cancel_hold();
-        if let Some(button) = button(event.button) {
+        if let Some(button) = button(event.button)
+            && self.input.held().contains(button)
+        {
+            self.drag_pan_remainder = DevicePoint::default();
             self.input.release_elsewhere(button);
         }
         if self.loupe.is_hold() && !self.input.held().contains(Button::Left) {
@@ -515,18 +521,71 @@ impl ReaderView {
         }
     }
 
-    pub(super) fn pointer_moved(
+    /// Follow presses that began on the page even when later moves are over
+    /// a bar or panel that occludes the page's hitbox.
+    pub(super) fn reader_pointer_tracker(&self, cx: &Context<Self>) -> impl IntoElement {
+        let reader = cx.entity().downgrade();
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = reader.update(cx, |reader, cx| {
+                            reader.held_pointer_moved(event, window, cx);
+                        });
+                    }
+                });
+            },
+        )
+    }
+
+    /// Loupe hover only follows the pointer while it is over the page.
+    pub(super) fn viewport_pointer_moved(
         &mut self,
         event: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let logical = point(event.position);
-        self.input.moved(logical);
         let scale = f64::from(window.scale_factor());
-        let device = lt_core::geom::Point::new(logical.x * scale, logical.y * scale);
-        if self.loupe.note_pointer(logical, device) {
+        let device = DevicePoint::new(logical.x * scale, logical.y * scale);
+        if self.loupe.note_pointer(device) {
             cx.notify();
+        }
+    }
+
+    fn held_pointer_moved(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.input.held().is_empty() {
+            return;
+        }
+        let logical = point(event.position);
+        let pressed = event.pressed_button.and_then(button);
+        let context = self.scene(window, cx).context;
+        let delta = self
+            .input
+            .moved(context, logical, modifiers(event.modifiers), pressed);
+        if pressed.is_none() {
+            self.loupe.cancel_hold();
+            if self.loupe.is_hold() {
+                self.exit_loupe(window, cx);
+            }
+        } else {
+            self.loupe.cancel_moved_hold(logical);
+        }
+        let Some(delta) = delta else {
+            self.drag_pan_remainder = DevicePoint::default();
+            return;
+        };
+        let scale = f64::from(window.scale_factor());
+        let delta = DevicePoint::new(delta.x * scale, delta.y * scale);
+        if !self.pan_drag(delta, cx) {
+            self.input.cancel_drag();
+            self.drag_pan_remainder = DevicePoint::default();
         }
     }
 
@@ -572,6 +631,9 @@ impl ReaderView {
                     !self.input.keymap().is_overridden(binding.slot)
                 });
             let outcome = self.input.wheel(scene, modifiers, is_horizontal, units);
+            if matches!(outcome, Outcome::Run { .. }) {
+                self.drag_pan_remainder = DevicePoint::default();
+            }
             if continuous {
                 let reversed = match (binding, outcome) {
                     (Some(binding), Outcome::Run { invocation, .. }) => {
