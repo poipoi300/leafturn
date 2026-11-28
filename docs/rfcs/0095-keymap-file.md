@@ -144,7 +144,26 @@ primary. A primary that does not load is never overwritten.
 
 ## The Shortcuts page
 
-The settings window gains a last page, Shortcuts. It lists every slot of
+The settings window gains a last page, Shortcuts, with four sub-tabs, one for
+each kind of binding `keymap.toml` holds: Keys & Clicks (`[Shortcuts]`, shown
+first), Drag Actions (`[DragActions]`), Mouse Gestures (`[Gestures]`) and Tap
+Zones (`[TapZones]` and `[TapGrid]`). The sub-tabs are tabs: Left, Right, Home
+and End move between them, Right on the page's own tab enters them, and Tab
+leaves for the rows. They share the window's search, the status line and the
+rule that nothing changes without a visible choice; each has a Reset all that
+touches only its own section. The heading, the sub-tabs and the status line stay
+in view, with the status held to two lines that scroll when a notice is longer;
+the page's summary and the rows scroll in a tab panel named for the kind shown.
+Whatever has the keyboard is scrolled into view once laid out, down to the
+smallest window. A search that
+matches only another kind opens that kind: the one shown keeps the search while
+it has a match, then the kind the query names (`Gesture:`, `Touch`), then the
+first with a match, and the tab count, the status line and Enter agree on it,
+even after another kind was shown by hand.
+Switching sub-tab, or leaving the page, ends any recording in progress. The sections below describe Keys & Clicks; the others
+follow after them.
+
+Keys & Clicks lists every slot of
 every registered command, in roster order: the command's title, with the
 upstream name when the command has several slots, its ID, its triggers, and
 whether it differs from the preset ("Changed from the preset" or "Preset").
@@ -199,3 +218,67 @@ keyboard operable: Tab moves through each row's triggers, Add shortcut and
 Reset, every control names itself, and the status line announces each
 change. It uses the window's tokens, so it follows the Dark, Light and safe
 themes and their contrast checks.
+
+### Drag Actions
+
+The sub-tab lists NeeView's thirteen drag actions in `DragActionTable` order:
+a plain-words title, the action's name and category, its drag key or
+"Unbound", and whether it differs from NeeView's default. When another action
+holds the same key, the row names it. The search matches the name, title,
+category or the key's spelling, such as `Scale` or `Ctrl+LeftButton`.
+
+Record drag key opens a pad. Press one or more mouse buttons there, with any
+modifier keys held; a second button pressed before the first is released
+joins the chord, and the key is committed when the last button comes up. The
+key is the widest chord that was held at once, with the modifiers held as its
+last button went down, so buttons and modifiers that were never held together
+are not joined.
+Escape or Cancel changes nothing; Escape belongs to a recorder only while the
+keyboard is in it or its prompt. A key that other actions hold names them
+and offers Reassign, which takes it from them, or Cancel. Clear unbinds the
+action, Reset returns one row to NeeView's key, and Reset all returns every
+drag action, leaving the other sections as they are.
+
+### Mouse Gestures
+
+The sub-tab lists every command slot with its gestures as chips that remove
+themselves when activated, gestures a user binding has shadowed, and whether
+the row differs from the preset. The search matches the title, ID, upstream
+names, or stroke letters (`UD`, `Gesture:L`).
+
+Add gesture opens a pad that takes strokes two ways. Press a button and move
+to draw `U`, `D`, `L` and `R` with the reader's own recogniser; the pointer is
+followed across the whole window, so a stroke may leave the pad, and so are
+the other buttons pressed while it is drawn. The left mouse button, when it is
+not the one drawing, ends the gesture with `C` at once, as it does in the
+reader, so nothing can follow the `C`; a click before any direction, or past
+sixteen strokes, is refused. Any other button cancels the stroke, even
+before a direction is drawn, and leaves the pad open and empty, with no stray `C`; the
+drawing button still held then draws nothing more. The gesture is recorded when the drawing
+button is released or the click ends it. Or type `U`, `D`, `L`, `R` and `C`, Backspace
+to take one away and Enter to confirm, so the keyboard alone can bind a
+gesture. A gesture the reader cannot draw (`UU`, `C`, `UCD`) is refused with
+the reason and the pad stays open. Conflicts, Reset and Reset all work as for
+drag actions.
+
+### Tap Zones
+
+The sub-tab opens with the tap-zone grid: a preview of the four quarters,
+`L1`, `L2`, `R1` and `R2`, and the centre rectangle; steppers in 5% steps for
+the column split and row split (5% to 95%) and, while the centre zone is on,
+its left, right, top and bottom edges; a switch that mirrors the grid for
+right-to-left books; a switch that turns the centre zone off, and back on as
+NeeView has it (33% to 66% across, 0% to 75% down); and an LTR / RTL preview
+toggle that shows what a book read in each direction gets. The grid refuses
+what `TapZoneGrid::new` refuses, such as a left edge at or past the right. A
+grid saved as `mirrored = true` stays mirrored through every edit; only Reset
+grid returns NeeView's orientation. A split saved outside 5% to 95% steps back
+into range and never away from it.
+Reset grid returns NeeView's grid and appears only when the grid differs.
+Each edit applies at once to every reader and is saved.
+
+Below the grid, each command slot lists its tap zones (`TouchL1` to
+`TouchCenter`) as removable chips. Add tap zone offers one button per zone;
+a zone another command holds names it and offers Reassign or Cancel. The
+search matches the title, ID, upstream names or a bound zone's name. Reset and
+Reset all tap zones touch only `[TapZones]`; the grid has its own reset.

@@ -1,7 +1,23 @@
-//! The Shortcuts page: every command's slots with their effective triggers,
-//! filtered by the window's search, with recording, removal, conflict
-//! resolution and reset. Every accepted change goes through the settings
-//! model, which saves `keymap.toml` and rebuilds every reader's keymap.
+//! The Shortcuts page. Four sub-tabs edit what `keymap.toml` holds: Keys &
+//! Clicks lists every command's slots with their effective triggers; Drag
+//! Actions, Mouse Gestures and Tap Zones edit the other three sections and the
+//! tap-zone grid. Each filters by the window's search, records, removes,
+//! resolves conflicts and resets. Every accepted change goes through the
+//! settings model, which saves `keymap.toml` and rebuilds every reader's
+//! keymap.
+
+mod drags;
+mod gestures;
+pub(in super::super) mod reveal;
+mod taps;
+
+#[cfg(test)]
+pub(super) use gestures::PAD_DESCRIPTION;
+#[cfg(test)]
+pub(super) use taps::grid::{
+    Edge, ZONE_ALTERNATE_FILL, ZONE_FILL, preview_caption, preview_description, preview_fills,
+    preview_zones,
+};
 
 use std::{collections::HashMap, time::Duration};
 
@@ -18,18 +34,71 @@ use lt_input::{
     trigger::{MouseAction, MouseTrigger, Wheel},
 };
 
+use self::reveal::Reveal;
 use super::{Palette, RING, Section, SettingsWindow, indicator};
 use crate::reader::{
     input::{button as mouse_button, modifiers, point, tilt_units, wheel_units},
     theme::alpha,
 };
 
+/// The status line's line height, which it sets itself rather than inherit,
+/// so that the room for two lines is the height of two lines.
+const STATUS_LINE_HEIGHT: f32 = 18.0;
+
+/// How many children of the panel come before the first row: the page's
+/// summary. Rows scroll to `LEAD + rank`.
+pub(super) const LEAD: usize = 1;
+
 /// How long a recorded click waits for a second press that would make it a
 /// double click. Windows' default double-click time.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
+/// The four kinds of binding the page edits, one sub-tab each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubTab {
+    /// Keys, clicks and the wheel: `[Shortcuts]`.
+    Keys,
+    /// Mouse-button drags: `[DragActions]`.
+    Drags,
+    /// Strokes drawn with the mouse: `[Gestures]`.
+    Gestures,
+    /// Taps on regions of the page, and the grid that places them:
+    /// `[TapZones]` and `[TapGrid]`.
+    Taps,
+}
+
+impl SubTab {
+    /// Every sub-tab, in tab order.
+    pub const ALL: [Self; 4] = [Self::Keys, Self::Drags, Self::Gestures, Self::Taps];
+
+    /// The tab's name.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Keys => "Keys & Clicks",
+            Self::Drags => "Drag Actions",
+            Self::Gestures => "Mouse Gestures",
+            Self::Taps => "Tap Zones",
+        }
+    }
+
+    pub(super) fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|candidate| *candidate == self)
+            .expect("every sub-tab is listed")
+    }
+}
+
 /// The page's focusable controls and the binding being recorded.
 pub(super) struct State {
+    /// The sub-tab shown.
+    pub(super) tab: SubTab,
+    /// One focus handle per sub-tab. Arrows move between them; Tab leaves.
+    pub(super) sub_tabs: [FocusHandle; SubTab::ALL.len()],
+    pub(super) drags: drags::State,
+    pub(super) gestures: gestures::State,
+    pub(super) taps: taps::State,
     /// Every slot, in roster order; a row's position names its elements.
     pub(super) slots: Vec<Slot>,
     pub(super) add: Vec<FocusHandle>,
@@ -41,7 +110,9 @@ pub(super) struct State {
     pub(super) cancel: FocusHandle,
     recording: Option<Recording>,
     /// What the last change did, for the status line.
-    notice: Option<String>,
+    pub(super) notice: Option<String>,
+    /// Where this window's controls are, to bring the focused one into view.
+    pub(super) reveal: Reveal,
 }
 
 /// A binding being recorded for one slot.
@@ -60,8 +131,17 @@ impl State {
             .expect("the preset's shortcuts are triggers")
             .slots()
             .collect();
+        let drags = drags::State::new(cx);
+        let gestures = gestures::State::new(&slots, cx);
+        let taps = taps::State::new(&slots, cx);
+        let sub_tabs = std::array::from_fn(|_| cx.focus_handle());
         let stop = || cx.focus_handle().tab_stop(true);
         Self {
+            tab: SubTab::Keys,
+            sub_tabs,
+            drags,
+            gestures,
+            taps,
             add: slots.iter().map(|_| stop()).collect(),
             reset: slots.iter().map(|_| stop()).collect(),
             slots,
@@ -72,6 +152,7 @@ impl State {
             cancel: stop(),
             recording: None,
             notice: None,
+            reveal: Reveal::default(),
         }
     }
 
@@ -99,6 +180,35 @@ impl State {
     /// screen. A click waiting for a second press goes with it.
     pub(super) fn drop_recording(&mut self) {
         self.recording = None;
+        self.drags.drop_recording();
+        self.gestures.drop_recording();
+        self.taps.drop_recording();
+    }
+}
+
+/// A sub-tab's page while it is built: the fixed heading, and the panel the
+/// rows go into.
+pub(super) struct Frame {
+    pub(super) header: Div,
+    pub(super) panel: Stateful<Div>,
+}
+
+impl Frame {
+    pub(super) fn child(mut self, child: impl gpui_kit::IntoElement) -> Self {
+        self.panel = self.panel.child(child);
+        self
+    }
+
+    pub(super) fn page(self) -> Stateful<Div> {
+        div()
+            .id("shortcuts-page")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.header)
+            .child(self.panel)
     }
 }
 
@@ -114,11 +224,326 @@ impl SettingsWindow {
 
     /// Scrolls the row that holds the focused control into view.
     pub(super) fn reveal_shortcut_focus(&self, window: &Window, cx: &App) {
+        // Whatever has the keyboard is brought into view once it is laid out;
+        // the rows scroll to their top meanwhile.
+        if let Some(focused) = window.focused(cx) {
+            self.shortcuts.reveal.request(&focused);
+        }
+        match self.shortcuts.tab {
+            SubTab::Keys => self.reveal_key_focus(window, cx),
+            SubTab::Drags => self.reveal_drag_focus(window, cx),
+            SubTab::Gestures => self.reveal_gesture_focus(window, cx),
+            SubTab::Taps => self.reveal_tap_focus(window, cx),
+        }
+    }
+
+    /// Ends a recording whose row the search no longer shows. `keys` are the
+    /// rows of Keys & Clicks it shows.
+    pub(super) fn drop_hidden_recordings(&mut self, keys: &[Shortcut], cx: &App) {
         let state = &self.shortcuts;
+        if state
+            .recording()
+            .is_some_and(|slot| keys.iter().all(|row| row.slot != slot))
+        {
+            self.shortcuts.recording = None;
+        }
+        if self.shortcuts.drags.recording().is_some_and(|action| {
+            self.visible_drags(cx)
+                .iter()
+                .all(|row| row.action != action)
+        }) {
+            self.shortcuts.drags.drop_recording();
+        }
+        if self
+            .shortcuts
+            .gestures
+            .recording()
+            .is_some_and(|slot| self.visible_gestures(cx).iter().all(|row| row.slot != slot))
+        {
+            self.shortcuts.gestures.drop_recording();
+        }
+        if self
+            .shortcuts
+            .taps
+            .recording()
+            .is_some_and(|slot| self.visible_taps(cx).iter().all(|row| row.slot != slot))
+        {
+            self.shortcuts.taps.drop_recording();
+        }
+    }
+
+    /// How many rows the search shows on each sub-tab, in [`SubTab::ALL`] order.
+    pub(super) fn shortcut_counts(&self, cx: &App) -> [usize; SubTab::ALL.len()] {
+        let editor = self.model.read(cx).shortcuts();
+        [
+            editor.find(&self.query).len(),
+            editor.find_drag_actions(&self.query).len(),
+            editor.find_gestures(&self.query).len(),
+            editor.find_taps(&self.query).len(),
+        ]
+    }
+
+    /// The sub-tab the search is answered on: the one shown while it has a
+    /// match, else the kind the query names (`Gesture:`, `Touch`), else the
+    /// first with a match. The one shown when none has.
+    pub(super) fn routed_tab(&self, cx: &App) -> SubTab {
+        let counts = self.shortcut_counts(cx);
+        let shown = self.shortcuts.tab;
+        if counts[shown.index()] > 0 {
+            return shown;
+        }
+        let query = self.query.to_lowercase();
+        let named = if query.starts_with("gesture:") {
+            Some(SubTab::Gestures)
+        } else if query.starts_with("touch") {
+            Some(SubTab::Taps)
+        } else {
+            None
+        };
+        named
+            .filter(|tab| counts[tab.index()] > 0)
+            .or_else(|| SubTab::ALL.into_iter().find(|tab| counts[tab.index()] > 0))
+            .unwrap_or(shown)
+    }
+
+    /// How many rows the search shows where it is answered: the count the
+    /// Shortcuts tab and the status line report, and the page Enter goes to.
+    pub(super) fn shortcut_match_count(&self, cx: &App) -> usize {
+        self.shortcut_counts(cx)[self.routed_tab(cx).index()]
+    }
+
+    /// The sub-tab shown.
+    #[must_use]
+    pub fn shortcut_tab(&self) -> SubTab {
+        self.shortcuts.tab
+    }
+
+    /// Shows `tab`. A recording on the sub-tab left ends, and its last notice
+    /// goes with it.
+    pub fn select_shortcut_tab(
+        &mut self,
+        tab: SubTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shortcuts.drop_recording();
+        self.shortcuts.notice = None;
+        self.error = None;
+        self.shortcuts.tab = tab;
+        self.scroll.scroll_to_item(0);
+        self.shortcuts.sub_tabs[tab.index()].focus(window, cx);
+        cx.notify();
+    }
+
+    /// Whether a sub-tab has the keyboard.
+    pub(super) fn sub_tab_focused(&self, window: &Window) -> bool {
+        self.shortcuts
+            .sub_tabs
+            .iter()
+            .any(|handle| handle.is_focused(window))
+    }
+
+    /// Moves the keyboard to the shown sub-tab.
+    pub(super) fn focus_sub_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts.sub_tabs[self.shortcuts.tab.index()].focus(window, cx);
+    }
+
+    /// Arrows, Home and End move between the sub-tabs; Up returns to the
+    /// page tabs.
+    pub(super) fn sub_tab_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() || !self.sub_tab_focused(window) {
+            return;
+        }
+        let current = self.shortcuts.tab.index();
+        let last = SubTab::ALL.len() - 1;
+        let next = match event.keystroke.key.as_str() {
+            "left" => (current + last) % SubTab::ALL.len(),
+            "right" => (current + 1) % SubTab::ALL.len(),
+            "home" => 0,
+            "end" => last,
+            "up" => {
+                self.tabs[Section::Shortcuts.index()].focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        };
+        self.select_shortcut_tab(SubTab::ALL[next], window, cx);
+        cx.stop_propagation();
+    }
+
+    /// The sub-tabs: one tab each, the shown one selected.
+    pub(super) fn shortcut_tabs(
+        &self,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let rows = palette.rows;
+        let mut bar = div()
+            .id("shortcut-tabs")
+            .role(Role::TabList)
+            .aria_label("Kinds of shortcut")
+            .flex()
+            .flex_wrap()
+            .gap_0p5()
+            .py_0p5();
+        for (position, tab) in SubTab::ALL.into_iter().enumerate() {
+            let selected = tab == self.shortcuts.tab;
+            let focus = &self.shortcuts.sub_tabs[position];
+            let tab_element = div()
+                .id(("shortcut-tab", position))
+                .track_focus(focus)
+                .role(Role::Tab)
+                .aria_label(tab.title())
+                .aria_selected(selected)
+                .aria_position_in_set(position + 1)
+                .aria_size_of_set(SubTab::ALL.len())
+                .cursor(CursorStyle::PointingHand)
+                .h(px(26.0))
+                .px_2()
+                .text_size(px(12.0))
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border(px(RING))
+                .border_color(if focus.is_focused(window) {
+                    rows.focus
+                } else {
+                    transparent_black()
+                })
+                .bg(if selected {
+                    rows.current
+                } else {
+                    transparent_black()
+                })
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .active(move |style| style.bg(rows.pressed))
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.select_shortcut_tab(tab, window, cx);
+                }))
+                .on_key_down(cx.listener(Self::sub_tab_key))
+                .child(tab.title());
+            bar = bar.child(if selected {
+                tab_element
+            } else {
+                tab_element.hover(move |style| style.bg(rows.hover))
+            });
+        }
+        bar
+    }
+
+    /// The frame every sub-tab shares: a heading with its summary, the
+    /// sub-tab bar and the status line stay in view above a scrolling panel
+    /// that holds the rows. A Reset all button joins the heading when
+    /// something changed.
+    pub(super) fn shortcuts_frame(
+        &self,
+        summary: &str,
+        reset_all: Option<Stateful<Div>>,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Frame {
+        let mut heading = div().flex().items_start().gap_3().child(
+            div().flex_1().min_w_0().flex().flex_col().gap_1().child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Shortcuts"),
+            ),
+        );
+        if let Some(reset_all) = reset_all {
+            heading = heading.child(reset_all);
+        }
+        self.shortcuts.reveal.follow(&self.scroll);
+        let header = div().flex().flex_col().gap_1().px_4().pt_3().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .pb_2()
+                .child(heading)
+                .child(self.shortcut_tabs(palette, window, cx))
+                .child(self.status_line()),
+        );
+        // The tab list names the kinds; the panel is the one shown.
+        let panel = div()
+            .id("shortcuts-panel")
+            .role(Role::TabPanel)
+            .aria_label(self.shortcuts.tab.title())
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_4()
+            .pb_4()
+            // What the page is for scrolls with the rows, so that the
+            // heading, the tabs and the status stay small: LEAD children
+            // come before the first row.
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_color(palette.muted())
+                    .child(SharedString::from(summary.to_owned())),
+            );
+        Frame { header, panel }
+    }
+
+    /// What the last change did, in a line that never grows past two: the
+    /// whole of a long notice, such as every slot a trigger was taken from,
+    /// scrolls inside it and is what assistive technology reads.
+    pub(super) fn status_line(&self) -> Stateful<Div> {
+        let notice = self.shortcuts.notice.clone().unwrap_or_default();
+        div()
+            .id("shortcuts-status")
+            .role(Role::Status)
+            .aria_label(notice.clone())
+            .line_height(px(STATUS_LINE_HEIGHT))
+            .max_h(px(STATUS_LINE_HEIGHT * 2.0))
+            .overflow_y_scroll()
+            .child(notice)
+    }
+
+    /// The page: the sub-tab shown.
+    pub(super) fn shortcuts_page(
+        &mut self,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        match self.shortcuts.tab {
+            SubTab::Keys => self.keys_page(palette, window, cx),
+            SubTab::Drags => self.drags_page(palette, window, cx),
+            SubTab::Gestures => self.gestures_page(palette, window, cx),
+            SubTab::Taps => self.taps_page(palette, window, cx),
+        }
+    }
+
+    fn reveal_key_focus(&self, window: &Window, cx: &App) {
+        let state = &self.shortcuts;
+        let recording = state.recording();
+        let in_recorder = self.in_key_recorder(window);
         let focused = self.visible_shortcuts(cx).iter().position(|row| {
             let position = state.position(row.slot);
             state.add[position].is_focused(window)
                 || state.reset[position].is_focused(window)
+                || (in_recorder && recording == Some(row.slot))
                 || row.triggers.iter().any(|trigger| {
                     state
                         .remove
@@ -127,13 +552,37 @@ impl SettingsWindow {
                 })
         });
         if let Some(row) = focused {
-            // The page heading is the first child.
-            self.scroll.scroll_to_item(row + 1);
+            self.scroll.scroll_to_item(LEAD + row);
         }
+    }
+
+    /// Whether the keyboard is in the open recorder or its conflict prompt.
+    fn in_key_recorder(&self, window: &Window) -> bool {
+        let state = &self.shortcuts;
+        state.recording.is_some()
+            && (state.pad.is_focused(window)
+                || state.reassign.is_focused(window)
+                || state.cancel.is_focused(window))
     }
 
     /// Focuses the first row the search shows.
     pub(super) fn go_to_found_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The kind the counts say answers the search is the one Enter goes to,
+        // however the page was left.
+        let route = self.routed_tab(cx);
+        if route != self.shortcuts.tab {
+            self.shortcuts.drop_recording();
+            self.shortcuts.tab = route;
+        }
+        match self.shortcuts.tab {
+            SubTab::Keys => self.go_to_found_key(window, cx),
+            SubTab::Drags => self.go_to_found_drag(window, cx),
+            SubTab::Gestures => self.go_to_found_gesture(window, cx),
+            SubTab::Taps => self.go_to_found_tap(window, cx),
+        }
+    }
+
+    fn go_to_found_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The first row with an Add button; a row that cannot take a
         // shortcut has none.
         let first = self
@@ -148,9 +597,12 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        self.shortcuts.add[self.shortcuts.position(first)].focus(window, cx);
-        // The page heading is the first child.
-        self.scroll.scroll_to_item(rank + 1);
+        self.shortcuts.reveal.focus(
+            &self.shortcuts.add[self.shortcuts.position(first)],
+            window,
+            cx,
+        );
+        self.scroll.scroll_to_item(LEAD + rank);
         cx.notify();
     }
 
@@ -164,7 +616,14 @@ impl SettingsWindow {
         });
         self.shortcuts.notice = None;
         self.error = None;
-        self.shortcuts.pad.focus(window, cx);
+        self.shortcuts.reveal.focus(&self.shortcuts.pad, window, cx);
+        if let Some(rank) = self
+            .visible_shortcuts(cx)
+            .iter()
+            .position(|row| row.slot == slot)
+        {
+            self.scroll.scroll_to_item(LEAD + rank);
+        }
         cx.notify();
     }
 
@@ -204,11 +663,30 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        match self.shortcuts.tab {
+            SubTab::Keys => self.record_trigger_key(event, window, cx),
+            SubTab::Drags => self.record_drag_key(event, window, cx),
+            SubTab::Gestures => self.record_gesture_key(event, window, cx),
+            SubTab::Taps => self.record_tap_key(event, window, cx),
+        }
+    }
+
+    fn record_trigger_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(recording) = &self.shortcuts.recording else {
             return false;
         };
         let keystroke = &event.keystroke;
         let escape = keystroke.key == "escape" && !keystroke.modifiers.modified();
+        // Keys reach the recorder only while the keyboard is in it or its
+        // prompt, so the search, and Escape in it, still work.
+        if !self.in_key_recorder(window) {
+            return false;
+        }
         if recording.conflict.is_some() {
             // The choice is made with its buttons; Escape cancels.
             if escape {
@@ -217,9 +695,11 @@ impl SettingsWindow {
             return escape;
         }
         if !self.shortcuts.pad.is_focused(window) {
-            // Keys reach the recorder only while it has focus, so its Cancel
-            // button and the search still work.
-            return false;
+            // On the Cancel button, Escape cancels and the rest is its own.
+            if escape {
+                self.cancel_recording(window, cx);
+            }
+            return escape;
         }
         if escape {
             self.cancel_recording(window, cx);
@@ -365,7 +845,9 @@ impl SettingsWindow {
                 if let Some(recording) = &mut self.shortcuts.recording {
                     recording.conflict = Some((trigger, holders));
                 }
-                self.shortcuts.reassign.focus(window, cx);
+                self.shortcuts
+                    .reveal
+                    .focus(&self.shortcuts.reassign, window, cx);
                 cx.notify();
             }
             Proposal::Unchanged => {
@@ -478,13 +960,26 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut lt_input::ShortcutEditor) -> Result<bool, EditError>,
     ) -> bool {
+        let what = self.title(slot, cx);
+        self.apply(&what, cx, change)
+    }
+
+    /// Applies `change` through the settings model on behalf of `what`.
+    /// Returns whether it was accepted; a refusal names `what` in the footer
+    /// and clears the last notice.
+    fn apply<E: std::fmt::Display>(
+        &mut self,
+        what: &str,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut lt_input::ShortcutEditor) -> Result<bool, E>,
+    ) -> bool {
         let result = self
             .model
             .update(cx, |model, cx| model.edit_shortcuts(change, cx));
         self.error = result
             .as_ref()
             .err()
-            .map(|error| format!("{}: {error}", self.title(slot, cx)));
+            .map(|error| format!("{what}: {error}"));
         if self.error.is_some() {
             self.shortcuts.notice = None;
         }
@@ -504,13 +999,16 @@ impl SettingsWindow {
             self.go_to_found_shortcut(window, cx);
             return;
         }
-        self.shortcuts.add[self.shortcuts.position(slot)].focus(window, cx);
+        self.shortcuts.reveal.focus(
+            &self.shortcuts.add[self.shortcuts.position(slot)],
+            window,
+            cx,
+        );
         cx.notify();
     }
 
-    /// The page: a heading with the status and Reset all, then one row per
-    /// slot the search shows.
-    pub(super) fn shortcuts_page(
+    /// The Keys & Clicks page: one row per slot the search shows.
+    fn keys_page(
         &mut self,
         palette: Palette,
         window: &Window,
@@ -525,28 +1023,13 @@ impl SettingsWindow {
                     .or_insert_with(|| cx.focus_handle().tab_stop(true));
             }
         }
-        let modified = self.model.read(cx).shortcuts().has_shortcut_changes();
-        let mut heading = div().flex().items_start().gap_3().child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Shortcuts"),
-                )
-                .child(div().text_color(palette.muted()).child(
-                    "What keys, clicks and the wheel do in the reader. Search by command \
-                         or by key, such as Shift+R or WheelUp.",
-                )),
-        );
-        if modified {
-            heading = heading.child(
-                button(
+        let reset_all = self
+            .model
+            .read(cx)
+            .shortcuts()
+            .has_shortcut_changes()
+            .then(|| {
+                plain_button(
                     ("shortcuts-reset-all", 0),
                     &self.shortcuts.reset_all,
                     "Reset all",
@@ -555,39 +1038,16 @@ impl SettingsWindow {
                 )
                 .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                     view.reset_all_shortcuts(window, cx);
-                })),
-            );
-        }
-        let notice = self.shortcuts.notice.clone().unwrap_or_default();
-        let mut panel = div()
-            .id("shortcuts-panel")
-            .role(Role::TabPanel)
-            .aria_label("Shortcuts")
-            .flex_1()
-            .min_w_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_4()
-            .py_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .pb_2()
-                    .child(heading)
-                    .child(
-                        div()
-                            .id("shortcuts-status")
-                            .role(Role::Status)
-                            .aria_label(notice.clone())
-                            .child(notice),
-                    ),
-            );
+                }))
+            });
+        let mut panel = self.shortcuts_frame(
+            "What keys, clicks and the wheel do in the reader. Search by command \
+             or by key, such as Shift+R or WheelUp.",
+            reset_all,
+            palette,
+            window,
+            cx,
+        );
         if rows.is_empty() {
             panel = panel.child(
                 div()
@@ -600,7 +1060,7 @@ impl SettingsWindow {
             let highlighted = rank == 0 && !self.query.is_empty();
             panel = panel.child(self.shortcut_row(row, highlighted, palette, window, cx));
         }
-        panel
+        panel.page()
     }
 
     pub(super) fn shortcut_row(
@@ -652,6 +1112,7 @@ impl SettingsWindow {
             };
             heading = heading.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("shortcut-reset", position),
                     &self.shortcuts.reset[position],
                     "Reset",
@@ -676,6 +1137,7 @@ impl SettingsWindow {
             let focus = &self.shortcuts.remove[&(slot, trigger)];
             bindings = bindings.child(
                 binding_chip(
+                    &self.shortcuts.reveal,
                     ("shortcut-remove", position * 64 + offset),
                     focus,
                     trigger,
@@ -696,6 +1158,7 @@ impl SettingsWindow {
         } else {
             bindings = bindings.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("shortcut-add", position),
                     &self.shortcuts.add[position],
                     "Add shortcut",
@@ -767,7 +1230,8 @@ impl SettingsWindow {
                 palette.boundary()
             })
             .on_scroll(cx.listener(Self::pad_wheel))
-            .child("Press a key, click or turn the wheel here… Esc cancels.");
+            .child("Press a key, click or turn the wheel here… Esc cancels.")
+            .child(self.shortcuts.reveal.probe(focus, px(RING)));
         for pressed in [
             MouseButton::Left,
             MouseButton::Right,
@@ -782,6 +1246,7 @@ impl SettingsWindow {
         }
         div().flex().items_center().gap_2().child(pad).child(
             button(
+                &self.shortcuts.reveal,
                 ("shortcut-cancel", 0),
                 &self.shortcuts.cancel,
                 "Cancel",
@@ -827,6 +1292,7 @@ impl SettingsWindow {
                     .gap_2()
                     .child(
                         button(
+                            &self.shortcuts.reveal,
                             ("shortcut-reassign", 0),
                             &self.shortcuts.reassign,
                             &format!("Use {trigger} for {title}"),
@@ -844,6 +1310,7 @@ impl SettingsWindow {
                     )
                     .child(
                         button(
+                            &self.shortcuts.reveal,
                             ("shortcut-keep", 0),
                             &self.shortcuts.cancel,
                             "Cancel",
@@ -860,8 +1327,22 @@ impl SettingsWindow {
     }
 }
 
-/// A text button with a boundary, and a ring while it has keyboard focus.
+/// A text button with a boundary, and a ring while it has keyboard focus,
+/// that scrolls into view with the keyboard: it is in the panel that scrolls.
 fn button(
+    reveal: &Reveal,
+    id: (&'static str, usize),
+    focus: &FocusHandle,
+    label: &str,
+    name: &str,
+    palette: Palette,
+) -> Stateful<Div> {
+    plain_button(id, focus, label, name, palette).child(reveal.probe(focus, px(RING)))
+}
+
+/// The same button for the heading, which does not scroll: the panel does not
+/// move to show it.
+fn plain_button(
     id: (&'static str, usize),
     focus: &FocusHandle,
     label: &str,
@@ -890,10 +1371,32 @@ fn button(
 
 /// One trigger of a row, which removes itself when activated.
 fn binding_chip(
+    reveal: &Reveal,
     id: (&'static str, usize),
     focus: &FocusHandle,
     trigger: Trigger,
     title: &str,
+    focused: bool,
+    palette: Palette,
+) -> Stateful<Div> {
+    removable_chip(
+        reveal,
+        id,
+        focus,
+        trigger.to_string(),
+        format!("Remove {trigger} from {title}"),
+        focused,
+        palette,
+    )
+}
+
+/// A binding of a row, with a ×, which removes itself when activated.
+fn removable_chip(
+    reveal: &Reveal,
+    id: (&'static str, usize),
+    focus: &FocusHandle,
+    label: String,
+    name: String,
     focused: bool,
     palette: Palette,
 ) -> Stateful<Div> {
@@ -902,7 +1405,7 @@ fn binding_chip(
         .id(id)
         .track_focus(focus)
         .role(Role::Button)
-        .aria_label(format!("Remove {trigger} from {title}"))
+        .aria_label(name)
         .cursor(CursorStyle::PointingHand)
         .p(px(1.0))
         .rounded_lg()
@@ -920,9 +1423,72 @@ fn binding_chip(
                 .border_color(palette.boundary())
                 .hover(move |style| style.border_color(ink.opacity(alpha::HOVER_BORDER)))
                 .font_weight(FontWeight::MEDIUM)
-                .child(trigger.to_string())
+                .child(label)
                 .child(div().text_color(palette.muted()).child("×")),
         )
+        .child(reveal.probe(focus, px(RING)))
+}
+
+/// A recorded input that other rows hold, with the choice to take it from
+/// them or to keep things as they are.
+#[allow(clippy::too_many_arguments)]
+fn conflict_card(
+    reveal: &Reveal,
+    id: &'static str,
+    message: String,
+    use_label: &str,
+    use_name: &str,
+    reassign: &FocusHandle,
+    cancel: &FocusHandle,
+    palette: Palette,
+    cx: &Context<SettingsWindow>,
+    on_reassign: impl Fn(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) + 'static,
+    on_cancel: impl Fn(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .id((id, 0_usize))
+                .role(Role::Alert)
+                .aria_label(message.clone())
+                .font_weight(FontWeight::MEDIUM)
+                .child(message),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    button(reveal, (id, 1), reassign, use_label, use_name, palette).on_click(
+                        cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            on_reassign(view, window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    button(
+                        reveal,
+                        (id, 2),
+                        cancel,
+                        "Cancel",
+                        "Cancel and keep things as they are",
+                        palette,
+                    )
+                    .on_click(cx.listener(
+                        move |view, _: &ClickEvent, window, cx| {
+                            on_cancel(view, window, cx);
+                        },
+                    )),
+                ),
+        )
+}
+
+fn spelled_with<T>(items: &[T], spell: impl Fn(&T) -> String) -> String {
+    items.iter().map(spell).collect::<Vec<_>>().join(", ")
 }
 
 fn spelled(triggers: &[Trigger]) -> String {
