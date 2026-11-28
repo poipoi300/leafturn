@@ -105,6 +105,16 @@ def test_security_policy_documents_pvr_sla_boundaries_and_non_scope():
         "lt-format-host",
     ):
         assert boundary in text
+    scripting = text.split("- **Scripting**", 1)[1].split("\n\n", 1)[0]
+    for boundary in (
+        "`no_new_privs`",
+        "Landlock",
+        "seccomp",
+        "256 MiB process address-space cap (`RLIMIT_AS`)",
+        "before it\n  reads any request",
+        "refuses to start",
+    ):
+        assert boundary in scripting
     assert "10 ms epoch deadlines" not in text
 
 

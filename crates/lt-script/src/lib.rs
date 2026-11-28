@@ -2,6 +2,8 @@
 //! facade, review gating, serialised command batches, and the report-only
 //! importer for NeeView `.nvjs` scripts. RFC 0009 is the contract.
 //! May use lt-core, lt-command, scripting runtimes and broker interfaces.
+//! The opt-in Linux worker shares the thread check and coverage profile
+//! preparation in lt-codec-worker.
 
 mod command;
 #[cfg(feature = "runtime")]

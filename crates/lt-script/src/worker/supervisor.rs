@@ -263,14 +263,23 @@ fn communicate(
 
     // The response starts only after request EOF. A peer that violates this
     // ordering can fill its pipes, but neither direction blocks the parent.
-    send(&mut input, request, deadline)?;
+    let sent = send(&mut input, request, deadline)?;
     drop(input);
     let response = receive(&mut output, deadline)?;
     loop {
         deadline.check()?;
         if let Some(status) = child.0.try_wait().map_err(worker_error)? {
+            #[cfg(target_os = "linux")]
+            if status.code() == Some(i32::from(super::linux::STARTUP_REFUSED)) {
+                return Err(ScriptError::Worker(
+                    "could not install Linux confinement or resource limits".to_owned(),
+                ));
+            }
             if !status.success() {
                 return Err(ScriptError::Worker(format!("process exited with {status}")));
+            }
+            if !sent {
+                return Err(ScriptError::Worker("request pipe closed".to_owned()));
             }
             deadline.check()?;
             return Ok(response);
@@ -283,7 +292,7 @@ fn send(
     pipe: &mut (impl AsFd + Write),
     mut bytes: &[u8],
     deadline: &Deadline<'_>,
-) -> Result<(), ScriptError> {
+) -> Result<bool, ScriptError> {
     while !bytes.is_empty() {
         deadline.check()?;
         match pipe.write(bytes) {
@@ -293,10 +302,14 @@ fn send(
                 deadline.poll(&mut [PollFd::new(pipe, PollFlags::OUT)])?;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            // A startup refusal can close stdin before a complete write. Read
+            // the exit status so this race still reports the startup failure.
+            #[cfg(target_os = "linux")]
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(false),
             Err(error) => return Err(worker_error(error)),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn receive(pipe: &mut (impl AsFd + Read), deadline: &Deadline<'_>) -> Result<Vec<u8>, ScriptError> {
@@ -429,6 +442,19 @@ mod tests {
             ));
             assert_reaped(pid);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_successful_exit_does_not_excuse_an_incomplete_request() {
+        let (child, pid) = peer("exec 0<&-; printf '%s' '{}'");
+        let cancel = CancelToken::new();
+        let deadline = Deadline::new(TEST_WATCHDOG, &cancel).unwrap();
+        assert!(matches!(
+            communicate(child, &vec![b'x'; 2 << 20], &deadline),
+            Err(ScriptError::Worker(message)) if message == "request pipe closed"
+        ));
+        assert_reaped(pid);
     }
 
     #[test]

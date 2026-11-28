@@ -99,9 +99,8 @@ absolute path to a trusted local `lt-script-worker` executable.
 `ScriptWorker::load` checks syntax in a child and returns source that can be
 reviewed. `ScriptHost::dispatch_supervised` checks the review before taking a
 snapshot, then launches one child for each runnable callback with private
-standard input and output pipes and a cleared environment. Coverage builds
-forward the profiler output setting. The worker processes one request and
-exits.
+standard input and output pipes, discarded standard error, and a cleared
+environment. The worker processes one request and exits.
 
 The internal protocol sends one UTF-8 JSON document per pipe, terminated by
 EOF, with a `version` of 1 and a typed `body`. Requests are capped at 8 MiB,
@@ -120,11 +119,34 @@ trigger stays with the parent. Cancellation or deadline expiry discards the
 result and kills and reaps a running child. Nonblocking pipes keep a stalled
 peer from holding up deadline checks.
 
-The headless worker relies on the Luau sandbox and a trusted executable.
-OS confinement and process-wide memory limits, a Windows supervisor, reader
-integration and packaged qualification are pending. Qualify hard timeouts
-and memory recovery on all six target combinations before enabling scripts
-in the reader.
+The worker executable and its startup remain trusted. On Linux, before reading
+stdin, the single-threaded worker closes inherited descriptors above stderr,
+sets both `RLIMIT_AS` limits to 256 MiB (or the inherited soft limit if lower),
+disables core dumps, and requires `no_new_privs`, Landlock ABI 1 with no path
+grants, and seccomp. The syscall allow-list covers I/O on held descriptors,
+non-executable anonymous memory, seeding, clocks, signals and exit. It denies
+opening files, creating or connecting sockets, and starting processes or
+threads. Startup checks the thread count through procfs and requires
+`close_range`, working Landlock and seccomp.
+The supervisor reports startup refusal if the worker cannot install any
+required protection. Coverage builds forward `LLVM_PROFILE_FILE` and open
+one distinct profile before confinement so LLVM can flush to that descriptor.
+
+The 256 MiB address-space limit includes the default 16 MiB VM heap, the
+8 MiB wire request, its decoded form, compiler and host allocations, the
+stack and loaded code. Even with the default heap and a full request frame,
+232 MiB remains for those other allocations and mappings. Raising the
+coordinator's VM heap limit cannot raise the process cap. The worker restores
+default fatal-signal handling before installing the seccomp filter so the
+runtime can terminate on a fault. An allocation failure can end the worker
+without a response. The supervisor discards all effects from that run, and
+the next run launches a fresh child.
+
+The supervised API on other Unix targets uses the Luau sandbox and the
+existing parent deadline and cancellation checks. A Windows supervisor,
+reader integration and packaged qualification are pending. Qualify hard
+timeouts and memory recovery on all six target combinations before enabling
+scripts in the reader.
 
 ## One run
 
