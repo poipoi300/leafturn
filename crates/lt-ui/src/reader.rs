@@ -40,6 +40,7 @@ mod composition;
 mod compositor;
 pub(crate) mod decode;
 mod dock;
+mod drag_actions;
 mod effects;
 mod file_info;
 mod filmstrip;
@@ -78,6 +79,7 @@ pub use decode::{
 pub use thumbnails::ThumbnailSource;
 
 pub use binding_inspector::InspectorReport;
+pub use drag_actions::DragSensitivity;
 pub use file_info::PageFileInfo;
 pub use gesture_hud::{GestureHud, GestureHudRow};
 pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
@@ -979,6 +981,8 @@ pub struct ReaderView {
     input: InputRouter,
     /// The device-pixel fraction remaining from this pointer drag.
     drag_pan_remainder: Point,
+    /// The drag action that moves, zooms, rotates or flips the page.
+    drag_actions: drag_actions::DragActions,
     /// Text fields in this window. While one has focus, no viewer binding runs.
     text_inputs: Vec<FocusHandle>,
     /// The command palette, closed until `app.palette` opens it.
@@ -1308,6 +1312,7 @@ impl ReaderView {
         cx.observe_window_activation(window, |view: &mut Self, window, cx| {
             if !window.is_window_active() {
                 view.input.reset();
+                view.flush_drag_events(window, cx);
                 view.drag_pan_remainder = Point::default();
                 view.loupe.cancel_hold();
                 if view.loupe.is_hold() {
@@ -1415,6 +1420,7 @@ impl ReaderView {
             settings_focus: cx.focus_handle().tab_stop(true),
             input: options.input.clone(),
             drag_pan_remainder: Point::default(),
+            drag_actions: drag_actions::DragActions::default(),
             text_inputs: Vec::new(),
             palette: palette::Palette::new(),
             quick_open: quick_open::QuickOpen::new(),
@@ -2024,6 +2030,7 @@ impl ReaderView {
         let changed = self.transforms.apply_frame(&loaded, window);
         if changed {
             self.input.cancel_drag();
+            self.flush_drag_events(window, cx);
             self.drag_pan_remainder = Point::default();
             self.clear_overlap_cue();
         }
@@ -2296,7 +2303,7 @@ impl ReaderView {
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
-        if !typing && !event.is_held && self.transform_key(key, modifiers.shift, cx) {
+        if !typing && !event.is_held && self.transform_key(key, modifiers.shift, window, cx) {
             self.pause_slideshow_on_interaction(window, cx);
             cx.stop_propagation();
             return;
@@ -3055,6 +3062,7 @@ impl Render for ReaderView {
             .children(self.inspector_overlay(window, cx))
             .children(self.which_key_overlay(chrome_bottom))
             .children(self.gesture_hud_overlay(toolbar_height))
+            .children(self.marquee_overlay())
             .child(accessibility::LiveRegion::new(self.announcer.spoken()))
     }
 }
@@ -3117,6 +3125,8 @@ fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
         .child(message)
 }
 
+#[cfg(test)]
+mod drag_action_tests;
 #[cfg(test)]
 mod i18n_tests;
 #[cfg(test)]

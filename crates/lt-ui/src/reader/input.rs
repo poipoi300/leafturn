@@ -2,8 +2,8 @@
 //!
 //! Window events go to [`lt_input::InputRouter`], which applies the keymap, presets
 //! and the reversal and wheel settings. What comes back is a registered
-//! command or a pan delta. Commands run through the same dispatchers a
-//! palette or script would use.
+//! command or a drag step, which `drag_actions` runs. Commands run through
+//! the same dispatchers a palette or script would use.
 
 use gpui_kit::{
     App, Context, DispatchPhase, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
@@ -60,6 +60,23 @@ pub(super) enum Owner {
 }
 
 impl Owner {
+    /// Whether the commands this dispatcher runs change the zoom, angle, flips
+    /// or page that a drag is moving.
+    pub(super) const fn changes_view(self) -> bool {
+        matches!(
+            self,
+            Self::Turn
+                | Self::View
+                | Self::Transform
+                | Self::Cycle
+                | Self::Stretch
+                | Self::Sort
+                | Self::Jump
+                | Self::Book
+                | Self::Strip
+        )
+    }
+
     /// The dispatcher that runs `id`, if the reader runs it.
     pub(super) const fn of(id: CommandId) -> Option<Self> {
         use CommandId::{
@@ -275,6 +292,7 @@ impl ReaderView {
             Outcome::Held | Outcome::AccessKey | Outcome::Pending(_) | Outcome::Cancelled => true,
             Outcome::Captured | Outcome::Unbound => false,
         };
+        self.flush_drag_events(window, cx);
         self.sync_which_key(window, cx);
         self.sync_gesture_hud(window, cx);
         handled
@@ -288,6 +306,15 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Whatever the drag has queued is settled first. A command that
+        // changes or replaces what a drag moves ends it, keeping its work, so
+        // a later Escape cannot put the view back over the command.
+        self.flush_drag_events(window, cx);
+        if Owner::of(command.id()).is_some_and(Owner::changes_view)
+            && self.input.end_drag(lt_input::DragCancel::Command)
+        {
+            self.flush_drag_events(window, cx);
+        }
         let ran = self.run_registered(command, window, cx);
         // The command may have opened an overlay, entered loupe mode or
         // changed the reading order under a gesture in progress.
@@ -485,7 +512,8 @@ impl ReaderView {
         let logical = point(event.position);
         let scale = f64::from(window.scale_factor());
         let device = DevicePoint::new(logical.x * scale, logical.y * scale);
-        let captured = self.input.captures_mouse_press() && !scene.context.in_text();
+        let captured = (self.input.captures_mouse_press() || self.input.drag_in_progress())
+            && !scene.context.in_text();
         let outcome = self.input.press(
             scene,
             button,
@@ -520,9 +548,12 @@ impl ReaderView {
         self.loupe.cancel_hold();
         let was_hold = self.loupe.is_hold();
         let scene = self.scene(window, cx);
-        let outcome = self
-            .input
-            .release(scene, button, modifiers(event.modifiers));
+        let outcome = self.input.release_at(
+            scene,
+            button,
+            modifiers(event.modifiers),
+            Some(point(event.position)),
+        );
         if was_hold {
             if !self.input.held().contains(Button::Left) {
                 self.exit_loupe(window, cx);
@@ -601,7 +632,9 @@ impl ReaderView {
         {
             self.drag_pan_remainder = DevicePoint::default();
             let scene = self.scene(window, cx);
-            let outcome = self.input.release_elsewhere(scene, button);
+            let outcome =
+                self.input
+                    .release_elsewhere_at(scene, button, Some(point(event.position)));
             self.apply_input(outcome, window, cx);
             if outcome.consumed() {
                 cx.stop_propagation();
@@ -646,7 +679,12 @@ impl ReaderView {
                     if phase == DispatchPhase::Capture {
                         let _ = pressed.update(cx, |reader, cx| {
                             reader.classify_press(event, window, cx);
-                            if reader.input.captures_mouse_press() {
+                            // A second button ends a drag that began on the page
+                            // even over chrome. A synthesized touch tap is no
+                            // second button.
+                            if reader.input.captures_mouse_press()
+                                || (reader.input.drag_in_progress() && !reader.touch_press)
+                            {
                                 reader.button_pressed(event, window, cx);
                             }
                         });
@@ -711,9 +749,9 @@ impl ReaderView {
         let logical = point(event.position);
         let pressed = event.pressed_button.and_then(button);
         let context = self.scene(window, cx).context;
-        let delta = self
-            .input
-            .moved(context, logical, modifiers(event.modifiers), pressed);
+        self.input
+            .pointer_moved(context, logical, modifiers(event.modifiers), pressed);
+        self.flush_drag_events(window, cx);
         self.sync_gesture_hud(window, cx);
         if pressed.is_none() {
             self.loupe.cancel_hold();
@@ -722,16 +760,6 @@ impl ReaderView {
             }
         } else {
             self.loupe.cancel_moved_hold(logical);
-        }
-        let Some(delta) = delta else {
-            self.drag_pan_remainder = DevicePoint::default();
-            return;
-        };
-        let scale = f64::from(window.scale_factor());
-        let delta = DevicePoint::new(delta.x * scale, delta.y * scale);
-        if !self.pan_drag(delta, cx) {
-            self.input.cancel_drag();
-            self.drag_pan_remainder = DevicePoint::default();
         }
     }
 

@@ -9,6 +9,8 @@
 //! - [`keymap_file`]: those overrides as a sparse `keymap.toml` document.
 //! - [`editor`]: the shortcut editor's rows, filter and one-trigger changes.
 //! - [`mouse`]: clicks, double clicks and drags recognised from button events.
+//! - [`drag`]: NeeView's drag actions, the keys that start them, and the
+//!   steps of a drag in progress.
 //! - [`wheel`]: wheel rotation counted into notches, with decay and a limit.
 //! - [`router`]: one place that turns key, mouse and wheel events into commands.
 //! - [`focus`]: the ring of focus regions that F6 cycles, and the binding
@@ -23,6 +25,7 @@
 
 pub mod chord;
 pub mod compose;
+pub mod drag;
 pub mod editor;
 pub mod focus;
 pub mod gesture;
@@ -38,6 +41,10 @@ pub mod wheel;
 
 pub use chord::{Chord, ChordError, Key, Modifiers, NamedKey};
 pub use compose::{Composition, Ime};
+pub use drag::{
+    ActiveDrag, DragActionError, DragActionId, DragCancel, DragCategory, DragEvent, DragKey,
+    DragKeyError, DragKeymap, DragPhase,
+};
 pub use editor::{EditError, Proposal, Resolution, Shortcut, ShortcutEditor};
 pub use focus::{Direction, FocusError, FocusRing, RegionId, RegionSpec};
 pub use gesture::{
