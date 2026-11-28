@@ -580,3 +580,349 @@ fn a_playlist_cannot_make_the_worker_open_another_file() {
         }
     }
 }
+
+/// Runs an in-process FFmpeg stream worker with `policy` on `path`, returning
+/// the bound session, a handle to inspect the final [`lt_media_worker::HwStatus`]
+/// and the worker thread join handle.
+fn start_in_process_with_policy(
+    path: &Path,
+    policy: lt_media_worker::HwPolicy,
+    width: u32,
+    height: u32,
+) -> (
+    MediaSession,
+    std::sync::Arc<std::sync::Mutex<Option<lt_media_worker::HwStatus>>>,
+    std::thread::JoinHandle<()>,
+) {
+    start_in_process_inner(path, policy, width, height, false)
+}
+
+fn start_in_process_inner(
+    path: &Path,
+    policy: lt_media_worker::HwPolicy,
+    width: u32,
+    height: u32,
+    confine_thread: bool,
+) -> (
+    MediaSession,
+    std::sync::Arc<std::sync::Mutex<Option<lt_media_worker::HwStatus>>>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    use lt_format_host::stream::{PreparedStream, SystemClock};
+    use lt_media_worker::ffmpeg::Ffmpeg;
+
+    let observed = Arc::new(Mutex::new(None));
+    let observed_worker = Arc::clone(&observed);
+    let (ours, theirs) = UnixStream::pair().unwrap();
+
+    struct InspectingFfmpeg {
+        inner: Ffmpeg,
+        observed: Arc<Mutex<Option<lt_media_worker::HwStatus>>>,
+        confine_thread: bool,
+    }
+
+    impl lt_media_worker::Backend for InspectingFfmpeg {
+        fn library(&self) -> String {
+            self.inner.library()
+        }
+
+        fn open(
+            &mut self,
+            source: Arc<dyn lt_source::ByteSource>,
+            name_hint: Option<&str>,
+        ) -> Result<lt_format_api::stream::MediaInfo, ProviderError> {
+            self.inner.open(source, name_hint)
+        }
+
+        fn bind(
+            &mut self,
+            caps: &StreamCaps,
+            output: lt_media_worker::Output,
+        ) -> Result<(), ProviderError> {
+            if self.confine_thread {
+                let confinement =
+                    lt_codec_worker::confine_with(lt_codec_worker::Allowances { duplicate: true });
+                assert!(confinement.no_new_privs && confinement.seccomp);
+            }
+            let bound = self.inner.bind(caps, output);
+            *self.observed.lock().unwrap() = self.inner.hw_status();
+            bound
+        }
+
+        fn play(&mut self) {
+            self.inner.play();
+        }
+
+        fn pause(&mut self) {
+            self.inner.pause();
+        }
+
+        fn seek(
+            &mut self,
+            generation: u32,
+            pts_us: i64,
+            mode: SeekMode,
+        ) -> Result<(), ProviderError> {
+            self.inner.seek(generation, pts_us, mode)
+        }
+
+        fn set_rate(&mut self, milli: u32) -> Result<(), ProviderError> {
+            self.inner.set_rate(milli)
+        }
+
+        fn confinable(&self) -> bool {
+            self.inner.confinable()
+        }
+
+        fn details(&self) -> Result<lt_format_api::stream::MediaDetails, ProviderError> {
+            self.inner.details()
+        }
+
+        fn set_colour(
+            &mut self,
+            target: lt_format_api::stream::ColourTarget,
+        ) -> Result<lt_format_api::stream::ColourOutput, ProviderError> {
+            self.inner.set_colour(target)
+        }
+
+        fn select_track(
+            &mut self,
+            generation: u32,
+            kind: lt_format_api::stream::TrackKind,
+            id: Option<u32>,
+            pts_us: i64,
+        ) -> Result<(), ProviderError> {
+            self.inner.select_track(generation, kind, id, pts_us)
+        }
+    }
+
+    impl Drop for InspectingFfmpeg {
+        fn drop(&mut self) {
+            *self.observed.lock().unwrap() = self.inner.hw_status();
+        }
+    }
+
+    let worker = std::thread::spawn(move || {
+        let _ = lt_media_worker::serve(theirs, move |_| {
+            Ok(Box::new(InspectingFfmpeg {
+                inner: Ffmpeg::new(policy),
+                observed: observed_worker,
+                confine_thread,
+            }))
+        });
+    });
+
+    let source = StreamSource::from_path(path).unwrap();
+    let prepared = PreparedStream::attach_with_clock(
+        &UNDER.spec(),
+        ours,
+        &source,
+        Arc::new(SystemClock::new()),
+    )
+    .unwrap();
+    let session = prepared
+        .bind(UNDER.caps(width, height, false), None)
+        .unwrap();
+    (session, observed, worker)
+}
+
+/// Captures the tightly packed BGRA rows and frame counter of a seek target.
+fn capture_frame_at(
+    path: &Path,
+    policy: lt_media_worker::HwPolicy,
+    target_us: i64,
+) -> (u32, Vec<u8>, lt_media_worker::HwStatus) {
+    let (session, observed, worker) = start_in_process_with_policy(path, policy, 640, 360);
+    let generation = session.seek(target_us, SeekMode::Exact).unwrap();
+    let mut result = None;
+    present(&session, |lease| {
+        assert_eq!(lease.generation(), generation);
+        let idx = counter(lease);
+        let row_bytes = lease.width() as usize * 4;
+        let mut packed = Vec::with_capacity(row_bytes * lease.height() as usize);
+        for row in lease
+            .pixels()
+            .chunks(lease.stride())
+            .take(lease.height() as usize)
+        {
+            packed.extend_from_slice(&row[..row_bytes]);
+        }
+        result = Some((idx, packed));
+        true
+    });
+    let _ = session.close();
+    worker.join().unwrap();
+    let status = observed
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("video session records hardware status");
+    let (idx, pixels) = result.unwrap();
+    (idx, pixels, status)
+}
+
+/// Mean absolute per-channel difference across BGRA pixels.
+fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(&lhs, &rhs)| u64::from(lhs.abs_diff(rhs)))
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+#[test]
+fn hw_policy_software_is_default_and_missing_vaapi_device_falls_back_identically() {
+    use lt_media_worker::{HwFallback, HwPolicy, HwStatus};
+
+    assert_eq!(HwPolicy::default(), HwPolicy::Software);
+    let dir = tempfile::tempdir().unwrap();
+    let path = clip(dir.path(), Container::Mp4, |clip| {
+        clip.seconds = 3;
+        clip.audio_tracks = 0;
+    });
+
+    let (sw_idx_0, sw_frame_0, sw_status) = capture_frame_at(&path, HwPolicy::Software, 0);
+    assert_eq!(sw_status, HwStatus::Software);
+    assert_eq!(sw_idx_0, 0);
+
+    let (sw_idx_45, sw_frame_45, _) = capture_frame_at(&path, HwPolicy::Software, 1_500_000);
+    assert_eq!(sw_idx_45, 45);
+
+    let bad_vaapi = HwPolicy::Vaapi {
+        device: Some("/nonexistent/renderD999".into()),
+    };
+    let (fb_idx_0, fb_frame_0, fb_status) = capture_frame_at(&path, bad_vaapi.clone(), 0);
+    assert!(
+        matches!(
+            fb_status,
+            HwStatus::SoftwareFallback(HwFallback::DeviceOpenFailed {
+                device: Some(ref dev),
+                ..
+            }) if dev == "/nonexistent/renderD999"
+        ),
+        "{fb_status:?}"
+    );
+    assert_eq!(fb_idx_0, sw_idx_0);
+    assert_eq!(
+        fb_frame_0, sw_frame_0,
+        "software fallback matches bit-for-bit"
+    );
+
+    let (fb_idx_45, fb_frame_45, _) = capture_frame_at(&path, bad_vaapi, 1_500_000);
+    assert_eq!(fb_idx_45, sw_idx_45);
+    assert_eq!(fb_frame_45, sw_frame_45);
+}
+
+#[test]
+fn hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames() {
+    use lt_media_worker::{HwFallback, HwPolicy, HwStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let h264_clip = clip(dir.path(), Container::Mkv, |clip| {
+        clip.seconds = 4;
+        clip.audio_tracks = 0;
+    });
+
+    let (_, sw_0, _) = capture_frame_at(&h264_clip, HwPolicy::Software, 0);
+    let (_, sw_60, _) = capture_frame_at(&h264_clip, HwPolicy::Software, 2_000_000);
+
+    for policy in [HwPolicy::Auto, HwPolicy::Vaapi { device: None }] {
+        let (idx_0, frame_0, status_0) = capture_frame_at(&h264_clip, policy.clone(), 0);
+        assert_eq!(idx_0, 0, "{policy:?} ({status_0:?})");
+        match &status_0 {
+            HwStatus::Vaapi => {
+                // NV12 -> BGRA vs YUV420P -> BGRA agrees within swscale chroma rounding.
+                let diff = mean_abs_diff(&frame_0, &sw_0);
+                assert!(diff < 2.5, "VA-API differed by {diff} from software");
+            }
+            HwStatus::SoftwareFallback(_) => {
+                assert_eq!(frame_0, sw_0, "CPU fallback matches software bit-for-bit");
+            }
+            HwStatus::Software => panic!("unexpected Software status for {policy:?}"),
+        }
+
+        let (idx_60, frame_60, status_60) = capture_frame_at(&h264_clip, policy.clone(), 2_000_000);
+        assert_eq!(idx_60, 60, "{policy:?} ({status_60:?})");
+        assert!(mean_abs_diff(&frame_60, &sw_60) < 2.5);
+
+        // Also play continuously to EOF under `policy` to exercise multiple packets
+        // and clean teardown with zero leaked surfaces or descriptors.
+        let (session, observed, worker) =
+            start_in_process_with_policy(&h264_clip, policy, 640, 360);
+        session.play().unwrap();
+        play_to_the_end(&session);
+        let _ = session.close();
+        worker.join().unwrap();
+        assert!(observed.lock().unwrap().is_some());
+    }
+
+    // `HwPolicy::Auto` on a software-only codec (`ffv1`) deterministically
+    // falls back to software on every machine, even when VA-API hardware is present.
+    let ffv1_clip = ffmpeg(
+        dir.path(),
+        "ffv1.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=1",
+            "-vf",
+            &pattern::lavfi_filters(640, 360, 30),
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+    );
+    let (sw_ffv1_idx, sw_ffv1_pixels, _) = capture_frame_at(&ffv1_clip, HwPolicy::Software, 0);
+    let (auto_ffv1_idx, auto_ffv1_pixels, auto_ffv1_status) =
+        capture_frame_at(&ffv1_clip, HwPolicy::Auto, 0);
+    assert!(
+        matches!(
+            auto_ffv1_status,
+            HwStatus::SoftwareFallback(HwFallback::UnsupportedCodec { ref codec })
+                if codec == "ffv1"
+        ),
+        "{auto_ffv1_status:?}"
+    );
+    assert_eq!(auto_ffv1_idx, sw_ffv1_idx);
+    assert_eq!(auto_ffv1_pixels, sw_ffv1_pixels);
+
+    // Inside Landlock + seccomp confinement, `HwPolicy::Auto` cannot open DRM
+    // render nodes and must fall back cleanly to software without crashing or stalling.
+    let (confined_session, confined_observed, confined_worker) =
+        start_in_process_inner(&h264_clip, HwPolicy::Auto, 640, 360, true);
+    let generation = confined_session.seek(0, SeekMode::Exact).unwrap();
+    let mut confined_pixels = None;
+    present(&confined_session, |lease| {
+        assert_eq!(lease.generation(), generation);
+        assert_eq!(counter(lease), 0);
+        let row_bytes = lease.width() as usize * 4;
+        let mut packed = Vec::with_capacity(row_bytes * lease.height() as usize);
+        for row in lease
+            .pixels()
+            .chunks(lease.stride())
+            .take(lease.height() as usize)
+        {
+            packed.extend_from_slice(&row[..row_bytes]);
+        }
+        confined_pixels = Some(packed);
+        true
+    });
+    let _ = confined_session.close();
+    confined_worker.join().unwrap();
+    let confined_status = confined_observed.lock().unwrap().clone().unwrap();
+    assert!(
+        matches!(
+            confined_status,
+            HwStatus::SoftwareFallback(HwFallback::DeviceOpenFailed { device: None, .. })
+        ),
+        "{confined_status:?}"
+    );
+    assert_eq!(confined_pixels.unwrap(), sw_0);
+}
