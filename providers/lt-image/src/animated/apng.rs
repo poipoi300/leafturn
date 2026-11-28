@@ -300,17 +300,7 @@ pub(super) fn frames(
     // scan has priced the one buffer it leaves unbounded, and the reader
     // holds it to that price.
     let limits = Limits { bytes: usize::MAX };
-    let chunks = Chunks {
-        inner: source.reader().into_inner(),
-        exif: Exif::new(),
-        priced: exif,
-        header: [0; 8],
-        held: 0,
-        served: 0,
-        body: SIGNATURE.len() as u64,
-        refused: false,
-    };
-    let reader = BufReader::with_capacity(super::CHUNK, chunks);
+    let reader = BufReader::with_capacity(super::CHUNK, Chunks::new(source, exif));
     let mut decoder = png::Decoder::new_with_limits(reader, limits);
     decoder.set_transformations(
         Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA,
@@ -336,7 +326,7 @@ pub(super) fn frames(
 /// chunk that would take its buffers past the price is refused before the
 /// decoder reads a byte of it. Its header alone passes, as the decoder
 /// reads the header after the last frame's data without the chunk.
-struct Chunks {
+pub(super) struct Chunks {
     inner: SharedReader,
     exif: Exif,
     priced: u64,
@@ -349,9 +339,27 @@ struct Chunks {
     body: u64,
     /// Whether the chunk being read is an `eXIf` past the price.
     refused: bool,
+    /// Whether the stream has ended, after which nothing more is read, so
+    /// that a source that grows again is never read unchecked.
+    ended: bool,
 }
 
 impl Chunks {
+    /// The stream of `source`, holding its `eXIf` buffers to `priced`.
+    pub(super) fn new(source: &Shared, priced: u64) -> Self {
+        Self {
+            inner: source.reader().into_inner(),
+            exif: Exif::new(),
+            priced,
+            header: [0; 8],
+            held: 0,
+            served: 0,
+            body: SIGNATURE.len() as u64,
+            refused: false,
+            ended: false,
+        }
+    }
+
     /// Reads the next chunk header and checks it.
     fn next_header(&mut self) -> io::Result<()> {
         let mut held = 0;
@@ -364,7 +372,7 @@ impl Chunks {
         (self.held, self.served) = (held, 0);
         if held < self.header.len() {
             // The stream ends here, which the decoder reports.
-            self.body = u64::MAX;
+            self.ended = true;
             return Ok(());
         }
         let length = u32::from_be_bytes(self.header[..4].try_into().expect("four bytes"));
@@ -383,7 +391,7 @@ impl Chunks {
 
 impl Read for Chunks {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.served == self.held && self.body == 0 {
+        if self.served == self.held && self.body == 0 && !self.ended {
             self.next_header()?;
         }
         if self.served < self.held {
@@ -391,6 +399,9 @@ impl Read for Chunks {
             buf[..take].copy_from_slice(&self.header[self.served..self.served + take]);
             self.served += take;
             return Ok(take);
+        }
+        if self.ended || buf.is_empty() {
+            return Ok(0);
         }
         if self.refused {
             return Err(io::Error::new(
@@ -400,6 +411,7 @@ impl Read for Chunks {
         }
         let take = usize::try_from(self.body).map_or(buf.len(), |body| buf.len().min(body));
         let read = self.inner.read(&mut buf[..take])?;
+        self.ended = read == 0;
         self.body -= read as u64;
         Ok(read)
     }

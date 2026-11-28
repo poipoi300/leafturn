@@ -28,24 +28,42 @@ pub(super) struct Pin {
 }
 
 impl Pin {
-    /// Hashes the first `len` bytes of `source`.
+    /// Hashes the first `len` bytes of `source`, or as many as it holds,
+    /// whether or not it knows its length.
     ///
     /// # Errors
     ///
-    /// The source's failure, or [`ProviderError::Truncated`] when it ends
-    /// first.
+    /// The source's failure.
     pub(super) fn of(source: &Shared, len: u64) -> Result<Arc<Self>, ProviderError> {
         let keys = RandomState::new();
         let mut blocks = Vec::new();
         let mut block = vec![0; BLOCK];
+        let mut reader = source.reader().into_inner();
         let mut at = 0;
         while at < len {
-            let take = usize::try_from(len - at).map_or(BLOCK, |left| left.min(BLOCK));
-            source.read_exact_at(at, &mut block[..take])?;
+            let want = usize::try_from(len - at).map_or(BLOCK, |left| left.min(BLOCK));
+            let mut take = 0;
+            while take < want {
+                match reader.read(&mut block[take..want]) {
+                    Ok(0) => break,
+                    Ok(read) => take += read,
+                    Err(error) => return Err(super::super::io_error(error)),
+                }
+            }
+            if take == 0 {
+                break;
+            }
             blocks.push(hash(&keys, &block[..take]));
             at += take as u64;
+            if take < want {
+                break;
+            }
         }
-        Ok(Arc::new(Self { len, blocks, keys }))
+        Ok(Arc::new(Self {
+            len: at,
+            blocks,
+            keys,
+        }))
     }
 
     /// A reader of `source` from its start that holds its head to the pin.
@@ -58,6 +76,7 @@ impl Pin {
                 block: Vec::new(),
                 served: 0,
                 loaded: 0,
+                failed: false,
             },
         )
     }
@@ -79,24 +98,31 @@ pub(super) struct Pinned {
     served: usize,
     /// Blocks of the head checked so far.
     loaded: usize,
+    /// Whether a block failed its check, after which nothing is served.
+    failed: bool,
 }
 
 impl Pinned {
-    /// Reads and checks the next block of the head.
+    /// Reads and checks the next block of the head. Nothing of a block
+    /// that fails is served, nor anything after it.
     fn load(&mut self) -> io::Result<()> {
-        let start = (self.loaded * BLOCK) as u64;
+        let start = self.pin.len.min((self.loaded * BLOCK) as u64);
         let take = usize::try_from(self.pin.len - start).map_or(BLOCK, |left| left.min(BLOCK));
-        self.block.resize(take, 0);
-        self.inner.read_exact(&mut self.block)?;
-        if hash(&self.pin.keys, &self.block) != self.pin.blocks[self.loaded] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the file changed after it opened",
-            ));
-        }
-        self.loaded += 1;
+        self.block.clear();
         self.served = 0;
-        Ok(())
+        self.block.resize(take, 0);
+        let checked = match self.inner.read_exact(&mut self.block) {
+            Ok(()) if hash(&self.pin.keys, &self.block) == self.pin.blocks[self.loaded] => Ok(()),
+            Ok(()) => Err(changed()),
+            Err(error) => Err(error),
+        };
+        if checked.is_err() {
+            self.block.clear();
+            self.failed = true;
+        } else {
+            self.loaded += 1;
+        }
+        checked
     }
 
     fn position(&self) -> u64 {
@@ -104,8 +130,18 @@ impl Pinned {
     }
 }
 
+fn changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the file changed after it opened",
+    )
+}
+
 impl Read for Pinned {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(changed());
+        }
         if self.served == self.block.len() {
             if self.loaded == self.pin.blocks.len() {
                 return self.inner.read(buf);

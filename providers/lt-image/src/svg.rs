@@ -430,9 +430,13 @@ fn join<T>(handle: ScopedJoinHandle<'_, Result<T, ProviderError>>) -> Result<T, 
 /// would hold more than [`SvgProvider::input_credit`] of its size.
 fn parse(text: &str, fonts: SvgFonts) -> Result<Tree, ProviderError> {
     let budget = SvgProvider::input_credit(text.len() as u64);
-    survey::parse_time(text.as_bytes())?;
+    let namespaces = survey::parse_time(text.as_bytes())?;
     let expansion = entity_expansion(text.as_bytes());
-    if (text.len() as u64).saturating_add(survey::xml_bound(text.as_bytes(), expansion)) > budget {
+    if (text.len() as u64)
+        .saturating_add(survey::xml_bound(text.as_bytes(), expansion))
+        .saturating_add(namespaces)
+        > budget
+    {
         return Err(ProviderError::LimitExceeded(Limit::Memory));
     }
     let document = roxmltree::Document::parse_with_options(

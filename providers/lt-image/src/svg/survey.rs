@@ -62,6 +62,7 @@ use super::fonts::{Glyph, Glyphs, Listed};
 use super::stroke::{self, Pen, Place, STROKE_BYTES, VERB_BYTES};
 
 mod fixes;
+mod preflight;
 mod shapes;
 mod text;
 mod tree;
@@ -171,10 +172,7 @@ pub(super) const ATTRIBUTE_NANOS: u64 = 8;
 /// test of the cascade's: 1,000 copies of a 1 MB class tested by ten rules
 /// took 9.4 s in a debug build, 9.4 ns a byte against 128 ns a test.
 const SELECTOR_BYTES: u64 = 8;
-/// Nanoseconds roxmltree takes per pair of attributes on one element, each
-/// compared with every one before it: 20,000 took 2.3 s in a debug build,
-/// and 5.3 s with a namespace, 26 ns a pair.
-const ATTRIBUTE_PAIR_NANOS: u64 = 32;
+
 /// Copies of a span's stroke usvg keeps: the span's, its laid-out span's
 /// and its path's, and two of each of three text decorations' strokes.
 const SPAN_STROKES: u64 = 9;
@@ -579,7 +577,6 @@ fn price_within(
     // usvg parses each sheet once.
     survey.spend(counted.scanned.saturating_mul(SCAN_NANOS))?;
     let walk = survey.element(document.root_element(), Inherited::default(), 0)?;
-    survey.fixes(document.root_element())?;
     let text = if survey.shaped { SHAPING_BYTES } else { 0 }.saturating_add(survey.glyph_cache);
     let bytes = fixed
         .saturating_add(walk)
@@ -588,6 +585,8 @@ fn price_within(
     if bytes > budget {
         return Err(too_big());
     }
+    // Once usvg's tree is known to fit, which bounds the walk.
+    survey.fixes(document.root_element())?;
     Ok(bytes)
 }
 
@@ -2252,52 +2251,14 @@ impl Element for Css<'_, '_, '_> {
     }
 }
 
-/// Refuses XML whose parse would take too long: roxmltree compares each
-/// attribute of an element with every one before it, so its time grows
-/// with the square of an element's attributes. Every `=` in a tag is
-/// counted as an attribute.
+/// Refuses XML whose parse would take too long, and answers the bytes
+/// roxmltree's namespace lists would hold ([`preflight`]).
 ///
 /// # Errors
 ///
-/// [`Limit::Deadline`] once the comparisons would pass the limit.
-pub(super) fn parse_time(text: &[u8]) -> Result<(), ProviderError> {
-    let mut pairs = 0u64;
-    let mut rest = text;
-    while let Some(start) = rest.iter().position(|&byte| byte == b'<') {
-        rest = &rest[start + 1..];
-        // Comments, character data and declarations hold no attributes.
-        let close: &[u8] = match rest {
-            [b'!', b'-', b'-', ..] => b"-->",
-            [b'!', b'[', ..] => b"]]>",
-            [b'?', ..] => b"?>",
-            _ => b">",
-        };
-        let mut quote = None;
-        let mut attributes = 0u64;
-        let mut end = rest.len();
-        for (at, &byte) in rest.iter().enumerate() {
-            match (quote, byte) {
-                (Some(open), _) if byte == open => quote = None,
-                (Some(_), _) => {}
-                (None, b'"' | b'\'') if close == b">" => quote = Some(byte),
-                (None, b'=') => attributes += 1,
-                (None, _) if rest[at..].starts_with(close) => {
-                    end = at;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if close == b">" {
-            pairs =
-                pairs.saturating_add(attributes.saturating_mul(attributes.saturating_sub(1)) / 2);
-        }
-        rest = &rest[end.min(rest.len())..];
-    }
-    if pairs.saturating_mul(ATTRIBUTE_PAIR_NANOS) > MAX_NANOS {
-        return Err(ProviderError::LimitExceeded(Limit::Deadline));
-    }
-    Ok(())
+/// [`Limit::Deadline`] once parsing would pass the limit.
+pub(super) fn parse_time(text: &[u8]) -> Result<u64, ProviderError> {
+    preflight::preflight(text)
 }
 
 /// Bytes roxmltree holds per node or attribute: 72 measured.

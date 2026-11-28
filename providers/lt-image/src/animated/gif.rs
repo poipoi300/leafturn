@@ -208,7 +208,8 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         return Ok(None);
     }
     // Every decoder reads the bytes walked as they were, here too.
-    let pin = Pin::of(source, walked.end.min(source.len().unwrap_or(0)))?;
+    // The bytes the walk read, whether or not the source knows its length.
+    let pin = Pin::of(source, walked.end)?;
     let extensions = Extensions::walk(&mut pin.reader(source));
     if (extensions.peak(), extensions.end) != (walked.peak(), walked.end) {
         return Err(ProviderError::Corrupt(

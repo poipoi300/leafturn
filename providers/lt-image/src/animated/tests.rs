@@ -1,3 +1,4 @@
+use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 
 use lt_format_api::{
@@ -1022,4 +1023,39 @@ fn a_gif_declares_the_extensions_the_decoder_gathers() {
     let icc = extension(0xff, ICC_NAME, &[255, 255, 10]);
     assert_eq!(with(&icc), plain + 510 + 1020);
     assert_eq!(with(&extension(0xfe, b"a comment", &[200])), plain);
+}
+
+/// A source that ends at `cut` bytes until it is told to hold all of them.
+struct Cut(Arc<Mutex<(Vec<u8>, usize)>>);
+
+impl ByteSource for Cut {
+    fn len(&self) -> Option<u64> {
+        None
+    }
+
+    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<usize, ReadError> {
+        let state = self.0.lock().unwrap();
+        let (file, cut) = (&state.0, state.1);
+        let start = usize::try_from(offset).unwrap().min(cut);
+        let len = bytes.len().min(cut - start);
+        bytes[..len].copy_from_slice(&file[start..start + len]);
+        Ok(len)
+    }
+}
+
+#[test]
+fn an_apng_stream_that_ends_reads_nothing_more_though_its_source_grows() {
+    let plain = fixtures::apng(4, 2, &even_frames(), 0, None);
+    let iend = plain.len() - 12;
+    let file = png_with(&plain, b"IEND", 0, b"eXIf", 1 << 20);
+    // The stream ends three bytes into the `eXIf` chunk's header.
+    let state = Arc::new(Mutex::new((file.clone(), iend + 3)));
+    let source = super::Shared(Arc::new(Mutex::new(Box::new(Cut(Arc::clone(&state))))));
+    let mut chunks = super::apng::Chunks::new(&source, 0);
+    let mut read = Vec::new();
+    chunks.read_to_end(&mut read).unwrap();
+    assert_eq!(read, file[..iend + 3]);
+    state.lock().unwrap().1 = file.len();
+    let mut more = [0; 64];
+    assert_eq!(chunks.read(&mut more).unwrap(), 0);
 }

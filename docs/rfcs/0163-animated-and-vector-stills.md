@@ -80,7 +80,10 @@ the file opened. The gif crate gathers XMP and ICC extensions from the
 bytes ahead of the first image, so the scan hashes those bytes, a 64 KiB
 block at a time under a key of the process's, walks them again through the
 hashes, and every decoder reads them through the hashes: a block that
-changed since open fails before the decoder reads a byte of it. 40 MiB
+changed since open fails before the decoder reads a byte of it, and so
+does every read after it. The scan pins as many bytes as the walk read,
+whether or not the source knows its length; a source of no known length
+had been pinned at none. 40 MiB
 each of XMP and ICC added after open had held 159.7 MiB against 1.0 MiB
 declared. The png crate expands each APNG frame into a buffer the size of the
 whole image, sized from the first `IHDR`, so a second `IHDR` is `corrupt`
@@ -162,8 +165,9 @@ allocator (`tests/animated_metadata_memory.rs`):
   decode reads through a chunk walk that follows the same buffer and
   refuses an `eXIf` past the price before the decoder reads a byte of it;
   its header alone passes, as the decoder reads the header after the last
-  frame's data and nothing more. A 65 MiB `eXIf` added after open had held
-  193.1 MiB against 1.0 MiB declared. It
+  frame's data and nothing more. Once the stream ends it reads nothing
+  more, so a source that grows again is never read unchecked. A 65 MiB
+  `eXIf` added after open had held 193.1 MiB against 1.0 MiB declared. It
   now declares 55,578,624 B for the 20 MiB file and 17,829,888 B for the
   8 MiB one, within 1 MiB of what each held. Text and `iCCP` chunks are
   skipped, because the decoder is told to ignore them, and so is every
@@ -324,10 +328,21 @@ nodes per `<`, an attribute per `=`, and each entity reference expanding to
 at most 256 times the internal DTD subset. The DOCTYPE is read as roxmltree
 reads it, quoted literals, comments and processing instructions included, so
 the subset measured holds every entity value. A document whose bound exceeds
-the credit is refused unparsed. roxmltree compares each attribute of an
-element with every one before it, so a document is refused unparsed, as
-taking too long, once those comparisons would pass 2^33 ns at 32 ns a pair,
-every `=` of a tag counted: 40,000 attributes on one element took 20.3 s. After parsing, `survey` prices what usvg's conversion
+the credit is refused unparsed. roxmltree also compares each attribute of
+an element with every one before it, looks up the prefix of every element
+and prefixed attribute among every namespace in scope, and gives each
+element that declares a namespace its own copy of the list, checking each
+against what it declares. It parses an entity's markup again at every
+reference. A preflight reads the text as roxmltree tokenizes it, the
+DOCTYPE's internal subset with its comments, instructions and quoted
+literals included, counts each entity's work once and charges it at every
+reference, and follows the namespaces in scope. A document is refused
+unparsed, as taking too long, once the work would pass 2^33 ns, at 32 ns
+a pair of attributes and 16 ns a namespace passed, and the namespace
+lists count toward the credit at 8 bytes an entry. Measured: 40,000
+attributes on one element took 20.3 s, and 50,000 hidden behind a quote
+in a comment of the subset 14.1 s; 80,000 prefixed elements under 20,000
+namespaces took 24.8 s. After parsing, `survey` prices what usvg's conversion
 would hold, and refuses the document as soon as the count passes the credit:
 
 - **Copies.** A `use` copies what it names, and usvg parses the copy again.
@@ -412,7 +427,14 @@ would hold, and refuses the document as soon as the count passes the credit:
   within the resources, or within what their links name, that link to a
   resource of the kind. A pattern of 200 links to a group of 1,000
   elements took 7 ms a pass in a debug build, and 0.73 s with 100 links to
-  itself; one pass alone grows with the links times the group.
+  itself; one pass alone grows with the links times the group. A property
+  of `inherit` takes the value usvg's parse gave it: a fill's or stroke's
+  nearest ancestor's in the tree, a copy's within its `use`, and a clip
+  path's, mask's or filter's parent's. Unresolved, 400 children inheriting
+  a link to a group of 2,000 and 300 inheriting a link back had taken
+  9.1 s. usvg then reads, for every `feImage` of its tree, the filter list
+  of the element it links to, at 32 ns a byte: 200 copies of one naming a
+  2 MB list had taken 12.5 s.
 - **Templates.** usvg follows a gradient's, pattern's or filter's `href`
   template chain while the chain stays within that kind. It stops only at a
   link back to where it started or to the element itself, so a chain that

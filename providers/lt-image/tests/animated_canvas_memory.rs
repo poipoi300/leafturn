@@ -48,6 +48,19 @@ impl ByteSource for Memory {
     }
 }
 
+/// [`Memory`] that does not know its length.
+struct Unsized(Arc<Mutex<Vec<u8>>>);
+
+impl ByteSource for Unsized {
+    fn len(&self) -> Option<u64> {
+        None
+    }
+
+    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<usize, ReadError> {
+        Memory(Arc::clone(&self.0)).read_at(offset, bytes)
+    }
+}
+
 /// A sink that keeps nothing, so that only the session's memory counts.
 struct Discard;
 
@@ -301,9 +314,18 @@ fn a_gif_frame_no_longer_interlaced_is_refused_before_its_plane_grows() {
 /// Opens `before` from a source that holds `after` once open, and decodes
 /// frame 0: what it answered and the most it held while it decoded.
 fn changed_after_open(before: Vec<u8>, after: Vec<u8>) -> (Result<(), ProviderError>, u64, u64) {
+    changed_after_open_from(before, after, |bytes| Box::new(Memory(bytes)))
+}
+
+/// [`changed_after_open`] from the source `source` makes of the bytes.
+fn changed_after_open_from(
+    before: Vec<u8>,
+    after: Vec<u8>,
+    source: impl FnOnce(Arc<Mutex<Vec<u8>>>) -> Box<dyn ByteSource>,
+) -> (Result<(), ProviderError>, u64, u64) {
     let bytes = Arc::new(Mutex::new(before));
     let mut session = AnimatedProvider::default()
-        .open(Box::new(Memory(Arc::clone(&bytes))))
+        .open(source(Arc::clone(&bytes)))
         .unwrap();
     let declared = session.describe().unwrap().peak_working_set;
     *bytes.lock().unwrap() = after;
@@ -366,8 +388,17 @@ fn metadata_added_after_open_is_refused_before_it_is_gathered() {
         }
         writer.finish().unwrap();
     }
-    for (name, before, after) in [("GIF", small, gathered), ("APNG", apng, tagged)] {
-        let (decoded, declared, held) = changed_after_open(before, after);
+    let cases = [
+        ("GIF", small.clone(), gathered.clone(), true),
+        ("GIF of no known length", small, gathered, false),
+        ("APNG", apng, tagged, true),
+    ];
+    for (name, before, after, known) in cases {
+        let (decoded, declared, held) = if known {
+            changed_after_open(before, after)
+        } else {
+            changed_after_open_from(before, after, |bytes| Box::new(Unsized(bytes)))
+        };
         println!("{name}: {decoded:?}, declared {declared}, held {held}");
         if !matches!(decoded, Err(ProviderError::Corrupt(_))) || held > declared {
             report.push_str(&format!(

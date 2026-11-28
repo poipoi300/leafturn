@@ -1368,3 +1368,97 @@ fn an_element_of_many_attributes_is_refused_before_roxmltree_compares_them() {
         );
     }
 }
+
+#[test]
+fn a_property_of_inherit_takes_the_value_usvg_gives_it_in_recursive_fixes() {
+    // usvg resolves `inherit` before it breaks recursive resources, so 400
+    // children inheriting a link to a group of 2,000 elements and 300
+    // inheriting a link back took 9.1 s.
+    let big = format!(r#"<defs><g id="big">{}</g></defs>"#, "<g/>".repeat(2000));
+    for (kind, property) in [("pattern", "fill"), ("clipPath", "clip-path")] {
+        let inheriting = format!(r#"<g {property}="inherit"/>"#);
+        let svg = svg_of(&format!(
+            r##"{big}<{kind} id="r"><g {property}="url(#big)">{}</g><g {property}="url(#r)">{}</g></{kind}>"##,
+            inheriting.repeat(400),
+            inheriting.repeat(300),
+        ));
+        assert_eq!(
+            within(2.0, svg),
+            Some(Err(ProviderError::LimitExceeded(Limit::Deadline))),
+            "{kind}"
+        );
+    }
+    // Children a `use` copies inherit what the `use` holds.
+    let svg = svg_of(&format!(
+        r##"{big}<defs><g id="kids">{}</g></defs><pattern id="r"><use href="#kids" fill="url(#big)"/><use href="#kids" fill="url(#r)"/></pattern>"##,
+        r#"<g fill="inherit"/>"#.repeat(400),
+    ));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn every_fe_image_reads_the_filter_list_of_what_it_names() {
+    // 400 `feImage` elements in a filter no one uses, naming an element
+    // with a 2 MB filter list: 200 took 12.5 s.
+    let svg = svg_of(&format!(
+        r##"<defs><g id="r" filter="{}"/></defs><filter id="f">{}</filter>"##,
+        "blur(1px) ".repeat(200_000),
+        r##"<feImage href="#r"/>"##.repeat(400),
+    ));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_doctype_is_read_before_roxmltree_runs() {
+    // A quote in a comment of the internal subset had hidden 50,000
+    // attributes on one element: 14.1 s.
+    let attributes: String = (0..50_000).map(|at| format!(r#" a{at}="""#)).collect();
+    let quoted = format!(
+        r#"<!DOCTYPE svg [ <!-- ' --> ]><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><g{attributes}/></svg>"#
+    );
+    assert_eq!(
+        within(2.0, quoted),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn every_reference_to_an_entity_parses_its_markup_again() {
+    // An entity's 15,000 attributes are compared again at each of four
+    // references, behind a comment that lends the document credit.
+    let attributes: String = (0..15_000).map(|at| format!(" a{at}=''")).collect();
+    let entity = format!(
+        r#"<!DOCTYPE svg [<!ENTITY e "<g{attributes}/>">]><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><!--{}-->&e;&e;&e;&e;</svg>"#,
+        "x".repeat(2 << 20)
+    );
+    assert_eq!(
+        within(2.0, entity),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn every_prefix_is_looked_up_among_every_namespace_in_scope() {
+    // 80,000 prefixed elements under 20,000 namespaces declared over 40
+    // levels: 24.8 s.
+    let mut nested = String::new();
+    for level in 0..40 {
+        nested += "<g";
+        for at in 0..500 {
+            nested += &format!(r#" xmlns:n{}="u""#, level * 500 + at);
+        }
+        nested += ">";
+    }
+    nested += &"<n0:x/>".repeat(80_000);
+    nested += &"</g>".repeat(40);
+    assert_eq!(
+        within(2.0, svg_of(&nested)),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}

@@ -1,7 +1,7 @@
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 
-use lt_format_api::{ByteSource, ProviderError, ReadError};
+use lt_format_api::{ByteSource, ReadError};
 
 use super::super::Shared;
 use super::{BLOCK, Pin};
@@ -96,10 +96,32 @@ fn a_head_changed_after_the_pin_fails_before_it_is_served() {
     let mut read = Vec::new();
     pin.reader(&source).read_to_end(&mut read).unwrap();
     assert_eq!(read[2 * BLOCK], file()[2 * BLOCK] ^ 1);
-    // A source cut short of its head cannot be pinned.
+    // A source cut short of its head is pinned as far as it goes.
     bytes.lock().unwrap().truncate(10);
+    let short = Pin::of(&source, BLOCK as u64).unwrap();
+    assert_eq!(short.len, 10);
+}
+
+#[test]
+fn a_failed_last_block_serves_nothing_more_and_keeps_its_place() {
+    let bytes = Arc::new(Mutex::new(file()));
+    let source = source(&bytes);
+    let pin = Pin::of(&source, BLOCK as u64 + 10).unwrap();
+    bytes.lock().unwrap()[BLOCK + 5] ^= 1;
+    let mut inner = pin.reader(&source).into_inner();
+    let mut first = vec![0; BLOCK];
+    inner.read_exact(&mut first).unwrap();
+    // The short last block fails: its place is still told, without the
+    // block, and every later read fails too.
+    let mut next = [0];
     assert_eq!(
-        Pin::of(&source, BLOCK as u64).unwrap_err(),
-        ProviderError::Truncated
+        inner.read(&mut next).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(inner.stream_position().unwrap(), BLOCK as u64 + 10);
+    bytes.lock().unwrap()[BLOCK + 5] ^= 1;
+    assert_eq!(
+        inner.read(&mut next).unwrap_err().kind(),
+        ErrorKind::InvalidData
     );
 }
