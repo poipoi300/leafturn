@@ -652,6 +652,27 @@ impl ShortcutEditor {
         preset: Preset,
         pack: Option<&Overrides>,
     ) -> Result<bool, KeymapError> {
+        self.apply_preset(preset, pack, false)
+    }
+
+    /// [`Self::set_preset`] while an opted-in look pack's keymap is still
+    /// loading. Every existing shortcut override stays rather than being
+    /// pruned as redundant, so the pack cannot reclaim a personal binding
+    /// once its load finishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the keymap's error and leaves the editor unchanged.
+    pub fn set_preset_with_pending_pack(&mut self, preset: Preset) -> Result<bool, KeymapError> {
+        self.apply_preset(preset, None, true)
+    }
+
+    fn apply_preset(
+        &mut self,
+        preset: Preset,
+        pack: Option<&Overrides>,
+        keep_all_shortcuts: bool,
+    ) -> Result<bool, KeymapError> {
         if self.overrides.base == preset {
             return Ok(false);
         }
@@ -660,7 +681,7 @@ impl ShortcutEditor {
         let mut kept: BTreeSet<Slot> = self
             .overrides
             .iter()
-            .filter(|(slot, _)| self.is_kept(*slot))
+            .filter(|(slot, _)| keep_all_shortcuts || self.is_kept(*slot))
             .map(|(slot, _)| slot)
             .collect();
         let mut overrides = rebased.pruned_keeping(&defaults, |slot| kept.contains(&slot));
@@ -2127,5 +2148,22 @@ mod tests {
                 zone: TapZone::Center,
             }
         );
+    }
+
+    #[test]
+    fn pending_pack_switch_keeps_existing_shortcut_overrides() {
+        let mut editor = ShortcutEditor::new(&Overrides::default()).unwrap();
+        let zoom = first_slot(CommandId::ZoomIn);
+        editor
+            .bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+            .unwrap();
+        let modern = Preset {
+            scheme: InputScheme::Modern,
+            order: PageReadOrder::RightToLeft,
+        };
+        assert!(editor.set_preset_with_pending_pack(modern).unwrap());
+        assert!(!editor.set_preset_with_pending_pack(modern).unwrap());
+        assert!(editor.overrides().get(zoom).is_some());
+        assert!(editor.shortcut(zoom).kept);
     }
 }

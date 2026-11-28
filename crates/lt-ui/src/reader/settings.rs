@@ -8,7 +8,10 @@
 
 mod window;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, CursorStyle, Entity, EventEmitter, Global,
@@ -17,7 +20,7 @@ use gpui_kit::{
 };
 use lt_command::Preset;
 use lt_core::effect::EffectProfiles;
-use lt_input::{Overrides, ShortcutEditor};
+use lt_input::{Overrides, ShortcutEditor, keymap_file};
 use lt_settings::{
     keymap::KeymapFile,
     native::{
@@ -25,6 +28,7 @@ use lt_settings::{
         catalog::{self, Setting, SettingValue},
     },
 };
+use lt_theme::LookPack;
 
 pub(super) use window::style_search;
 pub use window::{Section, SettingsWindow};
@@ -56,6 +60,18 @@ enum Edit {
     Effects(EffectProfiles),
 }
 
+/// What is known about the opted-in look pack's keymap.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PackKeymap {
+    /// No look pack keymap is opted in, or the loaded pack supplies none.
+    None,
+    /// A look pack is configured with `opt_in.keymap`, and its load has not
+    /// settled yet.
+    Pending,
+    /// The loaded pack's parsed keymap overrides.
+    Loaded(Overrides),
+}
+
 /// The reader's native settings and shortcuts, and where edits to them are
 /// saved.
 pub struct SettingsModel {
@@ -69,9 +85,13 @@ pub struct SettingsModel {
     keymap_save_error: Option<String>,
     /// Takes the keymap writer's results back onto the UI thread.
     keymap_results: Option<Task<()>>,
-    /// The keymap of the look pack the readers follow, as they parsed it, while
-    /// the settings opt in to it.
-    pack_keymap: Option<Overrides>,
+    /// One shared snapshot of the loaded look pack for the configured path, so
+    /// every reader follows the same pack even if disk changes after load.
+    loaded_pack: Option<(PathBuf, Arc<LookPack>)>,
+    /// Whether the current `settings.look.pack` load has settled.
+    pack_settled: bool,
+    /// The keymap state of the look pack the readers follow.
+    pack_keymap: PackKeymap,
 }
 
 impl EventEmitter<SettingEdited> for SettingsModel {}
@@ -97,6 +117,12 @@ impl SettingsModel {
         });
         let shortcuts = ShortcutEditor::new(&Overrides::new(Preset::default()))
             .expect("the preset's shortcuts are triggers");
+        let pack_settled = settings.look.pack.is_none();
+        let pack_keymap = if !pack_settled && settings.look.opt_in.keymap {
+            PackKeymap::Pending
+        } else {
+            PackKeymap::None
+        };
         let model = cx.new(|_| Self {
             settings,
             file,
@@ -106,7 +132,9 @@ impl SettingsModel {
             keymap_writer: None,
             keymap_save_error: None,
             keymap_results: None,
-            pack_keymap: None,
+            loaded_pack: None,
+            pack_settled,
+            pack_keymap,
         });
         cx.set_global(Installed(model.clone()));
         model
@@ -137,18 +165,101 @@ impl SettingsModel {
         &self.shortcuts
     }
 
-    /// The look pack's keymap the readers follow, if one applies.
+    /// The look pack keymap state for `settings.look`: loaded, still loading,
+    /// or absent.
     #[must_use]
-    pub fn pack_keymap(&self) -> Option<&Overrides> {
-        self.pack_keymap.as_ref()
+    pub fn pack_keymap_state(&self) -> &PackKeymap {
+        &self.pack_keymap
     }
 
-    /// Records the look pack keymap a reader follows, or that none applies,
-    /// so that the settings window sees what the readers see.
-    pub fn publish_pack_keymap(&mut self, keymap: Option<Overrides>, cx: &mut Context<Self>) {
-        if self.pack_keymap != keymap {
-            self.pack_keymap = keymap;
+    /// The shared snapshot of the loaded look pack for `path`, if a reader has
+    /// already loaded it.
+    #[must_use]
+    pub fn cached_pack(&self, path: &Path) -> Option<Arc<LookPack>> {
+        self.loaded_pack
+            .as_ref()
+            .filter(|(cached, _)| cached == path)
+            .map(|(_, pack)| Arc::clone(pack))
+    }
+
+    /// Records a loaded look pack snapshot for `path`, returning the shared
+    /// snapshot every reader for `path` should adopt. If another reader already
+    /// cached a snapshot for `path`, that snapshot wins so all readers stay on
+    /// the same pack even if files change on disk.
+    pub fn cache_pack(
+        &mut self,
+        path: PathBuf,
+        pack: Arc<LookPack>,
+        cx: &mut Context<Self>,
+    ) -> Arc<LookPack> {
+        if self.settings.look.pack.as_deref() != Some(path.as_path()) {
+            return pack;
+        }
+        let chosen = if let Some((cached, existing)) = &self.loaded_pack
+            && cached == &path
+        {
+            Arc::clone(existing)
+        } else {
+            self.loaded_pack = Some((path, Arc::clone(&pack)));
+            pack
+        };
+        self.pack_settled = true;
+        if self.sync_pack_keymap() {
             cx.notify();
+        }
+        chosen
+    }
+
+    /// Records that loading the look pack at `path` failed. When readers keep
+    /// a previously loaded pack keymap as fallback, `fallback` preserves it.
+    pub fn record_pack_load_failed(
+        &mut self,
+        path: &Path,
+        fallback: Option<Overrides>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.look.pack.as_deref() != Some(path) {
+            return;
+        }
+        self.pack_settled = true;
+        let next = if !self.settings.look.opt_in.keymap {
+            PackKeymap::None
+        } else if let Some(overrides) = fallback {
+            PackKeymap::Loaded(overrides)
+        } else if matches!(self.pack_keymap, PackKeymap::Loaded(_)) {
+            return;
+        } else {
+            PackKeymap::None
+        };
+        if self.pack_keymap != next {
+            self.pack_keymap = next;
+            cx.notify();
+        }
+    }
+
+    fn sync_pack_keymap(&mut self) -> bool {
+        let next = if !self.settings.look.opt_in.keymap || self.settings.look.pack.is_none() {
+            PackKeymap::None
+        } else if let Some((path, pack)) = &self.loaded_pack
+            && self.settings.look.pack.as_ref() == Some(path)
+        {
+            match pack
+                .keymap(self.settings.look.opt_in)
+                .map(keymap_file::decode)
+            {
+                Some(Ok(overrides)) => PackKeymap::Loaded(overrides),
+                _ => PackKeymap::None,
+            }
+        } else if !self.pack_settled {
+            PackKeymap::Pending
+        } else {
+            PackKeymap::None
+        };
+        if self.pack_keymap != next {
+            self.pack_keymap = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -247,6 +358,7 @@ impl SettingsModel {
         cx: &mut Context<Self>,
     ) -> Result<(), SettingIssue> {
         setting.set(&mut self.settings, &value)?;
+        self.sync_pack_keymap();
         if let Some(writer) = &self.writer {
             // An unbounded channel only refuses sends after quitting closes it.
             let _ = writer.try_send(Edit::Setting(setting, value));

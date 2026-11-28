@@ -471,6 +471,9 @@ pub struct Keymap {
     native: HashSet<(Slot, Trigger)>,
     /// The shortcut slots the user changed.
     overridden: BTreeSet<Slot>,
+    /// The shortcut slots explicitly listed in the input overrides, including
+    /// entries whose triggers match the preset's defaults.
+    explicit_slots: BTreeSet<Slot>,
     /// Leafturn's key sequences. A prefix sorts before the sequences that
     /// extend it, so those under one prefix are neighbours.
     sequences: BTreeMap<KeySequence, Binding>,
@@ -783,6 +786,7 @@ impl Keymap {
             conflicts,
             native,
             overridden,
+            explicit_slots: overrides.slots.keys().copied().collect(),
             sequences,
             default_gestures,
             effective_gestures,
@@ -817,6 +821,13 @@ impl Keymap {
     /// The triggers a slot answers to before the user's changes.
     pub fn default_assignments(&self, slot: Slot) -> &[Assignment] {
         self.defaults.get(&slot).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `slot` was explicitly listed in the overrides that built this
+    /// keymap, even if its triggers match the preset's defaults.
+    #[must_use]
+    pub fn is_explicit_shortcut(&self, slot: Slot) -> bool {
+        self.explicit_slots.contains(&slot)
     }
 
     /// Whether `assignments` are what the preset gives `slot`, in any order.

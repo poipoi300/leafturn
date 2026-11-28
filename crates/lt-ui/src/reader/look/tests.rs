@@ -839,3 +839,90 @@ fn two_pack_entries_keep_their_order_when_a_scheme_makes_one_equal_to_its_keys()
     assert_eq!(runs(&vim, "H"), Some(CommandId::PageLeft));
     assert_eq!(runs(&vim, "F9"), Some(CommandId::ToggleHistory));
 }
+
+#[test]
+fn custom_reader_input_with_different_trigger_precedence_is_not_replaced_by_saved_overrides() {
+    use lt_command::{InputScheme, InputSettings, PageReadOrder};
+    use lt_input::{InputRouter, ShortcutEditor, editor::first_slot};
+
+    let key = |text: &str| Assignment {
+        trigger: text.parse().unwrap(),
+        argument: None,
+    };
+    let vim = Preset {
+        scheme: InputScheme::Vim,
+        order: PageReadOrder::RightToLeft,
+    };
+    let page_left = first_slot(CommandId::PageLeft);
+    let history = first_slot(CommandId::ToggleHistory);
+
+    // The saved model explicitly lists both slots, so PageLeft wins H in
+    // roster order.
+    let mut saved = Overrides::new(vim);
+    saved.set(page_left, vec![key("Left"), key("H")]);
+    saved.set(history, vec![key("H"), key("F9")]);
+
+    // A custom reader input leaves PageLeft implicit and overrides only
+    // History, so every slot's assignment list matches `saved`, yet History
+    // wins H.
+    let mut custom = Overrides::new(vim);
+    custom.set(history, vec![key("H"), key("F9")]);
+
+    let folder = tempfile::tempdir().unwrap();
+    pack(folder.path());
+    let look = LookSettings {
+        pack: Some(folder.path().to_path_buf()),
+        opt_in: OptIn {
+            keymap: true,
+            layout: false,
+        },
+        ..LookSettings::default()
+    };
+    let mut app = TestApp::new();
+    let settings = NativeSettings {
+        look: look.clone(),
+        ..NativeSettings::default()
+    };
+    let model = app.update(|cx| SettingsModel::install(settings, None, cx));
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model.use_keymap(ShortcutEditor::new(&saved).unwrap(), None, cx);
+        });
+    });
+
+    let router = InputRouter::new(
+        InputSettings {
+            preset: vim,
+            ..InputSettings::default()
+        },
+        &custom,
+    )
+    .unwrap();
+    assert_eq!(
+        router
+            .keymap()
+            .lookup(&"H".parse().unwrap())
+            .map(|b| b.slot.command),
+        Some(CommandId::ToggleHistory)
+    );
+
+    let book = listed(20);
+    let reader = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Custom".into(),
+            ReaderOptions {
+                look,
+                input: router,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(20).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    app.run_until_parked();
+    // Even after the look pack loads and re-layers `user_shortcuts`, the
+    // reader kept its custom History precedence rather than adopting `saved`.
+    assert_eq!(runs(&reader, "H"), Some(CommandId::ToggleHistory));
+    assert_eq!(runs(&reader, "F9"), Some(CommandId::ToggleHistory));
+}

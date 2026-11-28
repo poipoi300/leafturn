@@ -29,7 +29,7 @@ use gpui_kit::{
 };
 use lt_command::{InputScheme, PageReadOrder, Preset};
 use lt_input::{
-    Chord, EditError, Keymap, Overrides, Proposal, Resolution, Shortcut, Slot, Trigger,
+    Chord, EditError, Keymap, Proposal, Resolution, Shortcut, Slot, Trigger,
     mouse::MouseRecognizer,
     trigger::{MouseAction, MouseTrigger, Wheel},
 };
@@ -998,10 +998,18 @@ impl SettingsWindow {
     /// about to change.
     pub fn set_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
         self.shortcuts.drop_recording();
-        let pack = self.look_pack_keymap(cx);
+        let pack = self.model.read(cx).pack_keymap_state().clone();
         let result = self.model.update(cx, |model, cx| {
             model.edit_shortcuts(
-                |editor| editor.set_preset_preserving(preset, pack.as_ref()),
+                |editor| match &pack {
+                    super::super::PackKeymap::None => editor.set_preset_preserving(preset, None),
+                    super::super::PackKeymap::Pending => {
+                        editor.set_preset_with_pending_pack(preset)
+                    }
+                    super::super::PackKeymap::Loaded(overrides) => {
+                        editor.set_preset_preserving(preset, Some(overrides))
+                    }
+                },
                 cx,
             )
         });
@@ -1045,12 +1053,6 @@ impl SettingsWindow {
             .then(|| PageReadOrder::ALL.iter().position(|o| *o == current.order))
             .flatten();
         (scheme, order)
-    }
-
-    /// The keymap of the look pack the readers follow, as they parsed it: what
-    /// a change of preset must not let take back a key the user chose.
-    fn look_pack_keymap(&self, cx: &App) -> Option<Overrides> {
-        self.model.read(cx).pack_keymap().cloned()
     }
 
     /// What to tell the user while a look pack's keymap is on, which decides

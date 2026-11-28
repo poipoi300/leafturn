@@ -5253,17 +5253,29 @@ fn a_key_a_pack_would_take_back_survives_a_preset_switch_a_save_and_a_reload() {
     assert_eq!(runs(&reader, "F9"), Some(CommandId::ZoomIn));
     assert_eq!(runs(&reader, "Ctrl+WheelUp"), None);
 
-    // The pack's file changes on disk afterwards, or goes: the settings
-    // follow what the readers loaded.
+    // The pack's file changes on disk afterwards, or goes: opening a second
+    // reader still shares the first reader's loaded snapshot rather than
+    // clearing the cached pack keymap.
     let pack_keymap = pack.path().join("keymap.toml");
     let pack_text = std::fs::read_to_string(&pack_keymap).unwrap();
     std::fs::remove_file(&pack_keymap).unwrap();
+    let second_look = app.read(|cx| model.read(cx).settings().look.clone());
+    let second = reader_with(
+        &mut app,
+        ReaderOptions {
+            look: second_look,
+            ..ReaderOptions::default()
+        },
+    );
+    app.run_until_parked();
+    assert_eq!(runs(&second, "F9"), Some(CommandId::ZoomIn));
 
     // The user adds Ctrl+WheelUp, then moves to Modern, which gives it too.
     edit_shortcuts(&mut app, |editor| {
         editor.bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
     });
     assert_eq!(runs(&reader, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    assert_eq!(runs(&second, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
     let modern = Preset {
         scheme: InputScheme::Modern,
         order: PageReadOrder::RightToLeft,
@@ -5271,6 +5283,7 @@ fn a_key_a_pack_would_take_back_survives_a_preset_switch_a_save_and_a_reload() {
     window.update(|view, _, cx| view.set_preset(modern, cx));
     app.run_until_parked();
     assert_eq!(runs(&reader, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    assert_eq!(runs(&second, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
     assert_eq!(runs(&reader, "Space"), Some(CommandId::NextPage));
     assert_eq!(current(&window).preset(), modern);
     let row = current(&window).shortcut(zoom);
@@ -5333,6 +5346,151 @@ fn a_key_a_pack_would_take_back_survives_a_preset_switch_a_save_and_a_reload() {
     assert_eq!(runs(&reader, "Ctrl+WheelUp"), None);
     assert_eq!(runs(&reader, "F9"), Some(CommandId::ZoomIn));
     assert!(!written_keymap(&keymap).contains("view.zoom.in"));
+}
+
+#[test]
+fn switching_preset_before_an_opted_in_pack_finishes_loading_keeps_personal_choices() {
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    use lt_input::{Resolution, ShortcutEditor, editor::first_slot};
+    use lt_settings::native::LookSettings;
+    use lt_theme::{Density, OptIn};
+
+    let pack = tempfile::tempdir().unwrap();
+    std::fs::write(
+        pack.path().join("theme.json"),
+        r##"{"name": "Paper", "themes": [
+            {"name": "Paper dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+    std::fs::write(
+        pack.path().join("keymap.toml"),
+        "schema_version = 1\n[Shortcuts]\n\"view.zoom.in\" = [\"F9\"]\n",
+    )
+    .unwrap();
+    let settings = NativeSettings {
+        look: LookSettings {
+            density: Density::Comfortable,
+            pack: Some(pack.path().to_path_buf()),
+            opt_in: OptIn {
+                keymap: true,
+                layout: false,
+            },
+        },
+        ..NativeSettings::default()
+    };
+    let mut app = TestApp::new();
+    app.update(gpui_kit::init);
+    let model = app.update(|cx| SettingsModel::install(settings.clone(), None, cx));
+    assert_eq!(
+        app.read(|cx| model.read(cx).pack_keymap_state().clone()),
+        super::super::PackKeymap::Pending
+    );
+    let zoom = first_slot(CommandId::ZoomIn);
+    let mut initial = ShortcutEditor::new(&lt_input::Overrides::default()).unwrap();
+    initial
+        .bind(zoom, trigger("Ctrl+WheelUp"), Resolution::Refuse)
+        .unwrap();
+    app.update(|cx| {
+        model.update(cx, |model, cx| model.use_keymap(initial, None, cx));
+    });
+    let look = settings.look.clone();
+    let reader = reader_with(
+        &mut app,
+        ReaderOptions {
+            look,
+            ..ReaderOptions::default()
+        },
+    );
+    let root = reader.root();
+    let model_for_window = model.clone();
+    let mut window =
+        app.open_window(move |window, cx| SettingsWindow::new(model_for_window, &root, window, cx));
+    // Switch to Modern BEFORE `app.run_until_parked()` finishes the async pack
+    // load: the pending state preserves the personal ZoomIn override.
+    let modern = Preset {
+        scheme: InputScheme::Modern,
+        order: PageReadOrder::RightToLeft,
+    };
+    window.update(|view, _, cx| view.set_preset(modern, cx));
+    app.run_until_parked();
+    let runs = |text: &str| {
+        let wanted = trigger(text);
+        reader.read(|view, _| {
+            view.input()
+                .keymap()
+                .lookup(&wanted)
+                .map(|binding| binding.slot.command)
+        })
+    };
+    assert_eq!(runs("Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    assert_eq!(runs("F9"), None);
+    assert!(matches!(
+        app.read(|cx| model.read(cx).pack_keymap_state().clone()),
+        super::super::PackKeymap::Loaded(_)
+    ));
+
+    // Toggling Look.ApplyKeymap off clears the pack state and toggling it back
+    // on restores the cached Loaded state without hitting disk again.
+    let apply_keymap = setting("Look.ApplyKeymap");
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model
+                .edit(apply_keymap, SettingValue::Bool(false), cx)
+                .unwrap();
+        });
+    });
+    assert_eq!(
+        app.read(|cx| model.read(cx).pack_keymap_state().clone()),
+        super::super::PackKeymap::None
+    );
+    std::fs::remove_file(pack.path().join("keymap.toml")).unwrap();
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model
+                .edit(apply_keymap, SettingValue::Bool(true), cx)
+                .unwrap();
+        });
+    });
+    assert!(matches!(
+        app.read(|cx| model.read(cx).pack_keymap_state().clone()),
+        super::super::PackKeymap::Loaded(_)
+    ));
+
+    // A pack path that cannot open starts Pending, then settles to None once
+    // the background load fails, so switching preset afterwards prunes normally.
+    let missing = pack.path().join("does-not-exist");
+    let broken_settings = NativeSettings {
+        look: LookSettings {
+            density: Density::Comfortable,
+            pack: Some(missing),
+            opt_in: OptIn {
+                keymap: true,
+                layout: false,
+            },
+        },
+        ..NativeSettings::default()
+    };
+    let mut broken_app = TestApp::new();
+    let broken_model =
+        broken_app.update(|cx| SettingsModel::install(broken_settings.clone(), None, cx));
+    assert_eq!(
+        broken_app.read(|cx| broken_model.read(cx).pack_keymap_state().clone()),
+        super::super::PackKeymap::Pending
+    );
+    let _broken_reader = reader_with(
+        &mut broken_app,
+        ReaderOptions {
+            look: broken_settings.look,
+            ..ReaderOptions::default()
+        },
+    );
+    broken_app.run_until_parked();
+    assert_eq!(
+        broken_app.read(|cx| broken_model.read(cx).pack_keymap_state().clone()),
+        super::super::PackKeymap::None
+    );
 }
 
 #[test]

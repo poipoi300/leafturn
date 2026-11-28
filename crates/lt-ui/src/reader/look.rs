@@ -75,7 +75,7 @@ pub(super) fn user_overrides(keymap: &Keymap) -> Overrides {
     let mut overrides = Overrides::new(keymap.base());
     for slot in keymap.slots() {
         let assignments = keymap.assignments(slot);
-        if assignments != keymap.default_assignments(slot) {
+        if keymap.is_explicit_shortcut(slot) || assignments != keymap.default_assignments(slot) {
             overrides.set(slot, assignments.to_vec());
         }
         let gestures = keymap.gestures_for(slot);
@@ -105,10 +105,12 @@ pub(super) fn startup_overrides(keymap: &Keymap, saved: Option<&ShortcutEditor>)
     let same = |other: &Keymap| {
         keymap.base() == other.base()
             && keymap.slots().all(|slot| {
-                keymap.assignments(slot) == other.assignments(slot)
+                keymap.is_explicit_shortcut(slot) == other.is_explicit_shortcut(slot)
+                    && keymap.assignments(slot) == other.assignments(slot)
                     && keymap.gestures_for(slot) == other.gestures_for(slot)
                     && keymap.taps_for(slot) == other.taps_for(slot)
             })
+            && keymap.conflicts() == other.conflicts()
             && keymap
                 .drag_keymap()
                 .overrides()
@@ -152,14 +154,44 @@ impl ReaderView {
             self.adopt_pack(None, window, cx);
             return;
         };
+        if let Some(cached) = super::settings::SettingsModel::global(cx)
+            .and_then(|model| model.read(cx).cached_pack(&root))
+        {
+            self.look.loading = None;
+            self.adopt_pack(Some(cached), window, cx);
+            return;
+        }
         self.look.loading = Some(cx.spawn_in(window, async move |view, cx| {
+            let path = root.clone();
             let opened = cx
-                .background_spawn(async move { LookPack::open(&root) })
+                .background_spawn(async move { LookPack::open(&path) })
                 .await;
             let _ = view.update_in(cx, |view, window, cx| match opened {
-                Ok(pack) => view.adopt_pack(Some(Arc::new(pack)), window, cx),
-                // The reader keeps the look it has.
+                Ok(pack) => {
+                    let pack = Arc::new(pack);
+                    let shared = match super::settings::SettingsModel::global(cx) {
+                        Some(model) => {
+                            model.update(cx, |model, cx| model.cache_pack(root.clone(), pack, cx))
+                        }
+                        None => pack,
+                    };
+                    view.adopt_pack(Some(shared), window, cx);
+                }
+                // The reader keeps the look it has, unless another reader
+                // already cached a snapshot for this path.
                 Err(error) => {
+                    if let Some(cached) = super::settings::SettingsModel::global(cx)
+                        .and_then(|model| model.read(cx).cached_pack(&root))
+                    {
+                        view.adopt_pack(Some(cached), window, cx);
+                        return;
+                    }
+                    if let Some(model) = super::settings::SettingsModel::global(cx) {
+                        let fallback = view.look.pack_shortcuts.clone();
+                        model.update(cx, |model, cx| {
+                            model.record_pack_load_failed(&root, fallback, cx);
+                        });
+                    }
                     view.appearance.diagnostic = Some(format!("Look pack {error}"));
                     cx.notify();
                 }
@@ -210,11 +242,6 @@ impl ReaderView {
                 }
             }
         });
-        // The settings window decides a preset change against the same keymap.
-        if let Some(model) = super::settings::SettingsModel::global(cx) {
-            let keymap = self.look.pack_shortcuts.clone();
-            model.update(cx, |model, cx| model.publish_pack_keymap(keymap, cx));
-        }
         self.apply_shortcuts(window, cx);
         // An open palette shows the shortcuts as they are now.
         self.restate_palette(window, cx);
