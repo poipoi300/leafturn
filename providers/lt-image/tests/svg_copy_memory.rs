@@ -835,3 +835,29 @@ fn the_survey_holds_its_own_tables_within_the_credit() {
     }
     assert!(report.is_empty(), "{report}");
 }
+
+#[test]
+fn a_tref_target_s_text_is_indexed_once_for_the_document() {
+    // 950 nested groups around 10,000 text nodes, each named by a `tref`:
+    // a list of the text nodes within each held 254 MB against a credit
+    // of 17 MB.
+    let mut body = String::from("<defs>");
+    for level in 0..950 {
+        body += &format!(r#"<g id="g{level}">"#);
+    }
+    body += &"a<g/>".repeat(10_000);
+    body += &"</g>".repeat(950);
+    body += "</defs><text>";
+    for level in 0..950 {
+        body += &format!(r##"<tref href="#g{level}"/>"##);
+    }
+    body += "</text>";
+    let svg = svg_of(&body);
+    let credit = SvgProvider::input_credit(svg.len() as u64);
+    let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = SvgProvider::default().open(source).map(|_| ());
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    assert!(held <= credit, "{opened:?}, held {held} of {credit}");
+}

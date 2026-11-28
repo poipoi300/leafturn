@@ -2761,6 +2761,18 @@ fn every_span_holds_the_baseline_shifts_above_it() {
     };
     let plain = priced("");
     for shift in [r#" baseline-shift="2""#, r#" baseline-shift="sub""#] {
-        assert!(priced(shift) - plain >= 2000 * 50 * SHIFT_BYTES, "{shift}");
+        // The list of 50 grows by doubling to room for 64.
+        assert!(priced(shift) - plain >= 2000 * 64 * SHIFT_BYTES, "{shift}");
     }
+}
+
+#[test]
+fn the_survey_counts_its_tables_at_the_room_their_maps_grow_into() {
+    // A map holds up to twice its entries' room as it grows.
+    let text = document("");
+    let document = parsed(&text);
+    let mut survey = surveying(&document);
+    survey.budget = 1_000;
+    assert_eq!(survey.remember(500), Ok(()));
+    assert_eq!(survey.remember(1), Err(too_big()));
 }

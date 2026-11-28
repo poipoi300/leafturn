@@ -1994,6 +1994,15 @@ fn padded(body: &str) -> String {
     svg_of(&format!("<!--{}-->{body}", "x".repeat(14 << 20)))
 }
 
+/// [`padded`] on a canvas 1,000 rows tall, whose one band's window holds a
+/// layer of its height uncut.
+fn padded_tall(body: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="1000"><!--{}-->{body}</svg>"#,
+        "x".repeat(14 << 20)
+    )
+}
+
 /// `body` within `depth` nested groups.
 fn deep(depth: usize, body: &str) -> String {
     format!("{}{body}{}", "<g>".repeat(depth), "</g>".repeat(depth))
@@ -2640,7 +2649,8 @@ fn a_wrapping_kernel_counts_its_steps_over_the_layer_it_reads() {
 #[test]
 fn an_fe_image_prices_its_content_where_its_subregion_moves_it() {
     // 100 rects of a 4,096-stop gradient lie left of the region until the
-    // subregion moves them 5,000 pixels into it: past 30 s.
+    // subregion moves them 5,000 pixels into it: past 30 s. The layer
+    // holding the `feImage` lies whole in the band's window.
     let stops: String = (0..4096)
         .map(|stop| {
             format!(
@@ -2650,7 +2660,7 @@ fn an_fe_image_prices_its_content_where_its_subregion_moves_it() {
             )
         })
         .collect();
-    let svg = padded(&format!(
+    let svg = padded_tall(&format!(
         r##"<defs><linearGradient id="g">{stops}</linearGradient><g id="k">{}</g></defs><filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="1000" height="1000"><feImage href="#k" x="5000" y="0" width="1000" height="1000"/></filter><rect width="1" height="1" filter="url(#f)"/>"##,
         r##"<rect x="-5000" width="1000" height="1000" fill="url(#g)"/>"##.repeat(100)
     ));
@@ -2663,11 +2673,13 @@ fn an_fe_image_prices_its_content_where_its_subregion_moves_it() {
 #[test]
 fn a_pattern_in_an_fe_image_fits_its_layers_to_the_region() {
     // Each of 3,000 translucent layers in the pattern's tile holds the
-    // region's 1,000 rows, not five of the one row bands: past 30 s.
-    let svg = padded(&format!(
-        r##"<defs><pattern id="p" width="1000" height="1000" patternUnits="userSpaceOnUse">{}</pattern><g id="k"><rect width="1000" height="1000" fill="url(#p)"/></g></defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1000" height="1000"><feImage href="#k"/></filter><rect width="1" height="1" filter="url(#f)"/>"##,
-        r##"<g opacity="0.5"><rect width="1000" height="1000" fill="red"/></g>"##.repeat(3000)
-    ));
+    // region's 100,000 columns, not the five of the one column band's
+    // window: past 30 s.
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="10"><!--{}--><defs><pattern id="p" width="100000" height="10" patternUnits="userSpaceOnUse">{}</pattern><g id="k"><rect width="100000" height="10" fill="url(#p)"/></g></defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100000" height="10"><feImage href="#k"/></filter><rect width="1" height="10" filter="url(#f)"/></svg>"##,
+        "x".repeat(14 << 20),
+        r##"<g opacity="0.5"><rect width="100000" height="10" fill="red"/></g>"##.repeat(3000)
+    );
     assert_eq!(
         rendered_within(10.0, svg),
         Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
@@ -2696,4 +2708,187 @@ fn a_tref_reads_its_copied_text_once() {
         "<g/>".repeat(20_000),
         r##"<tref href="#s"/>"##.repeat(20_000)
     )));
+}
+
+/// Asserts `svg` is refused for memory, by the default provider or with
+/// the system's fonts.
+fn refused_for_memory(svg: &str, fonts: SvgFonts) {
+    let opened = SvgProvider::new(fonts)
+        .open(Box::new(Bytes(svg.as_bytes().to_vec())))
+        .and_then(|mut session| render(session.as_mut(), DecodeTarget::Full).map(|_| ()));
+    assert_eq!(
+        opened,
+        Err(ProviderError::LimitExceeded(Limit::Memory)),
+        "{svg}"
+    );
+}
+
+#[test]
+fn a_box_past_f32_through_a_viewport_marker_or_text_is_refused() {
+    // usvg's box for each reaches past `f32` beside the region's 2.5
+    // boxes: a nested `svg` around content, a `symbol` a `use` copies, a
+    // nested `svg` filtered itself, a marked path, and text.
+    let flood = r#"<filter id="f"><feFlood/></filter>"#;
+    let far = r#"<rect x="-3e38" width="3e38" height="10"/>"#;
+    let documents = [
+        format!(r##"{flood}<g filter="url(#f)"><svg>{far}</svg></g>"##),
+        format!(r##"<defs><symbol id="s">{far}</symbol></defs>{flood}<use href="#s" filter="url(#f)"/>"##),
+        format!(r##"<svg filter="blur(1)">{far}</svg>"##),
+        r##"<defs><marker id="m"><rect width="1" height="1"/></marker></defs><path d="M-3e38 0 L0 10" marker-start="url(#m)" filter="blur(1)"/>"##.into(),
+    ];
+    for body in documents {
+        refused_for_memory(&svg_of(&body), SvgFonts::None);
+    }
+    refused_for_memory(
+        &svg_of(r##"<text x="-3e38" font-size="3e38" filter="blur(1)">a</text>"##),
+        SvgFonts::System,
+    );
+    // Within `f32`, each draws.
+    let near = r#"<rect width="10" height="10"/>"#;
+    for body in [
+        format!(r##"{flood}<g filter="url(#f)"><svg viewBox="0 0 5 5">{near}</svg></g>"##),
+        format!(r##"<defs><symbol id="s">{near}</symbol></defs>{flood}<use href="#s" filter="url(#f)"/>"##),
+        r##"<defs><marker id="m"><rect width="1" height="1"/></marker></defs><path d="M0 0 L10 10" stroke="black" marker-start="url(#m)" filter="blur(1)"/>"##.into(),
+        r##"<text x="1" y="8" filter="blur(1)">a</text>"##.into(),
+    ] {
+        assert_eq!(opened_and_rendered(&svg_of(&body)), Ok(()), "{body}");
+    }
+}
+
+#[test]
+fn a_line_joins_its_groups_box_though_it_has_no_area() {
+    // Two lines of no area make a box 3 * 10^38 wide.
+    refused_for_memory(
+        &svg_of(
+            r##"<g filter="blur(1)"><line x1="-2e38" y1="0" x2="1e38" y2="0"/><line x1="0" y1="0" x2="0" y2="10"/></g>"##,
+        ),
+        SvgFonts::None,
+    );
+}
+
+#[test]
+fn a_filter_templates_lengths_in_em_take_the_template_s_font() {
+    // 10 em of the template's 10^30 font, times a box 10^10 wide.
+    refused_for_memory(
+        &svg_of(
+            r##"<g font-size="1e30"><filter id="t" width="10em"/></g><filter id="f" href="#t"><feFlood/></filter><rect width="1e10" height="10" filter="url(#f)"/>"##,
+        ),
+        SvgFonts::None,
+    );
+    assert_eq!(
+        opened_and_rendered(&svg_of(
+            r##"<g font-size="0.1"><filter id="t" width="20em"/></g><filter id="f" href="#t"><feFlood/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+        )),
+        Ok(())
+    );
+}
+
+#[test]
+fn values_usvg_unwraps_or_bounds_past_f32_are_refused_before_it_parses_them() {
+    let one = r#"<rect width="1" height="1" fill="white"/>"#;
+    let filtered = |primitive: &str| {
+        format!(
+            r##"<filter id="f">{primitive}</filter><rect width="10" height="10" filter="url(#f)"/>"##
+        )
+    };
+    let documents = [
+        // A mask's region, of the box and through the mask it names.
+        format!(r##"<mask id="m">{one}</mask><rect x="-3e38" width="3e38" height="10" mask="url(#m)"/>"##),
+        format!(r##"<mask id="m2" width="3e38">{one}</mask><mask id="m" mask="url(#m2)">{one}</mask><rect width="10" height="10" mask="url(#m)"/>"##),
+        // A pattern's tile, filling, stroking, and as a copy's context.
+        format!(r##"<pattern id="p" width="3e38" height="1">{one}</pattern><rect width="10" height="10" fill="url(#p)"/>"##),
+        format!(r##"<pattern id="p" width="3e38" height="1">{one}</pattern><rect width="10" height="10" fill="none" stroke="url(#p)"/>"##),
+        format!(r##"<pattern id="p" width="3e38" height="1">{one}</pattern><defs><rect id="r" width="10" height="10" fill="context-fill"/></defs><use href="#r" fill="url(#p)"/>"##),
+        // A marker's view box fitted into a size past `f32`, or none.
+        r##"<defs><marker id="m" viewBox="0 0 1 1" markerWidth="1e20" markerHeight="1"><rect width="1" height="1"/></marker></defs><path d="M0 0 L10 10" stroke="none" stroke-width="1e20" marker-start="url(#m)"/>"##.into(),
+        r##"<defs><marker id="m" viewBox="0 0 1 1" markerWidth="1e-25" markerHeight="1"><rect width="1" height="1"/></marker></defs><path d="M0 0 L10 10" stroke="none" stroke-width="1e-25" marker-start="url(#m)"/>"##.into(),
+        // Primitive values narrowing past `f32`.
+        filtered(r#"<feMorphology radius="1e39"/>"#),
+        filtered(r#"<feMorphology radius="0 1e39"/>"#),
+        r##"<filter id="f" primitiveUnits="objectBoundingBox"><feMorphology radius="1e30"/></filter><rect width="1e10" height="10" filter="url(#f)"/>"##.into(),
+        filtered(r#"<feTurbulence baseFrequency="1e39"/>"#),
+        filtered(r#"<feColorMatrix type="saturate" values="1e39"/>"#),
+        // A stop's offset.
+        r##"<linearGradient id="g"><stop offset="1e39"/></linearGradient><rect width="10" height="10" fill="url(#g)"/>"##.into(),
+    ];
+    for body in documents {
+        refused_for_memory(&svg_of(&body), SvgFonts::None);
+    }
+    refused_for_memory(
+        &svg_of(&format!(
+            r##"<pattern id="p" width="3e38" height="1">{one}</pattern><text y="8" fill="url(#p)">a</text>"##
+        )),
+        SvgFonts::System,
+    );
+    for body in [
+        format!(r##"<mask id="m">{one}</mask><rect width="10" height="10" mask="url(#m)"/>"##),
+        format!(r##"<pattern id="p" width="0.5" height="0.5">{one}</pattern><rect width="10" height="10" fill="url(#p)"/>"##),
+        format!(r##"<pattern id="p" width="0.25" height="0.25">{one}</pattern><rect width="50%" height="50%" fill="url(#p)"/>"##),
+        r##"<defs><marker id="m" viewBox="0 0 1 1"><rect width="1" height="1"/></marker></defs><path d="M0 0 L10 10" stroke="black" marker-start="url(#m)"/>"##.into(),
+        filtered(r#"<feMorphology radius="-1e39 2"/>"#),
+        filtered(r#"<feTurbulence baseFrequency="-1e39"/>"#),
+        filtered(r#"<feColorMatrix type="saturate" values="0.5"/>"#),
+    ] {
+        assert_eq!(opened_and_rendered(&svg_of(&body)), Ok(()), "{body}");
+    }
+}
+
+#[test]
+fn a_layer_around_an_asserting_filter_in_a_tile_lies_whole_in_its_window() {
+    // The group is cut at two rows above the one band, which moves the
+    // lit layer's window below its top.
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><filter id="l" filterUnits="userSpaceOnUse" x="0" y="-45" width="10" height="10"><feDiffuseLighting><feDistantLight/></feDiffuseLighting></filter></defs><pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><g opacity="0.5"><rect y="-50" width="10" height="60"/><rect y="-45" width="10" height="10" filter="url(#l)"/></g></pattern><rect width="10" height="10" fill="url(#p)"/></svg>"##;
+    refused_for_memory(svg, SvgFonts::None);
+}
+
+#[test]
+fn a_layer_holding_an_fe_image_is_never_cut() {
+    // Cut at two rows above the one band, the layer draws the `feImage`'s
+    // content five rows higher than the plan fitted it: its lit layer
+    // straddles the region's top.
+    let lit = svg_of(
+        r##"<defs><filter id="l" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feDiffuseLighting><feDistantLight/></feDiffuseLighting></filter><g id="k"><rect width="10" height="10" filter="url(#l)"/></g></defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="-25" width="10" height="60"><feImage href="#k"/></filter><rect width="10" height="10" filter="url(#f)"/>"##,
+    );
+    refused_for_memory(&lit, SvgFonts::None);
+    // And 100 rects of a 4,096-stop gradient the plan put below the region
+    // fill 1,000 of its rows: past 15 s.
+    let stops: String = (0..4096)
+        .map(|stop| {
+            format!(
+                r#"<stop offset="{}" stop-color="{}"/>"#,
+                f64::from(stop) / 4096.0,
+                if stop % 2 == 0 { "red" } else { "blue" }
+            )
+        })
+        .collect();
+    let gradient = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="10"><!--{}--><defs><linearGradient id="g">{stops}</linearGradient><g id="k">{}</g></defs><filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="-1000" width="1000" height="1020"><feImage href="#k"/></filter><rect width="1000" height="10" filter="url(#f)"/></svg>"##,
+        "x".repeat(14 << 20),
+        r##"<rect y="1000" width="1000" height="1000" fill="url(#g)"/>"##.repeat(100)
+    );
+    assert_eq!(
+        rendered_within(10.0, gradient),
+        Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+    );
+}
+
+#[test]
+fn an_fe_image_corner_rounds_after_the_layer_moves() {
+    // At 10,000.3 the subregion's corner, 0.3 left, rounds to the layer's
+    // own column before the move and one left of it after: the lit layer
+    // then straddles the region's left edge.
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10020" height="10"><defs><filter id="l" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feDiffuseLighting><feDistantLight/></feDiffuseLighting></filter><g id="k"><rect width="10" height="10" filter="url(#l)"/></g></defs><filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feImage href="#k" x="-0.3" y="0" width="10" height="10"/></filter><g transform="translate(10000.3 0)"><rect width="10" height="10" filter="url(#f)"/></g></svg>"##;
+    refused_for_memory(svg, SvgFonts::None);
+}
+
+#[test]
+fn a_light_s_height_scaled_in_f32_past_any_f32_is_refused() {
+    // resvg squares a scale of 10^20 in `f32`, and zero times infinity is
+    // not a number.
+    for light in [r#"<fePointLight z="0"/>"#, r#"<feSpotLight z="0"/>"#] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><filter id="f"><feDiffuseLighting>{light}</feDiffuseLighting></filter><g transform="scale(1e20)"><rect width="1e-19" height="1e-19" filter="url(#f)"/></g></svg>"##
+        );
+        refused_for_memory(&svg, SvgFonts::None);
+    }
 }

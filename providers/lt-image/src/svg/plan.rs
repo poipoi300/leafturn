@@ -723,7 +723,7 @@ impl Walk {
         let inner = scope.inside(extent, inside.pass);
         let mut peak = self.nodes(group, inner)?;
         for filter in group.filters() {
-            peak = peak.or(self.filter(filter, inner, &inside)?);
+            peak = peak.or(self.filter(filter, inner, &inside, bbox)?);
         }
         if let Some(clip) = group.clip_path() {
             peak = peak.or(self.clip(clip, inner, layer, inside.pixels)?);
@@ -741,13 +741,16 @@ impl Walk {
     /// filter must, and every layer around it, or resvg panics.
     fn windows_for(&mut self, group: &Group, extent: Extent, scope: Scope) {
         let contained = scope.origin.map_or(0, |origin| extent.contained(origin));
-        let asserting = group.filters().iter().any(|filter| asserts(filter));
+        let asserting = group.filters().iter().any(|filter| uncut(filter));
         match scope.frame {
             Frame::Region => {}
             Frame::Tile => {
                 self.need(contained);
                 if asserting {
-                    self.windows.strict = self.windows.strict.max(contained);
+                    // Every layer around it in the tile too, from the tile's
+                    // own origin.
+                    let chain = scope.chain.max(contained);
+                    self.windows.strict = self.windows.strict.max(chain);
                 }
             }
             Frame::Band => {
@@ -1200,6 +1203,7 @@ impl Walk {
         filter: &filter::Filter,
         scope: Scope,
         layer: &Inside,
+        bbox: NonZeroRect,
     ) -> Result<Peak, ProviderError> {
         let transform = scope.transform;
         let Some(region) = filter.rect().transform(transform) else {
@@ -1247,14 +1251,18 @@ impl Walk {
             wrapped = wrapped.saturating_add(time::wrap_nanos(primitive.kind(), input));
             if let filter::Kind::Image(image) = primitive.kind() {
                 // Its layers are fitted to the region, not to the band, and
-                // drawn from the subregion's corner within the layer.
-                #[expect(clippy::cast_precision_loss, reason = "a reach within 2^29")]
-                let (dx, dy) = subregion.map_or((0.0, 0.0), |subregion| {
-                    (
-                        (i64::from(subregion.left()) - scope.left) as f32,
-                        (i64::from(subregion.top()) - scope.origin.unwrap_or(0)) as f32,
-                    )
-                });
+                // drawn from the subregion's corner within the layer, which
+                // resvg rounds after moving the layer to its fitted corner.
+                let moved = moved_to(transform, bbox, (scope.left, scope.origin.unwrap_or(0)));
+                let corner = match subregion.and_then(|_| primitive.rect().transform(moved)) {
+                    Some(subregion) => {
+                        let subregion = int_rect(subregion)?;
+                        (subregion.x(), subregion.y())
+                    }
+                    None => (0, 0),
+                };
+                #[expect(clippy::cast_precision_loss, reason = "as resvg converts the corner")]
+                let (dx, dy) = (corner.0 as f32, corner.1 as f32);
                 let (cols, rows) = (i64::from(region.width()), i64::from(region.height()));
                 let content = scope.whole(
                     Transform::from_row(sx, 0.0, 0.0, sy, dx, dy),
@@ -1611,6 +1619,19 @@ fn spread(transform: Transform) -> f32 {
     }
 }
 
+/// Whether a filter must run on its layer uncut, and every layer around
+/// it: one asserting its inputs' size panics on a cut layer, and an
+/// `feImage`, whose content resvg draws from its subregion's corner within
+/// the layer and fits to its region, would draw it moved by the cut,
+/// where the plan neither priced it nor fitted its layers.
+fn uncut(filter: &filter::Filter) -> bool {
+    asserts(filter)
+        || filter
+            .primitives()
+            .iter()
+            .any(|primitive| matches!(primitive.kind(), filter::Kind::Image(_)))
+}
+
 /// Whether a filter holds a primitive that panics on a cut layer: one that
 /// requires its inputs and output to be the region's size.
 fn asserts(filter: &filter::Filter) -> bool {
@@ -1654,14 +1675,7 @@ fn matched(
     if !asserts(filter) || fitted.left >= fitted.right || fitted.top >= fitted.bottom {
         return Ok(());
     }
-    // resvg moves the layer to the fitted corner before taking the region.
-    #[expect(clippy::cast_precision_loss, reason = "as resvg converts the corner")]
-    let corner = (fitted.left as f32, fitted.top as f32);
-    let shift = (
-        bbox.x() - (bbox.x() - corner.0),
-        bbox.y() - (bbox.y() - corner.1),
-    );
-    let shifted = Transform::from_translate(-shift.0, -shift.1).pre_concat(transform);
+    let shifted = moved_to(transform, bbox, (fitted.left, fitted.top));
     // A region that does not transform fails the filter before it runs.
     let Some(region) = filter.rect().transform(shifted) else {
         return Ok(());
@@ -1673,6 +1687,18 @@ fn matched(
     } else {
         Err(beyond())
     }
+}
+
+/// `transform` as resvg moves a layer of `bbox` to its fitted `corner`
+/// before running its filters, in `f32` as it subtracts.
+fn moved_to(transform: Transform, bbox: NonZeroRect, corner: (i64, i64)) -> Transform {
+    #[expect(clippy::cast_precision_loss, reason = "as resvg converts the corner")]
+    let corner = (corner.0 as f32, corner.1 as f32);
+    let shift = (
+        bbox.x() - (bbox.x() - corner.0),
+        bbox.y() - (bbox.y() - corner.1),
+    );
+    Transform::from_translate(-shift.0, -shift.1).pre_concat(transform)
 }
 
 /// Whether a primitive of `filter` that asserts its inputs' size reads the
@@ -2192,15 +2218,20 @@ fn lit(lighting: Lighting, transform: Transform, region: IntRect) -> Result<(), 
     // height by the transform's mean diagonal.
     let ts = transform;
     let (left, top) = (f64::from(region.x()), f64::from(region.y()));
-    let height = (f64::from(ts.sx).powi(2) + f64::from(ts.sy).powi(2)).sqrt() / 2f64.sqrt();
+    // In `f32`, as resvg computes it: its squares may pass any `f32`.
+    let height = (ts.sx * ts.sx + ts.sy * ts.sy).sqrt() / std::f32::consts::SQRT_2;
     let near = |x: f32, y: f32, z: f32, from_y: f64| {
+        let finite = (x * ts.sx + y * ts.kx + ts.tx).is_finite()
+            && (x * ts.ky + y * ts.sy + ts.ty).is_finite()
+            && (z * height).is_finite();
         let mapped_x =
             f64::from(x) * f64::from(ts.sx) + f64::from(y) * f64::from(ts.kx) + f64::from(ts.tx);
         let mapped_y =
             f64::from(x) * f64::from(ts.ky) + f64::from(y) * f64::from(ts.sy) + f64::from(ts.ty);
-        (mapped_x - left).abs() <= MAX_LIGHT_REACH
+        finite
+            && (mapped_x - left).abs() <= MAX_LIGHT_REACH
             && (mapped_y - from_y).abs() <= MAX_LIGHT_REACH
-            && (f64::from(z) * height).abs() <= MAX_LIGHT_REACH
+            && (f64::from(z) * f64::from(height)).abs() <= MAX_LIGHT_REACH
     };
     let reachable = match lighting.light {
         filter::LightSource::DistantLight(light) => {

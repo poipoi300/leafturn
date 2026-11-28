@@ -35,11 +35,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use lt_format_api::ProviderError;
 use resvg::usvg::fontdb::ID;
-use resvg::usvg::roxmltree::{Node, NodeId};
+use resvg::usvg::roxmltree::{Document, Node, NodeId};
 use svgtypes::LengthListParser;
 
 use resvg::tiny_skia::{Path, PathSegment, Point};
@@ -290,31 +291,76 @@ pub(super) struct Laid<'a, 'input> {
 }
 
 /// What an element a `tref` copies holds: its nodes, which usvg reads,
-/// and its text nodes, with their bytes and characters.
-pub(super) struct Subtree<'a> {
+/// and its text nodes, a range of [`Texts`], with their bytes and
+/// characters.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Subtree {
     pub nodes: u64,
-    pub texts: Vec<&'a str>,
+    pub texts: (usize, usize),
     pub bytes: u64,
     pub chars: usize,
 }
 
-impl<'a> Subtree<'a> {
-    fn of(target: Node<'a, '_>) -> Self {
-        let mut subtree = Subtree {
-            nodes: 0,
-            texts: Vec::new(),
-            bytes: 0,
-            chars: 0,
+/// The document's text nodes in document order, by node number, with the
+/// bytes and characters before each: the text nodes within an element
+/// are a run of them, whose totals two subtractions give.
+pub(super) struct Texts {
+    ids: Vec<u32>,
+    bytes: Vec<u64>,
+    chars: Vec<u64>,
+}
+
+impl Texts {
+    fn of(document: &Document) -> Self {
+        let mut texts = Texts {
+            ids: Vec::new(),
+            bytes: vec![0],
+            chars: vec![0],
         };
-        for node in target.descendants() {
-            subtree.nodes += 1;
+        let (mut bytes, mut chars) = (0u64, 0u64);
+        for node in document.descendants() {
             if let Some(text) = node.text().filter(|_| node.is_text()) {
-                subtree.texts.push(text);
-                subtree.bytes = subtree.bytes.saturating_add(text.len() as u64);
-                subtree.chars = subtree.chars.saturating_add(text.chars().count());
+                bytes = bytes.saturating_add(text.len() as u64);
+                chars = chars.saturating_add(text.chars().count() as u64);
+                texts.ids.push(node.id().get());
+                texts.bytes.push(bytes);
+                texts.chars.push(chars);
             }
         }
-        subtree
+        texts
+    }
+
+    /// Bytes the index holds.
+    fn held(&self) -> u64 {
+        (size_of_val(&*self.ids) + size_of_val(&*self.bytes) + size_of_val(&*self.chars)) as u64
+    }
+
+    /// The text nodes within the element numbered `first`, whose content
+    /// ends at node `last`.
+    fn within(&self, first: usize, last: usize) -> Subtree {
+        let start = self.ids.partition_point(|&id| id as usize <= first);
+        let end = self.ids.partition_point(|&id| id as usize <= last);
+        Subtree {
+            nodes: (last - first + 1) as u64,
+            texts: (start, end),
+            bytes: self.bytes[end] - self.bytes[start],
+            chars: usize::try_from(self.chars[end] - self.chars[start]).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The text nodes of `subtree` in `document`.
+    pub fn of_subtree<'a, 'input>(
+        &self,
+        document: &'a Document<'input>,
+        subtree: Subtree,
+    ) -> impl DoubleEndedIterator<Item = &'a str> {
+        self.ids[subtree.texts.0..subtree.texts.1]
+            .iter()
+            .filter_map(|&id| {
+                document
+                    .get_node(NodeId::new(id))
+                    .and_then(|node| node.text())
+            })
     }
 }
 
@@ -400,13 +446,14 @@ impl<'a, 'input> Survey<'a, 'input> {
                     }
                     steps.push(Step::Leave(node, start));
                     if name == "tref" {
-                        if let Some((_, copied)) = self.copied(node).0 {
+                        if let Some((target, copied)) = self.copied(node)?.0
+                            && let Some(texts) = self.texts.clone()
+                        {
                             steps.extend(
-                                copied
-                                    .texts
-                                    .iter()
+                                texts
+                                    .of_subtree(target.document(), copied)
                                     .rev()
-                                    .map(|&text| Step::Text(node, text)),
+                                    .map(|text| Step::Text(node, text)),
                             );
                         }
                         continue;
@@ -506,27 +553,45 @@ impl<'a, 'input> Survey<'a, 'input> {
     /// knows, with what it holds, and the element tests usvg makes to find
     /// and read it: it looks through the XML from its start for the first
     /// element with the id, then collects every text node within it. The
-    /// survey reads each such element once, however many copy it.
+    /// survey reads each such element once, however many copy it, from
+    /// one index of the document's text nodes, both counted as its own.
+    ///
+    /// # Errors
+    ///
+    /// [`Limit::Memory`](lt_format_api::Limit::Memory) once the survey's
+    /// own tables pass the budget.
     pub(super) fn copied(
         &mut self,
         tref: Node<'a, 'input>,
-    ) -> (Option<(Node<'a, 'input>, Arc<Subtree<'a>>)>, u64) {
+    ) -> Result<(Option<(Node<'a, 'input>, Subtree)>, u64), ProviderError> {
         let Some(id) = tree::xml_href(tref) else {
-            return (None, 0);
+            return Ok((None, 0));
         };
         let Some(&(target, tests)) = self.tree.ids.get(id) else {
-            return (None, self.tree.nodes);
+            return Ok((None, self.tree.nodes));
         };
         if tree::known(target).is_none() {
-            return (None, tests);
+            return Ok((None, tests));
         }
-        let subtree = Arc::clone(
-            self.subtrees
-                .entry(target.id())
-                .or_insert_with(|| Arc::new(Subtree::of(target))),
-        );
-        let read = subtree.nodes;
-        (Some((target, subtree)), tests.saturating_add(read))
+        let subtree = match self.subtrees.get(&target.id()) {
+            Some(&subtree) => subtree,
+            None => {
+                let texts = match &self.texts {
+                    Some(texts) => Rc::clone(texts),
+                    None => {
+                        let texts = Rc::new(Texts::of(target.document()));
+                        self.remember(texts.held())?;
+                        Rc::clone(self.texts.insert(texts))
+                    }
+                };
+                let first = target.id().get_usize();
+                let subtree = texts.within(first, self.tree.ends[first]);
+                self.remember(size_of::<(NodeId, Subtree)>() as u64)?;
+                self.subtrees.insert(target.id(), subtree);
+                subtree
+            }
+        };
+        Ok((Some((target, subtree)), tests.saturating_add(subtree.nodes)))
     }
 
     /// What usvg holds and does when it parses a `tref` it copies text
@@ -541,7 +606,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         if !self.tree.trefs.contains(&node.id()) {
             return Ok(0);
         }
-        let (copied, tests) = self.copied(node);
+        let (copied, tests) = self.copied(node)?;
         self.work(tests)?;
         Ok(copied.map_or(0, |(_, copied)| {
             super::TEXT_NODE_BYTES.saturating_add(copied.bytes.saturating_mul(2))

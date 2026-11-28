@@ -433,7 +433,8 @@ would hold, and refuses the document as soon as the count passes the credit:
   against 16.9 MB, and 100 placed glyphs filled and stroked with a pattern
   under three decorations 32.1 MB against 16.8 MB. Each laid-out span
   also holds its own copy of the baseline shifts of every span above it
-  within its text element, at 8 bytes a shift.
+  within its text element, at 8 bytes a shift in a list that grows by
+  doubling from four.
 - **Styles.** The survey cascades presentation attributes, the document's CSS
   in usvg's order and `style` attributes, expanding `marker` and `font` only
   in styles, as usvg does, and inherits fill, stroke, markers,
@@ -847,7 +848,11 @@ document's had held 210 MB for 30 MB of `desc`. Without faces nothing is
 gathered. Each text node is read once, however many targets of a `tref`
 hold it: 2,000 nested groups named by a `tref` each had read a megabyte
 of text 2,000 times. A `tref`'s target is scanned once for its text nodes,
-which every `tref` naming it and every layout of its text then reuse. A text
+which every `tref` naming it and every layout of its text then reuse: the
+document's text nodes are indexed once, in document order with running
+totals of their bytes and characters, and a target keeps only its run of
+them, since a list of each target's own had held 254 MB against a credit
+of 17 MB for 950 nested groups around 10,000 text nodes. A text
 element's glyphs are looked up once, however many spans it has. The survey
 looks the names of each distinct `font-family` value up once, in an index
 of the faces' family names, instead of scanning every face for each. It
@@ -859,8 +864,9 @@ in the survey alone, and now take 22 ms.
 The survey's own tables count against the credit too. It keeps, for each
 element whose style later elements read, only the properties declared on
 it and the outcomes of those it inherits, a property taking a plain
-`inherit` as one bit, and charges each entry as it adds it, refusing the
-document once they pass the credit: 15,000 empty groups beside a 14 MiB
+`inherit` as one bit, and charges each entry twice as it adds it, for
+the room a map grows into, refusing the document once they pass the
+credit: 15,000 empty groups beside a 14 MiB
 comment had held 29.1 MB against 17.3 MB, and 100,000 rects inheriting
 their styles 226 MB against 134 MB; they now hold 6.4 MB and 103 MB.
 
@@ -1003,12 +1009,21 @@ pixels outside the band, but three cuts change the image:
   a layer, directly or through primitives keeping its input's size, is
   refused when the layer fitted to its window, inside an `feImage` or a
   pattern too, is not the size of the region: a layer overhanging its
-  window, a single band, and a union of filters had each panicked.
+  window, a single band, and a union of filters had each panicked. An
+  `feImage` draws its content from its subregion's corner within the
+  layer, which a cut moves, so a layer holding one is kept whole too, in
+  a band and in a pattern's tile alike, with every layer around it: a
+  lit layer in its content had panicked, and 100 rects of a 4,096-stop
+  gradient it drew 980 rows higher than the plan priced them had run
+  past 15 s. resvg rounds that corner after moving the layer to its
+  fitted corner, in `f32`, which the plan follows: at 10,000.3 pixels a
+  corner 0.3 left of it rounds one column further left.
 - A layer two deep is fitted to a window that starts at its parent's cut
   origin, not the band's. Cut twice, its content drifts out of the band and
   is lost. A layer two or more deep must lie in its parent's window.
 - A pattern tile's windows start at the tile, and every layer in it must lie
-  in them.
+  in them; around a layer holding one of those primitives, every layer
+  must lie whole in its window, or a cut above moves its window off it.
 
 The last band renders as many rows as the others, past the target's bottom,
 so that every band fits its layers to the same windows. When no band height
@@ -1033,7 +1048,9 @@ order, as usvg truncates it, multiplies past `u32`; a discrete transfer
 value, hue rotation or kernel sum that is not finite; and lighting whose
 surface scale passes 10^15, whose constant could sum past `f32`, whose
 specular exponent is a fraction, or whose light lies past 2.3 × 10^18
-device pixels of the region, or a spot light's exponent past 65,536.
+device pixels of the region, or whose height resvg scales in `f32` by a
+transform whose squares pass any `f32`, or a spot light's exponent past
+65,536.
 resvg takes turbulence of a scale within four steps of zero to draw
 nothing, as float-cmp compares, and a seed whose lattice holds a gradient
 of no length, as 346 does, normalizes it into values that are not
@@ -1043,7 +1060,22 @@ box and unwrapping the result, which panics past `f32` or when a width
 rounds to nothing; the survey bounds each filtered element's box and
 admits only regions usvg builds from an exact box, or that cover a box it
 bounds within `f32`: a rect at 10^6 with a region 0.001 wide had
-panicked. An `feImage` fits the layers within it to its region, however
+panicked. It bounds the box through groups, copies, nested `svg` elements
+and the `symbol` a `use` sizes, each with its view box and position,
+markers placed at their shape's vertices, images, whose raster no format
+writes past 2^31 a side, and text, as its layout is bounded; a line joins
+its group's box though it has no area. A box it cannot bound admits no
+such region. A mask's region in units of the bounding box, and of each
+mask it names in turn, is checked the same way, and a pattern's tile
+around the box of the shape, text or copy that paints with it, where a
+tile not covering a box the survey only bounds must be wide enough that
+no box 2^-7 units wide absorbs it. A filter's template resolves its
+lengths in `em` against its own font size. usvg also unwraps or asserts
+on values it narrows to `f32`: a morphology radius, alone or times the
+box, a turbulence frequency, a saturation, a stop's offset, and a
+marker's size, its width and height times the stroke's width, which may
+pass any `f32` or round to nothing even for a shape it does not stroke;
+each is refused for memory. An `feImage` fits the layers within it to its region, however
 wide, not to five targets, from the corner of its subregion, and a
 pattern within it to the same region: 50 translucent groups in a region
 1,000 pixels square on a canvas of one had held 194.56 MiB against

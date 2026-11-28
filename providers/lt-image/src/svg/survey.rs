@@ -259,7 +259,11 @@ const SPAN_STROKES: u64 = 9;
 const TEXT_NODE_WALK_NANOS: u64 = 1024;
 /// Bytes of the span usvg makes of each piece of a text node, 808 measured.
 const SPAN_BYTES: u64 = 1024;
-/// Bytes of each baseline shift a span lists.
+/// The sizes, in user units, a marker's view box is fitted into that lie
+/// far within `f32` at either end: 2^-120 to 2^120.
+const MARKER_SIZES: (f64, f64) = (7.52e-37, 1.329e36);
+/// Bytes of each baseline shift a span lists; the list grows by doubling
+/// from four.
 const SHIFT_BYTES: u64 = 8;
 /// Strokes usvg resolves for each span: its own and three decorations'.
 const SPAN_RESOLVES: u64 = 4;
@@ -1153,7 +1157,11 @@ fn price_within(
     }
     // Once usvg's tree is known to fit, which bounds the walk, with the
     // room left beside it.
-    survey.fixes(document.root_element(), budget - bytes)?;
+    // The survey's own tables are still held then.
+    survey.fixes(
+        document.root_element(),
+        (budget - bytes).min(survey.budget.saturating_sub(survey.memo)),
+    )?;
     Ok(bytes)
 }
 
@@ -1178,6 +1186,90 @@ fn orderable(convolve: Node) -> bool {
         (Ok(x), Ok(y)) if x > 0 && y > 0 => x.checked_mul(y).is_some(),
         _ => true,
     }
+}
+
+/// The numbers of `primitive`'s list `name` as usvg 0.46 reads them,
+/// narrowed to `f32`: none unless every one parses.
+fn narrowed(primitive: Node, name: &str) -> Option<Vec<f32>> {
+    #[expect(clippy::cast_possible_truncation, reason = "usvg narrows so")]
+    NumberListParser::from(tree::attribute(primitive, name)?)
+        .map(|number| number.ok().map(|number| number as f32))
+        .collect()
+}
+
+/// The two values of a list of one or two numbers, the one standing for
+/// both.
+fn pair(list: &[f32]) -> Option<(f32, f32)> {
+    match *list {
+        [x] => Some((x, x)),
+        [x, y] => Some((x, y)),
+        _ => None,
+    }
+}
+
+/// Whether `value` is zero as float-cmp's `approx_zero_ulps(4)` finds it:
+/// either zero, or positive and within four steps of it.
+fn approx_zero(value: f32) -> bool {
+    value == 0.0 || (value.is_sign_positive() && value.to_bits() <= 4)
+}
+
+/// The radii usvg 0.46 gives the morphology `primitive`, in units of its
+/// scale, when its list sets them: a zero one taking 1, and none unless
+/// both are positive.
+fn morphology_radii(primitive: Node) -> Option<(f32, f32)> {
+    let (mut x, mut y) = pair(&narrowed(primitive, "radius")?)?;
+    if approx_zero(x) && approx_zero(y) {
+        (x, y) = (1.0, 1.0);
+    }
+    if approx_zero(x) {
+        x = 1.0;
+    }
+    if approx_zero(y) {
+        y = 1.0;
+    }
+    (x.is_sign_positive() && y.is_sign_positive()).then_some((x, y))
+}
+
+/// Whether usvg 0.46 reads `primitive`, named `name`, into values it can
+/// hold: it unwraps a morphology radius and a turbulence frequency that
+/// narrow past `f32`, and bounds a saturation asserting it is finite.
+fn readable(primitive: Node, name: &str) -> bool {
+    match name {
+        "feMorphology" => {
+            morphology_radii(primitive).is_none_or(|(x, y)| x.is_finite() && y.is_finite())
+        }
+        "feTurbulence" => narrowed(primitive, "baseFrequency")
+            .as_deref()
+            .and_then(pair)
+            .is_none_or(|(x, y)| {
+                !(x.is_sign_positive() && y.is_sign_positive()) || (x.is_finite() && y.is_finite())
+            }),
+        "feColorMatrix" if tree::attribute(primitive, "type") == Some("saturate") => {
+            narrowed(primitive, "values")
+                .is_none_or(|values| values.first().is_none_or(|value| value.is_finite()))
+        }
+        _ => true,
+    }
+}
+
+/// Whether every offset of `stops` narrows into a finite `f32` as usvg
+/// 0.46 reads it, which asserts so as it bounds it: a number or a
+/// percentage, anything else or none taking the one before.
+fn narrowed_offsets(stops: &[Node]) -> bool {
+    let mut previous = 0.0f64;
+    stops.iter().all(|stop| {
+        let offset = tree::attribute(*stop, "offset")
+            .and_then(|text| Length::from_str(text).ok())
+            .map_or(previous, |offset| match offset.unit {
+                LengthUnit::None => offset.number,
+                LengthUnit::Percent => offset.number / 100.0,
+                _ => previous,
+            });
+        previous = offset;
+        #[expect(clippy::cast_possible_truncation, reason = "usvg narrows so")]
+        let narrowed = offset as f32;
+        narrowed.is_finite()
+    })
 }
 
 fn too_big() -> ProviderError {
@@ -1274,6 +1366,13 @@ struct Survey<'a, 'input> {
     region_lists: regions::Lists<'a, 'input>,
     /// Each filter's regions.
     filter_specs: regions::Specs,
+    /// Each mask's region and pattern's tile in units of the bounding box.
+    areas: regions::Areas,
+    /// The tight bounds of each shape's path.
+    bounds: regions::Bounds,
+    /// The elements whose reach is being bounded, within which usvg skips
+    /// them.
+    reaching: HashSet<NodeId>,
     /// Bytes the survey's own tables of cascades and of what elements hand
     /// their children hold, which must fit the budget beside the tree as
     /// usvg's tree must after them.
@@ -1287,7 +1386,9 @@ struct Survey<'a, 'input> {
     /// family it inherits and how its text paths are measured.
     layouts: HashMap<(NodeId, Option<Spelled<'a>>, Accuracy), u64>,
     /// What each element a `tref` copies holds, by element.
-    subtrees: HashMap<NodeId, Arc<text::Subtree<'a>>>,
+    subtrees: HashMap<NodeId, text::Subtree>,
+    /// The document's text nodes, indexed once a `tref` copies some.
+    texts: Option<Rc<text::Texts>>,
     /// Each path a `textPath` follows, as usvg measures it, by element.
     courses: HashMap<NodeId, Course>,
     /// The one spelling of each text kept, by every slice read so far, and
@@ -1420,11 +1521,15 @@ impl<'a, 'input> Survey<'a, 'input> {
             reaches: HashMap::new(),
             region_lists: HashMap::new(),
             filter_specs: HashMap::new(),
+            areas: HashMap::new(),
+            bounds: HashMap::new(),
+            reaching: HashSet::new(),
             memo: 0,
             shapes: HashMap::new(),
             laid: HashMap::new(),
             layouts: HashMap::new(),
             subtrees: HashMap::new(),
+            texts: None,
             courses: HashMap::new(),
             spellings: HashMap::new(),
             spelled: HashSet::new(),
@@ -1614,6 +1719,9 @@ impl<'a, 'input> Survey<'a, 'input> {
                     each[slot] = PaintCost::Standing(standing);
                     continue;
                 }
+                if let Some(server) = self.link(id.0) {
+                    self.patterned(node, &inherited, server)?;
+                }
                 let callers = self.callers();
                 let paint = self.reference(id.0, node, edge, depth)?;
                 self.resolve_callers(callers, &inherited, node, depth)?;
@@ -1679,6 +1787,10 @@ impl<'a, 'input> Survey<'a, 'input> {
                     if let Some(id) = owning.context[slot]
                         && symbolic(id).is_none()
                     {
+                        // What it copies paints with it in its box.
+                        if let Some(server) = self.link(id.0) {
+                            self.patterned(node, &inherited, server)?;
+                        }
                         let callers = self.callers();
                         let converted = self.reference(id.0, node, edge, depth)?;
                         self.resolve_callers(callers, &inherited, node, depth)?;
@@ -2196,7 +2308,14 @@ impl<'a, 'input> Survey<'a, 'input> {
             .saturating_add(listed.bytes);
         let pieces = laid.pieces(node.id());
         // Every span keeps its own copy of the baseline shifts above it.
-        let shifts = u64::from(inherited.shift_list).saturating_mul(SHIFT_BYTES);
+        let shifts = match inherited.shift_list {
+            0 => 0,
+            listed => listed
+                .max(4)
+                .checked_next_power_of_two()
+                .map_or(u64::MAX, u64::from)
+                .saturating_mul(SHIFT_BYTES),
+        };
         let mut bytes = (characters.len() as u64)
             .saturating_mul(CLUSTER_BYTES)
             .saturating_add(
@@ -2368,7 +2487,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             // it copies.
             if element.has_tag_name("tref")
                 && self.tree.trefs.contains(&element.id())
-                && let Some((_, copied)) = self.copied(element).0
+                && let Some((_, copied)) = self.copied(element)?.0
             {
                 let characters = copied.chars;
                 if characters > 0 {
@@ -2452,8 +2571,10 @@ impl<'a, 'input> Survey<'a, 'input> {
         let mut bytes = 0u64;
         for (slot, edge) in Edge::OWN {
             if let Some((list, _)) = handed.local[slot] {
-                if edge == Edge::Filter {
-                    self.regions(node, list, handed)?;
+                match edge {
+                    Edge::Filter => self.regions(node, list, handed)?,
+                    Edge::Mask => self.masked(node, list, handed)?,
+                    _ => {}
                 }
                 let callers = self.callers();
                 bytes = bytes.saturating_add(self.listed(node, list, edge, depth)?);
@@ -2696,6 +2817,9 @@ impl<'a, 'input> Survey<'a, 'input> {
             let Some(id) = inherited.refs[index] else {
                 continue;
             };
+            if let Some(marker) = self.link(id.0).filter(|link| link.has_tag_name("marker")) {
+                sized_marker(marker, inherited, self.percent_of(inherited))?;
+            }
             // usvg converts the marker with the shape's fill and stroke
             // standing for the context's, in a state it clones.
             let outer = self.conditions.context_dashes;
@@ -3092,6 +3216,9 @@ impl<'a, 'input> Survey<'a, 'input> {
                     // usvg converts the stops at every conversion, a
                     // gradient that comes out a color uncached, removing
                     // the middle of three with equal offsets one by one.
+                    if !narrowed_offsets(&stops) {
+                        return Err(too_big());
+                    }
                     let count = stops.len() as u64;
                     self.spend(stop_removals(&stops).saturating_mul(count) / STOP_MOVES_PER_NANO)?;
                     // A stop of `currentColor` looks for its colour through
@@ -3221,7 +3348,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             let Some(name) = tree::known(child).filter(|name| PRIMITIVES.contains(name)) else {
                 continue;
             };
-            if name == "feConvolveMatrix" && !orderable(child) {
+            if (name == "feConvolveMatrix" && !orderable(child)) || !readable(child, name) {
                 return Err(too_big());
             }
             let lists: &[&str] = match name {
@@ -3675,7 +3802,8 @@ impl<'a, 'input> Survey<'a, 'input> {
     /// Counts `bytes` more of the survey's own tables, refusing them past
     /// the budget.
     fn remember(&mut self, bytes: u64) -> Result<(), ProviderError> {
-        self.memo = self.memo.saturating_add(bytes);
+        // A map holds up to twice its entries' room as it grows.
+        self.memo = self.memo.saturating_add(bytes.saturating_mul(2));
         if self.memo > self.budget {
             return Err(too_big());
         }
@@ -4268,6 +4396,46 @@ fn viewport_scale(width: f32, height: f32, view_box: &ViewBox) -> f32 {
             .abs()
             .max((f64::from(height) / view_box.h).abs()),
     )
+}
+
+/// Refuses `marker`, on a shape inheriting `inherited`, whose view box
+/// usvg 0.46 would fit into a size it unwraps: its width and height times
+/// the stroke's width in `f32`, which may pass any `f32` or round to
+/// nothing, even for a shape it does not stroke. The survey's lengths
+/// bound usvg's from above, a percentage at the largest viewport, so the
+/// sizes it admits lie well within either end.
+///
+/// # Errors
+///
+/// [`Limit::Memory`](lt_format_api::Limit::Memory) for such a marker.
+fn sized_marker(marker: Node, inherited: &Inherited, percent: f32) -> Result<(), ProviderError> {
+    if !tree::attribute(marker, "viewBox")
+        .and_then(|value| ViewBox::from_str(value).ok())
+        .is_some_and(|view_box| view_box.w > 0.0 && view_box.h > 0.0)
+    {
+        return Ok(());
+    }
+    let font = f32::from_bits(inherited.font);
+    let side = |name: &str| {
+        tree::attribute(marker, name)
+            .and_then(|value| length(value, font, percent))
+            .unwrap_or(3.0)
+    };
+    let units = if tree::attribute(marker, "markerUnits") == Some("userSpaceOnUse") {
+        1.0
+    } else {
+        f64::from(f32::from_bits(inherited.width))
+    };
+    // usvg draws no marker of a side or stroke width that is not positive.
+    let sides = [side("markerWidth"), side("markerHeight")];
+    if units == 0.0 || sides.contains(&0.0) {
+        return Ok(());
+    }
+    let sized = sides.iter().all(|&side| {
+        let size = f64::from(side) * units;
+        (MARKER_SIZES.0..=MARKER_SIZES.1).contains(&size)
+    });
+    if sized { Ok(()) } else { Err(too_big()) }
 }
 
 /// How far a `transform-origin` may lie from the origin: its lengths, and
