@@ -189,6 +189,9 @@ pub struct InputRouter {
     /// buttons it held. The click stays spent, and a move with modifiers that
     /// match an action starts it from there.
     stalled: Option<crate::Buttons>,
+    /// The modifiers the gesture in progress was armed with, which it keeps
+    /// while they stay held.
+    gesture_modifiers: Modifiers,
 }
 
 impl InputRouter {
@@ -210,6 +213,7 @@ impl InputRouter {
             spent: None,
             spent_escape: false,
             stalled: None,
+            gesture_modifiers: Modifiers::default(),
         })
     }
 
@@ -238,6 +242,7 @@ impl InputRouter {
     /// ends without finishing, since its action may no longer be bound to
     /// the buttons held. [`Self::reconfigure`] leaves the keys as they are.
     pub fn set_drag_keymap(&mut self, drags: DragKeymap) {
+        self.stalled = None;
         self.abandon_drag(DragCancel::Command);
         self.mouse.cancel_drag();
         self.drags = drags;
@@ -413,6 +418,7 @@ impl InputRouter {
         click_count: usize,
     ) -> Outcome {
         self.pending = None;
+        self.stalled = None;
         if scene.context.in_text() {
             self.abandon_drag(DragCancel::Context);
             self.mouse_gesture = None;
@@ -439,6 +445,7 @@ impl InputRouter {
             && resolved.is_some_and(|action| action.starts_drag());
         if scene.context == Context::Viewer && resolved == Some(DragActionId::Gesture) {
             self.mouse_gesture = Some(GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, at));
+            self.gesture_modifiers = modifiers;
         } else if let Some(mut drawn) =
             drawn.filter(|drawn| !chord && (!was_armed || !drawn.is_empty()))
         {
@@ -479,6 +486,7 @@ impl InputRouter {
         modifiers: Modifiers,
         at: Option<Point>,
     ) -> Outcome {
+        self.stalled = None;
         if scene.context.in_text() {
             self.finish_drag(scene.context, button, at);
             self.mouse.release_elsewhere(button);
@@ -564,6 +572,7 @@ impl InputRouter {
         button: Button,
         at: Option<Point>,
     ) -> Outcome {
+        self.stalled = None;
         self.finish_drag(scene.context, button, at);
         self.mouse.release_elsewhere(button);
         self.released_gesture(scene.context, button)
@@ -608,10 +617,11 @@ impl InputRouter {
             self.mouse_gesture = None;
             return;
         }
+        let armed = self.gesture_modifiers;
         if let Some(drawn) = self.mouse_gesture.as_mut() {
             if context != Context::Viewer || pressed != Some(Button::Right) {
                 self.cancel_click();
-            } else if modifiers == Modifiers::default() || !drawn.is_empty() {
+            } else if modifiers == armed || !drawn.is_empty() {
                 drawn.moved(at);
             } else {
                 self.mouse_gesture = None;
@@ -675,6 +685,7 @@ impl InputRouter {
             let mut drawn = GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, self.pressed_at);
             drawn.moved(at);
             self.mouse_gesture = Some(drawn);
+            self.gesture_modifiers = modifiers;
             self.mouse.cancel();
             return;
         }
@@ -794,6 +805,7 @@ impl InputRouter {
     /// Spends the current pointer gesture without forgetting held buttons,
     /// such as when a long-press timer activates hold-to-zoom loupe mode.
     pub fn cancel_click(&mut self) {
+        self.stalled = None;
         self.abandon_drag(DragCancel::Command);
         self.mouse.cancel();
         self.mouse_gesture = None;
@@ -804,6 +816,9 @@ impl InputRouter {
     /// takes over: the button's later release then runs nothing, even if the
     /// viewer has input again by then. Returns whether one was abandoned.
     pub fn end_gesture_outside_viewer(&mut self, context: Context) -> bool {
+        if context != Context::Viewer && self.stalled.take().is_some() {
+            self.mouse.cancel();
+        }
         let dragging = context != Context::Viewer && self.drag.is_some();
         if dragging {
             self.abandon_drag(DragCancel::Context);
@@ -818,6 +833,7 @@ impl InputRouter {
 
     /// Stops a drag when the reader replaces the frame it was moving.
     pub fn cancel_drag(&mut self) {
+        self.stalled = None;
         self.abandon_drag(DragCancel::Replaced);
         self.mouse.cancel_drag();
     }
@@ -834,14 +850,16 @@ impl InputRouter {
         self.mouse_gesture.is_some() && !self.mouse.armed()
     }
 
-    /// Ends the drag in progress for `reason` and spends its click, leaving
-    /// held buttons alone. Returns whether there was one.
+    /// Ends the drag in progress, or one paused for modifiers that match no
+    /// action, for `reason` and spends its click, leaving held buttons alone.
+    /// Returns whether there was one.
     pub fn end_drag(&mut self, reason: DragCancel) -> bool {
+        let paused = self.stalled.take().is_some();
         let ended = self.abandon_drag(reason);
-        if ended {
+        if ended || paused {
             self.mouse.cancel();
         }
-        ended
+        ended || paused
     }
 
     /// A wheel turned. `units` is the rotation in 120-unit notches' worth:

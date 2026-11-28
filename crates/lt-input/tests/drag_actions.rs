@@ -586,6 +586,139 @@ fn a_paused_drag_spends_the_click_and_ends_with_its_buttons_or_context() {
 }
 
 #[test]
+fn a_gesture_bound_with_a_modifier_keeps_drawing_while_the_modifier_is_held() {
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::Gesture, key("Ctrl+RightButton"));
+    let mut router = router();
+    router.set_drag_keymap(keys);
+    // Pressed without Ctrl, which is nothing yet, then Ctrl goes down.
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    for x in [106.0, 135.0] {
+        router.pointer_moved(
+            Context::Viewer,
+            at(x, 100.0),
+            mods("Ctrl"),
+            Some(Button::Right),
+        );
+    }
+    assert_eq!(router.take_drag_events(), []);
+    let state = router.gesture_hud(scene()).expect("the stroke is drawn");
+    assert_eq!(state.letters(), "R");
+    let outcome = router.release(scene(), Button::Right, mods("Ctrl"));
+    assert!(matches!(outcome, Outcome::Run { .. }), "{outcome:?}");
+
+    // Armed at the press, with its modifier already down, it does the same.
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::Gesture, key("Ctrl+RightButton"));
+    let mut router = self::router();
+    router.set_drag_keymap(keys);
+    router.press(scene(), Button::Right, ORIGIN, mods("Ctrl"), 1);
+    assert!(router.gesture_hud(scene()).is_some());
+    for x in [106.0, 135.0] {
+        router.pointer_moved(
+            Context::Viewer,
+            at(x, 100.0),
+            mods("Ctrl"),
+            Some(Button::Right),
+        );
+    }
+    assert_eq!(router.gesture_hud(scene()).expect("drawn").letters(), "R");
+    // A modifier other than the one it was armed with still drops a gesture
+    // that has no stroke, and the default gesture is unchanged.
+    let mut router = self::router();
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    router.pointer_moved(
+        Context::Viewer,
+        at(106.0, 100.0),
+        mods("Shift"),
+        Some(Button::Right),
+    );
+    assert!(router.gesture_hud(scene()).is_none());
+}
+
+#[test]
+fn a_paused_drag_is_over_after_a_release_and_a_fresh_press_pans_cleanly() {
+    let mut router = router();
+    router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+    move_with(&mut router, 120.0, 100.0, "", Button::Left);
+    move_with(&mut router, 130.0, 100.0, "Ctrl+Shift", Button::Left);
+    router.take_drag_events();
+    router.release(scene(), Button::Left, Modifiers::default());
+    router.press(
+        scene(),
+        Button::Left,
+        at(50.0, 50.0),
+        Modifiers::default(),
+        1,
+    );
+    move_with(&mut router, 80.0, 50.0, "", Button::Left);
+    let events = router.take_drag_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        (events[0].action, events[0].phase, events[0].origin),
+        (DragActionId::Move, DragPhase::Start, at(50.0, 50.0))
+    );
+    assert_eq!(events[0].delta, at(30.0, 0.0), "from the new press");
+    // A press alone, with no release between, starts afresh too.
+    let mut router = self::router();
+    router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+    move_with(&mut router, 120.0, 100.0, "", Button::Left);
+    move_with(&mut router, 130.0, 100.0, "Ctrl+Shift", Button::Left);
+    router.release_elsewhere(scene(), Button::Left);
+    router.take_drag_events();
+    router.press(
+        scene(),
+        Button::Left,
+        at(50.0, 50.0),
+        Modifiers::default(),
+        1,
+    );
+    move_with(&mut router, 80.0, 50.0, "", Button::Left);
+    assert_eq!(router.take_drag_events()[0].origin, at(50.0, 50.0));
+}
+
+#[test]
+fn a_paused_drag_does_not_resume_after_a_command_or_an_overlay_without_a_pointer_move() {
+    let paused = || {
+        let mut router = router();
+        router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+        move_with(&mut router, 120.0, 100.0, "", Button::Left);
+        move_with(&mut router, 130.0, 100.0, "Ctrl+Shift", Button::Left);
+        router.take_drag_events();
+        router
+    };
+    // A command that changes the view ends it, though no drag is running.
+    let mut router = paused();
+    assert!(router.end_drag(DragCancel::Command), "there was a pause");
+    assert!(
+        !router.end_drag(DragCancel::Command),
+        "and now there is none"
+    );
+    move_with(&mut router, 150.0, 100.0, "", Button::Left);
+    assert_eq!(router.take_drag_events(), []);
+    // So does the frame being replaced, and the click staying spent.
+    let mut router = paused();
+    router.cancel_drag();
+    move_with(&mut router, 150.0, 100.0, "", Button::Left);
+    assert_eq!(router.take_drag_events(), []);
+    assert_eq!(
+        router.release(scene(), Button::Left, Modifiers::default()),
+        Outcome::Unbound
+    );
+    // An overlay that opens and closes with no pointer move in between.
+    let mut router = paused();
+    assert!(!router.end_gesture_outside_viewer(Context::TextInput));
+    assert!(!router.end_gesture_outside_viewer(Context::Viewer));
+    move_with(&mut router, 150.0, 100.0, "", Button::Left);
+    assert_eq!(router.take_drag_events(), []);
+    // The click command path.
+    let mut router = paused();
+    router.cancel_click();
+    move_with(&mut router, 150.0, 100.0, "", Button::Left);
+    assert_eq!(router.take_drag_events(), []);
+}
+
+#[test]
 fn releasing_a_modifier_before_the_threshold_still_draws_the_gesture() {
     let mut router = router();
     // Ctrl+Right is nothing, so no stroke is armed at the press.

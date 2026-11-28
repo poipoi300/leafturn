@@ -122,14 +122,12 @@ impl Transforms {
     /// constraint.
     /// Every update starts again from `saved`, so the position is rounded
     /// once and does not depend on how finely the pointer's moves arrive.
-    fn scale_from(&mut self, saved: (ViewTransform, PanZoom), target: f64, centre: Point) -> bool {
+    fn scale_from(&mut self, saved: (ViewTransform, PanZoom), target: f64, pointer: Point) -> bool {
         let before = self.manual;
         self.restore(saved);
-        let about = TransformPreferences {
-            scale_center: TransformCenter::Cursor,
-            ..self.preferences
-        };
-        self.scale_with(target, centre, about);
+        // The preferences' own scale centre, so `PanZoom` records where an
+        // auto centre moved to, as it does for a zoom command.
+        self.scale_with(target, pointer, self.preferences);
         self.manual != before
     }
 

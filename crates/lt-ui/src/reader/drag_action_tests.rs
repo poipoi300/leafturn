@@ -1429,3 +1429,126 @@ fn rebinding_the_drag_keys_clears_a_stationary_marquee_at_once() {
     up(&mut window, by(from, 90.0, 60.0), MouseButton::Left);
     assert_spent(&mut app, &mut window);
 }
+
+/// A pan that Ctrl+Shift has paused, with the page where it was left.
+fn paused_pan(
+    app: &mut TestApp,
+) -> (
+    TestAppWindow<ReaderView>,
+    At,
+    lt_core::view_transform::ViewTransform,
+) {
+    let mut window = open(app, DragKeymap::new());
+    let from = view_centre(&mut window);
+    let both = Modifiers {
+        control: true,
+        shift: true,
+        ..NONE
+    };
+    down(&mut window, from, MouseButton::Left, NONE);
+    drag(&mut window, by(from, 30.0, 0.0), MouseButton::Left, NONE);
+    drag(&mut window, by(from, 50.0, 0.0), MouseButton::Left, both);
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    let left = manual(&window);
+    (window, from, left)
+}
+
+#[test]
+fn a_paused_pan_does_not_resume_after_a_quarter_turn_or_an_overlay_without_a_pointer_move() {
+    // A quarter turn.
+    let mut app = TestApp::new();
+    let (mut window, from, _) = paused_pan(&mut app);
+    window.simulate_keystroke("shift-]");
+    let turned = manual(&window);
+    drag(&mut window, by(from, 80.0, 0.0), MouseButton::Left, NONE);
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    assert_eq!(manual(&window), turned, "the pan did not take up again");
+    up(&mut window, by(from, 80.0, 0.0), MouseButton::Left);
+
+    // A palette that opens and closes while the pointer stays where it is.
+    let mut app = TestApp::new();
+    let (mut window, from, left) = paused_pan(&mut app);
+    window.simulate_keystroke("ctrl-shift-p");
+    settle(&mut app, &mut window);
+    assert!(window.read(|view, _| view.palette_open()));
+    window.simulate_keystroke("escape");
+    settle(&mut app, &mut window);
+    assert!(!window.read(|view, _| view.palette_open()));
+    drag(&mut window, by(from, 80.0, 0.0), MouseButton::Left, NONE);
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    assert_eq!(manual(&window), left);
+    up(&mut window, by(from, 80.0, 0.0), MouseButton::Left);
+}
+
+#[test]
+fn a_released_paused_pan_leaves_the_next_press_free_to_pan() {
+    let mut app = TestApp::new();
+    let (mut window, from, left) = paused_pan(&mut app);
+    up(&mut window, by(from, 50.0, 0.0), MouseButton::Left);
+    assert_spent(&mut app, &mut window);
+    let scale = scale_factor(&mut window);
+    down(&mut window, from, MouseButton::Left, NONE);
+    drag(&mut window, by(from, 40.0, 0.0), MouseButton::Left, NONE);
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        Some(DragActionId::Move)
+    );
+    assert!(close(
+        manual(&window).offset().x,
+        left.offset().x + 40.0 * scale
+    ));
+    up(&mut window, by(from, 40.0, 0.0), MouseButton::Left);
+}
+
+#[test]
+fn zooming_a_panned_page_down_to_exact_fit_keeps_the_auto_anchor_it_measured() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, DragKeymap::new(), |options| {
+        options.transforms.scale_center = lt_core::view_transform::TransformCenter::Auto;
+    });
+    let from = view_centre(&mut window);
+    // Zoom in to twice the fit, and pan, so the auto anchor is read off a
+    // page with room to travel on both axes.
+    down(&mut window, from, MouseButton::Left, ctrl());
+    drag(&mut window, by(from, 100.0, 0.0), MouseButton::Left, ctrl());
+    up(&mut window, by(from, 100.0, 0.0), MouseButton::Left);
+    down(&mut window, from, MouseButton::Left, NONE);
+    drag(&mut window, by(from, 60.0, 40.0), MouseButton::Left, NONE);
+    up(&mut window, by(from, 60.0, 40.0), MouseButton::Left);
+    let start = geometry(&window);
+    let measured = window.read(|view, _| view.transforms.pan_zoom.auto_zoom_centre(start));
+    // And back down to the fit, which is exactly the view's size on one axis.
+    down(&mut window, from, MouseButton::Left, ctrl());
+    drag(
+        &mut window,
+        by(from, -100.0, 0.0),
+        MouseButton::Left,
+        ctrl(),
+    );
+    up(&mut window, by(from, -100.0, 0.0), MouseButton::Left);
+    let fitted = geometry(&window);
+    let exact = |content: f64, view: f64| (content - view).abs() < 0.005;
+    let (wide, tall) = (
+        exact(fitted.content.width(), fitted.view.width()),
+        exact(fitted.content.height(), fitted.view.height()),
+    );
+    assert!(
+        wide || tall,
+        "the fit fills the view on one axis: {fitted:?}"
+    );
+    let anchor = window.read(|view, _| view.transforms.pan_zoom.auto_zoom_centre(fitted));
+    // That axis can no longer say where the anchor is, so the zoom's own
+    // record decides, and it recorded the one it measured.
+    if wide {
+        assert!(
+            close(anchor.x, measured.x),
+            "{anchor:?} against {measured:?}"
+        );
+    }
+    if tall {
+        assert!(
+            close(anchor.y, measured.y),
+            "{anchor:?} against {measured:?}"
+        );
+    }
+}
