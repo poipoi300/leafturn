@@ -35,6 +35,8 @@ enum Motion {
     #[default]
     Idle,
     Pressed(Point),
+    /// The click is spent, but moving past the distance still drags.
+    Spent(Point),
     Dragging(Point),
 }
 
@@ -140,7 +142,7 @@ impl MouseRecognizer {
         };
         let movement = match self.motion {
             Motion::Idle => return None,
-            Motion::Pressed(start) => {
+            Motion::Pressed(start) | Motion::Spent(start) => {
                 let movement = delta(start);
                 if !(movement.x.abs() > self.drag_distance || movement.y.abs() > self.drag_distance)
                 {
@@ -158,6 +160,15 @@ impl MouseRecognizer {
     /// command. Releasing the buttons then fires no click.
     pub const fn cancel(&mut self) {
         self.motion = Motion::Idle;
+    }
+
+    /// Spends the click of the buttons held now, as NeeView's drag state does
+    /// when a second button joins a press that already moved, while moving
+    /// past the drag distance can still start a drag.
+    pub(crate) const fn spend_click(&mut self) {
+        if let Motion::Pressed(start) = self.motion {
+            self.motion = Motion::Spent(start);
+        }
     }
 
     /// Stops a drag whose target disappeared, preserving a pending click.
@@ -213,6 +224,29 @@ mod tests {
         // The next press is a fresh gesture.
         mouse.press(Button::Right, AT, plain(), 1);
         assert!(mouse.release(Button::Right, plain()).is_some());
+    }
+
+    #[test]
+    fn a_spent_click_fires_nothing_but_can_still_become_a_drag() {
+        let mut mouse = MouseRecognizer::default();
+        mouse.press(Button::Right, AT, plain(), 1);
+        mouse.press(Button::Left, AT, plain(), 1);
+        mouse.spend_click();
+        assert!(!mouse.armed() && !mouse.dragging());
+        assert_eq!(mouse.moved(Point { x: 12.0, y: 10.0 }), None);
+        let delta = mouse.moved(Point { x: 20.0, y: 10.0 }).unwrap();
+        assert_eq!(delta.x, 10.0, "from the press");
+        assert!(mouse.dragging());
+        // A spent click that never drags fires nothing on release.
+        mouse.reset();
+        mouse.press(Button::Right, AT, plain(), 1);
+        mouse.press(Button::Left, AT, plain(), 1);
+        mouse.spend_click();
+        assert_eq!(mouse.release(Button::Left, plain()), None);
+        assert_eq!(mouse.release(Button::Right, plain()), None);
+        // Spending nothing pressed leaves the recogniser idle.
+        mouse.spend_click();
+        assert!(!mouse.armed());
     }
 
     #[test]

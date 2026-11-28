@@ -468,6 +468,13 @@ impl InputRouter {
             }
             return Outcome::Cancelled;
         }
+        if chord && !was_armed {
+            // The right button had already moved on, so as in NeeView the
+            // press moves to the chord's drag state, which fires no click or
+            // double click of its own. Moving past the distance starts it.
+            self.mouse.spend_click();
+            return Outcome::Unbound;
+        }
         let outcome = double.map_or(Outcome::Unbound, |trigger| {
             self.mouse_binding(scene, trigger, Source::Discrete)
         });

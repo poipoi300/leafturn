@@ -2,13 +2,16 @@
 //! window events: the buttons and modifiers that start each, what it does to
 //! the transform, and every way it ends.
 
+use std::{cell::Cell, rc::Rc};
+
 use super::{
     DragSensitivity, ReaderOptions, ReaderView,
+    drag_actions::WindowMover,
     tests::{indices, page},
 };
 use gpui_kit::{
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestApp, TestAppWindow,
-    point, px,
+    Window, point, px,
 };
 use lt_command::{Argument, CommandId};
 use lt_core::{
@@ -286,6 +289,7 @@ fn scale_slider_follows_sensitivity_and_stops_at_the_zoom_limits() {
         view.set_drag_sensitivity(DragSensitivity {
             scale_slider: 0.5,
             angle_slider: 1.0,
+            ..DragSensitivity::default()
         });
     });
     let before = manual(&window).scale();
@@ -303,6 +307,7 @@ fn scale_slider_follows_sensitivity_and_stops_at_the_zoom_limits() {
         view.set_drag_sensitivity(DragSensitivity {
             scale_slider: 50.0,
             angle_slider: 1.0,
+            ..DragSensitivity::default()
         });
     });
     let kept = manual(&window).scale();
@@ -507,6 +512,7 @@ fn angle_slider_turns_with_sideways_movement_and_sensitivity() {
         view.set_drag_sensitivity(DragSensitivity {
             scale_slider: 1.0,
             angle_slider: 2.0,
+            ..DragSensitivity::default()
         });
     });
     down(&mut window, from, MouseButton::Left, both);
@@ -1606,4 +1612,664 @@ fn zooming_a_panned_page_down_to_exact_fit_keeps_the_auto_anchor_it_measured() {
             "{anchor:?} against {measured:?}"
         );
     }
+}
+
+fn base_keys() -> DragKeymap {
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::BaseScale, key("Ctrl+MiddleButton"));
+    keys.bind(DragActionId::BaseScaleSlider, key("Alt+MiddleButton"));
+    keys.bind(DragActionId::MoveScale, key("Shift+MiddleButton"));
+    keys
+}
+
+fn base_scale(window: &TestAppWindow<ReaderView>) -> f64 {
+    window.read(|view, _| view.book_setting().base_scale)
+}
+
+fn content(window: &TestAppWindow<ReaderView>) -> Rect {
+    geometry(window).content
+}
+
+fn same_rect(left: Rect, right: Rect) -> bool {
+    close(left.min.x, right.min.x)
+        && close(left.min.y, right.min.y)
+        && close(left.max.x, right.max.x)
+        && close(left.max.y, right.max.y)
+}
+
+#[test]
+fn base_scale_slider_doubles_per_hundred_pixels_and_escape_restores_the_book() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, base_keys());
+    let before = (manual(&window), content(&window));
+    assert_eq!(base_scale(&window), 1.0);
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, 100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        Some(DragActionId::BaseScaleSlider)
+    );
+    assert_eq!(base_scale(&window), 2.0);
+    assert_eq!(manual(&window).scale(), before.0.scale(), "not the zoom");
+    // The frame grows about the view's centre at once, and the next render
+    // lays the page out where the drag already put it.
+    let doubled = content(&window);
+    assert!(close(doubled.width(), before.1.width() * 2.0));
+    assert!(close(doubled.height(), before.1.height() * 2.0));
+    window.draw();
+    assert!(same_rect(content(&window), doubled), "render agrees");
+    drag(
+        &mut window,
+        by(from, -100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert!(close(base_scale(&window), 0.5));
+    up(&mut window, by(from, -100.0, 0.0), MouseButton::Middle);
+    assert_spent(&mut app, &mut window);
+    assert!(close(base_scale(&window), 0.5), "release keeps it");
+    let kept = (manual(&window), content(&window));
+
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(&mut window, by(from, 80.0, 0.0), MouseButton::Middle, alt());
+    assert!(base_scale(&window) > 0.5);
+    window.simulate_keystroke("escape");
+    assert_eq!(base_scale(&window), 0.5, "Escape puts back the base scale");
+    assert_eq!(manual(&window), kept.0);
+    window.draw();
+    assert!(same_rect(content(&window), kept.1));
+    drag(
+        &mut window,
+        by(from, 300.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert_eq!(base_scale(&window), 0.5, "the drag does not resume");
+    up(&mut window, by(from, 300.0, 0.0), MouseButton::Middle);
+    assert_spent(&mut app, &mut window);
+}
+
+#[test]
+fn base_scale_follows_the_pointers_distance_from_the_centre() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, base_keys());
+    let from = view_centre(&mut window);
+    let start = by(from, 100.0, 0.0);
+    down(&mut window, start, MouseButton::Middle, ctrl());
+    drag(
+        &mut window,
+        by(from, 200.0, 0.0),
+        MouseButton::Middle,
+        ctrl(),
+    );
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        Some(DragActionId::BaseScale)
+    );
+    assert!(close(base_scale(&window), 2.0));
+    drag(
+        &mut window,
+        by(from, 0.0, 50.0),
+        MouseButton::Middle,
+        ctrl(),
+    );
+    assert!(
+        close(base_scale(&window), 0.5),
+        "twice as near, from any side"
+    );
+    up(&mut window, by(from, 0.0, 50.0), MouseButton::Middle);
+    assert_spent(&mut app, &mut window);
+    assert!(close(base_scale(&window), 0.5));
+
+    // Pressed too near the centre to measure from, the sweep starts again
+    // from where the pointer goes.
+    let near = by(from, 10.0, 0.0);
+    down(&mut window, near, MouseButton::Middle, ctrl());
+    drag(
+        &mut window,
+        by(from, 20.0, 0.0),
+        MouseButton::Middle,
+        ctrl(),
+    );
+    assert!(close(base_scale(&window), 0.5), "nothing to measure yet");
+    drag(
+        &mut window,
+        by(from, 40.0, 0.0),
+        MouseButton::Middle,
+        ctrl(),
+    );
+    assert!(close(base_scale(&window), 0.5), "that is the new start");
+    drag(
+        &mut window,
+        by(from, 160.0, 0.0),
+        MouseButton::Middle,
+        ctrl(),
+    );
+    assert!(close(base_scale(&window), 0.5 * 4.0));
+    up(&mut window, by(from, 160.0, 0.0), MouseButton::Middle);
+}
+
+#[test]
+fn base_scale_slider_follows_sensitivity_and_stays_a_positive_number() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, base_keys());
+    window.update(|view, _, _| {
+        view.set_drag_sensitivity(DragSensitivity {
+            base_scale_slider: 0.5,
+            ..DragSensitivity::default()
+        });
+    });
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, 200.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert!(close(base_scale(&window), 2.0), "half the rate");
+    up(&mut window, from, MouseButton::Middle);
+
+    window.update(|view, _, _| {
+        view.set_drag_sensitivity(DragSensitivity {
+            base_scale_slider: 50.0,
+            ..DragSensitivity::default()
+        });
+    });
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(&mut window, by(from, 50.0, 0.0), MouseButton::Middle, alt());
+    assert!(close(base_scale(&window), 4.0), "capped at 2.0");
+    drag(
+        &mut window,
+        by(from, 5000.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert_eq!(base_scale(&window), ZOOM_LIMITS.1 * 1.0);
+    drag(
+        &mut window,
+        by(from, -5000.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    let smallest = base_scale(&window);
+    assert!(smallest > 0.0 && smallest.is_finite(), "{smallest}");
+    assert!(close(smallest, 0.00098));
+    window.draw();
+    assert!(content(&window).width() > 0.0);
+    up(&mut window, from, MouseButton::Middle);
+}
+
+#[test]
+fn base_scale_does_not_depend_on_how_finely_the_pointer_moves() {
+    let mut results = Vec::new();
+    for fine in [false, true] {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, base_keys());
+        let from = view_centre(&mut window);
+        down(&mut window, from, MouseButton::Middle, alt());
+        if fine {
+            for x in 1..=137 {
+                drag(
+                    &mut window,
+                    by(from, x as f32, 0.0),
+                    MouseButton::Middle,
+                    alt(),
+                );
+            }
+        } else {
+            drag(
+                &mut window,
+                by(from, 137.0, 0.0),
+                MouseButton::Middle,
+                alt(),
+            );
+        }
+        up(&mut window, by(from, 137.0, 0.0), MouseButton::Middle);
+        results.push((base_scale(&window), manual(&window), content(&window)));
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn going_back_to_the_start_puts_the_base_scale_back_exactly() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, base_keys());
+    let from = view_centre(&mut window);
+    let before = (manual(&window), content(&window));
+    down(&mut window, from, MouseButton::Middle, alt());
+    for step in (1..=90_u16).chain((0..90).rev()) {
+        drag(
+            &mut window,
+            by(from, f32::from(step), 0.0),
+            MouseButton::Middle,
+            alt(),
+        );
+    }
+    assert_eq!(base_scale(&window), 1.0);
+    assert_eq!(manual(&window), before.0);
+    assert!(same_rect(content(&window), before.1));
+    up(&mut window, from, MouseButton::Middle);
+}
+
+#[test]
+fn a_base_scale_drag_zooms_about_the_scale_centre_of_the_cursor() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, base_keys(), |options| {
+        options.transforms.scale_center = lt_core::view_transform::TransformCenter::Cursor;
+    });
+    let scale = scale_factor(&mut window);
+    let from = view_centre(&mut window);
+    let pivot = by(from, 120.0, 40.0);
+    let before = content(&window);
+    down(&mut window, pivot, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(pivot, 100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert!(close(base_scale(&window), 2.0));
+    let after = content(&window);
+    let (px_, py_) = (
+        f64::from(f32::from(pivot.x)) * scale,
+        f64::from(f32::from(pivot.y)) * scale,
+    );
+    // The point under the cursor stays under it, to the device pixel the
+    // transform keeps its offset on.
+    let expect = |from: f64, pivot: f64| pivot + (from - pivot) * 2.0;
+    assert!((after.min.x - expect(before.min.x, px_)).abs() <= 1.0);
+    assert!((after.min.y - expect(before.min.y, py_)).abs() <= 1.0);
+    window.draw();
+    assert!(same_rect(content(&window), after), "render agrees");
+    up(&mut window, by(pivot, 100.0, 0.0), MouseButton::Middle);
+}
+
+#[test]
+fn a_disabled_base_scale_still_changes_the_setting_but_not_the_page() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, base_keys(), |options| {
+        options.stretch.base_scale_enabled = false;
+    });
+    let before = (manual(&window), content(&window));
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, 100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert_eq!(base_scale(&window), 2.0, "NeeView sets it either way");
+    assert_eq!(manual(&window), before.0);
+    window.draw();
+    assert!(same_rect(content(&window), before.1), "nothing to show yet");
+    window.simulate_keystroke("escape");
+    assert_eq!(base_scale(&window), 1.0);
+    up(&mut window, from, MouseButton::Middle);
+    assert_spent(&mut app, &mut window);
+}
+
+#[test]
+fn a_command_in_the_middle_of_a_base_scale_drag_keeps_its_work() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, base_keys());
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, 100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert_eq!(base_scale(&window), 2.0);
+    run(&mut window, CommandId::ToggleStripMode);
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    assert_eq!(base_scale(&window), 2.0, "the command keeps it");
+    window.simulate_keystroke("escape");
+    assert_eq!(base_scale(&window), 2.0, "Escape cannot undo the command");
+    drag(
+        &mut window,
+        by(from, 300.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert_eq!(base_scale(&window), 2.0, "the drag does not resume");
+    up(&mut window, by(from, 300.0, 0.0), MouseButton::Middle);
+}
+
+#[test]
+fn a_second_button_ends_a_base_scale_drag_and_puts_the_base_scale_back() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, base_keys());
+    let from = view_centre(&mut window);
+    let before = (manual(&window), content(&window));
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, 100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    assert_eq!(base_scale(&window), 2.0);
+    down(&mut window, by(from, 100.0, 0.0), MouseButton::Left, alt());
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    assert_eq!(base_scale(&window), 1.0);
+    assert_eq!(manual(&window), before.0);
+    window.draw();
+    assert!(same_rect(content(&window), before.1));
+    up(&mut window, from, MouseButton::Left);
+    up(&mut window, from, MouseButton::Middle);
+    assert_spent(&mut app, &mut window);
+}
+
+#[test]
+fn a_base_scale_drag_zooms_the_page_within_the_movement_constraint() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, base_keys(), |options| {
+        options.transforms.movement = MovementConstraint::Snap;
+    });
+    let from = view_centre(&mut window);
+    let view = geometry(&window).view;
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, 100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    let grown = content(&window);
+    // A page that fills more than the view cannot leave a gap at its edge.
+    assert!(grown.min.x <= view.min.x + 1.0 || grown.width() <= view.width() + 1.0);
+    drag(
+        &mut window,
+        by(from, -100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    window.draw();
+    up(&mut window, from, MouseButton::Middle);
+}
+
+/// Zooms the page in with `ScaleSlider`, so it is larger than the view.
+fn zoom_in(window: &mut TestAppWindow<ReaderView>, from: At) {
+    down(window, from, MouseButton::Left, ctrl());
+    drag(window, by(from, 300.0, 0.0), MouseButton::Left, ctrl());
+    up(window, by(from, 300.0, 0.0), MouseButton::Left);
+}
+
+#[test]
+fn move_scale_pans_faster_the_larger_the_page_is_against_the_view() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, base_keys());
+    let scale = scale_factor(&mut window);
+    let from = view_centre(&mut window);
+    // A page smaller than the view pans one for one.
+    let before = manual(&window).offset();
+    down(&mut window, from, MouseButton::Middle, shift());
+    drag(
+        &mut window,
+        by(from, 20.0, -10.0),
+        MouseButton::Middle,
+        shift(),
+    );
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        Some(DragActionId::MoveScale)
+    );
+    let panned = manual(&window).offset();
+    let small = geometry(&window);
+    let fit = (small.content.width() / small.view.width())
+        .max(small.content.height() / small.view.height());
+    let rate = fit.max(1.0);
+    assert!(close(panned.x, before.x + 20.0 * scale * rate));
+    assert!(close(panned.y, before.y - 10.0 * scale * rate));
+    up(&mut window, by(from, 20.0, -10.0), MouseButton::Middle);
+    assert_spent(&mut app, &mut window);
+
+    zoom_in(&mut window, from);
+    let big = geometry(&window);
+    let ratio =
+        (big.content.width() / big.view.width()).max(big.content.height() / big.view.height());
+    assert!(ratio > 2.0, "the page is larger than the view: {ratio}");
+    let before = manual(&window).offset();
+    down(&mut window, from, MouseButton::Middle, shift());
+    drag(
+        &mut window,
+        by(from, 12.0, 0.0),
+        MouseButton::Middle,
+        shift(),
+    );
+    let moved = manual(&window).offset().x - before.x;
+    assert!(close(moved, 12.0 * scale * ratio), "{moved} for {ratio}");
+    // The next move is at the ratio of the page when the drag began.
+    drag(
+        &mut window,
+        by(from, 15.0, 0.0),
+        MouseButton::Middle,
+        shift(),
+    );
+    let moved = manual(&window).offset().x - before.x;
+    assert!(close(moved, 15.0 * scale * ratio), "{moved} for {ratio}");
+
+    // Escape ends the pan where it is, as for `Move`.
+    window.simulate_keystroke("escape");
+    drag(
+        &mut window,
+        by(from, 25.0, 0.0),
+        MouseButton::Middle,
+        shift(),
+    );
+    assert!(close(
+        manual(&window).offset().x - before.x,
+        15.0 * scale * ratio
+    ));
+    up(&mut window, by(from, 25.0, 0.0), MouseButton::Middle);
+}
+
+#[test]
+fn move_scale_follows_sensitivity_and_never_goes_below_the_pointer() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, base_keys());
+    let scale = scale_factor(&mut window);
+    let from = view_centre(&mut window);
+    zoom_in(&mut window, from);
+    let big = geometry(&window);
+    let ratio =
+        (big.content.width() / big.view.width()).max(big.content.height() / big.view.height());
+    for (sensitivity, rate) in [
+        (0.5, ratio * 0.5),
+        (2.0, ratio * 2.0),
+        (0.0, 1.0),
+        (50.0, ratio * 2.0),
+    ] {
+        window.update(|view, _, _| {
+            view.set_drag_sensitivity(DragSensitivity {
+                move_scale: sensitivity,
+                ..DragSensitivity::default()
+            });
+        });
+        let before = manual(&window).offset().x;
+        down(&mut window, from, MouseButton::Middle, shift());
+        drag(
+            &mut window,
+            by(from, 10.0, 0.0),
+            MouseButton::Middle,
+            shift(),
+        );
+        let moved = manual(&window).offset().x - before;
+        assert!(
+            close(moved, 10.0 * scale * rate.max(1.0)),
+            "{sensitivity}: {moved} against {rate}"
+        );
+        up(&mut window, by(from, 10.0, 0.0), MouseButton::Middle);
+    }
+}
+
+/// Counts the native window moves it is asked for.
+struct Recorder(Rc<Cell<usize>>);
+
+impl WindowMover for Recorder {
+    fn start(&mut self, _: &Window) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+fn recorded(window: &mut TestAppWindow<ReaderView>) -> Rc<Cell<usize>> {
+    let count = Rc::new(Cell::new(0));
+    let mover = Rc::clone(&count);
+    window.update(move |view, _, _| view.set_window_mover(Box::new(Recorder(mover))));
+    count
+}
+
+fn held(window: &mut TestAppWindow<ReaderView>, at: At, button: MouseButton) {
+    window.simulate_event(MouseMoveEvent {
+        position: at,
+        pressed_button: Some(button),
+        modifiers: NONE,
+    });
+    window.draw();
+}
+
+#[test]
+fn right_then_left_before_a_stroke_moves_the_window_and_touches_nothing_else() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, DragKeymap::new());
+    let moves = recorded(&mut window);
+    let before = (manual(&window), content(&window), base_scale(&window));
+    let from = centre();
+    down(&mut window, from, MouseButton::Right, NONE);
+    // Past the click distance and short of a stroke.
+    let near = by(from, 6.0, 0.0);
+    held(&mut window, near, MouseButton::Right);
+    down(&mut window, near, MouseButton::Left, NONE);
+    assert_eq!(moves.get(), 0, "it waits for the pointer to move");
+    held(&mut window, by(near, 30.0, 20.0), MouseButton::Left);
+    assert_eq!(moves.get(), 1, "the platform is handed the window once");
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        None,
+        "no session is left running"
+    );
+    held(&mut window, by(near, 60.0, 40.0), MouseButton::Left);
+    assert_eq!(moves.get(), 1);
+    // The platform swallows both releases, and the pointer comes back with
+    // nothing held. Nothing is stuck, and the next click is a plain one.
+    window.simulate_event(MouseMoveEvent {
+        position: from,
+        pressed_button: None,
+        modifiers: NONE,
+    });
+    assert!(window.read(|view, _| view.input.held().is_empty()));
+    assert_eq!(
+        (manual(&window), content(&window), base_scale(&window)),
+        before
+    );
+    down(&mut window, from, MouseButton::Left, NONE);
+    up(&mut window, from, MouseButton::Left);
+    settle(&mut app, &mut window);
+    assert_ne!(shown(&window), [START], "the click turned the page");
+    assert_eq!(moves.get(), 1);
+}
+
+#[test]
+fn left_then_right_is_the_same_window_move() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, DragKeymap::new());
+    let moves = recorded(&mut window);
+    let from = centre();
+    down(&mut window, from, MouseButton::Left, NONE);
+    down(&mut window, from, MouseButton::Right, NONE);
+    held(&mut window, by(from, 30.0, 0.0), MouseButton::Right);
+    assert_eq!(moves.get(), 1);
+    up(&mut window, by(from, 30.0, 0.0), MouseButton::Right);
+    up(&mut window, by(from, 30.0, 0.0), MouseButton::Left);
+    assert_spent(&mut app, &mut window);
+}
+
+#[test]
+fn a_left_press_after_a_stroke_is_drawn_does_not_move_the_window() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, DragKeymap::new());
+    let moves = recorded(&mut window);
+    let from = centre();
+    down(&mut window, from, MouseButton::Right, NONE);
+    held(&mut window, by(from, 80.0, 0.0), MouseButton::Right);
+    down(&mut window, by(from, 80.0, 0.0), MouseButton::Left, NONE);
+    held(&mut window, by(from, 140.0, 30.0), MouseButton::Left);
+    assert_eq!(moves.get(), 0);
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    up(&mut window, by(from, 140.0, 30.0), MouseButton::Left);
+    up(&mut window, by(from, 140.0, 30.0), MouseButton::Right);
+    assert_eq!(moves.get(), 0);
+    assert!(window.read(|view, _| view.input.held().is_empty()));
+}
+
+#[test]
+fn the_window_does_not_move_while_fullscreen_or_maximized_or_from_the_toolbar() {
+    use super::window_commands::Chrome;
+
+    struct Maximized;
+    impl Chrome for Maximized {
+        fn maximized(&self, _: &Window) -> bool {
+            true
+        }
+        fn toggle_maximized(&mut self, _: &mut Window) {}
+    }
+
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, DragKeymap::new());
+    let moves = recorded(&mut window);
+    let both_buttons = |window: &mut TestAppWindow<ReaderView>, from: At| {
+        down(window, from, MouseButton::Left, NONE);
+        down(window, from, MouseButton::Right, NONE);
+        held(window, by(from, 30.0, 0.0), MouseButton::Right);
+        up(window, by(from, 30.0, 0.0), MouseButton::Right);
+        up(window, by(from, 30.0, 0.0), MouseButton::Left);
+    };
+    window.update(|view, _, _| view.chrome = Box::new(Maximized));
+    both_buttons(&mut window, centre());
+    assert_eq!(moves.get(), 0, "maximized");
+    assert_spent(&mut app, &mut window);
+    window.update(|view, window, _| {
+        view.chrome = Box::new(super::window_commands::NativeChrome);
+        window.toggle_fullscreen();
+    });
+    both_buttons(&mut window, centre());
+    assert_eq!(moves.get(), 0, "fullscreen");
+    window.update(|_, window, _| window.toggle_fullscreen());
+    assert_eq!(moves.get(), 0);
+    both_buttons(&mut window, centre());
+    assert_eq!(moves.get(), 1, "a normal window");
+}
+
+#[test]
+fn the_dragged_base_scale_survives_the_next_published_frame() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, base_keys());
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Middle, alt());
+    drag(
+        &mut window,
+        by(from, 100.0, 0.0),
+        MouseButton::Middle,
+        alt(),
+    );
+    up(&mut window, by(from, 100.0, 0.0), MouseButton::Middle);
+    assert_eq!(base_scale(&window), 2.0);
+    let wide = content(&window).width();
+    run(&mut window, CommandId::NextPage);
+    settle(&mut app, &mut window);
+    assert_ne!(shown(&window), [START], "the page turned");
+    assert_eq!(base_scale(&window), 2.0, "the loader's old value is not it");
+    assert!(
+        content(&window).width() > wide * 0.99,
+        "the new page is laid out at the base scale"
+    );
 }

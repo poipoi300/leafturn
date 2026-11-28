@@ -1059,6 +1059,30 @@ fn a_drag_without_a_stroke_or_a_scope_change_cannot_rearm_a_click_chord() {
 }
 
 #[test]
+fn a_right_then_left_click_with_no_drag_still_runs_its_click_chord() {
+    // The default window move is the same two buttons, but it needs a drag:
+    // a press and release in place is still `RightButton+LeftClick`.
+    let at = scene(RTL, 0);
+    let mut overrides = Overrides::default();
+    overrides.set(
+        slot(CommandId::BookmarkToggle),
+        vec![bind("RightButton+LeftClick", None)],
+    );
+    let mut input = InputRouter::new(InputSettings::default(), &overrides).unwrap();
+    input.press(at, Button::Right, ORIGIN, none(), 1);
+    assert_eq!(
+        input.press(at, Button::Left, ORIGIN, none(), 1),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        id(input.release(at, Button::Left, none())),
+        CommandId::BookmarkToggle
+    );
+    assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
+    assert_eq!(input.take_drag_events(), []);
+}
+
+#[test]
 fn live_gestures_follow_the_viewer_scope_and_cancel_with_lost_buttons() {
     let at = scene(RTL, 0);
     let mut input = router(Preset::default());

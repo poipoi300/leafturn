@@ -1909,7 +1909,14 @@ impl ReaderView {
         self.loading = false;
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
+            // The loader's settings are the ones the book opened with, and
+            // what it recalled. Once it is open the base scale is the
+            // reader's own, which a drag changes.
+            let base_scale = self.transforms.book.base_scale;
             self.transforms.book.clone_from(&loaded.book);
+            if !opening {
+                self.transforms.book.base_scale = base_scale;
+            }
             if opening {
                 self.follow_opened_effect_profile(loaded.book.effect_profile_id);
             }
@@ -2795,9 +2802,13 @@ impl Render for ReaderView {
                     self.transforms.glide.cancel();
                     self.transforms.slide.cancel();
                 }
-                let map =
-                    self.transforms
-                        .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
+                let map = self.transforms.place(
+                    centre,
+                    automatic,
+                    canvas,
+                    base_scale,
+                    [Some(left_fit), right_fit],
+                );
                 let main_page = match self.transforms.book.read_order {
                     ReadOrder::RightToLeft => right
                         .zip(right_fit)
