@@ -743,7 +743,7 @@ fn hairlines_wide_pens_and_dashes_are_priced_by_their_outlines() {
     let bevel =
         path(r#"stroke="red" stroke-width="3" stroke-linejoin="bevel" stroke-linecap="square""#);
     let nib = Nib::of(bevel.stroke().unwrap(), Transform::identity());
-    assert_eq!((nib.join, nib.cap, nib.density), (3, 3, 0.0));
+    assert_eq!((nib.join, nib.cap, nib.dash_period), (3, 3, 0.0));
     // A hairline costs its steps; the same line two pixels wide costs its
     // outline's edges, and dashed, each dash more.
     let zigzag = |attributes: &str| {

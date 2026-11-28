@@ -2118,3 +2118,140 @@ fn a_pattern_cycle_through_an_inherited_paint_in_a_copy_is_broken() {
     );
     assert_eq!(within(3.0, svg), Some(Ok(())));
 }
+
+#[test]
+fn percentages_resolve_against_the_viewport_they_lie_in() {
+    // A nested `svg` sized as a percentage of its parent, a symbol a `use`
+    // sizes, and an `svg` sized in its own `em`: each viewport makes the
+    // rounded corners of 20 rects arcs of 1e27, which usvg spends 220 ms
+    // converting to curves and the renderer refuses only after another
+    // 180 ms.
+    let rects = r#"<rect width="100%" height="100%" rx="50%"/>"#.repeat(20);
+    for svg in [
+        svg_of(&format!(
+            r#"<svg width="1e28%" height="100%">{rects}</svg>"#
+        )),
+        svg_of(&format!(
+            r##"<defs><symbol id="s">{rects}</symbol></defs><use width="1e27" height="10" href="#s"/>"##
+        )),
+        svg_of(&format!(
+            r#"<svg font-size="1e20" width="1e7em" height="100%">{rects}</svg>"#
+        )),
+    ] {
+        assert_eq!(
+            within(1.0, svg),
+            Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+        );
+    }
+}
+
+#[test]
+fn a_cached_paint_keeps_the_heaviest_context_paint_whatever_converts_it_first() {
+    // usvg converts the group's children before its mask, so the copy
+    // caches `#p2` holding `#p1`'s 400 rects before the mask's 400 rects
+    // each take a copy of it: 160,000 elements. Priced in the survey's
+    // order, the mask came first, while no context paint was known.
+    let rects = |count: usize, fill: &str| format!(r#"<rect fill="{fill}"/>"#).repeat(count);
+    let svg = svg_of(&format!(
+        r##"<defs><pattern id="p1">{}</pattern><pattern id="p2"><rect fill="context-fill"/></pattern><mask id="m">{}</mask><g id="g"><rect fill="url(#p2)"/></g></defs><g mask="url(#m)"><use href="#g" fill="url(#p1)"/></g>"##,
+        rects(400, "black"),
+        rects(400, "url(#p2)"),
+    ));
+    assert_eq!(
+        within(1.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+    );
+}
+
+#[test]
+fn a_copy_reused_shallower_still_counts_its_walks_for_every_level_deeper() {
+    // The leaf is priced first 20 groups down, then copied 2 groups down
+    // into the middle, which 45 copies take 900 groups down: 45,000 rects
+    // whose every attribute in `em` usvg resolves through 900 ancestors.
+    let leaf = r#"<rect width="1em" height="1em"/>"#.repeat(50);
+    let mid = r##"<use href="#leaf"/>"##.repeat(20);
+    refused_in_time(svg_of(&format!(
+        r##"{}<defs><g id="leaf">{leaf}</g><g id="mid">{mid}</g></defs>{}{}"##,
+        deep(20, r##"<use href="#leaf"/>"##),
+        deep(2, r##"<use href="#mid"/>"##),
+        deep(900, &r##"<use href="#mid"/>"##.repeat(45)),
+    )));
+}
+
+#[test]
+fn coordinates_far_beyond_any_canvas_render_without_overflowing() {
+    // Edges past `i64`, a filter region past `i32` and a pattern tile past
+    // `u32` overflowed the plan's arithmetic.
+    let path = r#"<path d="M0 0 L1e20 0 L1e20 10 Z" fill="black"/>"#;
+    let documents = [
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{path}</svg>"#),
+        svg_of(r#"<path d="M0 0 L1e20 0 L1e20 10 Z" filter="blur(1)"/>"#),
+        svg_of(
+            r##"<pattern id="p" width="1e20" height="1e20" patternUnits="userSpaceOnUse"><rect width="1" height="1"/></pattern><rect width="10" height="10" fill="url(#p)"/>"##,
+        ),
+    ];
+    assert_eq!(documents[0].len(), 117);
+    for svg in documents {
+        let mut session = open(&svg).unwrap();
+        match render(session.as_mut(), DecodeTarget::Full) {
+            Ok(_) | Err(ProviderError::LimitExceeded(_)) => {}
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_dash_list_is_counted_for_every_partial_period() {
+    // 5,000 tiny dashes before one long one: each of 600 contours ends
+    // within the first period, after all 5,000 short dashes, 278 MiB.
+    let dashes = format!("{}1e10 1e10", "0.0001 0.0001 ".repeat(5000));
+    let contours: String = (0..600).map(|row| format!("M0 {row} L1 {row} ")).collect();
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><path d="{contours}" stroke="black" stroke-dasharray="{dashes}"/></svg>"#
+    );
+    let mut session = open(&svg).unwrap();
+    assert_eq!(
+        render(session.as_mut(), DecodeTarget::Full).map(|_| ()),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+}
+
+#[test]
+fn every_text_node_resolves_its_span_through_every_ancestor() {
+    // usvg resolves a span for each of 9,500 text nodes through 900
+    // ancestors: 3.5 s, 10 s measured elsewhere.
+    refused_in_time(svg_of(&deep(
+        900,
+        &format!("<text>{}</text>", "a<!-- -->".repeat(9500)),
+    )));
+}
+
+#[test]
+fn filter_functions_resolve_their_lengths_through_every_ancestor() {
+    // Each of 200 rects inherits a list of 500 shadows, before a value
+    // that fails, whose every length in `em` usvg resolves through 900
+    // ancestors: 11 s measured.
+    let list = format!("{}bad()", "drop-shadow(1em 1em 1em) ".repeat(500));
+    refused_in_time(svg_of(&deep(
+        900,
+        &format!(
+            r#"<g filter="{list}">{}</g>"#,
+            r#"<rect filter="inherit"/>"#.repeat(200)
+        ),
+    )));
+}
+
+#[test]
+fn a_rule_is_read_for_its_walks_once_however_many_elements_it_matches() {
+    // Scanning a 10 MB declaration for lengths in `em` for each of 10,000
+    // rects it matches would read 100 GB before the copies were refused.
+    let svg = svg_of(&format!(
+        "<style>rect {{ x-long: {} }}</style>{}",
+        "a".repeat(10 << 20),
+        "<rect/>".repeat(10_000)
+    ));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+    );
+}

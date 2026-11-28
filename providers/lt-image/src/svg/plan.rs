@@ -38,7 +38,9 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use lt_format_api::{Limit, ProviderError};
-use resvg::tiny_skia::{NonZeroRect, Path as PathData, PathSegment, Point, Rect, Transform};
+use resvg::tiny_skia::{
+    IntRect, NonZeroRect, Path as PathData, PathSegment, Point, Rect, Transform,
+};
 use resvg::usvg::{
     ClipPath, Fill, Group, Image, ImageKind, LineCap, LineJoin, Mask, Node, Paint, Path, Pattern,
     Stroke, filter,
@@ -64,6 +66,10 @@ const DASH_BYTES: u64 = 512;
 const CURVED_DASH_BYTES: u64 = 4 << 10;
 /// The most dashes tiny-skia makes of a path; past it, it draws none.
 const MAX_DASHES: f32 = 1_000_000.0;
+/// How many times its shortest interval a contour may be before adding
+/// that interval to a single precision distance along it may leave the
+/// distance where it was: the precision's 2^24 steps, halved.
+const DASH_STEPS: f32 = (1 << 23) as f32;
 /// Outline verbs tiny-skia strokes each dash into, besides its sides: a
 /// rectangle's corners, or a curve's offset quads and caps.
 const DASH_VERBS: u64 = 16;
@@ -292,7 +298,10 @@ impl Extent {
     /// `bbox`: two more each way unless a filter region sets it.
     fn layer(bbox: NonZeroRect, filtered: bool) -> Self {
         let pad = if filtered { 0 } else { 2 };
-        let (left, top) = (floor(bbox.x()) - pad, floor(bbox.y()) - pad);
+        let (left, top) = (
+            floor(bbox.x()).saturating_sub(pad),
+            floor(bbox.y()).saturating_sub(pad),
+        );
         let (cols, rows) = (ceil(bbox.width()).max(1), ceil(bbox.height()).max(1));
         Self {
             left,
@@ -539,7 +548,7 @@ impl Walk {
         let outline = verbs
             .saturating_mul(RENDER_VERB_BYTES)
             .saturating_add(STROKE_BYTES);
-        let dashes = dashes(data, stroke);
+        let dashes = dashes(data, stroke)?;
         if dashes == 0 {
             return Ok(outline);
         }
@@ -781,7 +790,7 @@ impl Walk {
         };
         let extent = Extent::covering(device);
         let verbs = self.outline(data, stroke, scope.transform)?;
-        let dashes = dashes(data, stroke);
+        let dashes = dashes(data, stroke)?;
         let pass = scope.pass;
         let draws = pass.draws(bands, extent.top, extent.bottom);
         let edges = if hairline(path, stroke, scope.transform) {
@@ -803,8 +812,14 @@ impl Walk {
             };
             let reach = Extent::covering(device);
             self.edges.begin(
-                (reach.top - nib.tip, reach.bottom + nib.tip),
-                (reach.left - nib.tip, reach.right + nib.tip),
+                (
+                    reach.top.saturating_sub(nib.tip),
+                    reach.bottom.saturating_add(nib.tip),
+                ),
+                (
+                    reach.left.saturating_sub(nib.tip),
+                    reach.right.saturating_add(nib.tip),
+                ),
                 segments(data),
                 pass,
                 bands,
@@ -1039,7 +1054,13 @@ impl Walk {
         let Some(region) = filter.rect().transform(transform) else {
             return Ok(Peak::default());
         };
-        let region = region.to_int_rect();
+        let region = int_rect(region)?;
+        // resvg cuts every primitive's subregion the same way.
+        for primitive in filter.primitives() {
+            if let Some(subregion) = primitive.rect().transform(transform) {
+                int_rect(subregion)?;
+            }
+        }
         // Rounding a shifted layer can add a pixel each way.
         let (width, height) = (
             region.width().saturating_add(1),
@@ -1206,8 +1227,8 @@ struct Nib {
     join: u64,
     /// Edges each end of a dash adds.
     cap: u64,
-    /// Dashes a unit of length holds, none when undashed.
-    density: f32,
+    /// The pattern's length, none when undashed.
+    dash_period: f32,
     /// Dashes a period of the pattern holds.
     period: u64,
     /// Half the pen in user units, and how they map to the device.
@@ -1247,7 +1268,7 @@ impl Nib {
             spike,
             join: join.max(cap),
             cap,
-            density: dash_density(stroke),
+            dash_period: stroke.dasharray().map_or(0.0, |array| array.iter().sum()),
             period: stroke
                 .dasharray()
                 .map_or(0, |array| (array.len() / 2) as u64),
@@ -1314,10 +1335,15 @@ impl Nib {
                 });
             }
         }
-        if self.density <= 0.0 {
+        if self.dash_period <= 0.0 {
             return;
         }
-        let ends = whole((piece.length * self.density).min(MAX_DASHES)).saturating_mul(2);
+        // Each period, a part of one included, holds all its dashes,
+        // however they are spread through it.
+        let ends = whole((piece.length / self.dash_period).min(MAX_DASHES))
+            .saturating_mul(self.period)
+            .min(whole(MAX_DASHES))
+            .saturating_mul(2);
         if ends == 0 {
             return;
         }
@@ -1411,20 +1437,44 @@ fn paint_nanos(paint: &Paint) -> u64 {
 }
 
 /// Dashes tiny-skia cuts `data` into, none when undashed.
-fn dashes(data: &PathData, stroke: &Stroke) -> u64 {
-    if stroke.dasharray().is_none() {
-        return 0;
-    }
-    whole((length(data) * dash_density(stroke)).min(MAX_DASHES))
-}
-
-/// Dashes a unit of length holds, none when undashed.
-fn dash_density(stroke: &Stroke) -> f32 {
+///
+/// tiny-skia gives up dashing once the contours' lengths, at the pattern's
+/// average density, pass a million dashes. Below that, each contour holds
+/// every dash of each period it reaches into, a part of one included,
+/// however unevenly the pattern spreads them: a few long gaps after many
+/// short dashes make many more than the average.
+///
+/// # Errors
+///
+/// [`Limit::Deadline`] for a pattern with an interval too short to move
+/// tiny-skia's single precision distance along a contour, which it would
+/// walk without end.
+fn dashes(data: &PathData, stroke: &Stroke) -> Result<u64, ProviderError> {
     let Some(array) = stroke.dasharray() else {
-        return 0.0;
+        return Ok(0);
     };
     let period: f32 = array.iter().sum();
-    (array.len() / 2) as f32 / period
+    let pairs = (array.len() / 2) as u64;
+    let shortest = array
+        .iter()
+        .copied()
+        .filter(|&interval| interval > 0.0)
+        .fold(f32::INFINITY, f32::min);
+    let (mut average, mut count, mut longest) = (0.0f32, 0u64, 0.0f32);
+    for contour in contour_lengths(data) {
+        #[expect(clippy::cast_precision_loss, reason = "an estimate, as tiny-skia's")]
+        let share = contour * pairs as f32 / period;
+        average += share;
+        count = count.saturating_add(whole(contour / period).saturating_mul(pairs));
+        longest = longest.max(contour);
+    }
+    if average > MAX_DASHES {
+        return Ok(whole(MAX_DASHES));
+    }
+    if shortest * DASH_STEPS < longest {
+        return Err(ProviderError::LimitExceeded(Limit::Deadline));
+    }
+    Ok(count)
 }
 
 /// A float cast as resvg casts it: saturating, nothing for not a number.
@@ -1456,32 +1506,30 @@ fn resolution(transform: Transform) -> f32 {
     }
 }
 
-/// At least the length of every contour: chords of lines, control polygons
+/// At least the length of each contour: chords of lines, control polygons
 /// of curves, and each close back to its start.
-fn length(data: &PathData) -> f32 {
-    let mut length = 0.0f32;
+fn contour_lengths(data: &PathData) -> Vec<f32> {
+    let mut lengths = vec![0.0f32];
     let (mut start, mut at) = (Point::zero(), Point::zero());
-    let mut walk = |to: Point, at: &mut Point| {
-        length += at.distance(to);
-        *at = to;
-    };
     for segment in data.segments() {
-        match segment {
-            PathSegment::MoveTo(to) => (start, at) = (to, to),
-            PathSegment::LineTo(to) => walk(to, &mut at),
-            PathSegment::QuadTo(control, to) => {
-                walk(control, &mut at);
-                walk(to, &mut at);
+        let points = match segment {
+            PathSegment::MoveTo(to) => {
+                (start, at) = (to, to);
+                lengths.push(0.0);
+                continue;
             }
-            PathSegment::CubicTo(first, second, to) => {
-                walk(first, &mut at);
-                walk(second, &mut at);
-                walk(to, &mut at);
-            }
-            PathSegment::Close => walk(start, &mut at),
+            PathSegment::LineTo(to) => [to, to, to],
+            PathSegment::QuadTo(control, to) => [control, to, to],
+            PathSegment::CubicTo(first, second, to) => [first, second, to],
+            PathSegment::Close => [start, start, start],
+        };
+        let length = lengths.last_mut().expect("lengths start with one");
+        for to in points {
+            *length += at.distance(to);
+            at = to;
         }
     }
-    length
+    lengths
 }
 
 /// A count rounded up, nothing when it is not a number.
@@ -1631,7 +1679,28 @@ pub(super) fn raster(kind: &ImageKind) -> Option<Raster> {
 
 /// Bytes of a premultiplied RGBA pixmap.
 fn rgba(width: u32, height: u32) -> u64 {
-    u64::from(width) * u64::from(height) * 4
+    (u64::from(width) * u64::from(height)).saturating_mul(4)
+}
+
+/// `rect` in whole pixels as tiny-skia's `to_int_rect` rounds it, which
+/// panics, and resvg with it, for a box past the reach of an `i32`.
+///
+/// # Errors
+///
+/// [`Limit::Memory`] for such a box, larger than anything drawn.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "mirrors tiny-skia's own saturating cast"
+)]
+fn int_rect(rect: NonZeroRect) -> Result<IntRect, ProviderError> {
+    IntRect::from_xywh(
+        rect.x().floor() as i32,
+        rect.y().floor() as i32,
+        (rect.width().ceil() as u32).max(1),
+        (rect.height().ceil() as u32).max(1),
+    )
+    .ok_or(ProviderError::LimitExceeded(Limit::Memory))
 }
 
 /// Whole pixels as resvg rounds a device length; `as` saturates as there.

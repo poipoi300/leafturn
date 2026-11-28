@@ -156,11 +156,11 @@ impl Bands {
     /// Bands whose top lies strictly between `low` and `high`.
     pub(super) fn tops_between(self, low: i64, high: i64) -> u64 {
         let rows = i64::from(self.rows);
-        let first = low.div_euclid(rows) + 1;
-        let last = (high - 1).div_euclid(rows);
+        let first = low.div_euclid(rows).saturating_add(1);
+        let last = high.saturating_sub(1).div_euclid(rows);
         let first = first.max(0);
         let last = last.min(i64::from(self.count) - 1);
-        u64::try_from(last - first + 1).unwrap_or(0)
+        u64::try_from(last.saturating_sub(first).saturating_add(1)).unwrap_or(0)
     }
 
     /// `rows` times five, the height of a layer's window.
@@ -639,10 +639,15 @@ impl Edges {
         );
         self.count = self.count.saturating_add(run.count);
         let first = Self::index(run.top, self.top, self.cell_rows, self.down);
-        let last = Self::index(run.bottom - 1, self.top, self.cell_rows, self.down);
+        let last = Self::index(
+            run.bottom.saturating_sub(1),
+            self.top,
+            self.cell_rows,
+            self.down,
+        );
         let from = Self::index(run.left, self.left, self.cell_cols, self.across);
         let to = Self::index(
-            run.right.max(run.left + 1) - 1,
+            run.right.max(run.left.saturating_add(1)).saturating_sub(1),
             self.left,
             self.cell_cols,
             self.across,
@@ -720,7 +725,8 @@ impl Edges {
         let height = i64::try_from(rows.div_ceil(strips)).unwrap_or(i64::MAX);
         let mut pairs = 0u64;
         for strip in 0..strips {
-            let from = top + height * i64::try_from(strip).unwrap_or(i64::MAX);
+            let from =
+                top.saturating_add(height.saturating_mul(i64::try_from(strip).unwrap_or(i64::MAX)));
             let to = from.saturating_add(height);
             let drawn = self.pass.rows(self.bands, from, to);
             if drawn == 0 {
@@ -845,7 +851,10 @@ impl Edges {
                 let held = u64::try_from(held).unwrap_or(0);
                 shared = shared.saturating_add(held.saturating_mul(held));
             }
-            let from = self.top + self.cell_rows * i64::try_from(row).unwrap_or(i64::MAX);
+            let from = self.top.saturating_add(
+                self.cell_rows
+                    .saturating_mul(i64::try_from(row).unwrap_or(i64::MAX)),
+            );
             let to = from.saturating_add(self.cell_rows);
             let rows = pass.rows(bands, from, to);
             if rows == 0 {

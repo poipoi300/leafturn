@@ -396,7 +396,8 @@ would hold, and refuses the document as soon as the count passes the credit:
   paints around the `use` standing for `context-fill` within, and counts
   what that builds as usvg collects it. A `use` converts its own clip
   path, mask and filter with its own fill and stroke standing for the
-  context's. A mask, a pattern and what an `feImage` names convert with
+  context's, the size it gives an `svg` it names and the viewport it
+  gives a `symbol`. A mask, a pattern and what an `feImage` names convert with
   the state of what converts them, so `context-fill` within them paints
   with the paint of the `use` or marked shape around, and a nested `svg`
   within them stays sized by the `use` above: through a mask, a filter's
@@ -407,9 +408,15 @@ would hold, and refuses the document as soon as the count passes the credit:
   time it converted it, and copies them wherever it uses it again, with
   any caller or none: 50 rects painting with a pattern that a `use`
   first filled with another had held 167.0 MB against 16.9 MB, and
-  through a `use` within a marker 155.7 MB against 17.3 MB. Each shape
-  painting with its caller's paint is priced with the heaviest paint
-  any such shape has taken so far, if heavier than its own.
+  through a `use` within a marker 155.7 MB against 17.3 MB. usvg converts
+  a group's children before its own clip path, mask and filter, so which
+  caller converts such a resource first follows usvg's order, not the
+  survey's: every shape painting with its caller's paint is counted, and
+  priced once the walk ends at the most any such paint held, in bytes and
+  in each kind it builds, each the most of any, checked against the credit
+  as the count grows. Priced in the survey's order, a mask converted
+  before the `use` whose pattern a pattern within it took had held
+  159.2 MiB against 16.1 MiB.
   A gradient or pattern copies its content for each shape it paints, and a
   clip path, mask or filter is converted again for each element it serves.
   Text copies a span's paints into its chunk and its laid-out span, into
@@ -441,8 +448,10 @@ would hold, and refuses the document as soon as the count passes the credit:
   byte parsed for each stroke, four for each span (10.3 ns measured). 2,000
   paths inheriting a list of 100,000 values held 800 MB after opening 238 KB
   in 4.1 s; they are now refused in 5 ms. A `use` resolves its stroke too,
-  parsing the list and holding it while it converts its copy, so nested
-  copies hold one each: 80 under a list of 50,000 values had held 21.4 MB
+  parsing the list and holding it while it converts its own clip path,
+  mask and filter and its copy, so nested copies hold one each, and holds
+  the state it clones, with that state's list for `context-stroke`, while
+  it converts its own fill and stroke: 80 under a list of 50,000 values had held 21.4 MB
   against 17.6 MB. Every state usvg clones for what it converts within,
   at a nested `svg`, a resource or what an `feImage` names, holds a copy
   of the list of the stroke `context-stroke` stands for, a marked
@@ -452,7 +461,15 @@ would hold, and refuses the document as soon as the count passes the credit:
   larger its radii. The survey counts them with kurbo's own formula before
   anything converts them, and refuses an arc of more than 1,024 curves: a
   circle of radius 10^30 would become 149,502 verbs, and svgtypes buffers a
-  path's arc quadratically in its curves.
+  path's arc quadratically in its curves. A percentage resolves against
+  the viewport it lies in: the largest view box or size the XML states,
+  raised at each nested `svg` and each `symbol` a `use` sizes, to its
+  view box and its size, which may be a percentage of the viewport around
+  or in its own `em`, and in a resource to its caller's; a stroke width
+  or spacing written as a percentage resolves again there. A nested `svg`
+  10^28 % wide, a symbol a `use` made 10^27 wide and an `svg` 10^7 em
+  wide at a font size of 10^20 had each made 20 rounded rects arcs usvg
+  took 220 ms to convert, past what the renderer then refused.
 - **Strokes.** usvg strokes every stroked path to measure it, and strokes it
   again in absolute coordinates when its transform rotates or skews. The
   survey counts the outline by stroking the same geometry a segment at a time
@@ -546,11 +563,16 @@ would hold, and refuses the document as soon as the count passes the credit:
   `feMergeNode` elements, and each input name is compared with every
   earlier result of its length byte by byte, at 8 bytes a nanosecond: a
   merge of 400 groups had held 201.6 MB against 20.8 MB. A primitive
-  without a `result` is named `result` and its number, counted from 1.
-  A gradient's stops are converted at every conversion, and one that
-  comes out a color is never cached: usvg removes the middle of every
-  three stops with equal offsets one at a time, moving every stop after
-  it, at 4 moves a nanosecond. 80,000 such stops for 100 `use` elements
+  without a `result` is named `result` and the next number of a count
+  from 1 every primitive advances, skipping the names given, and an
+  input naming it finds it. A gradient's stops are converted at every
+  conversion, and one that comes out a color is never cached: usvg
+  removes the middle of three stops with equal offsets one at a time,
+  the first then compared with the two after the one removed, moving
+  every stop after it, at 4 moves a nanosecond. Offsets are equal as
+  float-cmp compares them, of one sign and within four units of the last
+  place, the zeros equal: 64 alternating offsets of 0 and 10^-45 lose
+  62. 80,000 such stops for 100 `use` elements
   had taken 21.2 s. usvg then collects its tree's clip
   paths, masks, filters, linear and radial gradients and patterns into a
   list of each kind, comparing each one its tree holds with those
@@ -655,7 +677,21 @@ would hold, and refuses the document as soon as the count passes the credit:
   `inherit`, at 32 ns a level (18 measured). The survey counts each at
   the element's level in usvg's tree, a copy's under its `use`, a
   resource's where the XML holds it, and counts a copy priced shallower
-  again for each level deeper it is reused. Before, 50,000 rects 900
+  again for each level deeper it is reused, keeping what it takes for
+  each level toward the copy holding it; a resource, a marker placed
+  again and what an `feImage` names lie where the XML holds them and keep
+  nothing toward it. A copy first priced 20 groups down, reused 2 down
+  within one 45 copies took 900 down, had run 12.5 s. Each text node of a
+  text element resolves its span through every ancestor, some 30 walks,
+  at 1,024 ns a level (about 1.2 µs measured), and holds a span of 1,024
+  bytes (808 measured): 9,500 text nodes 900 groups down had taken 10 s.
+  Each length in `em` or `ex` of a filter function, and a shadow without
+  a colour, walks every ancestor at every conversion of the list, up to a
+  value that fails too: 200 rects inheriting 500 shadows 900 groups down
+  had taken 11 s. A stop of `currentColor` looks for its colour through
+  every ancestor, at 32 ns a level. A rule's walks are counted once for
+  the sheet: scanning a 10 MB declaration for each element it matched
+  would read 100 GB. Before, 50,000 rects 900
   groups deep took 9.4 s; 2,000 rects there under a dash list of 100 in
   `em` 6.7 s; 2,000 one-glyph chunks under 400 spans shifted by `1em`
   21.2 s; and 300 copies of 100 rects inheriting 20 properties 13.3 s. A
@@ -896,7 +932,14 @@ its header as a counting allocator measured each decoder
 
 Every path is filled and stroked whole, and the plan counts the stroke
 outline at the device's resolution by stroking it a segment at a time, once
-per path and resolution, with each dash priced as measured. Bands are as
+per path and resolution, with each dash priced as measured. A dash list
+is counted for each contour as tiny-skia cuts it: each period the contour
+holds, the last one partly, with every dash of the list, so one long dash
+after many short ones hides none of them. 600 contours each ending after
+5,000 dashes of 0.0001 before one of 10^10 had held 278 MiB against 3 MiB.
+A list whose shortest dash is under 2^-23 of the longest contour, where
+tiny-skia's distance in `f32` stops advancing, is refused as taking too
+long. Bands are as
 tall as the band and its layers allow
 within 32 MiB, beside 96 MiB for the render's tiles, filters, rasters and
 outlines. When the windows below need taller bands, a render takes the
@@ -922,7 +965,10 @@ pixels outside the band, but three cuts change the image:
 The last band renders as many rows as the others, past the target's bottom,
 so that every band fits its layers to the same windows. When no band height
 within memory meets these needs, the render is refused for memory rather
-than drawn wrong or left to panic.
+than drawn wrong or left to panic. Coordinates past `i64` saturate in the
+plan's edges and pixel sizes, and a filter region or subregion no `i32`
+rectangle holds is refused for memory: a 117-byte path to 10^20 had
+panicked in a debug build.
 
 resvg renders the whole tree once per band and culls nothing. The second
 walk charges each piece of work once for every band that does it. A row of
@@ -1048,7 +1094,7 @@ rendered in 0.07 s and was priced at 15 s.
   The survey counts none of that time, which grows as elements times the
   value's length.
 - Each shape painting with its caller's paint is priced with the
-  heaviest such paint taken anywhere so far, and what a `use` converts
+  heaviest such paint taken anywhere in the document, and what a `use` converts
   for its own paint is priced whole each time and counted as collected:
   documents mixing heavy context paint with many such shapes or `use`
   elements may be refused although usvg holds less.

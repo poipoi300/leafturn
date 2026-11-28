@@ -64,9 +64,9 @@ fn elements(count: u64) -> u64 {
     count * ELEMENT_BYTES
 }
 
-/// What each span keeps of usvg's default family list, Times New Roman
-/// alone.
-const DEFAULT_LIST: u64 = NAME_BYTES + "Times New Roman".len() as u64;
+/// What each span holds: itself, and its copy of usvg's default family
+/// list, Times New Roman alone.
+const DEFAULT_SPAN: u64 = SPAN_BYTES + NAME_BYTES + "Times New Roman".len() as u64;
 
 /// What usvg copies for a declaration of `value` onto one element.
 fn copy(value: &str) -> u64 {
@@ -207,7 +207,7 @@ fn paints_are_copied_per_shape_and_per_span_as_usvg_cascades_them() {
     // With no faces usvg keeps a text's paint only in its chunks, here one.
     assert_eq!(
         painted(r#"<text fill="url(#p)">abcd</text>"#),
-        Ok(elements(1 + 3) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_LIST + text_nodes(&["abcd"]))
+        Ok(elements(1 + 3) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_SPAN + text_nodes(&["abcd"]))
     );
     // A gradient copies its stops, or its template's.
     let gradients = r##"<defs><linearGradient id="g"><stop/><stop/></linearGradient>
@@ -493,7 +493,7 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
         text("<text>abab</text>"),
         Ok(elements(2)
             + 4 * CLUSTER_BYTES
-            + DEFAULT_LIST
+            + DEFAULT_SPAN
             + 2 * (a + b)
             + drawn
             + text_nodes(&["abab"]))
@@ -504,14 +504,14 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
         text("<text>ab<tspan>ba</tspan></text>"),
         Ok(elements(3)
             + 4 * CLUSTER_BYTES
-            + 2 * DEFAULT_LIST
+            + 2 * DEFAULT_SPAN
             + 2 * (a + b)
             + drawn
             + text_nodes(&["ab", "ba"]))
     );
     assert_eq!(
         text("<text><a>ab</a></text>"),
-        Ok(elements(3) + 2 * CLUSTER_BYTES + DEFAULT_LIST + a + b + drawn + text_nodes(&["ab"]))
+        Ok(elements(3) + 2 * CLUSTER_BYTES + DEFAULT_SPAN + a + b + drawn + text_nodes(&["ab"]))
     );
     // What no face has is drawn as the family's `.notdef`, a square.
     let notdef = 5 * OUTLINE_SEGMENT_BYTES;
@@ -520,7 +520,7 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
         Ok(elements(2)
             + TEXT_BYTES
             + CLUSTER_BYTES
-            + DEFAULT_LIST
+            + DEFAULT_SPAN
             + notdef
             + GLYPH_BYTES
             + notdef
@@ -531,7 +531,7 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
     // outside `text`, nothing at all.
     assert_eq!(
         price_of("<text>abab</text>"),
-        Ok(elements(2) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_LIST + text_nodes(&["abab"]))
+        Ok(elements(2) + TEXT_BYTES + 4 * CLUSTER_BYTES + DEFAULT_SPAN + text_nodes(&["abab"]))
     );
     assert_eq!(text("<tspan>ab</tspan><a>ab</a>"), Ok(elements(3)));
     // A text path holds another copy of the path it follows.
@@ -543,7 +543,7 @@ fn text_holds_its_clusters_outlines_cached_glyphs_and_shaping() {
         Ok(elements(4)
             + 2 * 3 * POINT_BYTES
             + 2 * CLUSTER_BYTES
-            + DEFAULT_LIST
+            + DEFAULT_SPAN
             + a
             + b
             + drawn
@@ -2550,4 +2550,183 @@ fn a_merge_reads_only_the_children_usvg_keeps() {
     };
     assert_eq!(merged("<style/><style/><style/>"), merged(""));
     assert!(merged("<feMergeNode/>") > merged(""));
+}
+
+#[test]
+fn the_captured_paint_keeps_the_most_of_each_count_and_its_bytes() {
+    let text = document("");
+    let document = parsed(&text);
+    let mut survey = surveying(&document);
+    let mut clipped = [0; COUNTS];
+    clipped[Collected::ClipPath as usize] = 5;
+    let mut masked = [0; COUNTS];
+    masked[Collected::Mask as usize] = 2;
+    survey.capture(1000, masked).unwrap();
+    survey.capture(10, clipped).unwrap();
+    let mut both = masked;
+    both[Collected::ClipPath as usize] = 5;
+    assert_eq!(survey.captured, (1000, both));
+    // Each shape painting with its caller's paint is priced at the most.
+    survey.built[DEFERRED] = 3;
+    assert_eq!(survey.priced_callers(), 3000);
+    assert_eq!(survey.built[Collected::ClipPath as usize], 15);
+}
+
+#[test]
+fn shapes_painting_with_their_callers_paint_are_priced_whatever_the_order() {
+    let priced = |body: &str| {
+        price_of(&format!(
+            r##"<defs><pattern id="p1">{}</pattern><pattern id="p2"><rect fill="context-fill"/></pattern><mask id="m">{}</mask><g id="g"><rect fill="url(#p2)"/></g></defs>{body}"##,
+            "<rect/>".repeat(10),
+            r##"<rect fill="url(#p2)"/>"##.repeat(10)
+        ))
+        .unwrap()
+    };
+    let masked = r##"<rect mask="url(#m)"/>"##;
+    let used = |fill: &str| format!(r##"<use href="#g" fill="{fill}"/>"##);
+    let first = priced(&format!("{masked}{}", used("url(#p1)")));
+    assert_eq!(first, priced(&format!("{}{masked}", used("url(#p1)"))));
+    // Each of the mask's ten shapes and the copy's one takes a copy of
+    // `#p1`, whichever converts `#p2` first.
+    assert!(first - priced(&format!("{masked}{}", used("none"))) >= 11 * elements(10));
+}
+
+#[test]
+fn stop_offsets_are_equal_within_four_units_of_the_last_place() {
+    let removals = |offsets: &[&str]| {
+        let stops: String = offsets
+            .iter()
+            .map(|offset| format!(r#"<stop offset="{offset}"/>"#))
+            .collect();
+        let text = document(&format!("<linearGradient>{stops}</linearGradient>"));
+        let document = parsed(&text);
+        let stops: Vec<Node> = document
+            .descendants()
+            .filter(|node| node.has_tag_name("stop"))
+            .collect();
+        stop_removals(&stops)
+    };
+    // The smallest offset above zero is a unit of the last place from it.
+    assert_eq!(removals(&["0", "1e-45"].repeat(32)), 62);
+    assert_eq!(removals(&["0.5"; 4]), 2);
+    assert_eq!(removals(&["0.1", "0.2", "0.3"]), 0);
+    // Three and six units from zero: each next to the one before, so the
+    // middle goes, though the first and last are not equal.
+    assert_eq!(removals(&["0", "4.2e-45", "8.4e-45"]), 1);
+    assert_eq!(removals(&["0", "7e-45", "7e-45"]), 0);
+    // Six units from the first, the fourth keeps the third.
+    assert_eq!(removals(&["0", "4.2e-45", "8.4e-45", "1.26e-44"]), 1);
+}
+
+#[test]
+fn a_use_converts_its_own_mask_at_the_size_it_gives() {
+    let clipped = |size: &str| {
+        price_of(&format!(
+            r##"<defs><mask id="m"><svg viewBox="0 0 1 1"/></mask><svg id="s"/></defs><use href="#s" {size} mask="url(#m)"/>"##
+        ))
+        .unwrap()
+    };
+    // Sized, the copied `svg` and the one in the mask are each a viewport
+    // usvg clips.
+    assert_eq!(
+        clipped(r#"width="10" height="10""#) - clipped(""),
+        2 * CLIP_BYTES
+    );
+}
+
+#[test]
+fn a_use_holds_the_state_it_clones_while_it_resolves_its_paints_and_attachments() {
+    let transient = |body: &str| {
+        let text = document(&format!(
+            r##"<defs><pattern id="p"><rect/></pattern><mask id="m"><rect/></mask><g id="e"/>{body}</defs>"##
+        ));
+        let document = parsed(&text);
+        let mut survey = surveying(&document);
+        survey
+            .element(document.root_element(), Inherited::default(), 0)
+            .unwrap();
+        survey.transient
+    };
+    let dashes = "1 ".repeat(100);
+    let list = 100 * DASH_VALUE_BYTES;
+    // Within a `use` dashing the copy, another holds the clone of that
+    // dash list it makes, and while its fill converts, the pattern's own.
+    let within = |own: &str| {
+        transient(&format!(
+            r##"<g id="i"><use href="#e" {own}/></g><use href="#i" stroke="black" stroke-dasharray="{dashes}"/>"##
+        ))
+    };
+    assert_eq!(within(""), 2 * list);
+    assert_eq!(within(r##"fill="url(#p)""##), 3 * list);
+    // Its own dash list it holds while its mask converts, as the mask does.
+    assert_eq!(
+        transient(&format!(
+            r##"<use href="#e" stroke="black" stroke-dasharray="{dashes}" mask="url(#m)"/>"##
+        )),
+        2 * list
+    );
+}
+
+#[test]
+fn a_resource_inherits_where_the_xml_holds_it_within_a_copy() {
+    // The pattern's rect inherits its fill from the group around the
+    // original, linking back to the pattern, which usvg breaks, not from
+    // the `use` copying the group the pattern lies in.
+    let svg = r##"<g fill="url(#p)"><g id="g"><pattern id="p"><rect fill="inherit"/></pattern><rect fill="url(#p)"/></g></g><use href="#g" fill="none"/>"##;
+    assert!(price_of(svg).is_ok());
+}
+
+#[test]
+fn a_percentage_width_resolves_against_the_viewport_it_is_used_in() {
+    let text = document(r#"<g stroke-width="100%"><svg width="1000000%" height="10"/></g>"#);
+    let document = parsed(&text);
+    let mut survey = surveying(&document);
+    let group = document.root_element().first_element_child().unwrap();
+    let svg = group.first_element_child().unwrap();
+    let outer = survey.hands(Inherited::default(), group).unwrap();
+    assert_eq!(f32::from_bits(outer.width), 16_384.0);
+    let handed = survey.hands(outer, svg).unwrap();
+    let inner = placed(handed, svg, &attributes(svg), survey.percent_of(&handed));
+    // A million times the largest viewport the XML states.
+    assert_eq!(f32::from_bits(inner.percent), 163_840_000.0);
+    assert_eq!(f32::from_bits(inner.width), 163_840_000.0);
+}
+
+#[test]
+fn a_current_color_stop_looks_for_its_colour_through_every_ancestor() {
+    let nanos = |color: &str| {
+        let text = document(&format!(
+            r##"<g><linearGradient id="g"><stop stop-color="{color}"/><stop stop-color="{color}"/></linearGradient></g><rect fill="url(#g)"/>"##
+        ));
+        let document = parsed(&text);
+        let mut survey = surveying(&document);
+        survey
+            .element(document.root_element(), Inherited::default(), 0)
+            .unwrap();
+        survey.nanos
+    };
+    // Each of two stops, at the fourth level, the root's the first.
+    assert_eq!(
+        nanos("currentColor") - nanos("currentcolor"),
+        2 * 4 * INHERIT_WALK_NANOS
+    );
+}
+
+#[test]
+fn a_generated_result_name_skips_the_names_given() {
+    let payload = |input: &str| {
+        let text = document(&format!(
+            r#"<filter id="f">{}<feFlood result="result9"/><feFlood/><feOffset in="{input}"/></filter>"#,
+            "<feFlood/>".repeat(7)
+        ));
+        let document = parsed(&text);
+        let filter = document
+            .descendants()
+            .find(|node| node.has_tag_name("filter"))
+            .unwrap();
+        surveying(&document).primitive_payloads(filter).unwrap()
+    };
+    // The ninth takes `result10`, `result9` being given, so an input
+    // naming it is known, and one naming `result11` takes the last result.
+    assert_eq!(payload("result11") - payload("result10"), RESULT_NAME_BYTES);
 }
