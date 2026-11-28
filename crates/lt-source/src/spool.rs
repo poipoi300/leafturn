@@ -703,12 +703,14 @@ impl Drop for Spool {
         for name in &files {
             let _ = open.handle.remove_file(name);
         }
-        let OpenDir { path, handle } = open;
-        // The handle closes first: a directory with an open handle cannot be
-        // removed on every platform. Only an empty directory is removed, so
-        // whatever else sits at the path survives.
-        drop(handle);
-        let _ = fs::remove_dir(path);
+        let OpenDir { handle, .. } = open;
+        // Remove the opened directory via its handle so a moved directory is
+        // removed at its real location, any replacement at the old path (even
+        // an empty directory) survives, and Windows closes the handle before
+        // calling `remove_dir`.
+        if let Some(dir) = Arc::into_inner(handle) {
+            let _ = dir.remove_open_dir();
+        }
     }
 }
 
@@ -1124,29 +1126,55 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_spool_unlinks_through_its_handle_and_spares_a_replacement() {
+    fn a_spool_reader_failure_unlinks_its_partial_file_and_releases_budget() {
         let base = tempfile::tempdir().unwrap();
         let spool = Spool::new(Some(base.path().to_path_buf()));
-        let file = write(&spool, b"mine");
+        let budget = AncestryBudget::new(NestedArchiveLimits::DEFAULT);
+        let mut failing = FailAfterOne(false);
+        spool.spool_reader(&mut failing, &budget).unwrap_err();
         let dir = spool.directory().unwrap();
-        // The directory moves away and another one takes its path.
-        let moved = base.path().join("moved-away");
-        fs::rename(&dir, &moved).unwrap();
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("keep.txt"), b"not ours").unwrap();
-        fs::create_dir(dir.join("keep-dir")).unwrap();
-        fs::write(dir.join("keep-dir").join("deep.txt"), b"not ours").unwrap();
-        assert!(moved.join(file.file_name()).exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(spool.file_count(), 0);
+        assert_eq!(budget.usage().spool_bytes, 0);
         drop(spool);
-        // Its own file went, through the handle it kept.
-        assert!(!moved.join(file.file_name()).exists());
-        assert_eq!(fs::read(dir.join("keep.txt")).unwrap(), b"not ours");
-        assert_eq!(
-            fs::read(dir.join("keep-dir").join("deep.txt")).unwrap(),
-            b"not ours"
-        );
+        assert!(!dir.exists());
     }
 
+    // Windows opens cap-std directory handles without FILE_SHARE_DELETE, so an
+    // active spool directory cannot be renamed out from under the handle there.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_spool_unlinks_through_its_handle_and_spares_a_replacement() {
+        for populated in [true, false] {
+            let base = tempfile::tempdir().unwrap();
+            let spool = Spool::new(Some(base.path().to_path_buf()));
+            let file = write(&spool, b"mine");
+            let dir = spool.directory().unwrap();
+            // The directory moves away and another one (populated or empty) takes its path.
+            let moved = base.path().join("moved-away");
+            fs::rename(&dir, &moved).unwrap();
+            fs::create_dir(&dir).unwrap();
+            if populated {
+                fs::write(dir.join("keep.txt"), b"not ours").unwrap();
+                fs::create_dir(dir.join("keep-dir")).unwrap();
+                fs::write(dir.join("keep-dir").join("deep.txt"), b"not ours").unwrap();
+            }
+            assert!(moved.join(file.file_name()).exists());
+            drop(spool);
+            // Both our file and the moved spool directory went via the handle.
+            assert!(!moved.exists());
+            assert!(dir.is_dir());
+            if populated {
+                assert_eq!(fs::read(dir.join("keep.txt")).unwrap(), b"not ours");
+                assert_eq!(
+                    fs::read(dir.join("keep-dir").join("deep.txt")).unwrap(),
+                    b"not ours"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_spool_reader_failure_unlinks_through_the_handle_after_closing_the_file() {
         struct Fails;
