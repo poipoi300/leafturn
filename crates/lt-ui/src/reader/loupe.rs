@@ -3,8 +3,9 @@
 //! and clean snap-back without altering the page's underlying zoom or pan.
 
 use gpui_kit::{
-    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, LongPressEvent,
+    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, Task, TouchPhase,
+    Window, div, px,
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::{
@@ -42,6 +43,10 @@ pub(super) struct LoupeController {
     last_pointer: Option<Point>,
     /// Most recent canvas bounds in device pixels.
     last_viewport: Option<Rect>,
+    /// The active hold-to-zoom loupe belongs to a touch long press, not to a
+    /// held mouse button. Only meaningful while `state.is_hold()`; every entry
+    /// resets it, so a stale value never outlives its loupe.
+    touch_hold: bool,
 }
 
 impl LoupeController {
@@ -55,6 +60,7 @@ impl LoupeController {
             hold_timer: None,
             last_pointer: None,
             last_viewport: None,
+            touch_hold: false,
         }
     }
 
@@ -66,6 +72,18 @@ impl LoupeController {
         self.state.is_active()
     }
 
+    /// Whether the active loupe is a hold-to-zoom loupe held by a mouse button.
+    /// A touch hold ends with the finger, never with a button release.
+    pub const fn is_mouse_hold(&self) -> bool {
+        self.state.is_hold() && !self.touch_hold
+    }
+
+    /// Whether the active loupe is a hold-to-zoom loupe held by a finger.
+    pub const fn is_touch_hold(&self) -> bool {
+        self.state.is_hold() && self.touch_hold
+    }
+
+    /// Whether the active loupe is a hold-to-zoom loupe of either source.
     pub const fn is_hold(&self) -> bool {
         self.state.is_hold()
     }
@@ -283,10 +301,83 @@ impl ReaderView {
         let cursor = anchor
             .or(self.loupe.last_pointer)
             .unwrap_or_else(|| viewport.center());
+        self.loupe.touch_hold = false;
         self.loupe
             .state
             .enter(&self.loupe.config, activation, cursor, viewport);
         true
+    }
+
+    /// A touch long press, which GPUI recognises with its own hold time, not
+    /// `Mouse.LongButtonDownTime`. A long press that started on the page
+    /// enters hold-to-zoom at the finger and claims the gesture, so GPUI
+    /// delivers its `Moved`, `Ended` and `Cancelled` phases, wherever the
+    /// finger goes, to this view alone until it lifts. It never touches taps,
+    /// pinch or scroll, which GPUI resolves as other gestures, and it never
+    /// ends a mouse or toggled loupe.
+    ///
+    /// Like `touch_tapped`, this only fires on backends that emit touch events
+    /// (iOS and the web); where a touch screen is an emulated mouse, a hold is
+    /// a held left button and arms the mouse timer instead.
+    pub(super) fn touch_long_pressed(
+        &mut self,
+        event: &LongPressEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.phase {
+            TouchPhase::Started => self.start_touch_hold(event, window, cx),
+            TouchPhase::Moved if self.loupe.is_touch_hold() => {
+                let scale = f64::from(window.scale_factor());
+                let logical = super::input::point(event.position);
+                let device = Point::new(logical.x * scale, logical.y * scale);
+                self.loupe.note_pointer(device);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled if self.loupe.is_touch_hold() => {
+                self.exit_loupe(window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn start_touch_hold(
+        &mut self,
+        event: &LongPressEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.default_prevented()
+            || self.loupe.is_active()
+            || self.strip.enabled
+            || !self.loupe.config.hold_to_zoom_enabled()
+            || !self.frame_drawable
+            || self.visible.is_empty()
+            || !self.on_page(event.position, window)
+            || self.scene(window, cx).context != lt_input::Context::Viewer
+        {
+            return;
+        }
+        let scale = f64::from(window.scale_factor());
+        let logical = super::input::point(event.position);
+        let device = Point::new(logical.x * scale, logical.y * scale);
+        self.loupe.cancel_hold();
+        self.touch_origin = None;
+        self.loupe.last_pointer = Some(device);
+        if !self.enter_loupe(LoupeActivation::Hold, Some(device), window) {
+            return;
+        }
+        self.loupe.touch_hold = true;
+        window.capture_long_press(&cx.entity());
+        window.prevent_default();
+        self.focus.focus(window, cx);
+        self.pause_slideshow_on_interaction(window, cx);
+        self.restate_palette(window, cx);
+        self.sync_gesture_hud(window, cx);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// Exits loupe mode cleanly and updates any open palette.
@@ -370,8 +461,8 @@ mod tests {
     use std::time::Duration;
 
     use gpui_kit::{
-        Element as _, Modifiers, MouseButton, Role, ScrollDelta, ScrollEvent, TestApp,
-        TestAppWindow, point, px,
+        Element as _, LongPressEvent, Modifiers, MouseButton, Role, ScrollDelta, ScrollEvent,
+        TestApp, TestAppWindow, TouchEvent, TouchId, TouchPhase, point, px,
     };
     use lt_command::{
         Argument, CommandId, DisabledReason, InputScheme, InputSettings, PageReadOrder, Preset,
@@ -1103,6 +1194,309 @@ mod tests {
             (right_after - 2.0).abs() < 1e-3,
             "RTL main page must target 2.0x original scale, got {right_after} (left={left_before}, right={right_before})"
         );
+    }
+
+    fn long_press(
+        window: &mut TestAppWindow<ReaderView>,
+        phase: TouchPhase,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        window.simulate_event(LongPressEvent {
+            phase,
+            start_position: at(CANVAS.0, CANVAS.1),
+            position,
+        });
+    }
+
+    fn touch_options() -> ReaderOptions {
+        ReaderOptions {
+            loupe: LoupeConfig {
+                default_scale: 2.0,
+                scale_step: 1.0,
+                speed: 1.5,
+                ..LoupeConfig::default()
+            },
+            ..ReaderOptions::default()
+        }
+    }
+
+    #[test]
+    fn touch_long_press_enters_pans_and_snaps_back_on_end_and_cancel() {
+        for end in [TouchPhase::Ended, TouchPhase::Cancelled] {
+            let mut app = TestApp::new();
+            let mut window = open(&mut app, touch_options());
+            let zoom_in = CommandId::ZoomIn.spec().invocation(None).unwrap();
+            window.update(|view, window, cx| assert!(view.dispatch_view(zoom_in, window, cx)));
+            window.draw();
+            let before_manual = window.read(|view, _| view.transforms.manual);
+            let before_page = window.read(|view, _| indices(view));
+
+            let start = at(CANVAS.0, CANVAS.1);
+            long_press(&mut window, TouchPhase::Started, start);
+            window.draw();
+            assert!(window.read(|view, _| view.loupe_active()));
+            assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+            assert!(!window.read(|view, _| view.loupe.is_mouse_hold()));
+            assert!(!window.read(|view, _| view.loupe.has_pending_timer()));
+            assert_eq!(
+                window.read(|view, _| view.loupe_indicator_text()),
+                Some("×2.0".to_owned())
+            );
+            let scale = window.update(|_, window, _| f64::from(window.scale_factor()));
+            assert_eq!(
+                window.read(|view, _| view.loupe.last_pointer),
+                Some(Point::new(
+                    f64::from(CANVAS.0) * scale,
+                    f64::from(CANVAS.1) * scale
+                )),
+                "the loupe is anchored at the finger, in device pixels"
+            );
+            let anchored = window.read(|view, _| {
+                view.loupe
+                    .transform(view.loupe.last_viewport.unwrap(), 1.0)
+                    .unwrap()
+            });
+
+            // Moving, even off the page and over the toolbar, pans the view.
+            long_press(&mut window, TouchPhase::Moved, at(CANVAS.0 + 30.0, 4.0));
+            window.draw();
+            assert!(window.read(|view, _| view.loupe_active()));
+            let moved = window.read(|view, _| {
+                view.loupe
+                    .transform(view.loupe.last_viewport.unwrap(), 1.0)
+                    .unwrap()
+            });
+            assert_ne!(moved.translation, anchored.translation);
+            assert_eq!(window.read(|view, _| view.transforms.manual), before_manual);
+
+            long_press(&mut window, end, at(CANVAS.0 + 30.0, 4.0));
+            settle(&mut app, &mut window);
+            assert!(!window.read(|view, _| view.loupe_active(),));
+            assert_eq!(window.read(|view, _| view.loupe_indicator_text()), None);
+            assert_eq!(window.read(|view, _| view.transforms.manual), before_manual);
+            assert_eq!(window.read(|view, _| indices(view)), before_page);
+
+            // A finished hold leaves nothing behind: a later phase is a no-op.
+            long_press(&mut window, TouchPhase::Moved, start);
+            long_press(&mut window, TouchPhase::Ended, start);
+            assert!(!window.read(|view, _| view.loupe_active()));
+        }
+    }
+
+    #[test]
+    fn touch_long_press_recognised_by_gpui_claims_the_gesture_and_follows_the_finger() {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, touch_options());
+        let start = at(CANVAS.0, CANVAS.1);
+        let touch = |window: &mut TestAppWindow<ReaderView>, phase, position| {
+            window.simulate_event(TouchEvent {
+                id: TouchId(1),
+                phase,
+                position,
+                ..TouchEvent::default()
+            });
+        };
+        touch(&mut window, TouchPhase::Started, start);
+        assert!(!window.read(|view, _| view.loupe_active()));
+        app.advance_clock(Duration::from_millis(400));
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()), "not held yet");
+        app.advance_clock(Duration::from_millis(300));
+        settle(&mut app, &mut window);
+        assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+
+        // The claimed gesture keeps arriving as long-press phases, never as a
+        // pan, and lifting ends the loupe.
+        let moved = start + point(px(40.0), px(10.0));
+        touch(&mut window, TouchPhase::Moved, moved);
+        window.draw();
+        assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+        touch(&mut window, TouchPhase::Ended, moved);
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+
+        // The lift made no tap: the page stays where it was.
+        assert_eq!(window.read(|view, _| indices(view)), [0]);
+    }
+
+    #[test]
+    fn touch_long_press_is_ignored_when_it_cannot_hold_to_zoom() {
+        // Disabled by Mouse.LongButtonDownMode = None.
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, touch_options());
+        window.update(|view, _, cx| {
+            view.set_loupe_config(
+                LoupeConfig {
+                    long_button_down_mode: LongButtonDownMode::None,
+                    ..LoupeConfig::default()
+                },
+                cx,
+            );
+        });
+        long_press(&mut window, TouchPhase::Started, at(CANVAS.0, CANVAS.1));
+        assert!(!window.read(|view, _| view.loupe_active()));
+        long_press(&mut window, TouchPhase::Ended, at(CANVAS.0, CANVAS.1));
+
+        // Filmstrip mode.
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, touch_options());
+        let strip = CommandId::ToggleStripMode.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_registered(strip, window, cx)));
+        settle(&mut app, &mut window);
+        assert!(window.read(|view, _| view.strip.enabled));
+        long_press(&mut window, TouchPhase::Started, at(CANVAS.0, CANVAS.1));
+        assert!(!window.read(|view, _| view.loupe_active()));
+
+        // Off the page: the toolbar is not the page.
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, touch_options());
+        long_press(&mut window, TouchPhase::Started, at(60.0, 4.0));
+        assert!(!window.read(|view, _| view.loupe_active()));
+
+        // An open palette is a text field, not the viewer.
+        let palette = CommandId::CommandPalette.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_registered(palette, window, cx)));
+        settle(&mut app, &mut window);
+        assert!(window.read(|view, _| view.palette_open()));
+        long_press(&mut window, TouchPhase::Started, at(CANVAS.0, CANVAS.1));
+        assert!(!window.read(|view, _| view.loupe_active()));
+        long_press(&mut window, TouchPhase::Ended, at(CANVAS.0, CANVAS.1));
+        assert!(window.read(|view, _| view.palette_open()));
+    }
+
+    #[test]
+    fn escape_exits_a_touch_hold_and_the_later_lift_is_a_no_op() {
+        for end in [TouchPhase::Ended, TouchPhase::Cancelled] {
+            let mut app = TestApp::new();
+            let mut window = open(&mut app, touch_options());
+            let start = at(CANVAS.0, CANVAS.1);
+            long_press(&mut window, TouchPhase::Started, start);
+            assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+            window.simulate_keystroke("escape");
+            window.draw();
+            assert!(!window.read(|view, _| view.loupe_active()));
+
+            long_press(&mut window, TouchPhase::Moved, start);
+            long_press(&mut window, end, start);
+            settle(&mut app, &mut window);
+            assert!(!window.read(|view, _| view.loupe_active()));
+            assert_eq!(window.read(|view, _| indices(view)), [0]);
+
+            // A toggled loupe entered afterwards is no touch hold, so a stray
+            // lift does not end it.
+            let on = CommandId::LoupeOn.spec().invocation(None).unwrap();
+            window.update(|view, window, cx| assert!(view.dispatch_registered(on, window, cx)));
+            assert!(!window.read(|view, _| view.loupe.is_touch_hold()));
+            long_press(&mut window, end, start);
+            assert!(window.read(|view, _| view.loupe_active()));
+        }
+    }
+
+    #[test]
+    fn page_change_ends_a_touch_hold_when_configured() {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, touch_options());
+        long_press(&mut window, TouchPhase::Started, at(CANVAS.0, CANVAS.1));
+        assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+        let next = CommandId::NextPage.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_registered(next, window, cx)));
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+        long_press(&mut window, TouchPhase::Ended, at(CANVAS.0, CANVAS.1));
+        assert!(!window.read(|view, _| view.loupe_active()));
+    }
+
+    #[test]
+    fn touch_and_mouse_holds_never_end_each_other_and_a_toggled_loupe_survives_a_lift() {
+        let mut app = TestApp::new();
+        let mut window = open(
+            &mut app,
+            ReaderOptions {
+                loupe: LoupeConfig {
+                    long_button_down_time_ms: 100.0,
+                    // The mouse click below turns the page; it must not be the
+                    // thing that ends the touch hold.
+                    is_reset_by_page_changed: false,
+                    ..touch_options().loupe
+                },
+                ..touch_options()
+            },
+        );
+        let start = at(CANVAS.0, CANVAS.1);
+
+        // A mouse hold is no touch hold: a touch's start cannot take over, and
+        // its end cannot end the mouse's loupe.
+        window.simulate_mouse_down(start, MouseButton::Left);
+        app.advance_clock(Duration::from_millis(150));
+        settle(&mut app, &mut window);
+        assert!(window.read(|view, _| view.loupe.is_mouse_hold()));
+        long_press(&mut window, TouchPhase::Started, start);
+        assert!(window.read(|view, _| view.loupe.is_mouse_hold()));
+        long_press(
+            &mut window,
+            TouchPhase::Moved,
+            start + point(px(20.0), px(0.0)),
+        );
+        long_press(&mut window, TouchPhase::Ended, start);
+        assert!(window.read(|view, _| view.loupe.is_mouse_hold()));
+        window.simulate_mouse_up(start, MouseButton::Left);
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+
+        // A touch hold survives the mouse button coming up, and a mouse press
+        // while a finger holds never arms a second loupe.
+        long_press(&mut window, TouchPhase::Started, start);
+        assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+        window.simulate_mouse_down(start, MouseButton::Left);
+        assert!(!window.read(|view, _| view.loupe.has_pending_timer()));
+        window.simulate_mouse_up(start, MouseButton::Left);
+        assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+        window.simulate_mouse_move(start + point(px(2.0), px(0.0)));
+        assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+        long_press(&mut window, TouchPhase::Ended, start);
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+
+        // A toggled loupe is not a hold and a lift never ends it.
+        let on = CommandId::LoupeOn.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_registered(on, window, cx)));
+        long_press(&mut window, TouchPhase::Started, start);
+        long_press(&mut window, TouchPhase::Moved, start);
+        long_press(&mut window, TouchPhase::Ended, start);
+        long_press(&mut window, TouchPhase::Cancelled, start);
+        assert!(window.read(|view, _| view.loupe_active() && !view.loupe.is_hold()));
+    }
+
+    #[test]
+    fn a_touch_tap_after_a_finished_long_press_still_turns_the_page() {
+        for end in [TouchPhase::Ended, TouchPhase::Cancelled] {
+            let mut app = TestApp::new();
+            let mut window = open(&mut app, touch_options());
+            let start = at(CANVAS.0, CANVAS.1);
+            long_press(&mut window, TouchPhase::Started, start);
+            long_press(&mut window, end, start);
+            settle(&mut app, &mut window);
+            assert!(!window.read(|view, _| view.loupe_active()));
+            assert_eq!(window.read(|view, _| indices(view)), [0]);
+
+            let tap = |window: &mut TestAppWindow<ReaderView>, phase| {
+                window.simulate_event(TouchEvent {
+                    id: TouchId(2),
+                    phase,
+                    position: at(40.0, 200.0),
+                    ..TouchEvent::default()
+                });
+            };
+            tap(&mut window, TouchPhase::Started);
+            tap(&mut window, TouchPhase::Ended);
+            settle(&mut app, &mut window);
+            assert_ne!(
+                window.read(|view, _| indices(view)),
+                [0],
+                "a tap in a zone still turns the page"
+            );
+            assert!(!window.read(|view, _| view.loupe_active()));
+        }
     }
 
     #[test]

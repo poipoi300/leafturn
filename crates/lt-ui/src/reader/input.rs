@@ -6,9 +6,9 @@
 //! the same dispatchers a palette or script would use.
 
 use gpui_kit::{
-    App, Context, DispatchPhase, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, ScrollDelta, ScrollEvent,
-    TouchDragEvent, TouchPhase, Window, canvas,
+    App, Context, DispatchPhase, IntoElement, KeyDownEvent, LongPressEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, ScrollDelta,
+    ScrollEvent, TouchDragEvent, TouchPhase, Window, canvas,
 };
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
 use lt_core::{geom::Point as DevicePoint, reading::Turn, spread::TurnUnit, stretch::StretchCycle};
@@ -549,7 +549,7 @@ impl ReaderView {
             self.drag_pan_remainder = DevicePoint::default();
         }
         self.loupe.cancel_hold();
-        let was_hold = self.loupe.is_hold();
+        let was_hold = self.loupe.is_mouse_hold();
         let scene = self.scene(window, cx);
         let outcome = self.input.release_at(
             scene,
@@ -643,7 +643,7 @@ impl ReaderView {
                 cx.stop_propagation();
             }
         }
-        if self.loupe.is_hold() && !self.input.held().contains(Button::Left) {
+        if self.loupe.is_mouse_hold() && !self.input.held().contains(Button::Left) {
             self.exit_loupe(window, cx);
         }
     }
@@ -700,6 +700,24 @@ impl ReaderView {
                     if phase == DispatchPhase::Capture && event.phase == TouchPhase::Started {
                         let _ = started.update(cx, |reader, _| {
                             reader.touch_origin = Some(point(event.start_position));
+                        });
+                    }
+                });
+                // A touch long press that starts hold-to-zoom, and the finger's
+                // later phases, wherever it goes: the window sees them even off
+                // the page, as the mouse tracker below does for a held button.
+                let long_pressed = reader.clone();
+                window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+                    let started = event.phase == TouchPhase::Started;
+                    if phase
+                        == if started {
+                            DispatchPhase::Bubble
+                        } else {
+                            DispatchPhase::Capture
+                        }
+                    {
+                        let _ = long_pressed.update(cx, |reader, cx| {
+                            reader.touch_long_pressed(event, window, cx);
                         });
                     }
                 });
@@ -768,7 +786,7 @@ impl ReaderView {
         self.sync_gesture_hud(window, cx);
         if pressed.is_none() {
             self.loupe.cancel_hold();
-            if self.loupe.is_hold() {
+            if self.loupe.is_mouse_hold() {
                 self.exit_loupe(window, cx);
             }
         } else {
