@@ -345,6 +345,7 @@ impl ReaderView {
     ) -> (BookSetting, ViewTransform) {
         let id = window.window_handle().window_id().as_u64();
         self.loupe.exit();
+        self.pinch.reset();
         self.stop_slideshow_for_close();
         self.clear_overlap_cue();
         self.release_strip_pages(window, cx);
@@ -441,6 +442,7 @@ impl ReaderView {
         preferences: TransformPreferences,
         cx: &mut Context<Self>,
     ) {
+        self.pinch.cancel();
         let transforms = &mut self.transforms;
         let previous = transforms.preferences;
         transforms.manual.change_preferences(previous, preferences);
@@ -488,6 +490,7 @@ impl ReaderView {
         let Some((_, frame)) = self.transforms.centres else {
             return false;
         };
+        self.pinch.cancel();
         // The turn ends a drag that is moving the view, keeping its work, so a
         // later update or Escape cannot put the old angle back over it.
         if self.input.end_drag(lt_input::DragCancel::Command) {

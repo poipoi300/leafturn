@@ -205,7 +205,12 @@ impl Transforms {
     /// constraint.
     /// Every update starts again from `saved`, so the position is rounded
     /// once and does not depend on how finely the pointer's moves arrive.
-    fn scale_from(&mut self, saved: (ViewTransform, PanZoom), target: f64, pointer: Point) -> bool {
+    pub(super) fn scale_from(
+        &mut self,
+        saved: (ViewTransform, PanZoom),
+        target: f64,
+        pointer: Point,
+    ) -> bool {
         let before = self.manual;
         self.restore(saved);
         // The preferences' own scale centre, so `PanZoom` records where an
@@ -536,6 +541,9 @@ impl ReaderView {
         self.drag_actions.session = None;
         self.drag_actions.marquee = None;
         self.drag_pan_remainder = Point::default();
+        // A drag that moves the view from here saves its state, and a pinch
+        // still zooming from older state would put it back.
+        self.pinch.cancel();
         if event.action == DragActionId::WindowMove {
             return self.begin_window_move(event, window);
         }

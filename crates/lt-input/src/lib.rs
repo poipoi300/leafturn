@@ -12,6 +12,7 @@
 //! - [`drag`]: NeeView's drag actions, the keys that start them, and the
 //!   steps of a drag in progress.
 //! - [`wheel`]: wheel rotation counted into notches, with decay and a limit.
+//! - [`pinch`]: a trackpad pinch's deltas counted into one magnification factor.
 //! - [`router`]: one place that turns key, mouse and wheel events into commands.
 //! - [`focus`]: the ring of focus regions that F6 cycles, and the binding
 //!   scopes each region contributes.
@@ -33,6 +34,7 @@ pub mod inspect;
 pub mod keymap;
 pub mod keymap_file;
 pub mod mouse;
+pub mod pinch;
 pub mod router;
 pub mod sequence;
 pub mod tap_grid;

@@ -119,6 +119,11 @@ impl ReaderView {
         // An overlay, a text field or loupe mode that took the pointer ends
         // the gesture for good, not just while it holds it.
         self.input.end_gesture_outside_viewer(scene.context);
+        // A pinch ends with the viewer's hold on the page, whether or not
+        // another pinch event arrives while an overlay is open.
+        if scene.context != lt_input::Context::Viewer {
+            self.pinch.cancel();
+        }
         self.flush_drag_events(window, cx);
         let state = self
             .input
