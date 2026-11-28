@@ -821,10 +821,6 @@ impl ReaderView {
                     !self.input.keymap().is_overridden(binding.slot)
                 });
             let outcome = self.input.wheel(scene, modifiers, is_horizontal, units);
-            ran |= matches!(outcome, Outcome::Run { times, .. } if times > 0);
-            if matches!(outcome, Outcome::Run { .. }) {
-                self.drag_pan_remainder = DevicePoint::default();
-            }
             if continuous {
                 let reversed = match (binding, outcome) {
                     (Some(binding), Outcome::Run { invocation, .. }) => {
@@ -836,7 +832,12 @@ impl ReaderView {
                 strip[axis] = if reversed { -units } else { units };
                 self.sync_which_key(window, cx);
             } else {
-                handled |= self.apply_input(outcome, window, cx);
+                let applied = self.apply_input(outcome, window, cx);
+                handled |= applied;
+                if matches!(outcome, Outcome::Run { times, .. } if times > 0) && applied {
+                    ran = true;
+                    self.drag_pan_remainder = DevicePoint::default();
+                }
             }
         }
         handled |= self.strip_wheel(strip[0], strip[1], window, cx);

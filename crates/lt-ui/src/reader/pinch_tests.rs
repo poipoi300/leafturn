@@ -862,11 +862,43 @@ fn a_pan_that_moves_nothing_leaves_a_glide_and_the_cue_alone() {
     assert_eq!(manual(&window).offset(), before);
     assert!(window.read(|view, _| view.transforms.is_gliding()));
     assert!(window.read(|view, _| view.has_active_overlap_cue()));
-    // The fractions it carried add up to a pixel and then move the page.
+    // The fractions it carried add up to a pixel and then move the page, even
+    // while every event carries a sub-notch vertical component for the bound axis.
     for _ in 0..4 {
-        pixels(&mut window, at, 0.2, 0.0, Modifiers::default());
+        pixels(&mut window, at, 0.2, -10.0, Modifiers::default());
     }
     assert_ne!(manual(&window).offset(), before);
+}
+
+#[test]
+fn a_declined_bound_notch_still_lets_the_unbound_axis_pan() {
+    let mut app = TestApp::new();
+    let settings = lt_command::InputSettings::default();
+    let mut overrides = lt_input::Overrides::new(settings.preset);
+    overrides.unbind(lt_input::Slot {
+        command: lt_command::CommandId::NextScrollPage,
+        variant: 0,
+    });
+    overrides.set(
+        lt_input::Slot {
+            command: lt_command::CommandId::ReloadBook,
+            variant: 0,
+        },
+        vec![lt_input::Assignment {
+            trigger: "WheelDown".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    let mut window = open_as(&mut app, Convention::Absolute, |options| {
+        options.input = lt_input::InputRouter::new(settings, &overrides).unwrap();
+    });
+    let at = view_centre(&mut window);
+    zoom_past_the_view(&mut window, at);
+    let before = manual(&window).offset();
+    // No command host is installed in TestApp, so ReloadBook declines the
+    // notch; the unbound horizontal pixel delta must still pan.
+    pixels(&mut window, at, 30.0, -120.0, Modifiers::default());
+    assert_ne!(manual(&window).offset().x, before.x);
 }
 
 /// Pinches out to the zoom limit and lets go, so the next pinch starts there.
