@@ -26,6 +26,10 @@ pub struct Point {
 /// NeeView's `Mouse.MinimumDragDistance`, in pixels.
 pub const MINIMUM_DRAG_DISTANCE: f64 = 5.0;
 
+/// NeeView's `Touch.GestureMinimumDistance`, in pixels: how far a touch moves
+/// on either axis before it is a drag rather than a tap.
+pub const TOUCH_DRAG_DISTANCE: f64 = 16.0;
+
 #[derive(Clone, Copy, Debug, Default)]
 enum Motion {
     #[default]

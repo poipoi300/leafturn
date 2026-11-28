@@ -200,6 +200,8 @@ impl ReaderView {
             self.restate_palette(window, cx);
             cx.notify();
         }
+        // Entering loupe mode ends a gesture in progress, whoever called.
+        self.sync_gesture_hud(window, cx);
         true
     }
 
