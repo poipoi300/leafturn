@@ -297,10 +297,12 @@ pub enum SpoolError {
 
 /// A private, quota-charged spool directory owned by one book ancestry.
 ///
-/// The directory is created lazily on the first [`Self::spool_reader`] call, so
-/// books whose inner archives are stored uncompressed create nothing on disk.
-/// All spooled files use generated opaque names and are removed along with the
-/// directory when the last reference to the spool drops.
+/// The directory is created lazily on the first [`Self::spool_reader`] or
+/// [`Self::write_file`] call, so books that never spool anything create
+/// nothing on disk. All spooled files use generated opaque names and are
+/// unlinked through the retained directory handle when the last reference to
+/// the spool drops; removing the empty spool directory itself is best-effort
+/// (it can remain under a non-listable root or race with a concurrent rename).
 #[derive(Debug)]
 pub struct Spool {
     id: u64,
