@@ -721,29 +721,45 @@ impl Drop for Spool {
         #[cfg(not(unix))]
         let OpenDir { handle, .. } = open;
         // Prefer handle-based removal (follows renames on Unix, closes the
-        // handle first on Windows). If a Unix parent root is non-listable
+        // handle first on Windows). When a Unix parent root is non-listable
         // (e.g. mode 0300), fall back to removing via the retained parent
-        // handle only when the entry still matches this directory's (dev, ino),
-        // preserving replacement protection.
+        // handle only when the parent is exclusively owner-writable (same UID
+        // and no group/other write bits), our directory inode stays pinned
+        // open, and the entry still matches this directory's (dev, ino).
         if let Some(dir) = Arc::into_inner(handle) {
+            #[cfg(unix)]
+            let pin = dir.try_clone().ok();
             #[cfg(unix)]
             let dir_id = {
                 use cap_std::fs::MetadataExt as _;
-                dir.dir_metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+                pin.as_ref()
+                    .and_then(|pinned| pinned.dir_metadata().ok())
+                    .map(|meta| (meta.dev(), meta.ino(), meta.uid()))
             };
-            if dir.remove_open_dir().is_err() {
+            if let Err(err) = dir.remove_open_dir() {
                 #[cfg(unix)]
-                if let Some((dev, ino)) = dir_id {
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && let Some((dev, ino, uid)) = dir_id
+                {
                     use cap_std::fs::MetadataExt as _;
-                    if parent
-                        .symlink_metadata(&name)
+                    let parent_exclusive = parent
+                        .dir_metadata()
                         .ok()
-                        .is_some_and(|meta| meta.dev() == dev && meta.ino() == ino)
+                        .is_some_and(|meta| meta.uid() == uid && meta.mode() & 0o022 == 0);
+                    if parent_exclusive
+                        && parent
+                            .symlink_metadata(&name)
+                            .ok()
+                            .is_some_and(|meta| meta.dev() == dev && meta.ino() == ino)
                     {
                         let _ = parent.remove_dir(&name);
                     }
                 }
+                #[cfg(not(unix))]
+                let _ = err;
             }
+            #[cfg(unix)]
+            drop(pin);
         }
     }
 }
@@ -1213,22 +1229,35 @@ mod tests {
     fn dropping_a_spool_under_a_non_listable_root_cleans_up_and_spares_replacements() {
         use std::os::unix::fs::PermissionsExt as _;
 
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("root-0300");
         fs::create_dir(&root).unwrap();
+        let _restore = RestoreMode(root.clone());
+
+        // Check whether removing read permission binds this process before
+        // running the non-listable cleanup cases.
         fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
         if fs::read_dir(&root).is_ok() {
-            // Running with CAP_DAC_OVERRIDE: non-listable mode does not bind.
-            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
             return;
         }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // Untouched spool under mode 0300 is removed cleanly on drop.
+        // Create each spool while the root is readable so macOS (which lacks
+        // O_PATH) opens the parent cleanly, then drop it under mode 0300.
         let spool = Spool::new(Some(root.clone()));
         let file = write(&spool, b"mine");
         let dir = spool.directory().unwrap();
         assert!(dir.join(file.file_name()).exists());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
         drop(spool);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!dir.exists());
 
         // Renamed spool with an empty replacement at the old path spares the
@@ -1240,11 +1269,23 @@ mod tests {
         fs::rename(&dir, &moved).unwrap();
         fs::create_dir(&dir).unwrap();
         assert!(moved.join(file.file_name()).exists());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
         drop(spool);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!moved.join(file.file_name()).exists());
         assert!(dir.is_dir());
 
+        // A non-listable root writable by group/others is not under exclusive
+        // control: owned files are still unlinked, while the empty directory
+        // is left in place rather than risking a cross-user rename race.
+        let spool = Spool::new(Some(root.clone()));
+        let file = write(&spool, b"mine");
+        let dir = spool.directory().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o333)).unwrap();
+        drop(spool);
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!dir.join(file.file_name()).exists());
+        assert!(dir.is_dir());
     }
 
     #[cfg(unix)]
