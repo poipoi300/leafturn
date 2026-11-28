@@ -23,7 +23,7 @@ use lt_command::{Argument, CommandId, Invocation, Preset};
 
 use crate::{
     chord::Chord,
-    gesture::{Gesture, TapZone},
+    gesture::{Gesture, Stroke, TapZone},
     inspect::{Continuation, Input, Next, Origin, Scope},
     sequence::{self, KeySequence, SequenceError},
     trigger::{Trigger, TriggerError},
@@ -208,6 +208,17 @@ pub struct Keymap {
     gestures: BTreeMap<Gesture, Binding>,
     /// The preset's tap zones.
     taps: BTreeMap<TapZone, Binding>,
+}
+
+/// A stroke that can follow the strokes of a gesture in progress.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GestureStep {
+    /// The stroke.
+    pub stroke: Stroke,
+    /// What the gesture that ends with it runs, if one is bound.
+    pub binding: Option<Binding>,
+    /// How many longer bound gestures go on from it.
+    pub longer: usize,
 }
 
 impl Keymap {
@@ -507,6 +518,18 @@ impl Keymap {
         self
     }
 
+    /// Binds a tap zone the default presets leave alone.
+    #[cfg(test)]
+    pub(crate) fn with_tap(mut self, zone: TapZone, command: CommandId) -> Self {
+        let slot = Slot {
+            command,
+            variant: 0,
+        };
+        self.taps
+            .insert(zone, slot.binding(None).expect("a test's command"));
+        self
+    }
+
     /// What the mouse gesture runs.
     pub fn gesture(&self, gesture: &Gesture) -> Option<&Binding> {
         self.gestures.get(gesture)
@@ -515,6 +538,32 @@ impl Keymap {
     /// What a touch in `zone` runs.
     pub fn tap(&self, zone: TapZone) -> Option<&Binding> {
         self.taps.get(&zone)
+    }
+
+    /// The strokes that can follow `prefix`, in [`Stroke`] order: each with
+    /// what the gesture ending there runs, if one is bound, and how many
+    /// longer gestures go on from it. An empty `prefix` lists the first
+    /// strokes.
+    pub fn gesture_steps(&self, prefix: &[Stroke]) -> Vec<GestureStep> {
+        let mut steps: BTreeMap<Stroke, GestureStep> = BTreeMap::new();
+        for (gesture, binding) in &self.gestures {
+            let strokes = gesture.strokes();
+            if strokes.len() <= prefix.len() || !strokes.starts_with(prefix) {
+                continue;
+            }
+            let stroke = strokes[prefix.len()];
+            let step = steps.entry(stroke).or_insert(GestureStep {
+                stroke,
+                binding: None,
+                longer: 0,
+            });
+            if strokes.len() == prefix.len() + 1 {
+                step.binding = Some(*binding);
+            } else {
+                step.longer += 1;
+            }
+        }
+        steps.into_values().collect()
     }
 }
 

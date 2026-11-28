@@ -10,7 +10,9 @@
 
 use std::{cmp::Ordering, fmt, str::FromStr};
 
-use crate::mouse::Point;
+use lt_command::CommandId;
+
+use crate::{mouse::Point, tap_grid::TapZoneGrid};
 
 /// One stroke of a mouse gesture: NeeView's `MouseDirection`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -234,6 +236,12 @@ impl GestureBuilder {
         self.strokes.is_empty()
     }
 
+    /// The strokes drawn so far, first drawn first.
+    #[must_use]
+    pub fn strokes(&self) -> &[Stroke] {
+        &self.strokes
+    }
+
     /// The gesture drawn so far, if a stroke was. Strokes past
     /// [`MAX_STROKES`] are not part of it.
     #[must_use]
@@ -245,6 +253,49 @@ impl GestureBuilder {
 /// The angle in degrees between a unit vector and a move, either way round.
 fn angle((x, y): (f64, f64), (dx, dy): (f64, f64)) -> f64 {
     (x * dy - y * dx).atan2(x * dx + y * dy).to_degrees().abs()
+}
+
+/// One stroke that can follow the strokes of a gesture in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GestureNext {
+    /// The stroke.
+    pub stroke: Stroke,
+    /// The command the gesture runs if it ends with this stroke, after the
+    /// reading-order reversal. `None` when only longer gestures go on from it.
+    pub command: Option<CommandId>,
+    /// How many longer bound gestures go on from it.
+    pub longer: usize,
+}
+
+/// What a mouse gesture in progress would do, for the live gesture overlay.
+///
+/// The router builds it from the keymap and the book's reading order alone,
+/// so replaying the same events always gives the same states. Nothing here
+/// changes the router.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GestureHudState {
+    /// The strokes drawn so far, first drawn first. Empty between the press
+    /// and the first stroke.
+    pub strokes: Vec<Stroke>,
+    /// The command the gesture would run if the button came up now, after the
+    /// reading-order reversal.
+    pub exact: Option<CommandId>,
+    /// The strokes that can follow, in [`Stroke`] order.
+    pub next: Vec<GestureNext>,
+}
+
+impl GestureHudState {
+    /// The strokes as NeeView shows them: `↑↓`.
+    #[must_use]
+    pub fn symbols(&self) -> String {
+        self.strokes.iter().map(|stroke| stroke.symbol()).collect()
+    }
+
+    /// The strokes as NeeView stores them: `UD`.
+    #[must_use]
+    pub fn letters(&self) -> String {
+        self.strokes.iter().map(|stroke| stroke.letter()).collect()
+    }
 }
 
 /// One of NeeView's touch areas (`TouchArea`).
@@ -297,17 +348,23 @@ impl TapZone {
 
     /// The zone a touch at `x` and `y`, as fractions of the view's width and
     /// height, lands in. The centre zone takes precedence over the quarter it
-    /// overlaps, as `TouchAreaExtensions.GetTouchArea` decides.
+    /// overlaps, as `TouchAreaExtensions.GetTouchArea` decides. This is
+    /// [`TapZoneGrid::neeview`]'s answer.
     #[must_use]
     pub fn at(x: f64, y: f64) -> Self {
-        if 0.33 < x && x < 0.66 && y < 0.75 {
-            return Self::Center;
-        }
-        match (x < 0.5, y < 0.5) {
-            (true, true) => Self::L1,
-            (true, false) => Self::L2,
-            (false, true) => Self::R1,
-            (false, false) => Self::R2,
+        TapZoneGrid::neeview().at(x, y)
+    }
+
+    /// The zone on the other side of the screen, in the same row. The centre
+    /// has no other side.
+    #[must_use]
+    pub const fn mirrored(self) -> Self {
+        match self {
+            Self::L1 => Self::R1,
+            Self::L2 => Self::R2,
+            Self::R1 => Self::L1,
+            Self::R2 => Self::L2,
+            Self::Center => Self::Center,
         }
     }
 }
