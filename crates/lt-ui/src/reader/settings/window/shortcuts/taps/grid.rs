@@ -2,9 +2,10 @@
 //! preview. Changes land in `[TapGrid]` of `keymap.toml`.
 
 use gpui_kit::{
-    ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight, InteractiveElement as _,
+    ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight, Hsla, InteractiveElement as _,
     KeyDownEvent, ParentElement as _, Role, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Toggled, Window, div, px, transparent_black,
+    StatefulInteractiveElement as _, Styled as _, Toggled, Window, black, div, px,
+    transparent_black,
 };
 use lt_core::book_setting::ReadOrder;
 use lt_input::{EditError, TapRect, TapZone, TapZoneGrid, TapZoneGridError};
@@ -97,8 +98,25 @@ impl Edge {
                 }
             }
         }
-        TapZoneGrid::new(column, row, center, grid.mirrors_rtl())
+        rebuilt(grid, column, row, center, grid.mirrors_rtl())
     }
+}
+
+/// A grid of `column`, `row`, `center` and `mirror_rtl` that faces as `from`
+/// does: editing a grid that is saved mirrored does not turn it round.
+fn rebuilt(
+    from: &TapZoneGrid,
+    column: f64,
+    row: f64,
+    center: Option<TapRect>,
+    mirror_rtl: bool,
+) -> Result<TapZoneGrid, TapZoneGridError> {
+    let next = TapZoneGrid::new(column, row, center, mirror_rtl)?;
+    Ok(if from.is_mirrored() {
+        next.mirrored()
+    } else {
+        next
+    })
 }
 
 /// `value` one step up or down, on the step's grid.
@@ -138,6 +156,25 @@ pub(in super::super::super) struct GridControls {
 }
 
 impl GridControls {
+    /// Whether a control of the card has the keyboard.
+    pub(in super::super::super) fn any_focused(&self, window: &Window) -> bool {
+        [
+            &self.column,
+            &self.row,
+            &self.left,
+            &self.right,
+            &self.top,
+            &self.bottom,
+            &self.mirror,
+            &self.center,
+            &self.reset,
+            &self.ltr,
+            &self.rtl,
+        ]
+        .into_iter()
+        .any(|handle| handle.is_focused(window))
+    }
+
     fn handle(&self, edge: Edge) -> &FocusHandle {
         match edge {
             Edge::Column => &self.column,
@@ -156,6 +193,8 @@ impl GridControls {
 pub(in super::super::super) struct PreviewZones {
     pub(in super::super::super) quarters: [(TapZone, [f64; 4]); 4],
     pub(in super::super::super) center: Option<[f64; 4]>,
+    /// Whether the grid is drawn reflected.
+    pub(in super::super::super) mirrored: bool,
 }
 
 /// The zones of `grid` as a book would see them, for a left-to-right book or
@@ -179,6 +218,7 @@ pub(in super::super::super) fn preview_zones(grid: &TapZoneGrid, rtl: bool) -> P
     };
     let row = shown.row();
     PreviewZones {
+        mirrored: shown.is_mirrored(),
         quarters: [
             (TapZone::L1, [0.0, 0.0, column, row]),
             (TapZone::L2, [0.0, row, column, 1.0 - row]),
@@ -193,6 +233,65 @@ pub(in super::super::super) fn preview_zones(grid: &TapZoneGrid, rtl: bool) -> P
                 rect.bottom - rect.top,
             ]
         }),
+    }
+}
+
+/// What the preview shows, in words, from the geometry it draws.
+pub(in super::super::super) fn preview_description(grid: &TapZoneGrid, rtl: bool) -> String {
+    let zones = preview_zones(grid, rtl);
+    let [_, _, column, row] = zones.quarters[0].1;
+    let center = zones.center.map_or_else(
+        || "no center zone".to_owned(),
+        |[left, top, width, height]| {
+            format!(
+                "center zone from {} to {} across and {} to {} down",
+                percent(left),
+                percent(left + width),
+                percent(top),
+                percent(top + height)
+            )
+        },
+    );
+    format!(
+        "{} book: split at {} across and {} down, {center}{}.",
+        if rtl {
+            "Right-to-left"
+        } else {
+            "Left-to-right"
+        },
+        percent(column),
+        percent(row),
+        if zones.mirrored { ", mirrored" } else { "" },
+    )
+}
+
+/// Why the preview is mirrored or not.
+pub(in super::super::super) fn preview_caption(grid: &TapZoneGrid, rtl: bool) -> &'static str {
+    match (rtl, grid.mirrors_rtl(), grid.is_mirrored()) {
+        (_, _, true) => "The saved grid is mirrored, so every book sees it mirrored.",
+        (true, true, false) => "A right-to-left book mirrors the grid.",
+        (true, false, false) => "A right-to-left book keeps the grid as it is.",
+        (false, _, false) => "A left-to-right book never mirrors the grid.",
+    }
+}
+
+/// The preview's fills, opaque and composited as the window shows them over
+/// black, so that nothing under a zone shows through its label.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super::super) struct PreviewFills {
+    pub(in super::super::super) base: Hsla,
+    pub(in super::super::super) quarter: Hsla,
+    pub(in super::super::super) alternate: Hsla,
+    pub(in super::super::super) center: Hsla,
+}
+
+pub(in super::super::super) fn preview_fills(palette: Palette) -> PreviewFills {
+    let base = black().blend(palette.surface);
+    PreviewFills {
+        base,
+        quarter: base.blend(palette.ink.opacity(ZONE_FILL)),
+        alternate: base.blend(palette.ink.opacity(ZONE_ALTERNATE_FILL)),
+        center: base.blend(palette.rows.current),
     }
 }
 
@@ -269,8 +368,10 @@ impl SettingsWindow {
             return;
         };
         let (low, high) = edge.bounds();
+        // A saved value outside the stepper's range steps back in, or stays:
+        // it never jumps the way the step points away from.
         let value = stepped(current, steps).clamp(low, high);
-        if (value - current).abs() < 1e-9 {
+        if (value - current) * f64::from(steps) < 1e-9 {
             self.error = None;
             self.shortcuts.notice = Some(format!(
                 "{} stays at {}: it cannot go further.",
@@ -298,7 +399,7 @@ impl SettingsWindow {
     /// Whether right-to-left books mirror the grid.
     pub fn set_tap_mirror(&mut self, mirror: bool, cx: &mut Context<Self>) {
         let grid = *self.model.read(cx).shortcuts().tap_grid();
-        let Ok(next) = TapZoneGrid::new(grid.column(), grid.row(), grid.center(), mirror) else {
+        let Ok(next) = rebuilt(&grid, grid.column(), grid.row(), grid.center(), mirror) else {
             return;
         };
         if self.set_tap_grid(next, cx) {
@@ -318,8 +419,7 @@ impl SettingsWindow {
                 .center()
                 .expect("NeeView's grid has a centre zone")
         });
-        let Ok(next) = TapZoneGrid::new(grid.column(), grid.row(), center, grid.mirrors_rtl())
-        else {
+        let Ok(next) = rebuilt(&grid, grid.column(), grid.row(), center, grid.mirrors_rtl()) else {
             return;
         };
         if self.set_tap_grid(next, cx) {
@@ -332,11 +432,14 @@ impl SettingsWindow {
     }
 
     /// Returns the grid to NeeView's.
-    pub fn reset_tap_grid(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_tap_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.apply("Tap-zone grid", cx, |editor| {
             editor.reset_tap_grid().map_err(EditError::from)
         }) {
             self.shortcuts.notice = Some("The tap-zone grid is NeeView's again.".into());
+            // The button leaves with the custom grid; the keyboard stays in
+            // the card, on its first stepper.
+            self.shortcuts.taps.grid.column.focus(window, cx);
         }
         cx.notify();
     }
@@ -411,7 +514,9 @@ impl SettingsWindow {
                     "Reset the tap-zone grid to NeeView's",
                     palette,
                 )
-                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.reset_tap_grid(cx))),
+                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                    view.reset_tap_grid(window, cx);
+                })),
             );
         }
         let mut edges = div().flex().flex_col().gap_2().flex_1().min_w(px(200.0));
@@ -462,31 +567,9 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> Div {
         let zones = preview_zones(grid, rtl);
+        let fills = preview_fills(palette);
         let ink = palette.ink;
-        let mirrored = rtl && grid.mirrors_rtl();
-        let center_words = grid.center().map_or_else(
-            || "no center zone".to_owned(),
-            |rect| {
-                format!(
-                    "center zone from {} to {} across and {} to {} down",
-                    percent(rect.left),
-                    percent(rect.right),
-                    percent(rect.top),
-                    percent(rect.bottom)
-                )
-            },
-        );
-        let description = format!(
-            "{} book: split at {} across and {} down, {center_words}{}.",
-            if rtl {
-                "Right-to-left"
-            } else {
-                "Left-to-right"
-            },
-            percent(grid.column()),
-            percent(grid.row()),
-            if mirrored { ", mirrored" } else { "" },
-        );
+        let description = preview_description(grid, rtl);
         let mut preview = div()
             .id("tap-grid-preview")
             .role(Role::Image)
@@ -499,7 +582,8 @@ impl SettingsWindow {
             .overflow_hidden()
             .rounded_md()
             .border_1()
-            .border_color(palette.boundary());
+            .border_color(palette.boundary())
+            .bg(fills.base);
         let place = |rect: [f64; 4], fill, label: &'static str| {
             let at = |fraction: f64, extent: f32| px(extent * narrow(fraction));
             div()
@@ -520,15 +604,15 @@ impl SettingsWindow {
                 .child(label)
         };
         for (position, (zone, rect)) in zones.quarters.into_iter().enumerate() {
-            let fill = ink.opacity(if matches!(position, 0 | 3) {
-                ZONE_FILL
+            let fill = if matches!(position, 0 | 3) {
+                fills.quarter
             } else {
-                ZONE_ALTERNATE_FILL
-            });
+                fills.alternate
+            };
             preview = preview.child(place(rect, fill, zone_label(zone)));
         }
         if let Some(rect) = zones.center {
-            preview = preview.child(place(rect, palette.rows.current, "Center"));
+            preview = preview.child(place(rect, fills.center, "Center"));
         }
         let controls = &self.shortcuts.taps.grid;
         let side =
@@ -590,11 +674,7 @@ impl SettingsWindow {
                 div()
                     .max_w(px(PREVIEW_WIDTH))
                     .text_color(palette.muted())
-                    .child(SharedString::from(match (rtl, grid.mirrors_rtl()) {
-                        (true, true) => "A right-to-left book mirrors the grid.",
-                        (true, false) => "A right-to-left book keeps the grid as it is.",
-                        (false, _) => "A left-to-right book never mirrors the grid.",
-                    })),
+                    .child(SharedString::from(preview_caption(grid, rtl))),
             )
     }
 

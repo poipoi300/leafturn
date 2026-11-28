@@ -5,10 +5,10 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    App, ClickEvent, Context, Div, FocusHandle, FontWeight, InteractiveElement as _, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+    App, ClickEvent, Context, DispatchPhase, Div, FocusHandle, FontWeight, InteractiveElement as _,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
     ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    Window, canvas, div, px,
 };
 use lt_input::{
     Button, EditError, Gesture, GestureBinding, GestureBuilder, Proposal, Resolution, Slot, Stroke,
@@ -123,10 +123,13 @@ impl SettingsWindow {
 
     pub(in super::super) fn reveal_gesture_focus(&self, window: &Window, cx: &App) {
         let state = &self.shortcuts;
+        let recording = state.gestures.recording();
+        let in_recorder = self.in_gesture_recorder(window);
         let focused = self.visible_gestures(cx).iter().position(|row| {
             let at = state.position(row.slot);
             state.gestures.add[at].is_focused(window)
                 || state.gestures.reset[at].is_focused(window)
+                || (in_recorder && recording == Some(row.slot))
                 || row.gestures.iter().any(|gesture| {
                     state
                         .gestures
@@ -136,9 +139,17 @@ impl SettingsWindow {
                 })
         });
         if let Some(row) = focused {
-            // The page heading is the first child.
-            self.scroll.scroll_to_item(row + 1);
+            self.scroll.scroll_to_item(row);
         }
+    }
+
+    /// Whether the keyboard is in the open recorder or its conflict prompt.
+    fn in_gesture_recorder(&self, window: &Window) -> bool {
+        let state = &self.shortcuts.gestures;
+        state.recording.is_some()
+            && (state.pad.is_focused(window)
+                || state.reassign.is_focused(window)
+                || state.cancel.is_focused(window))
     }
 
     pub(in super::super) fn go_to_found_gesture(
@@ -158,7 +169,7 @@ impl SettingsWindow {
             return;
         };
         self.shortcuts.gestures.add[self.shortcuts.position(first)].focus(window, cx);
-        self.scroll.scroll_to_item(rank + 1);
+        self.scroll.scroll_to_item(rank);
         cx.notify();
     }
 
@@ -173,6 +184,13 @@ impl SettingsWindow {
         self.shortcuts.notice = None;
         self.error = None;
         self.shortcuts.gestures.pad.focus(window, cx);
+        if let Some(rank) = self
+            .visible_gestures(cx)
+            .iter()
+            .position(|row| row.slot == slot)
+        {
+            self.scroll.scroll_to_item(rank);
+        }
         cx.notify();
     }
 
@@ -212,6 +230,11 @@ impl SettingsWindow {
         };
         let keystroke = &event.keystroke;
         let escape = keystroke.key == "escape" && !keystroke.modifiers.modified();
+        // Keys reach the recorder only while the keyboard is in it or its
+        // prompt, so the search, and Escape in it, still work.
+        if !self.in_gesture_recorder(window) {
+            return false;
+        }
         if recording.conflict.is_some() {
             // The choice is made with its buttons; Escape cancels.
             if escape {
@@ -220,9 +243,11 @@ impl SettingsWindow {
             return escape;
         }
         if !self.shortcuts.gestures.pad.is_focused(window) {
-            // Keys reach the recorder only while it has focus, so its Cancel
-            // button and the search still work.
-            return false;
+            // On the Cancel button, Escape cancels and the rest is its own.
+            if escape {
+                self.cancel_gesture_recording(window, cx);
+            }
+            return escape;
         }
         if escape {
             self.cancel_gesture_recording(window, cx);
@@ -272,7 +297,7 @@ impl SettingsWindow {
     pub(in super::super) fn gesture_pad_pressed(
         &mut self,
         event: &MouseDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(pressed) = mouse_button(event.button) else {
@@ -283,10 +308,26 @@ impl SettingsWindow {
         };
         cx.stop_propagation();
         match &mut recording.drawing {
-            // Another button pressed inside the gesture is its click.
+            // Another button pressed inside the gesture is its click, which
+            // ends it, as it does in the reader.
             Some((button, builder)) if *button != pressed => {
-                builder.click();
-                recording.strokes = builder.strokes().to_vec();
+                let drawn = builder.strokes().len();
+                if drawn == 0 {
+                    self.error = Some("Draw a direction before clicking.".to_owned());
+                    cx.notify();
+                } else if drawn >= MAX_STROKES {
+                    self.error = Some(format!(
+                        "A mouse gesture holds at most {MAX_STROKES} strokes."
+                    ));
+                    cx.notify();
+                } else {
+                    builder.click();
+                    recording.strokes = builder.strokes().to_vec();
+                    recording.drawing = None;
+                    self.error = None;
+                    self.commit_gesture(window, cx);
+                }
+                return;
             }
             Some(_) => {}
             None => {
@@ -547,7 +588,7 @@ impl SettingsWindow {
             let highlighted = rank == 0 && !self.query.is_empty();
             panel = panel.child(self.gesture_row(row, highlighted, palette, window, cx));
         }
-        panel
+        panel.page()
     }
 
     pub(in super::super) fn gesture_row(
@@ -736,7 +777,6 @@ impl SettingsWindow {
             } else {
                 palette.boundary()
             })
-            .on_mouse_move(cx.listener(Self::gesture_pad_moved))
             .child(SharedString::from(drawn));
         for pressed in [
             MouseButton::Left,
@@ -750,17 +790,49 @@ impl SettingsWindow {
                 .on_mouse_up(pressed, cx.listener(Self::gesture_pad_released))
                 .on_mouse_up_out(pressed, cx.listener(Self::gesture_pad_released));
         }
-        div().flex().items_center().gap_2().child(pad).child(
-            button(
-                ("gesture-cancel", 0),
-                &self.shortcuts.gestures.cancel,
-                "Cancel",
-                "Cancel recording",
-                palette,
-            )
-            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                view.cancel_gesture_recording(window, cx);
-            })),
+        // While a stroke is drawn the pointer is followed wherever it goes,
+        // as the reader follows a held gesture, so a stroke that leaves the
+        // pad still counts.
+        let pad_view = cx.entity().downgrade();
+        let follower = canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                let pad_view = pad_view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = pad_view.update(cx, |view, cx| {
+                            view.gesture_pad_moved(event, window, cx);
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
+        let row = div()
+            .id("gesture-recorder-row")
+            .flex()
+            .items_center()
+            .gap_2();
+        #[cfg(test)]
+        let row = row.track_scroll(&self.recorder_parts);
+        div().child(
+            row.child(pad)
+                .child(
+                    button(
+                        ("gesture-cancel", 0),
+                        &self.shortcuts.gestures.cancel,
+                        "Cancel",
+                        "Cancel recording",
+                        palette,
+                    )
+                    .on_click(cx.listener(
+                        |view, _: &ClickEvent, window, cx| {
+                            view.cancel_gesture_recording(window, cx);
+                        },
+                    )),
+                )
+                .child(follower),
         )
     }
 

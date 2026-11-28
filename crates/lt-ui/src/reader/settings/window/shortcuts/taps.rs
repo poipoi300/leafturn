@@ -114,10 +114,18 @@ impl SettingsWindow {
 
     pub(in super::super) fn reveal_tap_focus(&self, window: &Window, cx: &App) {
         let state = &self.shortcuts;
+        // The grid card is the panel's first child.
+        if state.taps.grid.any_focused(window) {
+            self.scroll.scroll_to_item(0);
+            return;
+        }
+        let recording = state.taps.recording();
+        let in_recorder = self.in_tap_recorder(window);
         let focused = self.visible_taps(cx).iter().position(|row| {
             let at = state.position(row.slot);
             state.taps.add[at].is_focused(window)
                 || state.taps.reset[at].is_focused(window)
+                || (in_recorder && recording == Some(row.slot))
                 || row.zones.iter().any(|zone| {
                     state
                         .taps
@@ -127,9 +135,18 @@ impl SettingsWindow {
                 })
         });
         if let Some(row) = focused {
-            // The page heading and the grid card come first.
-            self.scroll.scroll_to_item(row + 2);
+            // The grid card comes first.
+            self.scroll.scroll_to_item(row + 1);
         }
+    }
+
+    /// Whether the keyboard is in the open zone chooser or its conflict prompt.
+    fn in_tap_recorder(&self, window: &Window) -> bool {
+        let state = &self.shortcuts.taps;
+        state.recording.is_some()
+            && (state.cancel.is_focused(window)
+                || state.reassign.is_focused(window)
+                || state.zones.iter().any(|zone| zone.is_focused(window)))
     }
 
     pub(in super::super) fn go_to_found_tap(
@@ -149,7 +166,7 @@ impl SettingsWindow {
             return;
         };
         self.shortcuts.taps.add[self.shortcuts.position(first)].focus(window, cx);
-        self.scroll.scroll_to_item(rank + 2);
+        self.scroll.scroll_to_item(rank + 1);
         cx.notify();
     }
 
@@ -166,6 +183,14 @@ impl SettingsWindow {
         self.shortcuts.notice = None;
         self.error = None;
         self.shortcuts.taps.zones[0].focus(window, cx);
+        if let Some(rank) = self
+            .visible_taps(cx)
+            .iter()
+            .position(|row| row.slot == slot)
+        {
+            // The grid card comes first.
+            self.scroll.scroll_to_item(rank + 1);
+        }
         cx.notify();
     }
 
@@ -189,15 +214,13 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(recording) = &self.shortcuts.taps.recording else {
+        if self.shortcuts.taps.recording.is_none() {
             return false;
-        };
+        }
         let escape = event.keystroke.key == "escape" && !event.keystroke.modifiers.modified();
-        let taps = &self.shortcuts.taps;
-        let in_prompt = recording.conflict.is_some()
-            || taps.cancel.is_focused(window)
-            || taps.zones.iter().any(|zone| zone.is_focused(window));
-        if !escape || !in_prompt {
+        // Only the chooser and its prompt take Escape: in the search, or
+        // anywhere else, it means what it always does.
+        if !escape || !self.in_tap_recorder(window) {
             return false;
         }
         self.cancel_tap_recording(window, cx);
@@ -382,7 +405,7 @@ impl SettingsWindow {
             let highlighted = rank == 0 && !self.query.is_empty();
             panel = panel.child(self.tap_row(row, highlighted, palette, window, cx));
         }
-        panel
+        panel.page()
     }
 
     pub(in super::super) fn tap_row(

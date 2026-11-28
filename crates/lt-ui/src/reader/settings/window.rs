@@ -110,6 +110,9 @@ pub struct SettingsWindow {
     /// Where the open shade menu's parts were laid out, Reset last.
     #[cfg(test)]
     shade_parts: ScrollHandle,
+    /// Where the open recorder's pad and Cancel button were laid out.
+    #[cfg(test)]
+    recorder_parts: ScrollHandle,
     tabs: [FocusHandle; Section::ALL.len()],
     /// One focus handle per catalogued setting, for its control: for a
     /// colour that refines a choice, the button that opens its menu.
@@ -345,6 +348,8 @@ impl SettingsWindow {
             shade_rows: ScrollHandle::new(),
             #[cfg(test)]
             shade_parts: ScrollHandle::new(),
+            #[cfg(test)]
+            recorder_parts: ScrollHandle::new(),
             // Arrows move between pages; Tab enters at the selected one.
             tabs: std::array::from_fn(|_| cx.focus_handle()),
             controls: (0..count).map(|_| focus(cx)).collect(),
@@ -405,9 +410,10 @@ impl SettingsWindow {
         query.trim().clone_into(&mut self.query);
         self.found = catalog::search(&self.query).first().copied();
         let rows = self.visible_shortcuts(cx);
-        let shortcuts = !rows.is_empty();
-        // The sub-tab shown decides whether the page still has a match.
-        let page_matches = self.shortcut_match_count(cx) > 0;
+        // The page answers on the sub-tab shown while that has a match, else
+        // on the kind that does.
+        let route = self.routed_tab(cx);
+        let page_matches = self.shortcut_counts(cx)[route.index()] > 0;
         let on_other_sub_tab =
             self.section == Section::Shortcuts && self.shortcuts.tab != SubTab::Keys;
         // A key with a modifier, a named key or a mouse trigger asks what
@@ -433,13 +439,18 @@ impl SettingsWindow {
             self.section = Section::Shortcuts;
             self.scroll.scroll_to_item(0);
         } else if self.query.is_empty() || (self.section == Section::Shortcuts && page_matches) {
+            if !self.query.is_empty() && route != self.shortcuts.tab {
+                self.shortcuts.drop_recording();
+                self.shortcuts.tab = route;
+            }
             self.scroll.scroll_to_item(0);
         } else if let Some(found) = self.found {
             self.section = Section::Settings(found.page);
             self.reveal(found.row());
-        } else if shortcuts {
-            if self.section != Section::Shortcuts {
-                self.shortcuts.tab = SubTab::Keys;
+        } else if page_matches {
+            if route != self.shortcuts.tab {
+                self.shortcuts.drop_recording();
+                self.shortcuts.tab = route;
             }
             self.section = Section::Shortcuts;
             self.scroll.scroll_to_item(0);

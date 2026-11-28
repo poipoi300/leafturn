@@ -8,7 +8,7 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use lt_input::{
-    Buttons, DragActionId, DragBinding, DragKey, DragProposal, EditError, Modifiers, Resolution,
+    Buttons, DragActionId, DragBinding, DragKey, DragProposal, EditError, Resolution,
     editor::drag_title,
 };
 
@@ -31,7 +31,8 @@ pub(in super::super) struct State {
 /// A drag key being recorded for one action.
 struct Recording {
     action: DragActionId,
-    /// Every button pressed so far, and every modifier held with them.
+    /// The widest chord held at once so far, with the modifiers held as its
+    /// last button went down: what commits.
     captured: DragKey,
     /// The buttons still down. The key commits when the last one comes up.
     down: Buttons,
@@ -107,16 +108,27 @@ impl SettingsWindow {
 
     pub(in super::super) fn reveal_drag_focus(&self, window: &Window, cx: &gpui_kit::App) {
         let state = &self.shortcuts.drags;
+        let recording = state.recording();
+        let in_recorder = self.in_drag_recorder(window);
         let focused = self.visible_drags(cx).iter().position(|row| {
             let at = position(row.action);
             state.record[at].is_focused(window)
                 || state.clear[at].is_focused(window)
                 || state.reset[at].is_focused(window)
+                || (in_recorder && recording == Some(row.action))
         });
         if let Some(row) = focused {
-            // The page heading is the first child.
-            self.scroll.scroll_to_item(row + 1);
+            self.scroll.scroll_to_item(row);
         }
+    }
+
+    /// Whether the keyboard is in the open recorder or its conflict prompt.
+    fn in_drag_recorder(&self, window: &Window) -> bool {
+        let state = &self.shortcuts.drags;
+        state.recording.is_some()
+            && (state.pad.is_focused(window)
+                || state.reassign.is_focused(window)
+                || state.cancel.is_focused(window))
     }
 
     pub(in super::super) fn go_to_found_drag(
@@ -130,7 +142,7 @@ impl SettingsWindow {
             return;
         };
         self.shortcuts.drags.record[position(first)].focus(window, cx);
-        self.scroll.scroll_to_item(1);
+        self.scroll.scroll_to_item(0);
         cx.notify();
     }
 
@@ -150,6 +162,13 @@ impl SettingsWindow {
         self.shortcuts.notice = None;
         self.error = None;
         self.shortcuts.drags.pad.focus(window, cx);
+        if let Some(rank) = self
+            .visible_drags(cx)
+            .iter()
+            .position(|row| row.action == action)
+        {
+            self.scroll.scroll_to_item(rank);
+        }
         cx.notify();
     }
 
@@ -183,16 +202,13 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(recording) = &self.shortcuts.drags.recording else {
-            return false;
-        };
-        let escape = event.keystroke.key == "escape" && !event.keystroke.modifiers.modified();
-        if !escape {
-            // The choice is made with its buttons, and typing in the search
-            // stays there.
+        if self.shortcuts.drags.recording.is_none() {
             return false;
         }
-        if recording.conflict.is_none() && !self.shortcuts.drags.pad.is_focused(window) {
+        let escape = event.keystroke.key == "escape" && !event.keystroke.modifiers.modified();
+        // Only the recorder and its prompt take Escape: in the search, or
+        // anywhere else, it means what it always does.
+        if !escape || !self.in_drag_recorder(window) {
             return false;
         }
         self.cancel_drag_recording(window, cx);
@@ -212,14 +228,12 @@ impl SettingsWindow {
         let Some(recording) = self.dragging() else {
             return;
         };
-        recording.captured.buttons.insert(pressed);
-        recording.captured.modifiers = Modifiers {
-            ctrl: recording.captured.modifiers.ctrl || held.ctrl,
-            alt: recording.captured.modifiers.alt || held.alt,
-            shift: recording.captured.modifiers.shift || held.shift,
-            meta: recording.captured.modifiers.meta || held.meta,
-        };
         recording.down.insert(pressed);
+        // Only what was held together counts: the widest chord so far, with
+        // the modifiers of the press that completed it.
+        if recording.down.iter().count() >= recording.captured.buttons.iter().count() {
+            recording.captured = DragKey::of(held, recording.down);
+        }
         cx.stop_propagation();
         cx.notify();
     }
@@ -238,6 +252,11 @@ impl SettingsWindow {
         let Some(recording) = self.dragging() else {
             return;
         };
+        // A button this recording never saw go down is somebody else's
+        // click, such as one on Cancel: it goes on to them.
+        if !recording.down.contains(released) {
+            return;
+        }
         cx.stop_propagation();
         recording.down.remove(released);
         if recording.down.is_empty() && recording.captured.is_valid() {
@@ -417,7 +436,7 @@ impl SettingsWindow {
             let highlighted = rank == 0 && !self.query.is_empty();
             panel = panel.child(self.drag_row(row, highlighted, palette, window, cx));
         }
-        panel
+        panel.page()
     }
 
     pub(in super::super) fn drag_row(
@@ -626,17 +645,22 @@ impl SettingsWindow {
                 .on_mouse_up(pressed, cx.listener(Self::drag_pad_released))
                 .on_mouse_up_out(pressed, cx.listener(Self::drag_pad_released));
         }
-        div().flex().items_center().gap_2().child(pad).child(
-            button(
-                ("drag-cancel", 0),
-                &self.shortcuts.drags.cancel,
-                "Cancel",
-                "Cancel recording",
-                palette,
-            )
-            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                view.cancel_drag_recording(window, cx);
-            })),
+        let row = div().id("drag-recorder-row").flex().items_center().gap_2();
+        #[cfg(test)]
+        let row = row.track_scroll(&self.recorder_parts);
+        div().child(
+            row.child(pad).child(
+                button(
+                    ("drag-cancel", 0),
+                    &self.shortcuts.drags.cancel,
+                    "Cancel",
+                    "Cancel recording",
+                    palette,
+                )
+                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                    view.cancel_drag_recording(window, cx);
+                })),
+            ),
         )
     }
 

@@ -151,8 +151,12 @@ Zones (`[TapZones]` and `[TapGrid]`). The sub-tabs are tabs: Left, Right, Home
 and End move between them, Right on the page's own tab enters them, and Tab
 leaves for the rows. They share the window's search, the status line and the
 rule that nothing changes without a visible choice; each has a Reset all that
-touches only its own section. Switching sub-tab, or leaving the page, ends any
-recording in progress. The sections below describe Keys & Clicks; the others
+touches only its own section. The heading, the sub-tabs and the status line stay
+in view; the rows scroll in a tab panel named for the kind shown. A search that
+matches only another kind opens that kind: the one shown keeps the search while
+it has a match, then the kind the query names (`Gesture:`, `Touch`), then the
+first with a match, and the tab count, the status line and Enter agree on it.
+Switching sub-tab, or leaving the page, ends any recording in progress. The sections below describe Keys & Clicks; the others
 follow after them.
 
 Keys & Clicks lists every slot of
@@ -221,8 +225,12 @@ category or the key's spelling, such as `Scale` or `Ctrl+LeftButton`.
 
 Record drag key opens a pad. Press one or more mouse buttons there, with any
 modifier keys held; a second button pressed before the first is released
-joins the chord, and the key is committed when the last button comes up.
-Escape or Cancel changes nothing. A key that other actions hold names them
+joins the chord, and the key is committed when the last button comes up. The
+key is the widest chord that was held at once, with the modifiers held as its
+last button went down, so buttons and modifiers that were never held together
+are not joined.
+Escape or Cancel changes nothing; Escape belongs to a recorder only while the
+keyboard is in it or its prompt. A key that other actions hold names them
 and offers Reassign, which takes it from them, or Cancel. Clear unbinds the
 action, Reset returns one row to NeeView's key, and Reset all returns every
 drag action, leaving the other sections as they are.
@@ -235,12 +243,16 @@ the row differs from the preset. The search matches the title, ID, upstream
 names, or stroke letters (`UD`, `Gesture:L`).
 
 Add gesture opens a pad that takes strokes two ways. Press a button and move
-to draw `U`, `D`, `L` and `R` with the reader's own recogniser, and press a
-second button for a click, `C`; the gesture is recorded when the first button
-is released. Or type `U`, `D`, `L`, `R` and `C`, Backspace to take one away
-and Enter to confirm, so the keyboard alone can bind a gesture. A gesture the
-reader cannot draw (`UU`, `C`, `UCD`) is refused with the reason and the pad
-stays open. Conflicts, Reset and Reset all work as for drag actions.
+to draw `U`, `D`, `L` and `R` with the reader's own recogniser; the pointer is
+followed across the whole window, so a stroke may leave the pad. A click of a
+second button ends the gesture with `C` at once, as it does in the reader,
+so nothing can follow the `C`; a click before any direction, or past sixteen
+strokes, is refused. The gesture is recorded when the drawing button is
+released or the click ends it. Or type `U`, `D`, `L`, `R` and `C`, Backspace
+to take one away and Enter to confirm, so the keyboard alone can bind a
+gesture. A gesture the reader cannot draw (`UU`, `C`, `UCD`) is refused with
+the reason and the pad stays open. Conflicts, Reset and Reset all work as for
+drag actions.
 
 ### Tap Zones
 
@@ -251,7 +263,10 @@ its left, right, top and bottom edges; a switch that mirrors the grid for
 right-to-left books; a switch that turns the centre zone off, and back on as
 NeeView has it (33% to 66% across, 0% to 75% down); and an LTR / RTL preview
 toggle that shows what a book read in each direction gets. The grid refuses
-what `TapZoneGrid::new` refuses, such as a left edge at or past the right.
+what `TapZoneGrid::new` refuses, such as a left edge at or past the right. A
+grid saved as `mirrored = true` stays mirrored through every edit; only Reset
+grid returns NeeView's orientation. A split saved outside 5% to 95% steps back
+into range and never away from it.
 Reset grid returns NeeView's grid and appears only when the grid differs.
 Each edit applies at once to every reader and is saved.
 

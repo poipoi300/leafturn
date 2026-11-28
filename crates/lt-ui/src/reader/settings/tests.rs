@@ -17,7 +17,10 @@ use lt_settings::native::{
 use lt_theme::{BackgroundMode, ColorToken, ThemeType};
 use toml::Table;
 
-use super::shortcuts::{Edge, ZONE_ALTERNATE_FILL, ZONE_FILL, preview_zones};
+use super::shortcuts::{
+    Edge, ZONE_ALTERNATE_FILL, ZONE_FILL, preview_caption, preview_description, preview_fills,
+    preview_zones,
+};
 use super::*;
 use crate::reader::settings::SettingsModel;
 use crate::reader::{
@@ -3378,8 +3381,9 @@ fn mouse_gestures_are_typed_or_drawn_checked_resolved_removed_and_reset() {
             window,
             cx,
         );
+        // The click ends the gesture, as it does in the reader.
+        assert_eq!(view.shortcuts.gestures.recording(), None);
         view.gesture_pad_released(&mouse_up(MouseButton::Left, 100.0, 140.0), window, cx);
-        assert_eq!(view.shortcuts.gestures.recording(), Some(last));
         view.gesture_pad_released(&mouse_up(MouseButton::Right, 100.0, 140.0), window, cx);
     });
     assert!(current(&window).gestures_for(last).contains(&gesture("DC")));
@@ -3547,6 +3551,8 @@ fn tap_zone_grid_edits_apply_to_readers_save_and_preview_both_directions() {
     window.update(|view, window, cx| view.shortcuts.taps.grid.reset.focus(window, cx));
     activate_focused(&mut window);
     assert_eq!(grid(&window), TapZoneGrid::neeview());
+    // The button left with the custom grid; the keyboard stays in the card.
+    window.update(|view, window, _| assert!(view.shortcuts.taps.grid.column.is_focused(window)));
     assert!(!current(&window).has_changes());
     assert!(!written_keymap(&keymap).contains("[TapGrid]"));
 
@@ -3829,5 +3835,578 @@ fn shortcut_sub_tab_rows_and_the_grid_preview_meet_wcag_on_every_theme() {
                 "{name}: outline on the {fill} is {outline:.2}:1"
             );
         }
+    }
+}
+
+// Review fixes for the Shortcuts sub-tabs.
+
+/// The centre of the pad (`0`) or Cancel button (`1`) of the open recorder.
+fn recorder_part(
+    window: &TestAppWindow<SettingsWindow>,
+    item: usize,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    window.read(|view, _| view.recorder_parts.bounds_for_item(item).unwrap().center())
+}
+
+#[test]
+fn a_real_click_on_cancel_reaches_the_button_while_a_recorder_is_open() {
+    use lt_input::{DragActionId, editor::first_slot};
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+
+    // Drag actions: Cancel, then the pad itself still records a click.
+    show(&mut window, SubTab::Drags);
+    search(&mut window, "flip top");
+    window.update(|view, window, cx| view.record_drag(DragActionId::FlipVertical, window, cx));
+    window.draw();
+    let cancel = recorder_part(&window, 1);
+    window.simulate_click(cancel, MouseButton::Left);
+    window.read(|view, _| assert_eq!(view.shortcuts.drags.recording(), None));
+    assert_eq!(
+        notice(&window),
+        Some("Nothing changed for Flip top to bottom.".to_owned())
+    );
+    window.update(|view, window, cx| view.record_drag(DragActionId::FlipVertical, window, cx));
+    window.draw();
+    let pad = recorder_part(&window, 0);
+    window.simulate_click(pad, MouseButton::Middle);
+    assert_eq!(
+        notice(&window),
+        Some("MiddleButton now starts Flip top to bottom.".to_owned())
+    );
+
+    // Mouse gestures: the same.
+    show(&mut window, SubTab::Gestures);
+    search(&mut window, "view.rotate.right");
+    let rotate = first_slot(CommandId::RotateRight);
+    window.update(|view, window, cx| view.record_gesture(rotate, window, cx));
+    window.draw();
+    let cancel = recorder_part(&window, 1);
+    window.simulate_click(cancel, MouseButton::Left);
+    window.read(|view, _| assert_eq!(view.shortcuts.gestures.recording(), None));
+    assert!(
+        notice(&window)
+            .unwrap()
+            .starts_with("Nothing changed for Rotate right")
+    );
+}
+
+#[test]
+fn a_drag_key_is_the_chord_held_at_once_with_the_modifiers_held_with_it() {
+    use lt_input::{DragActionId, DragKey};
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Drags);
+    let key = |text: &str| -> DragKey { text.parse().unwrap() };
+    let control = gpui_kit::Modifiers {
+        control: true,
+        ..plain()
+    };
+    let shift = gpui_kit::Modifiers {
+        shift: true,
+        ..plain()
+    };
+    // Ctrl+Left, Ctrl let go, Shift+Right with Left still down: the buttons
+    // were held together with Shift, never with Ctrl.
+    window.update(|view, window, cx| {
+        view.record_drag(DragActionId::BaseScale, window, cx);
+        view.drag_pad_pressed(
+            &mouse_down(MouseButton::Left, control, 5.0, 5.0),
+            window,
+            cx,
+        );
+        view.drag_pad_pressed(&mouse_down(MouseButton::Right, shift, 5.0, 5.0), window, cx);
+        view.drag_pad_released(&mouse_up(MouseButton::Left, 5.0, 5.0), window, cx);
+        view.drag_pad_released(&mouse_up(MouseButton::Right, 5.0, 5.0), window, cx);
+    });
+    assert_eq!(
+        current(&window).drag_action(DragActionId::BaseScale).key,
+        key("Shift+LeftButton+RightButton")
+    );
+    // Left, Right, Left up, Middle: Left and Middle were never down together.
+    window.update(|view, window, cx| {
+        view.record_drag(DragActionId::FlipVertical, window, cx);
+        view.drag_pad_pressed(
+            &mouse_down(MouseButton::Left, plain(), 5.0, 5.0),
+            window,
+            cx,
+        );
+        view.drag_pad_pressed(
+            &mouse_down(MouseButton::Right, plain(), 5.0, 5.0),
+            window,
+            cx,
+        );
+        view.drag_pad_released(&mouse_up(MouseButton::Left, 5.0, 5.0), window, cx);
+        view.drag_pad_pressed(
+            &mouse_down(MouseButton::Middle, plain(), 5.0, 5.0),
+            window,
+            cx,
+        );
+        view.drag_pad_released(&mouse_up(MouseButton::Right, 5.0, 5.0), window, cx);
+        view.drag_pad_released(&mouse_up(MouseButton::Middle, 5.0, 5.0), window, cx);
+    });
+    assert_eq!(
+        current(&window).drag_action(DragActionId::FlipVertical).key,
+        key("MiddleButton+RightButton")
+    );
+    // A button released that was never pressed there changes nothing.
+    window.update(|view, window, cx| {
+        view.record_drag(DragActionId::Move, window, cx);
+        view.drag_pad_released(&mouse_up(MouseButton::Left, 5.0, 5.0), window, cx);
+        assert_eq!(view.shortcuts.drags.recording(), Some(DragActionId::Move));
+    });
+}
+
+#[test]
+fn editing_a_mirrored_grid_keeps_it_mirrored_until_it_is_reset() {
+    use lt_input::{TapZoneGrid, keymap_file};
+    let mut app = TestApp::new();
+    let (_directory, keymap, _reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Taps);
+    let mirrored = TapZoneGrid::new(0.3, 0.5, TapZoneGrid::neeview().center(), false)
+        .unwrap()
+        .mirrored();
+    edit_shortcuts(&mut app, |editor| Ok(editor.set_tap_grid(mirrored)?));
+    let saved_mirrored = |window: &TestAppWindow<SettingsWindow>, app: &mut TestApp| {
+        app.run_until_parked();
+        assert!(current(window).tap_grid().is_mirrored());
+        let text = written_keymap(&keymap);
+        assert!(text.contains("mirrored = true"), "{text}");
+        let loaded = keymap_file::decode(&text).unwrap();
+        assert!(loaded.tap_grid().unwrap().is_mirrored());
+    };
+    saved_mirrored(&window, &mut app);
+    window.update(|view, _, cx| view.step_tap_grid(Edge::Row, 1, cx));
+    assert!(close(current(&window).tap_grid().row(), 0.55));
+    saved_mirrored(&window, &mut app);
+    window.update(|view, _, cx| view.set_tap_mirror(true, cx));
+    assert!(current(&window).tap_grid().mirrors_rtl());
+    saved_mirrored(&window, &mut app);
+    window.update(|view, _, cx| view.set_tap_center(false, cx));
+    assert_eq!(current(&window).tap_grid().center(), None);
+    saved_mirrored(&window, &mut app);
+    window.update(|view, _, cx| view.step_tap_grid(Edge::Column, -1, cx));
+    saved_mirrored(&window, &mut app);
+    // Only Reset grid gives NeeView's orientation back.
+    window.update(|view, window, cx| view.reset_tap_grid(window, cx));
+    assert!(!current(&window).tap_grid().is_mirrored());
+    assert_eq!(current(&window).tap_grid(), &TapZoneGrid::neeview());
+}
+
+#[test]
+fn a_stroke_that_leaves_the_pad_still_counts_and_a_click_ends_the_gesture() {
+    use lt_input::{Stroke, editor::first_slot};
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Gestures);
+    search(&mut window, "view.rotate.right");
+    let rotate = first_slot(CommandId::RotateRight);
+    let gesture = |text: &str| -> lt_input::Gesture { text.parse().unwrap() };
+
+    // Press near the pad's lower edge, cross the minimum distance below it,
+    // and let go out there: the pointer is followed across the window.
+    window.update(|view, window, cx| view.record_gesture(rotate, window, cx));
+    window.draw();
+    let bounds = window.read(|view, _| view.recorder_parts.bounds_for_item(0).unwrap());
+    let start = point(bounds.center().x, bounds.bottom() - px(5.0));
+    let below = point(start.x, bounds.bottom() + px(60.0));
+    assert!(!bounds.contains(&below));
+    window.simulate_event(gpui_kit::MouseDownEvent {
+        button: MouseButton::Right,
+        position: start,
+        modifiers: plain(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_event(gpui_kit::MouseMoveEvent {
+        position: below,
+        pressed_button: Some(MouseButton::Right),
+        modifiers: plain(),
+    });
+    window.read(|view, _| {
+        assert_eq!(view.shortcuts.gestures.strokes().unwrap(), [Stroke::Down]);
+    });
+    window.simulate_mouse_up(below, MouseButton::Right);
+    assert_eq!(current(&window).gestures_for(rotate), [gesture("D")]);
+
+    // A click before any direction is refused; the drawing goes on.
+    let last = first_slot(CommandId::LastPage);
+    window.update(|view, window, cx| {
+        view.record_gesture(last, window, cx);
+        view.gesture_pad_pressed(
+            &mouse_down(MouseButton::Right, plain(), 100.0, 100.0),
+            window,
+            cx,
+        );
+        view.gesture_pad_pressed(
+            &mouse_down(MouseButton::Left, plain(), 100.0, 100.0),
+            window,
+            cx,
+        );
+        assert_eq!(view.shortcuts.gestures.strokes().unwrap(), []);
+        assert!(view.error.as_deref().unwrap().contains("direction"));
+        view.gesture_pad_moved(&mouse_move(MouseButton::Right, 100.0, 140.0), window, cx);
+        view.gesture_pad_moved(&mouse_move(MouseButton::Right, 160.0, 140.0), window, cx);
+        assert_eq!(
+            view.shortcuts.gestures.strokes().unwrap(),
+            [Stroke::Down, Stroke::Right]
+        );
+        // After a direction the click ends the gesture; motion afterwards
+        // adds nothing, so there is no D after the C.
+        view.gesture_pad_pressed(
+            &mouse_down(MouseButton::Left, plain(), 160.0, 140.0),
+            window,
+            cx,
+        );
+        assert_eq!(view.shortcuts.gestures.recording(), None);
+        view.gesture_pad_moved(&mouse_move(MouseButton::Right, 160.0, 200.0), window, cx);
+        view.gesture_pad_released(&mouse_up(MouseButton::Right, 160.0, 200.0), window, cx);
+        assert_eq!(view.error, None);
+    });
+    assert!(
+        current(&window)
+            .gestures_for(last)
+            .contains(&gesture("DRC"))
+    );
+
+    // At the most strokes a gesture holds, a click is refused and no C joins.
+    window.update(|view, window, cx| {
+        view.record_gesture(rotate, window, cx);
+        view.gesture_pad_pressed(
+            &mouse_down(MouseButton::Right, plain(), 100.0, 100.0),
+            window,
+            cx,
+        );
+        for step in 0..lt_input::gesture::MAX_STROKES {
+            let y = if step % 2 == 0 { 140.0 } else { 100.0 };
+            view.gesture_pad_moved(&mouse_move(MouseButton::Right, 100.0, y), window, cx);
+        }
+        assert_eq!(
+            view.shortcuts.gestures.strokes().unwrap().len(),
+            lt_input::gesture::MAX_STROKES
+        );
+        view.gesture_pad_pressed(
+            &mouse_down(MouseButton::Left, plain(), 100.0, 100.0),
+            window,
+            cx,
+        );
+        assert_eq!(view.shortcuts.gestures.recording(), Some(rotate));
+        assert_eq!(
+            view.shortcuts.gestures.strokes().unwrap().len(),
+            lt_input::gesture::MAX_STROKES
+        );
+        assert!(view.error.as_deref().unwrap().contains("at most 16"));
+    });
+}
+
+#[test]
+fn escape_belongs_to_the_recorder_only_while_the_keyboard_is_in_it() {
+    use lt_input::{DragActionId, DragKey, editor::first_slot};
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    let open = |app: &TestApp, window: &TestAppWindow<SettingsWindow>| {
+        app.windows().contains(&window.handle().into())
+    };
+
+    // A drag conflict is open; Ctrl+F moves to the search, whose Escape
+    // clears it and leaves the conflict alone.
+    show(&mut window, SubTab::Drags);
+    search(&mut window, "zoom to a region");
+    let shift = gpui_kit::Modifiers {
+        shift: true,
+        ..plain()
+    };
+    window.update(|view, window, cx| {
+        view.record_drag(DragActionId::MarqueeZoom, window, cx);
+        view.drag_pad_pressed(&mouse_down(MouseButton::Left, shift, 5.0, 5.0), window, cx);
+        view.drag_pad_released(&mouse_up(MouseButton::Left, 5.0, 5.0), window, cx);
+    });
+    window.draw();
+    window.read(|view, _| assert!(view.drag_conflict().is_some()));
+    window.simulate_keystroke("secondary-f");
+    window.simulate_keystroke("escape");
+    window.read(|view, _| {
+        assert!(view.query.is_empty());
+        assert!(view.drag_conflict().is_some());
+    });
+    assert!(open(&app, &window));
+    // On its own button the prompt takes Escape.
+    window.update(|view, window, cx| view.shortcuts.drags.reassign.focus(window, cx));
+    window.draw();
+    window.simulate_keystroke("escape");
+    window.read(|view, _| assert!(view.drag_conflict().is_none()));
+    assert!(open(&app, &window));
+
+    // Tabbing from a listening pad to Cancel: Escape cancels the recording,
+    // it does not close the window.
+    window.update(|view, window, cx| view.record_drag(DragActionId::Angle, window, cx));
+    window.draw();
+    window.update(|view, window, cx| view.shortcuts.drags.cancel.focus(window, cx));
+    window.draw();
+    window.simulate_keystroke("escape");
+    window.read(|view, _| assert_eq!(view.shortcuts.drags.recording(), None));
+    assert!(open(&app, &window));
+    let _ = DragKey::NONE;
+
+    // The same for gestures: a conflict, the search, and the Cancel button.
+    show(&mut window, SubTab::Gestures);
+    search(&mut window, "view.rotate.right");
+    let rotate = first_slot(CommandId::RotateRight);
+    window.update(|view, window, cx| view.record_gesture(rotate, window, cx));
+    window.draw();
+    window.simulate_keystrokes("u d enter");
+    window.draw();
+    window.read(|view, _| assert!(view.gesture_conflict().is_some()));
+    window.simulate_keystroke("secondary-f");
+    window.simulate_keystroke("escape");
+    window.read(|view, _| {
+        assert!(view.query.is_empty());
+        assert!(view.gesture_conflict().is_some());
+    });
+    assert!(open(&app, &window));
+    window.update(|view, window, cx| view.cancel_gesture_recording(window, cx));
+    search(&mut window, "view.rotate.right");
+    window.update(|view, window, cx| view.record_gesture(rotate, window, cx));
+    window.draw();
+    window.update(|view, window, cx| view.shortcuts.gestures.cancel.focus(window, cx));
+    window.draw();
+    window.simulate_keystroke("escape");
+    window.read(|view, _| assert_eq!(view.shortcuts.gestures.recording(), None));
+    assert!(open(&app, &window));
+
+    // And the chooser of tap zones.
+    show(&mut window, SubTab::Taps);
+    window.update(|view, window, cx| view.clear_search(window, cx));
+    window.update(|view, window, cx| view.record_tap(rotate, window, cx));
+    window.draw();
+    window.update(|view, window, cx| view.shortcuts.taps.cancel.focus(window, cx));
+    window.draw();
+    window.simulate_keystroke("escape");
+    window.read(|view, _| assert_eq!(view.shortcuts.taps.recording(), None));
+    assert!(open(&app, &window));
+}
+
+#[test]
+fn opening_a_recorder_or_focusing_the_grid_scrolls_it_into_view() {
+    use lt_input::DragActionId;
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Drags);
+    window.read(|view, _| assert_eq!(view.scroll.top_item(), 0));
+    // The last action's recorder opens far below the first screen.
+    window.update(|view, window, cx| view.record_drag(DragActionId::Gesture, window, cx));
+    window.draw();
+    window.draw();
+    window.read(|view, _| assert!(view.scroll.top_item() >= 5, "{}", view.scroll.top_item()));
+    // Tab to its Cancel button keeps that row in view.
+    window.update(|view, window, cx| {
+        view.scroll.scroll_to_item(0);
+        view.shortcuts.drags.cancel.focus(window, cx);
+        view.reveal_focus(window, cx);
+    });
+    window.draw();
+    window.draw();
+    window.read(|view, _| assert!(view.scroll.top_item() >= 5));
+
+    // The grid card is the first thing in the tap zones' panel.
+    show(&mut window, SubTab::Taps);
+    window.update(|view, _, _| view.scroll.scroll_to_item(40));
+    window.draw();
+    window.draw();
+    window.read(|view, _| assert!(view.scroll.top_item() > 5));
+    window.update(|view, window, cx| {
+        view.shortcuts.taps.grid.bottom.focus(window, cx);
+        view.reveal_focus(window, cx);
+    });
+    window.draw();
+    window.draw();
+    window.read(|view, _| assert_eq!(view.scroll.top_item(), 0));
+}
+
+#[test]
+fn searching_from_another_page_lands_on_the_kind_of_shortcut_that_matches() {
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    for (query, tab) in [
+        ("Gesture:UD", SubTab::Gestures),
+        ("TouchL1", SubTab::Taps),
+        ("MarqueeZoom", SubTab::Drags),
+    ] {
+        // From a settings page, and from a different kind of shortcut.
+        window.update(|view, window, cx| {
+            view.select_page(Section::Settings(Page::View), window, cx);
+            view.shortcuts.tab = SubTab::Keys;
+            view.set_query(query, window, cx);
+        });
+        window.draw();
+        window.read(|view, cx| {
+            assert_eq!(view.page(), Section::Shortcuts, "{query}");
+            assert_eq!(view.shortcut_tab(), tab, "{query}");
+            // The tab count, the status and the page agree.
+            let shown = view.shortcut_counts(cx)[tab.index()];
+            assert!(shown > 0, "{query}");
+            assert_eq!(view.shortcut_match_count(cx), shown, "{query}");
+            let rows: usize = Page::ALL.iter().map(|page| view.visible(*page).len()).sum();
+            assert_eq!(
+                view.status(cx),
+                match rows + shown {
+                    1 => "1 match".to_owned(),
+                    count => format!("{count} matches"),
+                },
+                "{query}"
+            );
+        });
+        // Enter goes to a control of the page that answered.
+        window.update(|view, window, cx| view.go_to_found_shortcut(window, cx));
+        window.draw();
+        window.update(|view, window, _| {
+            let focused = match tab {
+                SubTab::Gestures => view
+                    .shortcuts
+                    .gestures
+                    .add
+                    .iter()
+                    .any(|h| h.is_focused(window)),
+                SubTab::Taps => view.shortcuts.taps.add.iter().any(|h| h.is_focused(window)),
+                SubTab::Drags => view
+                    .shortcuts
+                    .drags
+                    .record
+                    .iter()
+                    .any(|h| h.is_focused(window)),
+                SubTab::Keys => unreachable!(),
+            };
+            assert!(focused, "{query}");
+        });
+        // The kind shown stays while it has a match; one that has none gives
+        // way to one that does.
+        window.update(|view, window, cx| {
+            view.shortcuts.tab = SubTab::Keys;
+            view.set_query(query, window, cx);
+            assert_eq!(view.shortcut_tab(), tab, "{query}");
+        });
+    }
+    window.update(|view, window, cx| {
+        view.select_shortcut_tab(SubTab::Gestures, window, cx);
+        view.set_query("reload", window, cx);
+        assert_eq!(view.shortcut_tab(), SubTab::Gestures);
+        view.set_query("TouchL1", window, cx);
+        assert_eq!(view.shortcut_tab(), SubTab::Taps);
+        view.set_query("MarqueeZoom", window, cx);
+        assert_eq!(view.shortcut_tab(), SubTab::Drags);
+    });
+}
+
+#[test]
+fn splits_saved_outside_the_stepper_range_step_back_in_and_never_the_other_way() {
+    use lt_input::TapZoneGrid;
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Taps);
+    edit_shortcuts(&mut app, |editor| {
+        Ok(editor.set_tap_grid(TapZoneGrid::new(0.01, 0.99, None, false).unwrap())?)
+    });
+    let grid = |window: &TestAppWindow<SettingsWindow>| *current(window).tap_grid();
+    window.update(|view, _, cx| view.step_tap_grid(Edge::Column, -1, cx));
+    assert!(close(grid(&window).column(), 0.01));
+    window.update(|view, _, cx| view.step_tap_grid(Edge::Row, 1, cx));
+    assert!(close(grid(&window).row(), 0.99));
+    window.update(|view, _, cx| view.step_tap_grid(Edge::Column, 1, cx));
+    assert!(close(grid(&window).column(), 0.05));
+    window.update(|view, _, cx| view.step_tap_grid(Edge::Row, -1, cx));
+    assert!(close(grid(&window).row(), 0.95));
+}
+
+#[test]
+fn the_preview_is_described_from_what_it_draws_and_its_fills_are_opaque_and_readable() {
+    use lt_input::{TapRect, TapZoneGrid};
+    let rect = TapRect {
+        left: 0.2,
+        top: 0.0,
+        right: 0.6,
+        bottom: 0.75,
+    };
+    // A grid saved mirrored is drawn mirrored for every book.
+    let saved = TapZoneGrid::new(0.3, 0.5, Some(rect), false)
+        .unwrap()
+        .mirrored();
+    for rtl in [false, true] {
+        let text = preview_description(&saved, rtl);
+        assert!(text.contains("split at 70% across and 50% down"), "{text}");
+        assert!(
+            text.contains("center zone from 40% to 80% across"),
+            "{text}"
+        );
+        assert!(text.ends_with(", mirrored."), "{text}");
+        assert!(preview_caption(&saved, rtl).contains("saved grid is mirrored"));
+    }
+    // A grid that mirrors for right-to-left books is mirrored only there.
+    let asks = TapZoneGrid::new(0.3, 0.5, Some(rect), true).unwrap();
+    let ltr = preview_description(&asks, false);
+    assert!(ltr.starts_with("Left-to-right book: split at 30%"), "{ltr}");
+    assert!(!ltr.contains("mirrored"), "{ltr}");
+    let rtl = preview_description(&asks, true);
+    assert!(rtl.starts_with("Right-to-left book: split at 70%"), "{rtl}");
+    assert!(rtl.ends_with(", mirrored."), "{rtl}");
+    assert_eq!(
+        preview_caption(&asks, true),
+        "A right-to-left book mirrors the grid."
+    );
+    assert_eq!(
+        preview_caption(&asks, false),
+        "A left-to-right book never mirrors the grid."
+    );
+    let none = TapZoneGrid::new(0.3, 0.5, None, false).unwrap();
+    assert!(preview_description(&none, false).contains("no center zone"));
+
+    // The fills hide whatever is under them, and read on every theme.
+    let rgb = |color: gpui_kit::Hsla| {
+        let rgba = gpui_kit::Rgba::from(color);
+        [rgba.r, rgba.g, rgba.b]
+    };
+    for (name, choice) in BUILT_INS {
+        let theme = theme(choice);
+        let palette = Palette::new(&theme);
+        let fills = preview_fills(palette);
+        for (what, fill) in [
+            ("base", fills.base),
+            ("quarter", fills.quarter),
+            ("alternate quarter", fills.alternate),
+            ("center", fills.center),
+        ] {
+            assert!(
+                (fill.a - 1.0).abs() < f32::EPSILON,
+                "{name}: {what} is translucent"
+            );
+            let label = contrast(rgb(palette.ink), rgb(fill));
+            assert!(label >= 4.5, "{name}: label on the {what} is {label:.2}:1");
+            let outline = fill.blend(palette.ink.opacity(alpha::HOVER_BORDER));
+            let edge = contrast(rgb(outline), rgb(fill));
+            assert!(edge >= 3.0, "{name}: outline on the {what} is {edge:.2}:1");
+        }
+        // The center's edge shows against the quarters around it.
+        let against = contrast(rgb(fills.center), rgb(fills.quarter));
+        assert!(
+            against > 1.0 || fills.center != fills.quarter,
+            "{name}: center is not told from a quarter"
+        );
+    }
+}
+
+#[test]
+fn the_shown_kind_has_its_own_named_tab_panel() {
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    for tab in SubTab::ALL {
+        show(&mut window, tab);
+        window.update(|view, window, cx| {
+            let palette = Palette::new(&view.theme);
+            let frame = view.shortcuts_frame("", None, palette, window, cx);
+            assert_eq!(node(frame.panel), named(Role::TabPanel, tab.title()));
+            assert_eq!(
+                node(view.shortcut_tabs(palette, window, cx)),
+                named(Role::TabList, "Kinds of shortcut")
+            );
+        });
     }
 }

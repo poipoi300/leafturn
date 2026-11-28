@@ -11,7 +11,10 @@ mod gestures;
 mod taps;
 
 #[cfg(test)]
-pub(super) use taps::grid::{Edge, ZONE_ALTERNATE_FILL, ZONE_FILL, preview_zones};
+pub(super) use taps::grid::{
+    Edge, ZONE_ALTERNATE_FILL, ZONE_FILL, preview_caption, preview_description, preview_fills,
+    preview_zones,
+};
 
 use std::{collections::HashMap, time::Duration};
 
@@ -168,6 +171,32 @@ impl State {
     }
 }
 
+/// A sub-tab's page while it is built: the fixed heading, and the panel the
+/// rows go into.
+pub(super) struct Frame {
+    pub(super) header: Div,
+    pub(super) panel: Stateful<Div>,
+}
+
+impl Frame {
+    pub(super) fn child(mut self, child: impl gpui_kit::IntoElement) -> Self {
+        self.panel = self.panel.child(child);
+        self
+    }
+
+    pub(super) fn page(self) -> Stateful<Div> {
+        div()
+            .id("shortcuts-page")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.header)
+            .child(self.panel)
+    }
+}
+
 impl SettingsWindow {
     /// The rows the search shows: every row, or those that answer it.
     pub(super) fn visible_shortcuts(&self, cx: &App) -> Vec<Shortcut> {
@@ -223,15 +252,44 @@ impl SettingsWindow {
         }
     }
 
-    /// How many rows the search shows on the sub-tab shown.
-    pub(super) fn shortcut_match_count(&self, cx: &App) -> usize {
+    /// How many rows the search shows on each sub-tab, in [`SubTab::ALL`] order.
+    pub(super) fn shortcut_counts(&self, cx: &App) -> [usize; SubTab::ALL.len()] {
         let editor = self.model.read(cx).shortcuts();
-        match self.shortcuts.tab {
-            SubTab::Keys => editor.find(&self.query).len(),
-            SubTab::Drags => editor.find_drag_actions(&self.query).len(),
-            SubTab::Gestures => editor.find_gestures(&self.query).len(),
-            SubTab::Taps => editor.find_taps(&self.query).len(),
+        [
+            editor.find(&self.query).len(),
+            editor.find_drag_actions(&self.query).len(),
+            editor.find_gestures(&self.query).len(),
+            editor.find_taps(&self.query).len(),
+        ]
+    }
+
+    /// The sub-tab the search is answered on: the one shown while it has a
+    /// match, else the kind the query names (`Gesture:`, `Touch`), else the
+    /// first with a match. The one shown when none has.
+    pub(super) fn routed_tab(&self, cx: &App) -> SubTab {
+        let counts = self.shortcut_counts(cx);
+        let shown = self.shortcuts.tab;
+        if counts[shown.index()] > 0 {
+            return shown;
         }
+        let query = self.query.to_lowercase();
+        let named = if query.starts_with("gesture:") {
+            Some(SubTab::Gestures)
+        } else if query.starts_with("touch") {
+            Some(SubTab::Taps)
+        } else {
+            None
+        };
+        named
+            .filter(|tab| counts[tab.index()] > 0)
+            .or_else(|| SubTab::ALL.into_iter().find(|tab| counts[tab.index()] > 0))
+            .unwrap_or(shown)
+    }
+
+    /// How many rows the search shows where it is answered: the count the
+    /// Shortcuts tab and the status line report, and the page Enter goes to.
+    pub(super) fn shortcut_match_count(&self, cx: &App) -> usize {
+        self.shortcut_counts(cx)[self.routed_tab(cx).index()]
     }
 
     /// The sub-tab shown.
@@ -363,16 +421,18 @@ impl SettingsWindow {
         bar
     }
 
-    /// The frame every sub-tab shares: heading, summary, the sub-tab bar, the
-    /// status line and, when something changed, a Reset all button.
-    fn shortcuts_frame(
+    /// The frame every sub-tab shares: a heading with its summary, the
+    /// sub-tab bar and the status line stay in view above a scrolling panel
+    /// that holds the rows. A Reset all button joins the heading when
+    /// something changed.
+    pub(super) fn shortcuts_frame(
         &self,
         summary: &str,
         reset_all: Option<Stateful<Div>>,
         palette: Palette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Frame {
         let mut heading = div().flex().items_start().gap_3().child(
             div()
                 .flex_1()
@@ -396,11 +456,30 @@ impl SettingsWindow {
             heading = heading.child(reset_all);
         }
         let notice = self.shortcuts.notice.clone().unwrap_or_default();
-        div()
+        let header = div().flex().flex_col().gap_1().px_4().pt_4().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .pb_2()
+                .child(heading)
+                .child(self.shortcut_tabs(palette, window, cx))
+                .child(
+                    div()
+                        .id("shortcuts-status")
+                        .role(Role::Status)
+                        .aria_label(notice.clone())
+                        .child(notice),
+                ),
+        );
+        // The tab list names the kinds; the panel is the one shown.
+        let panel = div()
             .id("shortcuts-panel")
             .role(Role::TabPanel)
-            .aria_label("Shortcuts")
+            .aria_label(self.shortcuts.tab.title())
             .flex_1()
+            .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
@@ -408,24 +487,8 @@ impl SettingsWindow {
             .flex_col()
             .gap_1()
             .px_4()
-            .py_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .pb_2()
-                    .child(heading)
-                    .child(self.shortcut_tabs(palette, window, cx))
-                    .child(
-                        div()
-                            .id("shortcuts-status")
-                            .role(Role::Status)
-                            .aria_label(notice.clone())
-                            .child(notice),
-                    ),
-            )
+            .pb_4();
+        Frame { header, panel }
     }
 
     /// The page: the sub-tab shown.
@@ -445,10 +508,13 @@ impl SettingsWindow {
 
     fn reveal_key_focus(&self, window: &Window, cx: &App) {
         let state = &self.shortcuts;
+        let recording = state.recording();
+        let in_recorder = self.in_key_recorder(window);
         let focused = self.visible_shortcuts(cx).iter().position(|row| {
             let position = state.position(row.slot);
             state.add[position].is_focused(window)
                 || state.reset[position].is_focused(window)
+                || (in_recorder && recording == Some(row.slot))
                 || row.triggers.iter().any(|trigger| {
                     state
                         .remove
@@ -457,9 +523,17 @@ impl SettingsWindow {
                 })
         });
         if let Some(row) = focused {
-            // The page heading is the first child.
-            self.scroll.scroll_to_item(row + 1);
+            self.scroll.scroll_to_item(row);
         }
+    }
+
+    /// Whether the keyboard is in the open recorder or its conflict prompt.
+    fn in_key_recorder(&self, window: &Window) -> bool {
+        let state = &self.shortcuts;
+        state.recording.is_some()
+            && (state.pad.is_focused(window)
+                || state.reassign.is_focused(window)
+                || state.cancel.is_focused(window))
     }
 
     /// Focuses the first row the search shows.
@@ -488,8 +562,7 @@ impl SettingsWindow {
             return;
         };
         self.shortcuts.add[self.shortcuts.position(first)].focus(window, cx);
-        // The page heading is the first child.
-        self.scroll.scroll_to_item(rank + 1);
+        self.scroll.scroll_to_item(rank);
         cx.notify();
     }
 
@@ -504,6 +577,13 @@ impl SettingsWindow {
         self.shortcuts.notice = None;
         self.error = None;
         self.shortcuts.pad.focus(window, cx);
+        if let Some(rank) = self
+            .visible_shortcuts(cx)
+            .iter()
+            .position(|row| row.slot == slot)
+        {
+            self.scroll.scroll_to_item(rank);
+        }
         cx.notify();
     }
 
@@ -562,6 +642,11 @@ impl SettingsWindow {
         };
         let keystroke = &event.keystroke;
         let escape = keystroke.key == "escape" && !keystroke.modifiers.modified();
+        // Keys reach the recorder only while the keyboard is in it or its
+        // prompt, so the search, and Escape in it, still work.
+        if !self.in_key_recorder(window) {
+            return false;
+        }
         if recording.conflict.is_some() {
             // The choice is made with its buttons; Escape cancels.
             if escape {
@@ -570,9 +655,11 @@ impl SettingsWindow {
             return escape;
         }
         if !self.shortcuts.pad.is_focused(window) {
-            // Keys reach the recorder only while it has focus, so its Cancel
-            // button and the search still work.
-            return false;
+            // On the Cancel button, Escape cancels and the rest is its own.
+            if escape {
+                self.cancel_recording(window, cx);
+            }
+            return escape;
         }
         if escape {
             self.cancel_recording(window, cx);
@@ -927,7 +1014,7 @@ impl SettingsWindow {
             let highlighted = rank == 0 && !self.query.is_empty();
             panel = panel.child(self.shortcut_row(row, highlighted, palette, window, cx));
         }
-        panel
+        panel.page()
     }
 
     pub(super) fn shortcut_row(
