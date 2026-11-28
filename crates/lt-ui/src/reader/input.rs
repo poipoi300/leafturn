@@ -7,7 +7,8 @@
 
 use gpui_kit::{
     App, Context, DispatchPhase, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NavigationDirection, ScrollDelta, ScrollEvent, Window, canvas,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, ScrollDelta, ScrollEvent, TouchDragEvent,
+    TouchPhase, Window, canvas,
 };
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
 use lt_core::{geom::Point as DevicePoint, reading::Turn, spread::TurnUnit, stretch::StretchCycle};
@@ -540,14 +541,20 @@ impl ReaderView {
     /// the tap's `click_count`, which GPUI raises for quick taps, never makes
     /// a mouse double click.
     ///
-    /// GPUI reports a tap only for a finger that stayed within its own touch
-    /// slop, and its synthesized press and release both carry the lift
-    /// position, so the reader cannot measure the press-to-release distance
-    /// itself. Only backends that emit `TouchEvent` reach this: in the GPUI
-    /// this builds on, iOS, the web and Apple's fast backend. Wayland, X11 and
-    /// Windows report a touch screen as emulated mouse clicks, which keep their
-    /// `LeftClick` binding. A native Windows touch tap needs `WM_POINTER`
-    /// support upstream in `gpui-fast-windows`, tracked as a follow-up.
+    /// GPUI's synthesized press and release both carry the lift position, and
+    /// it checks its touch slop only on `Moved`, so a finger that lands and
+    /// lifts far away with no move between still reads as a tap. The unclaimed
+    /// `TouchDragEvent::Started` carries the real start, kept in
+    /// `touch_origin`; a lift beyond NeeView's `Touch.GestureMinimumDistance`
+    /// from it is no tap.
+    ///
+    /// Only backends that emit `TouchEvent` reach this. Verified emitters in the
+    /// GPUI this builds on are iOS and the web; macOS reports trackpad pinch and
+    /// scroll phases, not touches. Where the platform supplies a touch screen
+    /// as an emulated mouse click (Wayland, X11 and Windows do not emit
+    /// `TouchEvent`), that click keeps its `LeftClick` binding and no zone
+    /// runs. A native Windows touch tap needs upstream `gpui-fast-windows`
+    /// support, tracked as a follow-up.
     fn touch_tapped(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let scene = self.scene(window, cx);
         // The page area leaves out the toolbar, the slider, the filmstrip and
@@ -563,6 +570,7 @@ impl ReaderView {
         let outcome = self.input.touch_tap(
             scene,
             modifiers(window.modifiers()),
+            self.touch_origin.take(),
             point(event.position),
             area,
         );
@@ -600,6 +608,28 @@ impl ReaderView {
         }
     }
 
+    /// Whether a press is the one GPUI synthesizes for a recognised tap, wherever
+    /// it lands: on docked chrome too, where the page never sees it, so the
+    /// release GPUI sends with it is never taken for a physical button's. The
+    /// pair is dispatched in one go, so the mark ends with it.
+    fn classify_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.touch_press = event.button == MouseButton::Left && window.last_input_was_touch();
+        if self.touch_press {
+            let reader = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = reader.update(cx, |reader, _| {
+                    reader.touch_press = false;
+                    reader.touch_origin = None;
+                });
+            });
+        }
+    }
+
     /// Follow presses that began on the page when the pointer crosses chrome,
     /// and give a captured gesture first chance at presses and wheel turns.
     pub(super) fn reader_pointer_tracker(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -611,9 +641,20 @@ impl ReaderView {
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = pressed.update(cx, |reader, cx| {
+                            reader.classify_press(event, window, cx);
                             if reader.input.captures_mouse_press() {
                                 reader.button_pressed(event, window, cx);
                             }
+                        });
+                    }
+                });
+                // A touch's real start, which only this event carries. It is
+                // left unclaimed, so the touch stays a tap candidate.
+                let started = reader.clone();
+                window.on_mouse_event(move |event: &TouchDragEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.phase == TouchPhase::Started {
+                        let _ = started.update(cx, |reader, _| {
+                            reader.touch_origin = Some(point(event.start_position));
                         });
                     }
                 });

@@ -1942,3 +1942,67 @@ fn a_touch_is_a_tap_within_gpuis_slop_and_a_pan_beyond_it() {
         assert_eq!(shown(&window), [expected], "{travel}px of travel");
     }
 }
+
+#[test]
+fn a_touch_tap_on_docked_chrome_leaves_a_held_mouse_press_alone() {
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        touch_options(ReadOrder::RightToLeft, InputScheme::TypeA),
+    );
+    let on_page = in_page(&mut window, 0.9, 0.2);
+    let on_slider = window.read(|view, _| view.page_slider.track.get().expect("slider").center());
+    window.simulate_mouse_down(on_page, MouseButton::Left);
+    // The synthesized press lands on the slider, outside the page, and its
+    // release comes to the page's outside-release handler.
+    tap(&mut window, on_slider);
+    settle(&mut app, &mut window);
+    assert!(
+        window.read(|view, _| view.input.held().contains(lt_input::Button::Left)),
+        "the physical press is still down"
+    );
+    let before = shown(&window);
+    assert!(
+        before[0] + 1 < PAGES,
+        "room to turn forward from {before:?}"
+    );
+    window.simulate_mouse_up(on_page, MouseButton::Left);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [before[0] + 1], "the mouse's LeftClick ran");
+    assert!(window.read(|view, _| view.input.held().is_empty()));
+}
+
+#[test]
+fn a_lift_far_from_where_the_finger_landed_is_no_tap_even_with_no_move() {
+    // GPUI checks its slop only on moves, so a landing and a lift 40 px apart
+    // with nothing between still synthesizes a tap. NeeView's touch drag
+    // distance is 16 px on either axis, and the start comes from the unclaimed
+    // touch-drag offer.
+    for (dx, dy, taps) in [
+        (0.0, 0.0, true),
+        (16.0, 0.0, true),
+        (0.0, -16.0, true),
+        (17.0, 0.0, false),
+        (0.0, 17.0, false),
+        (-40.0, 0.0, false),
+        (10.0, 10.0, true),
+    ] {
+        let mut app = TestApp::new();
+        let mut window = open(
+            &mut app,
+            touch_options(ReadOrder::RightToLeft, InputScheme::TypeB),
+        );
+        // Both ends stay inside the left zone.
+        let start = in_page(&mut window, 0.2, 0.2) + point(px(40.0), px(40.0));
+        let end = start + point(px(dx), px(dy));
+        touch(&mut window, TouchPhase::Started, start);
+        touch(&mut window, TouchPhase::Ended, end);
+        settle(&mut app, &mut window);
+        let expected = if taps { START + 1 } else { START };
+        assert_eq!(
+            shown(&window),
+            [expected],
+            "lift ({dx}, {dy}) from the landing"
+        );
+    }
+}

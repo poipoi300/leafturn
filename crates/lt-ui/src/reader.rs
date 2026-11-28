@@ -997,6 +997,8 @@ pub struct ReaderView {
     escape_spent: bool,
     /// The press just dispatched is the one GPUI synthesizes for a touch tap.
     touch_press: bool,
+    /// Where the touch that is now tapping began, as GPUI offered it.
+    touch_origin: Option<lt_input::mouse::Point>,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1315,6 +1317,7 @@ impl ReaderView {
                 view.sync_which_key(window, cx);
                 view.escape_spent = false;
                 view.touch_press = false;
+                view.touch_origin = None;
                 view.sync_gesture_hud(window, cx);
                 view.end_drag(window, cx);
             }
@@ -1420,6 +1423,7 @@ impl ReaderView {
             gesture_hud: None,
             escape_spent: false,
             touch_press: false,
+            touch_origin: None,
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,

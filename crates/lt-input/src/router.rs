@@ -25,7 +25,7 @@ use crate::{
         Bound, Continuation, Explanation, Input, Scope, Shadowed, ShadowedBy, Verdict, reports,
     },
     keymap::{Binding, Keymap, KeymapError, Overrides, Slot},
-    mouse::{MouseRecognizer, Point},
+    mouse::{MouseRecognizer, Point, TOUCH_DRAG_DISTANCE},
     sequence::{self, KeySequence},
     tap_grid::{TapArea, TapZoneGrid},
     trigger::{Button, MouseAction, MouseTrigger, Trigger, Wheel},
@@ -421,8 +421,9 @@ impl InputRouter {
         }
     }
 
-    /// A finger was lifted at `at`, inside the page `area`, without moving
-    /// past the touch slop. A tap is not the mouse's click and shares none of
+    /// A finger that landed at `from`, if the platform said where, was lifted at
+    /// `at`, inside the page `area`. A lift more than [`TOUCH_DRAG_DISTANCE`] from
+    /// where it landed, on either axis, was a drag that never reported a move. A tap is not the mouse's click and shares none of
     /// its state: it never presses, releases or double-clicks a button, so a
     /// mouse button held while a finger taps still clicks when it comes up.
     ///
@@ -436,6 +437,7 @@ impl InputRouter {
         &mut self,
         scene: Scene,
         modifiers: Modifiers,
+        from: Option<Point>,
         at: Point,
         area: TapArea,
     ) -> Outcome {
@@ -446,6 +448,10 @@ impl InputRouter {
         if scene.context != Context::Viewer
             || modifiers != Modifiers::default()
             || !self.mouse.held().is_empty()
+            || from.is_some_and(|from| {
+                (at.x - from.x).abs() > TOUCH_DRAG_DISTANCE
+                    || (at.y - from.y).abs() > TOUCH_DRAG_DISTANCE
+            })
         {
             return Outcome::Unbound;
         }
@@ -1167,7 +1173,7 @@ mod tests {
             height: 200.0,
         };
         let modifiers = Modifiers::default();
-        let mut tap = |at: Point| match router.touch_tap(scene(0), modifiers, at, area) {
+        let mut tap = |at: Point| match router.touch_tap(scene(0), modifiers, None, at, area) {
             Outcome::Run { invocation, .. } => Some(invocation.id()),
             _ => None,
         };

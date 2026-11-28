@@ -321,7 +321,7 @@ fn command(outcome: Outcome) -> Option<CommandId> {
 
 /// A finger lifted at `at`.
 fn tap(router: &mut InputRouter, book: ReadOrder, at: Point) -> Outcome {
-    router.touch_tap(scene(book), none(), at, AREA)
+    router.touch_tap(scene(book), none(), None, at, AREA)
 }
 
 #[test]
@@ -420,7 +420,7 @@ fn only_a_plain_touch_on_the_page_in_the_viewer_taps() {
         ..none()
     };
     assert_eq!(
-        router.touch_tap(scene(RTL), shift, left, AREA),
+        router.touch_tap(scene(RTL), shift, None, left, AREA),
         Outcome::Unbound,
         "a modifier makes it a chord"
     );
@@ -430,7 +430,7 @@ fn only_a_plain_touch_on_the_page_in_the_viewer_taps() {
         ..scene(RTL)
     };
     assert_eq!(
-        router.touch_tap(typing, none(), left, AREA),
+        router.touch_tap(typing, none(), None, left, AREA),
         Outcome::Captured
     );
     let loupe = Scene {
@@ -440,7 +440,7 @@ fn only_a_plain_touch_on_the_page_in_the_viewer_taps() {
         ..scene(RTL)
     };
     assert_eq!(
-        router.touch_tap(loupe, none(), left, AREA),
+        router.touch_tap(loupe, none(), None, left, AREA),
         Outcome::Unbound
     );
     // Off the page area, such as over the toolbar, it is nothing.
@@ -490,4 +490,34 @@ fn an_edited_grid_moves_the_zones_and_a_mirroring_one_follows_the_book() {
         .reconfigure(settings, &Overrides::new(settings.preset))
         .unwrap();
     assert_eq!(router.tap_grid(), &grid);
+}
+
+#[test]
+fn a_lift_beyond_the_touch_drag_distance_from_the_landing_is_no_tap() {
+    let mut router = router();
+    let from = Point { x: 40.0, y: 80.0 };
+    let lift = |router: &mut InputRouter, dx: f64, dy: f64| {
+        let at = Point {
+            x: from.x + dx,
+            y: from.y + dy,
+        };
+        router.touch_tap(scene(RTL), none(), Some(from), at, AREA)
+    };
+    for (dx, dy, taps) in [
+        (0.0, 0.0, true),
+        (16.0, 0.0, true),
+        (-16.0, 16.0, true),
+        (16.5, 0.0, false),
+        (0.0, -17.0, false),
+        (40.0, 0.0, false),
+    ] {
+        let outcome = lift(&mut router, dx, dy);
+        assert_eq!(
+            command(outcome).is_some(),
+            taps,
+            "({dx}, {dy}) gave {outcome:?}"
+        );
+    }
+    // Unknown where it landed: nothing to reject.
+    assert!(command(router.touch_tap(scene(RTL), none(), None, from, AREA)).is_some());
 }
