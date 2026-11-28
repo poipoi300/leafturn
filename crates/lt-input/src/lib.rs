@@ -14,7 +14,10 @@
 //! - [`focus`]: the ring of focus regions that F6 cycles, and the binding
 //!   scopes each region contributes.
 //! - [`sequence`]: key sequences such as `Ctrl+K I`, which wait after a prefix.
-//! - [`gesture`]: mouse gestures and tap zones in NeeView's spelling.
+//! - [`gesture`]: mouse gestures and tap zones in NeeView's spelling, and what
+//!   a gesture in progress would do.
+//! - [`tap_grid`]: the editable grid that places a tap in a zone, mirrored for
+//!   right-to-left books.
 //! - [`inspect`]: any input in one spelling, and the router's explanation of
 //!   what it does, for the binding inspector and the which-key overlay.
 
@@ -29,6 +32,7 @@ pub mod keymap_file;
 pub mod mouse;
 pub mod router;
 pub mod sequence;
+pub mod tap_grid;
 pub mod trigger;
 pub mod wheel;
 
@@ -36,12 +40,18 @@ pub use chord::{Chord, ChordError, Key, Modifiers, NamedKey};
 pub use compose::{Composition, Ime};
 pub use editor::{EditError, Proposal, Resolution, Shortcut, ShortcutEditor};
 pub use focus::{Direction, FocusError, FocusRing, RegionId, RegionSpec};
-pub use gesture::{Gesture, GestureBuilder, GestureError, Stroke, TapZone, TapZoneError};
+pub use gesture::{
+    Gesture, GestureBuilder, GestureError, GestureHudState, GestureNext, Stroke, TapZone,
+    TapZoneError,
+};
 pub use inspect::{
     Bound, Continuation, Explanation, Input, InputError, Next, Origin, Scope, ScopeReport,
     ScopeState, Shadowed, ShadowedBy, Verdict,
 };
-pub use keymap::{Assignment, Binding, Conflict, Keymap, KeymapError, Overrides, Slot};
+pub use keymap::{
+    Assignment, Binding, Conflict, GestureStep, Keymap, KeymapError, Overrides, Slot,
+};
 pub use router::{Context, InputRouter, Outcome, Scene};
 pub use sequence::{KeySequence, SequenceError};
+pub use tap_grid::{TapArea, TapRect, TapZoneGrid, TapZoneGridError};
 pub use trigger::{Button, Buttons, MouseAction, MouseTrigger, Trigger, TriggerError, Wheel};

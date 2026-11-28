@@ -18,13 +18,16 @@ use lt_core::book_setting::ReadOrder;
 use crate::{
     chord::{Chord, Key, Modifiers, NamedKey},
     focus::VIEWER_LOUPE_SCOPE,
-    gesture::{Gesture, GestureBuilder, MINIMUM_GESTURE_DISTANCE, TapZone},
+    gesture::{
+        Gesture, GestureBuilder, GestureHudState, GestureNext, MINIMUM_GESTURE_DISTANCE, TapZone,
+    },
     inspect::{
         Bound, Continuation, Explanation, Input, Scope, Shadowed, ShadowedBy, Verdict, reports,
     },
     keymap::{Binding, Keymap, KeymapError, Overrides, Slot},
     mouse::{MouseRecognizer, Point},
     sequence::{self, KeySequence},
+    tap_grid::{TapArea, TapZoneGrid},
     trigger::{Button, MouseAction, MouseTrigger, Trigger, Wheel},
     wheel::{MAX_NOTCHES, WheelCounter},
 };
@@ -163,6 +166,7 @@ pub struct InputRouter {
     keymap: Keymap,
     mouse: MouseRecognizer,
     mouse_gesture: Option<GestureBuilder>,
+    tap_grid: TapZoneGrid,
     vertical: WheelCounter,
     horizontal: WheelCounter,
     pending: Option<Pending>,
@@ -180,6 +184,7 @@ impl InputRouter {
             keymap: Keymap::new(settings.preset, overrides)?,
             mouse: MouseRecognizer::default(),
             mouse_gesture: None,
+            tap_grid: TapZoneGrid::neeview(),
             vertical: WheelCounter::default(),
             horizontal: WheelCounter::default(),
             pending: None,
@@ -190,6 +195,17 @@ impl InputRouter {
     /// The settings the router follows.
     pub const fn settings(&self) -> &InputSettings {
         &self.settings
+    }
+
+    /// The grid that decides which tap zone a tap lands in.
+    pub const fn tap_grid(&self) -> &TapZoneGrid {
+        &self.tap_grid
+    }
+
+    /// Replaces the tap-zone grid. Held buttons and the click in progress are
+    /// kept, and [`Self::reconfigure`] leaves the grid as it is.
+    pub const fn set_tap_grid(&mut self, grid: TapZoneGrid) {
+        self.tap_grid = grid;
     }
 
     /// The effective keymap.
@@ -214,6 +230,22 @@ impl InputRouter {
 
     /// A key went down, or repeated.
     pub fn key(&mut self, scene: Scene, chord: Chord, repeat: bool) -> Outcome {
+        // Escape abandons a gesture that has strokes, and the button's release
+        // then ends nothing. Before the first stroke it is an ordinary key.
+        if scene.context == Context::Viewer
+            && sequence::is_escape(&chord)
+            && self
+                .mouse_gesture
+                .as_ref()
+                .is_some_and(|drawn| !drawn.is_empty())
+        {
+            self.cancel_click();
+            return if repeat {
+                Outcome::Held
+            } else {
+                Outcome::Cancelled
+            };
+        }
         if scene.context != Context::Viewer {
             // A text field or an input method has the keyboard now: no
             // sequence waits across it, and a composition's keys are its own.
@@ -370,6 +402,32 @@ impl InputRouter {
 
     /// A button came up over the page.
     pub fn release(&mut self, scene: Scene, button: Button, modifiers: Modifiers) -> Outcome {
+        self.release_at(scene, button, modifiers, None)
+    }
+
+    /// A button came up over the page at `at`, inside the page `area`. It is
+    /// [`Self::release`], and a plain primary click that nothing is bound to
+    /// is a tap in the zone [`Self::tap_grid`] puts `at` in, which runs what
+    /// that zone is bound to. A click that is bound, a drag, a gesture and a
+    /// release in loupe mode or a text field are never taps.
+    pub fn release_tap(
+        &mut self,
+        scene: Scene,
+        button: Button,
+        modifiers: Modifiers,
+        at: Point,
+        area: TapArea,
+    ) -> Outcome {
+        self.release_at(scene, button, modifiers, Some((at, area)))
+    }
+
+    fn release_at(
+        &mut self,
+        scene: Scene,
+        button: Button,
+        modifiers: Modifiers,
+        tap: Option<(Point, TapArea)>,
+    ) -> Outcome {
         if scene.context.in_text() {
             self.mouse.release_elsewhere(button);
             self.mouse_gesture = None;
@@ -379,9 +437,23 @@ impl InputRouter {
             self.mouse.release_elsewhere(button);
             return self.finish_mouse_gesture(scene, drawn);
         }
-        match self.mouse.release(button, modifiers) {
-            Some(trigger) => self.mouse_binding(scene, trigger, Source::Discrete),
-            None => Outcome::Unbound,
+        let Some(trigger) = self.mouse.release(button, modifiers) else {
+            return Outcome::Unbound;
+        };
+        let outcome = self.mouse_binding(scene, trigger, Source::Discrete);
+        let plain = modifiers == Modifiers::default() && trigger.held.is_empty();
+        match tap {
+            Some((at, area))
+                if outcome == Outcome::Unbound
+                    && plain
+                    && button == Button::Left
+                    && scene.context == Context::Viewer =>
+            {
+                self.tap_grid
+                    .zone_in(area, at, scene.book)
+                    .map_or(outcome, |zone| self.tap(scene, zone))
+            }
+            _ => outcome,
         }
     }
 
@@ -559,6 +631,41 @@ impl InputRouter {
             invocation,
             times: notches.unsigned_abs().min(MAX_NOTCHES),
         }
+    }
+
+    /// What the mouse gesture in progress would do, if one is: the strokes
+    /// drawn, the command that ending now runs, and the strokes that can
+    /// follow, with the reading order applied as it is when the gesture ends.
+    /// Nothing changes, so replaying the same events gives the same states.
+    #[must_use]
+    pub fn gesture_hud(&self, scene: Scene) -> Option<GestureHudState> {
+        if scene.context != Context::Viewer {
+            return None;
+        }
+        let strokes = self.mouse_gesture.as_ref()?.strokes().to_vec();
+        let command = |binding: Binding| self.resolve(binding, Source::Discrete, scene.book).id();
+        let exact = Gesture::new(&strokes)
+            .ok()
+            .and_then(|gesture| self.keymap.gesture(&gesture).copied())
+            .map(command);
+        let next = if strokes.len() < crate::gesture::MAX_STROKES {
+            self.keymap
+                .gesture_steps(&strokes)
+                .into_iter()
+                .map(|step| GestureNext {
+                    stroke: step.stroke,
+                    command: step.binding.map(command),
+                    longer: step.longer,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(GestureHudState {
+            strokes,
+            exact,
+            next,
+        })
     }
 
     /// A recognised mouse gesture. Gestures are discrete, so reversal always
@@ -984,6 +1091,46 @@ mod tests {
                 assert!(router.held().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn the_overlay_counts_deeper_gestures_and_has_no_match_for_an_unbound_prefix() {
+        let mut router = InputRouter::new(InputSettings::default(), &Overrides::default()).unwrap();
+        router.keymap = router
+            .keymap
+            .with_gesture("DLR", CommandId::FirstPage)
+            .with_gesture("DLU", CommandId::LastPage)
+            .with_gesture("DR", CommandId::NextPage);
+        let at = Point { x: 80.0, y: 40.0 };
+        let modifiers = Modifiers::default();
+        router.press(scene(0), Button::Right, at, modifiers, 1);
+        router.moved(
+            Context::Viewer,
+            Point { y: 80.0, ..at },
+            modifiers,
+            Some(Button::Right),
+        );
+        let state = router.gesture_hud(scene(0)).expect("a gesture");
+        assert_eq!(state.letters(), "D");
+        assert_eq!(state.exact, None, "no preset binds a lone D");
+        assert_eq!(
+            state
+                .next
+                .iter()
+                .map(|next| (next.stroke.letter(), next.command, next.longer))
+                .collect::<Vec<_>>(),
+            [('L', None, 2), ('R', Some(CommandId::NextPage), 0),]
+        );
+        // A gesture at the stroke limit offers nothing more.
+        let mut long = GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, at);
+        for step in 0..=crate::gesture::MAX_STROKES {
+            let y = if step % 2 == 0 { 40.0 } else { 0.0 };
+            long.moved(Point { x: 80.0, y });
+        }
+        router.mouse_gesture = Some(long);
+        let state = router.gesture_hud(scene(0)).unwrap();
+        assert_eq!(state.strokes.len(), crate::gesture::MAX_STROKES);
+        assert!(state.next.is_empty());
     }
 
     #[test]

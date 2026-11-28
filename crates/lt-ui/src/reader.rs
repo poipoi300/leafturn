@@ -42,6 +42,7 @@ mod dock;
 mod effects;
 mod file_info;
 mod filmstrip;
+mod gesture_hud;
 mod history;
 mod input;
 mod look;
@@ -77,6 +78,7 @@ pub use thumbnails::ThumbnailSource;
 
 pub use binding_inspector::InspectorReport;
 pub use file_info::PageFileInfo;
+pub use gesture_hud::{GestureHud, GestureHudRow};
 pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
@@ -986,6 +988,9 @@ pub struct ReaderView {
     binding_inspector: binding_inspector::Inspector,
     /// What can follow the chords of a key sequence pressed so far.
     which_key: which_key::WhichKey,
+    /// What the right-button gesture being drawn would do, once it has a
+    /// stroke.
+    gesture_hud: Option<lt_input::GestureHudState>,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1302,6 +1307,7 @@ impl ReaderView {
                 }
                 view.forget_inspector_input();
                 view.sync_which_key(window, cx);
+                view.sync_gesture_hud(window, cx);
                 view.end_drag(window, cx);
             }
         })
@@ -1403,6 +1409,7 @@ impl ReaderView {
             quick_open: quick_open::QuickOpen::new(),
             binding_inspector: binding_inspector::Inspector::new(),
             which_key: which_key::WhichKey::default(),
+            gesture_hud: None,
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
@@ -1440,6 +1447,7 @@ impl ReaderView {
                 view.apply_shortcuts();
                 // A sequence waiting under the old keymap is forgotten.
                 view.sync_which_key(window, cx);
+                view.sync_gesture_hud(window, cx);
                 // The palette and the inspector state the shortcuts as they are now.
                 view.restate_palette(window, cx);
                 view.restate_inspector(cx);
@@ -2628,6 +2636,7 @@ impl Render for ReaderView {
             .capture_key_down(cx.listener(|reader, event: &KeyDownEvent, window, cx| {
                 reader.slider_edge_key_down(cx);
                 reader.sequence_key(event, window, cx);
+                reader.gesture_key(event, window, cx);
             }))
             .on_key_down(cx.listener(Self::key_down))
             .child(self.slider_pointer_tracker(cx))
@@ -3020,6 +3029,7 @@ impl Render for ReaderView {
             .children(self.quick_open_overlay(window, cx))
             .children(self.inspector_overlay(window, cx))
             .children(self.which_key_overlay(chrome_bottom))
+            .children(self.gesture_hud_overlay(toolbar_height))
             .child(accessibility::LiveRegion::new(self.announcer.spoken()))
     }
 }

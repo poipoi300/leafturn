@@ -12,7 +12,7 @@ use gpui_kit::{
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
 use lt_core::{geom::Point as DevicePoint, reading::Turn, spread::TurnUnit, stretch::StretchCycle};
 use lt_input::{
-    Button, Chord, InputRouter, MouseAction, MouseTrigger, Outcome, Scene, Trigger, Wheel,
+    Button, Chord, InputRouter, MouseAction, MouseTrigger, Outcome, Scene, TapArea, Trigger, Wheel,
     mouse::Point,
 };
 
@@ -275,6 +275,7 @@ impl ReaderView {
             Outcome::Captured | Outcome::Unbound => false,
         };
         self.sync_which_key(window, cx);
+        self.sync_gesture_hud(window, cx);
         handled
     }
 
@@ -488,9 +489,24 @@ impl ReaderView {
         self.loupe.cancel_hold();
         let was_hold = self.loupe.is_hold();
         let scene = self.scene(window, cx);
-        let outcome = self
-            .input
-            .release(scene, button, modifiers(event.modifiers));
+        // A plain click that nothing is bound to is a tap in the page's
+        // zone grid. The page area leaves out the toolbar, the slider, the
+        // filmstrip and docked panels, so a click on those is never a tap.
+        let scale = f64::from(window.scale_factor());
+        let page = self.viewport_rect(window);
+        let area = TapArea {
+            left: page.min.x / scale,
+            top: page.min.y / scale,
+            width: page.width() / scale,
+            height: page.height() / scale,
+        };
+        let outcome = self.input.release_tap(
+            scene,
+            button,
+            modifiers(event.modifiers),
+            point(event.position),
+            area,
+        );
         if was_hold {
             if !self.input.held().contains(Button::Left) {
                 self.exit_loupe(window, cx);
@@ -597,6 +613,7 @@ impl ReaderView {
         let delta = self
             .input
             .moved(context, logical, modifiers(event.modifiers), pressed);
+        self.sync_gesture_hud(window, cx);
         if pressed.is_none() {
             self.loupe.cancel_hold();
             if self.loupe.is_hold() {
@@ -677,6 +694,7 @@ impl ReaderView {
             }
         }
         handled |= self.strip_wheel(strip[0], strip[1], window, cx);
+        self.sync_gesture_hud(window, cx);
         if handled {
             self.loupe.cancel_hold();
             cx.stop_propagation();
