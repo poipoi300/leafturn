@@ -381,6 +381,12 @@ fn apngs_past_the_frame_cap_open_as_stills() {
     );
     // Frames past the declared count are not part of the animation.
     assert_eq!(frames(apng_of(cap + 1, cap)), Ok(MAX_FRAMES));
+    assert_eq!(frames(apng_of(cap, 2)), Ok(2));
+    // A control after the last declared frame shows its data is whole.
+    let cut = apng_of(3, 2);
+    assert_eq!(frames(cut[..cut.len() - 12].to_vec()), Ok(2));
+    let cut = apng_of(3, 3);
+    assert_eq!(frames(cut[..cut.len() - 12].to_vec()), Ok(2));
 }
 
 #[test]

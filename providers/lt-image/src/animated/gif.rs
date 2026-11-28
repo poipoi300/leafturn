@@ -254,7 +254,7 @@ impl Frames for GifFrames {
                 "GIF frame changed after open".into(),
             ));
         }
-        out.clear();
+        super::reserve_frame(out, self.0.buffer_size());
         out.resize(self.0.buffer_size(), 0);
         self.0.read_into_buffer(out).map_err(gif_error)?;
         Ok(frame.width as usize * 4)

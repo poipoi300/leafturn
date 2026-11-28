@@ -559,11 +559,18 @@ fn sessions_at_the_frame_cap_cover_their_frame_tables() {
             encoder.write_frame(&frame).unwrap();
         }
     }
+    // The same frames, of which the animation control declares two: the
+    // scan keeps no more controls than that.
+    let mut two = png.clone();
+    let actl = two.windows(4).position(|window| window == b"acTL").unwrap() - 4;
+    let declaring = png_chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+    two.splice(actl..actl + declaring.len(), declaring);
     let lossless = chunk(b"VP8L", &Image::constant(1, 1, [1, 2, 3, 255]).write());
     let mut chunks = vec![vp8x(0x12, 1, 1), chunk(b"ANIM", &[0; 6])];
     chunks.extend(std::iter::repeat_n(anmf(1, 1, &[lossless]), count));
     check(vec![
         ("APNG".into(), png, Expect::Plays),
+        ("APNG declaring two frames".into(), two, Expect::Plays),
         ("GIF".into(), gif, Expect::Plays),
         ("WebP".into(), riff(&chunks), Expect::Plays),
     ]);

@@ -250,6 +250,18 @@ impl FormatProvider for ImageProvider {
                 )
             }
             _ => {
+                // gif gathers the XMP and ICC data before the first image
+                // while it opens, so data that alone would pass the host's
+                // working set is refused before the decoder exists.
+                let gif = if format == ImageFormat::Gif {
+                    let start = gif_start(&*source)?;
+                    if start.metadata_peak() > animated::MAX_WORKING_SET {
+                        return Err(ProviderError::LimitExceeded(Limit::Memory));
+                    }
+                    Some(start)
+                } else {
+                    None
+                };
                 let mut decoder = raster_decoder(&*source, format)?;
                 let dimensions = decoder.dimensions();
                 let bytes = rgba_bytes(dimensions)?.max(decoder.total_bytes());
@@ -335,7 +347,7 @@ impl FormatProvider for ImageProvider {
                                 .min(u64::from(ico::MAX_ENTRY_BYTES))
                             + MAX_METADATA_BYTES as u64
                     }
-                    _ => raster_working_set(&*source, format, &*decoder)?,
+                    _ => raster_working_set(gif.as_ref(), &*decoder)?,
                 };
                 describe(
                     dimensions,
@@ -388,8 +400,7 @@ const GIF_STATE_BYTES: u64 = 48 << 10;
 /// so that buffer peaks below three times that data and keeps below twice
 /// it.
 fn raster_working_set(
-    source: &dyn ByteSource,
-    format: ImageFormat,
+    gif: Option<&GifStart>,
     decoder: &dyn ImageDecoder,
 ) -> Result<u64, ProviderError> {
     let (width, height) = decoder.dimensions();
@@ -400,11 +411,10 @@ fn raster_working_set(
     } else {
         native + rgba
     };
-    if format != ImageFormat::Gif {
+    let Some(start) = gif else {
         let decoding = u64::from(CHUNK) + RASTER_STATE_BYTES + native + 4 * u64::from(width);
         return Ok(decoding.max(converted));
-    }
-    let start = gif_start(source)?;
+    };
     let (left, top, frame_width, frame_height) = start.frame;
     let frame = u64::from(frame_width) * u64::from(frame_height);
     let spans = left == 0
@@ -420,6 +430,14 @@ fn raster_working_set(
 struct GifStart {
     frame: (u16, u16, u16, u16),
     kept: u64,
+}
+
+impl GifStart {
+    /// What gif holds while it gathers the metadata: its reader and state,
+    /// and the gathered buffer, below three times the data as it doubles.
+    const fn metadata_peak(&self) -> u64 {
+        CHUNK as u64 + GIF_STATE_BYTES + 3 * self.kept
+    }
 }
 
 /// Reads a GIF's blocks up to its first image descriptor.

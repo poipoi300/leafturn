@@ -39,7 +39,7 @@ const MAX_CANVAS_BYTES: u64 = 24 << 20;
 /// The most a decode may hold, the host's working-set limit
 /// (`WORKING_BYTES` in lt-format-host). An animation whose session would
 /// need more opens as a still instead.
-const MAX_WORKING_SET: u64 = 128 << 20;
+pub(crate) const MAX_WORKING_SET: u64 = 128 << 20;
 
 /// What a session holds beyond what it prices: its source reader, the
 /// codecs' fixed state and the bounded chunks the png crate keeps.
@@ -456,6 +456,17 @@ fn canvas_size(width: u32, height: u32) -> Result<(u32, u32), ProviderError> {
 /// Bytes of RGBA pixels at a size.
 fn rgba_bytes(width: u32, height: u32) -> u64 {
     (u64::from(width) * u64::from(height)).saturating_mul(4)
+}
+
+/// Empties `out` and makes room for `bytes` without growing by doubling:
+/// a smaller buffer goes before the exact one is allocated, so the frame
+/// buffer never holds more than the largest frame it was asked for.
+fn reserve_frame(out: &mut Vec<u8>, bytes: usize) {
+    out.clear();
+    if out.capacity() < bytes {
+        drop(std::mem::take(out));
+        out.reserve_exact(bytes);
+    }
 }
 
 /// The memory limit for a codec's own allocations.

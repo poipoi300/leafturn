@@ -54,14 +54,21 @@ tables count three entries a frame for the scan's growing list (and for
 WebP's list of bitstreams), the copy APNG makes, and a timing each in the
 description and the copy `describe` returns: at the 65,536-frame cap, 1 by
 1 sessions with unpriced tables had held 2.6 MB (GIF), 3.5 MB (APNG) and
-9.0 MB (WebP) against about 1 MB declared. The scan stops
+9.0 MB (WebP) against about 1 MB declared. An APNG keeps only the
+controls its `acTL` declares: a 1 by 1 file declaring 2 of 65,536 had
+held 2.8 MB against 1.05 MB. The scan stops
 at the frame past the cap and answers `unsupported`, rather than reading
 the stop as a cut stream. A GIF frame may be larger
 than its screen, so its largest frame counts, with the plane of palette
 indices it decodes through; the frame decodes straight into the session's
 buffer. The png crate expands each APNG frame into a buffer the size of the
 whole image, sized from the first `IHDR`, so a second `IHDR` is `corrupt`
-and the decoder's canvas must be the one priced before it allocates. A WebP
+and the decoder's header must give the priced canvas before it allocates
+any rows. Every container's frame buffer, and the area a
+restore-to-previous frame saves, is allocated at its exact size, the old
+block freed first, rather than grown a row at a time: doubling had made a
+2,048 by 2,049 APNG hold 117.8 MB against 68.2 MB declared, 150.3 MB with
+a 15 MiB `eXIf`, and a GIF 88.2 MB against 55.6 MB. A WebP
 frame decodes from a staged copy, in one buffer the size of the largest
 staged frame that every frame reuses and that never grows, through image-webp's
 copies of its partitions and, for a lossy frame, YUV planes and an alpha
@@ -150,7 +157,9 @@ allocator (`tests/animated_metadata_memory.rs`):
   other application extensions are never gathered. The walk runs before
   the decoder opens, so a GIF whose vectors alone pass the working set
   opens as a still without gathering them: a 40 MiB XMP and a 40 MiB ICC
-  profile had held 167 MB while they were refused.
+  profile had held 167 MB while they were refused. The still provider,
+  which the registry tries next, walks them before its decoder too and
+  refuses the file over its memory limit: it had held 176 MB and opened.
 - **WebP.** image-webp 0.2.4 records where `ICCP`, `EXIF` and `XMP `
   chunks lie and reads them on request. A frame decodes from a standalone
   copy that holds none of them, and the scan reads an `EXIF` chunk only up
@@ -178,7 +187,8 @@ working set answers `unsupported`.
   failed lookahead decoded, so the ring never passes its slots. `release`
   empties the store when the page is left or the book closes.
 - **Late frames.** A frame that comes due while `Player::frame` decodes,
-  even a finite animation's last, makes `next_change` due at once.
+  even a finite animation's last, makes `next_change` due at once. A
+  failed decode or a pause owes no such update, so no timer spins.
 - **Settings.** `Image.Standard.IsAnimatedGifEnabled`,
   `IsAnimatedPngEnabled` and `IsAnimatedWebpEnabled` choose
   `Playback::Still` for their container, sniffed from the file's signature:
@@ -210,7 +220,8 @@ applying a whole settings import saves them, a missing key as on.
 
 `lt_image::SvgProvider` claims a document whose root element is `svg`
 (score 100). A prolog longer than the 64 KiB probe head hides the root, so
-a head that ends inside its prolog claims a `.svg` file at score 20, and
+a head that ends inside its prolog (and not at text no prolog holds)
+claims a `.svg` file at score 20, and
 `open` reads the whole document and refuses any other root as
 `unsupported`.
 
@@ -292,7 +303,12 @@ would hold, and refuses the document as soon as the count passes the credit:
   stroke width, joins and caps, dash lists, font size and family, spacing
   and writing mode, through `use` too. It counts the style sheet as
   simplecss builds it, before simplecss parses it, and every declaration
-  usvg copies onto an element.
+  usvg copies onto an element. simplecss finds the row and column of every
+  error by scanning from the start of its text, and a unitless number
+  errs as it tries a unit, so 32,000 of them took 14.8 s to open. The
+  survey counts those scans in sheets and `style` attributes before
+  simplecss runs, at 8 ns a byte for usvg's parse and its own, again for
+  each copy of an element, and refuses past the deadline.
 - **Dash lists.** usvg parses a stroke's `stroke-dasharray` again for every
   stroke it resolves and keeps a copy in each: 8 bytes per value, an odd
   list kept twice over, and nine copies for each span (its own, its laid-out
@@ -339,6 +355,15 @@ would hold, and refuses the document as soon as the count passes the credit:
     filter, marker, template, `textPath` and `feImage` links take the last
     kept element with the id. A `use` or `tref` takes the first element of
     the XML.
+  - What a kept `use` copies is kept by the same rules wherever the XML
+    holds it, within an element usvg drops, another `use`'s children or a
+    tag it does not know. Text copied out of `metadata` had escaped every
+    text guard: a family list held 117.7 MB against a 17.3 MB credit, a
+    dash list 60.7 MB, a `textPath` reached kurbo's arc-length panic, and
+    `tref` searches ran on for seconds.
+  - A `text` within another is not kept, so it is never laid out; 900
+    nested ones around a span of 20,000 positions took 2.6 s. Each list of
+    positions costs 16 ns a byte for every copy laid out.
 
   A decoy with the same id, or one usvg drops, therefore cannot stand in for
   what conversion copies. A pattern or gradient takes its template's content

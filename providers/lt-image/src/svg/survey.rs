@@ -137,6 +137,14 @@ const DASH_VALUE_BYTES: u64 = 8;
 /// stroke: 10.3 measured for `1 1 1 …`, 2,000 paths each parsing 200,000
 /// bytes in 4.13 s.
 const DASH_TEXT_NANOS: u64 = 16;
+/// Nanoseconds usvg and the survey take, together, per byte simplecss
+/// scans to place an error: a `style` of 16,000 unitless numbers, each
+/// failing to read a unit, scans 512 MB and took 3.7 to 4.3 s in a debug
+/// build, so an optimised one stays well inside.
+const SCAN_NANOS: u64 = 8;
+/// Nanoseconds usvg and the survey take per byte of a text element's
+/// position lists to parse them, as for a dash list.
+const LIST_TEXT_NANOS: u64 = 16;
 /// Copies of a span's stroke usvg keeps: the span's, its laid-out span's
 /// and its path's, and two of each of three text decorations' strokes.
 const SPAN_STROKES: u64 = 9;
@@ -492,6 +500,25 @@ fn price_within(
     if fixed > budget {
         return Err(too_big());
     }
+    // simplecss scans from the start of the text for every error it
+    // places, so text that errs throughout is refused before it runs.
+    let style_attributes: HashMap<NodeId, u64> = document
+        .descendants()
+        .filter_map(|node| {
+            Some((
+                node.id(),
+                css::declarations_scanned(node.attribute("style")?),
+            ))
+        })
+        .collect();
+    let scanned = style_attributes
+        .values()
+        .fold(counted.scanned, |total, &scanned| {
+            total.saturating_add(scanned)
+        });
+    if scanned.saturating_mul(SCAN_NANOS) > MAX_NANOS {
+        return Err(ProviderError::LimitExceeded(Limit::Deadline));
+    }
     let tree = Tree::of(document);
     tree.templates_end()?;
     let mut sheet = StyleSheet::new();
@@ -515,6 +542,9 @@ fn price_within(
     glyphs.expect(characters);
     let mut survey = Survey::new(tree, sheet, viewport(document), glyphs, budget - fixed);
     survey.max_matches = max_matches;
+    survey.styles = style_attributes;
+    // usvg parses each sheet once.
+    survey.spend(counted.scanned.saturating_mul(SCAN_NANOS))?;
     let walk = survey.element(document.root_element(), Inherited::default(), 0)?;
     let text = if survey.shaped { SHAPING_BYTES } else { 0 }.saturating_add(survey.glyph_cache);
     let bytes = fixed
@@ -640,6 +670,8 @@ struct Survey<'a, 'input> {
     max_matches: u64,
     /// Nanoseconds of conversion counted so far.
     nanos: u64,
+    /// Bytes simplecss scans to place the errors in each element's `style`.
+    styles: HashMap<NodeId, u64>,
     budget: u64,
 }
 
@@ -683,6 +715,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             matches: 0,
             max_matches: MAX_MATCHES,
             nanos: 0,
+            styles: HashMap::new(),
             budget,
         }
     }
@@ -706,6 +739,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             let mut bytes = 0u64;
             for element in node.descendants().filter(Node::is_element) {
                 self.walked += 1;
+                self.style(element)?;
                 let cascade = self.cascade(element)?;
                 self.work(cascade.work)?;
                 bytes = bytes
@@ -714,16 +748,16 @@ impl<'a, 'input> Survey<'a, 'input> {
             }
             return Ok(bytes);
         }
+        self.style(node)?;
         let cascade = self.cascade(node)?;
         self.work(cascade.work)?;
         let inherited = self.hands(parent, &cascade.declared);
         let mut inherited = placed(inherited, node, &cascade.declared, self.percent);
-        if name == "text" {
+        // usvg lays out only the text it keeps, never one within another.
+        if name == "text" && self.tree.kept.contains(&node.id()) {
             self.layout(node, parent, &mut inherited)?;
-            if self.tree.kept.contains(&node.id()) {
-                let laid = self.laid(node)?;
-                self.lay_out(node, inherited, &laid)?;
-            }
+            let laid = self.laid(node)?;
+            self.lay_out(node, inherited, &laid)?;
         }
         // usvg draws text only within a `text` element.
         let textual = TEXTUAL.contains(&name) && inherited.text;
@@ -779,6 +813,13 @@ impl<'a, 'input> Survey<'a, 'input> {
             bytes = bytes.saturating_add(self.element(child, inherited, depth + 1)?);
         }
         Ok(bytes)
+    }
+
+    /// Counts the time simplecss takes to place the errors in `node`'s
+    /// `style`, which usvg spends again for every copy of `node`.
+    fn style(&mut self, node: Node<'a, 'input>) -> Result<(), ProviderError> {
+        let scanned = self.styles.get(&node.id()).copied().unwrap_or(0);
+        self.spend(scanned.saturating_mul(SCAN_NANOS))
     }
 
     /// Counts `work` element tests of the cascade, refusing the document
@@ -1054,10 +1095,18 @@ impl<'a, 'input> Survey<'a, 'input> {
         let (mut x, mut y, mut carry, mut largest) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let mut stack = vec![(node, parent)];
         while let Some((element, parent)) = stack.pop() {
+            self.walked += 1;
             let declared = self.cascade(element)?.declared;
             let own = self.hands(parent, &declared);
             let font = f32::from_bits(own.font);
             largest = largest.max(font);
+            // usvg parses each of these lists for every copy it lays out.
+            let listed: usize = ["x", "y", "dx", "dy", "rotate", "textLength"]
+                .into_iter()
+                .filter_map(|name| tree::attribute(element, name))
+                .map(str::len)
+                .sum();
+            self.spend((listed as u64).saturating_mul(LIST_TEXT_NANOS))?;
             let list = |name: &str| {
                 tree::attribute(element, name)
                     .into_iter()
@@ -1083,7 +1132,11 @@ impl<'a, 'input> Survey<'a, 'input> {
                 ADVANCE_REACH * font + f32::from_bits(own.letter) + f32::from_bits(own.word);
             for child in element.children() {
                 if child.is_element() {
-                    stack.push((child, own));
+                    // Only spans usvg keeps place glyphs: never a `text`
+                    // within this one.
+                    if self.tree.kept.contains(&child.id()) {
+                        stack.push((child, own));
+                    }
                 } else if let Some(text) = child.text() {
                     carry += 2.0 * text.chars().count() as f32 * advance;
                 }

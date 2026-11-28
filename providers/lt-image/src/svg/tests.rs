@@ -104,6 +104,8 @@ fn a_prolog_longer_than_the_head_is_claimed_by_a_svg_name_and_checked_at_open() 
     assert_eq!(score(&mut provider, html.as_bytes(), Some("a.svg")), 0);
     let text = "t".repeat(MAX_PROBE_HEAD);
     assert_eq!(score(&mut provider, text.as_bytes(), Some("a.svg")), 0);
+    let commented = format!("<!-- c -->{}", "t".repeat(MAX_PROBE_HEAD));
+    assert_eq!(score(&mut provider, commented.as_bytes(), Some("a.svg")), 0);
     assert_eq!(score(&mut provider, b"<!-- cut", Some("a.svg")), 0);
     // The root decides at open.
     let other = format!("{comment}<html/>");
@@ -992,4 +994,91 @@ fn text_usvg_could_never_finish_laying_out_is_refused_before_it_starts() {
         ),
         None => assert_eq!(opened(SvgFonts::System, "serif"), Ok(())),
     }
+}
+
+/// A document of `body` with the SVG and XLink namespaces.
+fn svg_of(body: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">{body}</svg>"#
+    )
+}
+
+/// Opens `svg` and how long opening took.
+fn timed(svg: &str) -> (Result<(), ProviderError>, std::time::Duration) {
+    let start = std::time::Instant::now();
+    let opened = open(svg).map(|_| ());
+    (opened, start.elapsed())
+}
+
+#[test]
+fn text_a_use_copies_from_an_element_usvg_drops_is_priced() {
+    // A family list of 10,000 names that each of 400 spans copies, in
+    // text that only a `use` reaches: 117.7 MB opened against 17.3 MB.
+    let families = (0..10_000)
+        .map(|index| format!("f{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let listed = svg_of(&format!(
+        r##"<metadata><text id="evil" font-family="{families}">{}</text></metadata><use href="#evil"/>"##,
+        "<tspan>a</tspan>".repeat(400)
+    ));
+    // A dash list of 50,000 values copied into each of 100 spans, within
+    // a `use`'s own children: 60.7 MB.
+    let dashed = svg_of(&format!(
+        r##"<use href="#none"><text id="evil" stroke="black" stroke-dasharray="{}">{}</text></use><use href="#evil"/>"##,
+        "1 ".repeat(50_000),
+        "<tspan>a</tspan>".repeat(100)
+    ));
+    for (case, svg) in [("family list", listed), ("dash list", dashed)] {
+        let (opened, took) = timed(&svg);
+        assert_eq!(
+            opened,
+            Err(ProviderError::LimitExceeded(Limit::Memory)),
+            "{case}"
+        );
+        assert!(took.as_secs_f64() < 1.0, "{case} took {took:?}");
+    }
+}
+
+#[test]
+fn css_that_errs_at_every_value_is_refused_before_simplecss_runs() {
+    // simplecss places each failed unit by scanning from the start, so
+    // 32,000 unitless numbers took 14.8 s to open.
+    let ones = "1 ".repeat(32_000);
+    for (case, body) in [
+        ("style attribute", format!(r#"<g style="a:{ones}"/>"#)),
+        (
+            "style sheet",
+            format!("<style>g {{ a: {ones}; }}</style><g/>"),
+        ),
+    ] {
+        let (opened, took) = timed(&svg_of(&body));
+        assert_eq!(
+            opened,
+            Err(ProviderError::LimitExceeded(Limit::Deadline)),
+            "{case}"
+        );
+        assert!(took.as_secs_f64() < 1.0, "{case} took {took:?}");
+    }
+    // A few such errors are nothing.
+    let (opened, _) = timed(&svg_of(
+        r#"<style>g { a: 1 2 3; }</style><g style="b:1 2 3"/>"#,
+    ));
+    assert_eq!(opened, Ok(()));
+}
+
+#[test]
+fn text_within_text_is_never_laid_out() {
+    // usvg ignores a `text` within another, so 900 of them nested around
+    // a span of 20,000 positions are not laid out at each depth: they took
+    // 2.6 s to open.
+    let body = format!(
+        r#"{}<tspan x="{}">a</tspan>{}"#,
+        "<text>".repeat(900),
+        "1 ".repeat(20_000),
+        "</text>".repeat(900)
+    );
+    let (opened, took) = timed(&svg_of(&body));
+    assert_eq!(opened, Ok(()));
+    assert!(took.as_secs_f64() < 1.0, "took {took:?}");
 }

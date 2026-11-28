@@ -1963,3 +1963,70 @@ fn shapes_inheriting_a_long_dash_list_are_refused() {
         Err(ProviderError::LimitExceeded(Limit::Memory))
     );
 }
+
+/// A document where text with id `evil` lies in `wrapper`, which is
+/// `(opening, closing)`, and a `use` copies it.
+fn copied_text(wrapper: (&str, &str), text: &str) -> String {
+    document(&format!(
+        r##"{}{text}{}<use href="#evil"/>"##,
+        wrapper.0, wrapper.1
+    ))
+}
+
+#[test]
+fn text_a_use_copies_is_priced_wherever_it_lies() {
+    let fonts = alpha();
+    let families = (0..100)
+        .map(|index| format!("f{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let texts = [
+        format!(
+            r#"<text id="evil" font-family="{families}">{}</text>"#,
+            "<tspan>ab</tspan>".repeat(20)
+        ),
+        format!(
+            r#"<text id="evil" stroke="black" stroke-dasharray="{}">{}</text>"#,
+            "1 ".repeat(100),
+            "<tspan>ab</tspan>".repeat(20)
+        ),
+        format!(
+            r##"<text id="evil">a{}</text>"##,
+            r##"<tref href="#src"/>"##.repeat(20)
+        ),
+    ];
+    let source = format!(r#"<g id="src">{}</g>"#, "<text>abab</text>".repeat(10));
+    // What the `use` adds to the price.
+    let copy = |wrapper: (&str, &str), text: &str| {
+        let with = copied_text(wrapper, text);
+        let without = with.replace(r##"<use href="#evil"/>"##, "");
+        converting_with(&with, &fonts).unwrap() - converting_with(&without, &fonts).unwrap()
+    };
+    for text in &texts {
+        let text = format!("{source}{text}");
+        let kept = copy(("<defs>", "</defs>"), &text);
+        // usvg copies the text wherever the XML holds it, so copying it
+        // costs at least what copying it out of `defs` does.
+        for wrapper in [
+            ("<metadata>", "</metadata>"),
+            (r##"<use href="#none">"##, "</use>"),
+            ("<unknown>", "</unknown>"),
+        ] {
+            let copied = copy(wrapper, &text);
+            assert!(
+                copied >= kept,
+                "{wrapper:?}: {copied} against {kept}\n{text}"
+            );
+        }
+    }
+    // A path along a curve too long to measure is refused, not followed.
+    let along = copied_text(
+        ("<metadata>", "</metadata>"),
+        r##"<text id="evil" font-size="1e20"><textPath href="#p">abab</textPath></text>"##,
+    );
+    let along = along.replace(
+        "<metadata>",
+        r#"<defs><path id="p" d="M 0 0 C 1e21 0 1e21 1e21 0 1e21"/></defs><metadata>"#,
+    );
+    assert!(converting_with(&along, &fonts).is_err());
+}

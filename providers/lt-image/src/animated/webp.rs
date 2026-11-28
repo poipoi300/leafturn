@@ -465,14 +465,8 @@ impl Frames for WebpFrames {
             .map_err(super::super::webp_error)?;
         decoder.set_memory_limit(usize::try_from(super::codec_limit()).expect("fits usize"));
         let size = decoder.output_buffer_size().ok_or_else(super::memory)?;
-        let rgba = frame.width as usize * frame.height as usize * 4;
-        out.clear();
-        if out.capacity() < rgba {
-            // Room for the RGBA an opaque frame becomes, so the buffer never
-            // grows by doubling; the old block goes first.
-            drop(std::mem::take(out));
-            out.reserve_exact(rgba);
-        }
+        // Room for the RGBA an opaque frame becomes.
+        super::reserve_frame(out, frame.width as usize * frame.height as usize * 4);
         out.resize(size, 0);
         decoder.read_image(out).map_err(super::super::webp_error)?;
         if !decoder.has_alpha() {

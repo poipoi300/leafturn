@@ -565,15 +565,12 @@ const HINTED_SCORE: u8 = 20;
 /// Whether `head` ends inside the prolog, or inside the root's name, so that
 /// the rest of the document may still show an `svg` root.
 fn prolog_may_continue(head: &[u8]) -> bool {
-    match prolog(head) {
-        Some(prolog) => !prolog.root[1..]
+    match walk_prolog(head) {
+        Walked::Root(prolog) => !prolog.root[1..]
             .iter()
             .any(|&byte| byte.is_ascii_whitespace() || byte == b'>' || byte == b'/'),
-        None => {
-            let rest = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
-            let rest = rest.trim_ascii_start();
-            rest.is_empty() || rest.starts_with(b"<")
-        }
+        Walked::Cut => true,
+        Walked::NotProlog => false,
     }
 }
 
@@ -608,26 +605,51 @@ struct Prolog<'a> {
 /// Walks the byte order mark, XML declaration, processing instructions,
 /// comments and DOCTYPE before the root element.
 fn prolog(text: &[u8]) -> Option<Prolog<'_>> {
+    match walk_prolog(text) {
+        Walked::Root(prolog) => Some(prolog),
+        Walked::Cut | Walked::NotProlog => None,
+    }
+}
+
+/// Where a walk through the prolog stopped.
+enum Walked<'a> {
+    /// At the root element.
+    Root(Prolog<'a>),
+    /// Inside a declaration, comment or DOCTYPE that does not end, or at the
+    /// end of the text: more text could go on to a root. A DOCTYPE that
+    /// roxmltree refuses also stops here.
+    Cut,
+    /// At text that no prolog holds.
+    NotProlog,
+}
+
+fn walk_prolog(text: &[u8]) -> Walked<'_> {
     let mut rest = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
     let mut doctype = None;
     loop {
         rest = rest.trim_ascii_start();
-        rest = if let Some(after) = rest.strip_prefix(b"<?") {
-            skip_past(after, b"?>")?
+        let next = if let Some(after) = rest.strip_prefix(b"<?") {
+            skip_past(after, b"?>")
         } else if let Some(after) = rest.strip_prefix(b"<!--") {
-            skip_past(after, b"-->")?
+            skip_past(after, b"-->")
         } else if let Some(after) = rest.strip_prefix(b"<!DOCTYPE") {
-            let end = skip_doctype(after)?;
-            doctype = Some(&after[..after.len() - end.len()]);
-            end
+            skip_doctype(after).inspect(|end| {
+                doctype = Some(&after[..after.len() - end.len()]);
+            })
         } else if rest.starts_with(b"<") {
-            return Some(Prolog {
+            return Walked::Root(Prolog {
                 doctype,
                 root: rest,
             });
+        } else if rest.is_empty() {
+            return Walked::Cut;
         } else {
-            return None;
+            return Walked::NotProlog;
         };
+        let Some(next) = next else {
+            return Walked::Cut;
+        };
+        rest = next;
     }
 }
 

@@ -9,7 +9,8 @@
 //! within the `text`). It copies an attribute in no namespace or the SVG,
 //! XLink or XML one, and reads the first of a name. Most links resolve by
 //! the last kept element with the id; a `use` or `tref` resolves by the
-//! first element of the XML with it, kept or not.
+//! first element of the XML with it, kept or not. What a kept `use` copies
+//! is kept by the same rules, wherever it lies.
 
 use std::collections::{HashMap, HashSet};
 
@@ -119,7 +120,7 @@ pub(super) fn xml_href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
 
 /// What usvg's tree makes of a document.
 pub(super) struct Tree<'a, 'input> {
-    /// The elements usvg keeps.
+    /// The elements usvg keeps, in place or as a copy a `use` makes.
     pub kept: HashSet<NodeId>,
     /// The `tref` elements usvg copies text into: those it keeps within a
     /// `text` element.
@@ -135,8 +136,19 @@ pub(super) struct Tree<'a, 'input> {
 
 impl<'a, 'input> Tree<'a, 'input> {
     pub(super) fn of(document: &'a Document<'input>) -> Self {
+        let mut ids = HashMap::new();
+        let mut nodes = 0u64;
+        for node in document.descendants() {
+            nodes += 1;
+            if let Some(id) = node.attribute("id") {
+                ids.entry(id).or_insert((node, nodes));
+            }
+        }
         let mut kept = HashSet::new();
         let mut trefs = HashSet::new();
+        // Elements a kept `use` copies, which usvg keeps wherever they lie
+        // in the XML: within an element it drops, or a `use`'s children.
+        let mut copied = HashSet::new();
         // Each node with whether it lies within a `text` element.
         let mut stack = vec![(document.root_element(), false)];
         while let Some((node, textual)) = stack.pop() {
@@ -154,19 +166,19 @@ impl<'a, 'input> Tree<'a, 'input> {
             kept.insert(node.id());
             if textual && name == "tref" {
                 trefs.insert(node.id());
-            } else if name != "use" {
+            } else if name == "use" {
+                if let Some(&(target, _)) = xml_href(node).and_then(|id| ids.get(id))
+                    && copied.insert(target.id())
+                {
+                    stack.push((target, false));
+                }
+            } else {
                 let textual = textual || name == "text";
                 stack.extend(node.children().map(|child| (child, textual)));
             }
         }
         let mut links = HashMap::new();
-        let mut ids = HashMap::new();
-        let mut nodes = 0u64;
         for node in document.descendants() {
-            nodes += 1;
-            if let Some(id) = node.attribute("id") {
-                ids.entry(id).or_insert((node, nodes));
-            }
             if kept.contains(&node.id())
                 && let Some(id) = attribute(node, "id")
             {

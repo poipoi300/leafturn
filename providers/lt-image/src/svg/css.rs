@@ -12,6 +12,12 @@
 //! byte for byte, and counts what parsing would build without building it,
 //! refusing selectors that would nest the tokenizer or matching too deep.
 //! The survey counts matching work as it matches.
+//!
+//! Every error simplecss meets carries its row and column, which it finds
+//! by scanning the text from its start, so text that errs at every value
+//! makes it quadratic: a declaration of 16,000 unitless numbers, each of
+//! which tries a unit and fails, took seconds. The walk counts the bytes
+//! those scans read ([`Sheet::scanned`], [`declarations_scanned`]).
 
 use lt_format_api::{Limit, ProviderError};
 
@@ -28,6 +34,8 @@ pub(super) struct Sheet {
     pub parts: u64,
     /// Declarations, counting each rule's own copy and the list's original.
     pub declarations: u64,
+    /// Bytes simplecss scans to place the errors it meets.
+    pub scanned: u64,
     /// Rules parsing keeps, those with declarations.
     #[cfg(test)]
     pub kept: u64,
@@ -62,7 +70,13 @@ impl Sheet {
 /// [`Limit::Memory`] for a selector of more than [`MAX_NESTING`] compound
 /// selectors, or one whose comments would nest the tokenizer deeper.
 pub(super) fn count(text: &str, sheet: &mut Sheet) -> Result<(), ProviderError> {
-    let mut stream = Stream { text, pos: 0 };
+    let mut stream = Stream::new(text);
+    let counted = statements(&mut stream, sheet);
+    sheet.scanned = sheet.scanned.saturating_add(stream.scanned);
+    counted
+}
+
+fn statements(stream: &mut Stream, sheet: &mut Sheet) -> Result<(), ProviderError> {
     if stream.skip_spaces_and_comments().is_err() {
         return Ok(());
     }
@@ -70,9 +84,21 @@ pub(super) fn count(text: &str, sheet: &mut Sheet) -> Result<(), ProviderError> 
         if stream.skip_spaces_and_comments().is_err() {
             break;
         }
-        statement(&mut stream, sheet)?;
+        statement(stream, sheet)?;
     }
     Ok(())
+}
+
+/// The bytes simplecss's `DeclarationTokenizer` scans to place the errors
+/// it meets in a `style` attribute: it reads declarations until one fails.
+pub(super) fn declarations_scanned(text: &str) -> u64 {
+    let mut stream = Stream::new(text);
+    loop {
+        let _ = stream.skip_spaces_and_comments();
+        if stream.at_end() || declaration(&mut stream).is_err() {
+            return stream.scanned;
+        }
+    }
 }
 
 fn too_deep() -> ProviderError {
@@ -120,7 +146,7 @@ fn rule_set(s: &mut Stream, sheet: &mut Sheet) -> Result<(), ProviderError> {
             if byte == b',' {
                 s.advance(1);
             }
-            let (parsed, offset) = selector(s.tail())?;
+            let (parsed, offset) = selector(s.tail(), &mut s.scanned)?;
             s.advance(offset);
             s.skip_spaces();
             if let Some(parsed) = parsed {
@@ -218,7 +244,11 @@ fn declaration(s: &mut Stream) -> Result<(), ()> {
         s.skip_spaces_and_comments()?;
     }
     s.skip_spaces_and_comments()?;
-    if empty { Err(()) } else { Ok(()) }
+    if empty {
+        s.failed(start);
+        return Err(());
+    }
+    Ok(())
 }
 
 /// `consume_term`.
@@ -269,13 +299,19 @@ enum Token {
 }
 
 /// `selector::parse`: the parts of the parsed selector, if any, and the
-/// bytes consumed.
-fn selector(text: &str) -> Result<(Option<u64>, usize), ProviderError> {
+/// bytes consumed. Adds the bytes it scans to place errors to `scanned`.
+fn selector(text: &str, scanned: &mut u64) -> Result<(Option<u64>, usize), ProviderError> {
     let mut tokens = Tokenizer {
-        s: Stream { text, pos: 0 },
+        s: Stream::new(text),
         after_combinator: true,
         finished: false,
     };
+    let parsed = parse_selector(&mut tokens);
+    *scanned = scanned.saturating_add(tokens.s.scanned);
+    parsed
+}
+
+fn parse_selector(tokens: &mut Tokenizer) -> Result<(Option<u64>, usize), ProviderError> {
     let mut compounds = 0u64;
     let mut tests = 0u64;
     let mut combined = false;
@@ -487,9 +523,26 @@ fn lang(s: &mut Stream) -> Result<(), ()> {
 struct Stream<'a> {
     text: &'a str,
     pos: usize,
+    /// Bytes simplecss scans to place the errors met so far.
+    scanned: u64,
 }
 
 impl<'a> Stream<'a> {
+    const fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            pos: 0,
+            scanned: 0,
+        }
+    }
+
+    /// Counts the error simplecss places at `at`: it counts the lines
+    /// before `at` and walks back to the line's start, at most twice `at`
+    /// bytes.
+    fn failed(&mut self, at: usize) {
+        self.scanned = self.scanned.saturating_add(2 * at as u64);
+    }
+
     fn at_end(&self) -> bool {
         self.pos >= self.text.len()
     }
@@ -512,6 +565,7 @@ impl<'a> Stream<'a> {
 
     fn consume_byte(&mut self, byte: u8) -> Result<(), ()> {
         if self.curr()? != byte {
+            self.failed(self.pos);
             return Err(());
         }
         self.advance(1);
@@ -544,6 +598,15 @@ impl<'a> Stream<'a> {
     }
 
     fn skip_comment(&mut self) -> Result<(), ()> {
+        let start = self.pos;
+        let skipped = self.skip_comment_body();
+        if skipped.is_err() {
+            self.failed(start);
+        }
+        skipped
+    }
+
+    fn skip_comment_body(&mut self) -> Result<(), ()> {
         self.consume_byte(b'/')?;
         self.consume_byte(b'*')?;
         while !self.at_end() {
@@ -564,6 +627,7 @@ impl<'a> Stream<'a> {
         let mut chars = self.tail().chars();
         if let Some(first) = chars.next() {
             if !name_start(first) {
+                self.failed(start);
                 return Err(());
             }
             self.advance(first.len_utf8());
@@ -574,7 +638,11 @@ impl<'a> Stream<'a> {
             }
             self.advance(next.len_utf8());
         }
-        if start == self.pos { Err(()) } else { Ok(()) }
+        if start == self.pos {
+            self.failed(start);
+            return Err(());
+        }
+        Ok(())
     }
 
     fn consume_string(&mut self) -> Result<(), ()> {

@@ -507,3 +507,37 @@ fn frames_decode_against_their_description() {
         ))
     );
 }
+
+#[test]
+fn a_failed_catch_up_or_a_pause_owes_no_update() {
+    let clock = ManualClock::default();
+    let description = description(&[50, 50, 50], PlayCount::Times(1));
+    let decode = |index| Ok::<_, ProviderError>(solid(index));
+    // The last frame comes due and fails to decode: nothing is due again.
+    let mut player = Player::new(&description, Playback::Playing, &clock);
+    player.frame(decode).unwrap();
+    clock.advance(ms(150));
+    let failed = player.frame(|index| {
+        if index == 2 {
+            Err(ProviderError::Truncated)
+        } else {
+            Ok(solid(index))
+        }
+    });
+    assert!(failed.is_err());
+    assert_eq!(player.next_change(), None, "no timer spins on the failure");
+    // A pause at a frame boundary, or a toggle into one, holds the frame.
+    for toggle in [false, true] {
+        let mut player = Player::new(&description, Playback::Playing, &clock);
+        player.frame(decode).unwrap();
+        clock.advance(ms(50));
+        if toggle {
+            player.toggle();
+        } else {
+            player.pause();
+        }
+        assert_eq!(player.next_change(), None, "toggle {toggle}");
+        player.toggle();
+        assert_eq!(player.timeline().playback(), Playback::Playing);
+    }
+}

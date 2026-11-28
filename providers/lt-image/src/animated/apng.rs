@@ -110,6 +110,8 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     let mut canvas = None;
     let mut control = None;
     let mut frames: Vec<ScanEntry> = Vec::new();
+    // Frame controls read, kept or not.
+    let mut seen = 0;
     let mut image_data = false;
     let mut complete = false;
     let mut exif = Exif::new();
@@ -169,7 +171,19 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
             }
             b"IHDR" => canvas = Some((field(0), field(4))),
             b"acTL" if !image_data => control = Some((field(0), field(4))),
-            b"fcTL" => frames.push((frame_control(&payload)?, !image_data)),
+            b"fcTL" => {
+                let frame = frame_control(&payload)?;
+                seen += 1;
+                // Only the declared frames are kept, so a table the
+                // description does not price never builds up. Before
+                // `acTL`, only the default image's control may come.
+                let wanted = control.map_or(frames.is_empty(), |(declared, _)| {
+                    frames.len() < declared as usize
+                });
+                if wanted {
+                    frames.push((frame, !image_data));
+                }
+            }
             _ => {}
         }
         if reader.seek_relative(i64::from(length - fixed) + 4).is_err() {
@@ -184,8 +198,9 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     if frames.len() > MAX_FRAMES && declared as usize > MAX_FRAMES {
         return Err(ProviderError::Unsupported);
     }
-    if !complete {
-        // The frame whose data the stream cut is incomplete.
+    if !complete && seen == frames.len() {
+        // The frame whose data the stream cut is incomplete, unless another
+        // control followed it.
         frames.pop();
     }
     frames.truncate(declared as usize);
@@ -269,14 +284,14 @@ pub(super) fn frames(
     );
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
-    let reader = decoder.read_info().map_err(png_error)?;
     // Every frame's rows take the size of this canvas, so it must be the one
-    // the scan priced.
-    if reader.info().size() != canvas {
+    // the scan priced, before `read_info` allocates the unfiltering rows.
+    if decoder.read_header_info().map_err(png_error)?.size() != canvas {
         return Err(ProviderError::Corrupt(
             "APNG canvas changed after open".into(),
         ));
     }
+    let reader = decoder.read_info().map_err(png_error)?;
     Ok(Box::new(PngFrames {
         skip_default: reader.info().frame_control().is_none(),
         reader,
@@ -311,7 +326,7 @@ impl Frames for PngFrames {
             output.line_size
         };
         let width = frame.width as usize;
-        out.clear();
+        super::reserve_frame(out, width * frame.height as usize * 4);
         for row in self.rows.chunks(stride).take(frame.height as usize) {
             let row = &row[..width * samples];
             match output.color_type {

@@ -98,7 +98,8 @@ impl Canvas {
             return;
         }
         if disposal == Disposal::Previous {
-            self.saved.clear();
+            let area = clip.width as usize * clip.height as usize * 4;
+            super::reserve_frame(&mut self.saved, area);
             for row in self.rows(clip) {
                 self.saved.extend_from_slice(&self.pixels[row]);
             }
