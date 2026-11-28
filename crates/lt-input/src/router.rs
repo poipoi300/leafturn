@@ -418,18 +418,24 @@ impl InputRouter {
         click_count: usize,
     ) -> Outcome {
         self.pending = None;
-        self.stalled = None;
+        let stalled = self.stalled.take();
         if scene.context.in_text() {
+            if stalled.is_some() {
+                self.mouse.cancel();
+            }
             self.abandon_drag(DragCancel::Context);
             self.mouse_gesture = None;
             return Outcome::Captured;
         }
-        // Another button ends the drag it joins, and is spent with it.
-        if self.drag.is_some() {
+        // Another button ends the drag (or paused drag) it joins, and is spent with it.
+        if self.drag.is_some() || stalled.is_some_and(|buttons| !buttons.contains(button)) {
             self.abandon_drag(DragCancel::Button);
             self.mouse.press(button, at, modifiers, click_count);
             self.cancel_click();
             return Outcome::Cancelled;
+        }
+        if stalled.is_some() {
+            self.mouse.cancel();
         }
         let drawn = self.mouse_gesture.take();
         let was_armed = self.mouse.armed();
@@ -486,16 +492,21 @@ impl InputRouter {
         modifiers: Modifiers,
         at: Option<Point>,
     ) -> Outcome {
-        self.stalled = None;
         if scene.context.in_text() {
+            if self.stalled.take().is_some() {
+                self.mouse.cancel();
+            }
             self.finish_drag(scene.context, button, at);
             self.mouse.release_elsewhere(button);
             self.mouse_gesture = None;
             return Outcome::Captured;
         }
-        if self.finish_drag(scene.context, button, at) {
+        if self.finish_drag(scene.context, button, at) || self.finish_stalled(button) {
             self.mouse.release_elsewhere(button);
             return Outcome::Unbound;
+        }
+        if scene.context != Context::Viewer && self.stalled.take().is_some() {
+            self.mouse.cancel();
         }
         if let Some(drawn) = self.released_gesture(scene.context, button) {
             self.mouse.release_elsewhere(button);
@@ -572,7 +583,13 @@ impl InputRouter {
         button: Button,
         at: Option<Point>,
     ) -> Outcome {
-        self.stalled = None;
+        if scene.context != Context::Viewer {
+            if self.stalled.take().is_some() {
+                self.mouse.cancel();
+            }
+        } else {
+            self.finish_stalled(button);
+        }
         self.finish_drag(scene.context, button, at);
         self.mouse.release_elsewhere(button);
         self.released_gesture(scene.context, button)
@@ -747,6 +764,18 @@ impl InputRouter {
             at,
             delta,
         });
+    }
+
+    /// Ends a paused drag when one of its buttons comes up, clearing both the
+    /// pause and the recognizer's dragging state together. An untracked release
+    /// leaves the pause intact.
+    fn finish_stalled(&mut self, button: Button) -> bool {
+        if !self.stalled.is_some_and(|buttons| buttons.contains(button)) {
+            return false;
+        }
+        self.stalled = None;
+        self.mouse.cancel();
+        true
     }
 
     /// Ends the drag that `button`'s release finishes. A release in a context

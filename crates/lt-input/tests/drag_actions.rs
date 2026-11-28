@@ -719,6 +719,63 @@ fn a_paused_drag_does_not_resume_after_a_command_or_an_overlay_without_a_pointer
 }
 
 #[test]
+fn an_untracked_release_preserves_a_paused_drag_and_a_tracked_release_clears_it() {
+    for elsewhere in [false, true] {
+        let mut router = router();
+        router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+        move_with(&mut router, 120.0, 100.0, "", Button::Left);
+        move_with(&mut router, 130.0, 100.0, "Ctrl+Shift", Button::Left);
+        router.take_drag_events();
+
+        // An untracked right-button release (press began outside the reader)
+        // must keep the left-button pause intact rather than dropping it while
+        // the mouse recognizer stays in Dragging.
+        let outcome = if elsewhere {
+            router.release_elsewhere(scene(), Button::Right)
+        } else {
+            router.release(scene(), Button::Right, mods("Ctrl+Shift"))
+        };
+        assert_eq!(outcome, Outcome::Unbound);
+        assert_eq!(router.take_drag_events(), []);
+
+        // Releasing the modifiers with Left still held resumes cleanly from the
+        // current pointer position with zero delta, NOT from ORIGIN.
+        move_with(&mut router, 150.0, 100.0, "", Button::Left);
+        let events = router.take_drag_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, DragActionId::Move);
+        assert_eq!(events[0].phase, DragPhase::Start);
+        assert_eq!(events[0].origin, at(150.0, 100.0));
+        assert_eq!(events[0].at, at(150.0, 100.0));
+        assert_eq!(events[0].delta, Point::default());
+    }
+
+    // Releasing the paused drag's own button clears both the pause and the
+    // recognizer's dragging state together.
+    let mut router = router();
+    router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+    move_with(&mut router, 120.0, 100.0, "", Button::Left);
+    move_with(&mut router, 130.0, 100.0, "Ctrl+Shift", Button::Left);
+    router.take_drag_events();
+    assert_eq!(
+        router.release(scene(), Button::Left, mods("Ctrl+Shift")),
+        Outcome::Unbound
+    );
+    router.press(
+        scene(),
+        Button::Left,
+        at(200.0, 200.0),
+        Modifiers::default(),
+        1,
+    );
+    move_with(&mut router, 220.0, 200.0, "", Button::Left);
+    let events = router.take_drag_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].origin, at(200.0, 200.0));
+    assert_eq!(events[0].delta, at(20.0, 0.0));
+}
+
+#[test]
 fn releasing_a_modifier_before_the_threshold_still_draws_the_gesture() {
     let mut router = router();
     // Ctrl+Right is nothing, so no stroke is armed at the press.
