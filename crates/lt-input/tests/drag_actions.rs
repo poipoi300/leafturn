@@ -437,30 +437,18 @@ fn a_release_off_the_page_finishes_the_drag_where_it_was() {
     assert!(router.active_drag().is_some());
 }
 
+fn move_with(router: &mut InputRouter, x: f64, y: f64, modifiers: &str, button: Button) {
+    router.pointer_moved(Context::Viewer, at(x, y), mods(modifiers), Some(button));
+}
+
 #[test]
-fn the_modifiers_at_the_crossing_pick_the_action_and_later_changes_do_not_change_it() {
+fn the_modifiers_at_the_crossing_pick_the_action() {
     let mut router = router();
     router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
-    router.pointer_moved(
-        Context::Viewer,
-        at(120.0, 100.0),
-        mods("Shift"),
-        Some(Button::Left),
-    );
-    router.pointer_moved(
-        Context::Viewer,
-        at(130.0, 100.0),
-        mods("Ctrl"),
-        Some(Button::Left),
-    );
-    router.pointer_moved(
-        Context::Viewer,
-        at(140.0, 100.0),
-        Modifiers::default(),
-        Some(Button::Left),
-    );
+    move_with(&mut router, 120.0, 100.0, "Shift", Button::Left);
+    move_with(&mut router, 130.0, 100.0, "Shift", Button::Left);
     let events = router.take_drag_events();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 2);
     assert!(
         events
             .iter()
@@ -469,32 +457,201 @@ fn the_modifiers_at_the_crossing_pick_the_action_and_later_changes_do_not_change
 }
 
 #[test]
-fn the_pan_wrapper_reports_only_the_move_and_leaves_the_rest_queued() {
+fn changing_the_modifiers_mid_drag_hands_it_to_the_action_they_now_start() {
     let mut router = router();
     router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+    move_with(&mut router, 120.0, 100.0, "", Button::Left);
+    move_with(&mut router, 130.0, 100.0, "Ctrl", Button::Left);
+    move_with(&mut router, 150.0, 90.0, "Ctrl", Button::Left);
+    move_with(&mut router, 160.0, 90.0, "", Button::Left);
+    let events = router.take_drag_events();
+    let steps: Vec<_> = events
+        .iter()
+        .map(|event| (event.action, event.phase))
+        .collect();
     assert_eq!(
-        router.moved(
-            Context::Viewer,
-            at(120.0, 100.0),
-            Modifiers::default(),
-            Some(Button::Left)
-        ),
-        Some(at(20.0, 0.0))
+        steps,
+        [
+            (DragActionId::Move, DragPhase::Start),
+            (DragActionId::Move, DragPhase::Cancel(DragCancel::Modifiers)),
+            (DragActionId::ScaleSlider, DragPhase::Start),
+            (DragActionId::ScaleSlider, DragPhase::Update),
+            (
+                DragActionId::ScaleSlider,
+                DragPhase::Cancel(DragCancel::Modifiers)
+            ),
+            (DragActionId::Move, DragPhase::Start),
+        ]
     );
-    assert_eq!(router.take_drag_events(), [], "the pan was taken");
-    // A drag that is not a pan reports nothing and stays queued.
+    // The new drag starts where the pointer is, not at the press.
+    assert_eq!(events[2].origin, at(130.0, 100.0));
+    assert_eq!(events[2].delta, Point::default());
+    assert_eq!(events[3].delta, at(20.0, -10.0));
+    assert_eq!(events[5].origin, at(160.0, 90.0));
+    assert!(!DragCancel::Modifiers.restores());
+    // The release ends the drag that is running.
+    router.release(scene(), Button::Left, Modifiers::default());
+    let end = router.take_drag_events();
+    assert_eq!(end.len(), 1);
+    assert_eq!(
+        (end[0].action, end[0].phase),
+        (DragActionId::Move, DragPhase::End)
+    );
+}
+
+#[test]
+fn a_modifier_that_starts_nothing_stops_the_drag_and_spends_the_click() {
+    let mut router = router();
+    router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+    move_with(&mut router, 120.0, 100.0, "", Button::Left);
+    move_with(&mut router, 130.0, 100.0, "Ctrl+Shift", Button::Left);
+    assert_eq!(
+        phases(&router.take_drag_events()),
+        [DragPhase::Start, DragPhase::Cancel(DragCancel::Modifiers)]
+    );
+    assert_eq!(router.active_drag(), None);
+    move_with(&mut router, 160.0, 100.0, "", Button::Left);
+    assert_eq!(router.take_drag_events(), [], "it does not start again");
+    assert_eq!(
+        router.release(scene(), Button::Left, Modifiers::default()),
+        Outcome::Unbound
+    );
+}
+
+#[test]
+fn escape_cancels_a_drag_with_its_modifiers_still_held_and_repeats_stay_spent() {
+    let (mut router, _) = start("Ctrl", Button::Left);
+    let ctrl_escape: Chord = "Ctrl+Escape".parse().unwrap();
+    assert_eq!(router.key(scene(), ctrl_escape, false), Outcome::Cancelled);
+    assert_eq!(router.key(scene(), ctrl_escape, true), Outcome::Held);
+    assert_eq!(router.key(scene(), ctrl_escape, true), Outcome::Held);
+    assert_eq!(
+        phases(&router.take_drag_events()),
+        [DragPhase::Cancel(DragCancel::Escape)]
+    );
+    // With no drag, a modified Escape is an ordinary key.
+    assert_ne!(
+        router.key(scene(), "Shift+Escape".parse().unwrap(), false),
+        Outcome::Cancelled
+    );
+}
+
+#[test]
+fn a_release_ends_the_drag_where_the_pointer_was_released() {
+    let (mut router, _) = start("Alt", Button::Left);
+    drag_to(&mut router, Button::Left, at(150.0, 80.0));
+    router.take_drag_events();
+    router.release_at(scene(), Button::Left, mods("Alt"), Some(at(190.0, 60.0)));
+    let events = router.take_drag_events();
+    assert_eq!(phases(&events), [DragPhase::End]);
+    assert_eq!(events[0].at, at(190.0, 60.0));
+    assert_eq!(events[0].delta, at(40.0, -20.0), "from the last move");
+
+    let (mut router, _) = start("Alt", Button::Left);
+    router.release_elsewhere_at(scene(), Button::Left, Some(at(10.0, 20.0)));
+    let events = router.take_drag_events();
+    assert_eq!(events[0].at, at(10.0, 20.0));
+
+    // Without a position the drag ends where it last was.
+    let (mut router, _) = start("Alt", Button::Left);
+    router.release(scene(), Button::Left, mods("Alt"));
+    assert_eq!(router.take_drag_events()[0].at, at(130.0, 90.0));
+    // A cancelled drag reports where it last was, whatever the release says.
+    let (mut router, _) = start("Alt", Button::Left);
+    router.release_at(
+        scene_in(Context::TextInput),
+        Button::Left,
+        mods("Alt"),
+        Some(at(1.0, 2.0)),
+    );
+    assert_eq!(router.take_drag_events()[0].at, at(130.0, 90.0));
+}
+
+#[test]
+fn an_earlier_action_in_the_table_wins_the_right_button_from_the_gesture() {
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::MarqueeZoom, key("RightButton"));
+    let mut router = router();
+    router.set_drag_keymap(keys);
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    assert_eq!(router.gesture_hud(scene()), None, "no gesture is drawn");
+    assert!(!router.captures_mouse_press());
+    drag_to(&mut router, Button::Right, at(160.0, 140.0));
+    let events = router.take_drag_events();
+    assert_eq!(events[0].action, DragActionId::MarqueeZoom);
+    assert_eq!(
+        router.release(scene(), Button::Right, Modifiers::default()),
+        Outcome::Unbound
+    );
+    // An action after the gesture in the table loses to it.
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::Gesture, key("MiddleButton"));
+    keys.bind(DragActionId::Scale, key("MiddleButton"));
     let mut router = self::router();
-    router.press(scene(), Button::Left, ORIGIN, mods("Shift"), 1);
-    assert_eq!(
-        router.moved(
-            Context::Viewer,
-            at(120.0, 100.0),
-            mods("Shift"),
-            Some(Button::Left)
-        ),
-        None
+    router.set_drag_keymap(keys);
+    router.press(scene(), Button::Middle, ORIGIN, Modifiers::default(), 1);
+    assert!(router.gesture_hud(scene()).is_none());
+    drag_to(&mut router, Button::Middle, at(160.0, 100.0));
+    assert_eq!(router.take_drag_events()[0].action, DragActionId::Scale);
+}
+
+#[test]
+fn a_chord_that_starts_a_drag_takes_over_a_gesture_with_no_stroke() {
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::MarqueeZoom, key("LeftButton+RightButton"));
+    let mut router = router();
+    router.set_drag_keymap(keys);
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    // Six pixels is past the click distance and short of a stroke.
+    drag_to(&mut router, Button::Right, at(106.0, 100.0));
+    assert!(router.captures_mouse_press(), "a gesture is waiting");
+    let outcome = router.press(
+        scene(),
+        Button::Left,
+        at(106.0, 100.0),
+        Modifiers::default(),
+        1,
     );
-    assert_eq!(router.take_drag_events().len(), 1);
+    assert_eq!(outcome, Outcome::Unbound, "the second press is not spent");
+    assert!(!router.captures_mouse_press(), "the gesture gave way");
+    router.pointer_moved(
+        Context::Viewer,
+        at(140.0, 140.0),
+        Modifiers::default(),
+        Some(Button::Left),
+    );
+    let events = router.take_drag_events();
+    assert_eq!(events[0].action, DragActionId::MarqueeZoom);
+    assert_eq!(
+        events[0].origin,
+        at(106.0, 100.0),
+        "measured from the chord"
+    );
+    for button in [Button::Left, Button::Right] {
+        assert_eq!(
+            router.release(scene(), button, Modifiers::default()),
+            Outcome::Unbound
+        );
+    }
+    assert_eq!(phases(&router.take_drag_events()), [DragPhase::End]);
+}
+
+#[test]
+fn a_chord_that_runs_no_action_still_cancels_the_gesture_and_spends_the_press() {
+    // The default left-and-right chord is the window move, which does not run
+    // yet, so it keeps the gesture's old behaviour.
+    let mut router = router();
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    drag_to(&mut router, Button::Right, at(106.0, 100.0));
+    router.press(
+        scene(),
+        Button::Left,
+        at(106.0, 100.0),
+        Modifiers::default(),
+        1,
+    );
+    drag_to(&mut router, Button::Left, at(150.0, 140.0));
+    assert_eq!(router.take_drag_events(), []);
 }
 
 #[test]

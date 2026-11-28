@@ -141,7 +141,7 @@ impl ReaderView {
         if !event.is_held {
             self.escape_spent = false;
         }
-        if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+        if event.keystroke.key != "escape" {
             return;
         }
         // Repeats of the Escape that cancelled the gesture stay consumed, so
@@ -151,7 +151,13 @@ impl ReaderView {
             cx.stop_propagation();
             return;
         }
-        if self.gesture_hud.is_none() && self.input.active_drag().is_none() {
+        // A drag ends on Escape with its modifiers still held. A gesture's
+        // Escape is a plain one.
+        let dragging = self.input.active_drag().is_some();
+        if event.keystroke.modifiers.modified() && !dragging {
+            return;
+        }
+        if self.gesture_hud.is_none() && !dragging {
             return;
         }
         let Ok(chord) = Chord::from_event(

@@ -42,8 +42,6 @@ const FLIP_MARGIN: f64 = 16.0;
 const SCALE_SLIDER_RATE: f64 = 0.01;
 /// `AngleSlider`'s degrees per logical pixel at sensitivity 1.
 const ANGLE_SLIDER_RATE: f64 = 0.5;
-/// The least a marquee must span, in logical pixels on each axis, to zoom.
-const MARQUEE_MIN_EXTENT: f64 = 8.0;
 
 /// NeeView's `SensitiveDragActionParameter.Sensitivity`, for the two slider
 /// actions. Each is in `[0, 2]`.
@@ -90,13 +88,15 @@ struct Session {
     /// NeeView's `Context.First`, in logical pixels: where the sweep is
     /// measured from. `Scale`, `Angle` and the flips move it.
     first: Logical,
-    /// The press, in device pixels, where the zoom and rotate centres are
-    /// resolved from when they follow the cursor.
-    pointer: Point,
+    /// The zoom centre in device pixels, resolved once when the drag began so
+    /// the radius `Scale` measures and the point the zoom holds still agree.
     scale_centre: Point,
     rotate_centre: Point,
     flip_pivot: Point,
     frame: Point,
+    /// The flip the drag has last set, which the flip actions apply to the
+    /// transform the drag began from.
+    flip: Option<bool>,
 }
 
 /// The drag actions' state on the reader.
@@ -108,15 +108,33 @@ pub(super) struct DragActions {
 }
 
 impl Transforms {
-    /// Zooms to `target`, as the zoom commands do, about the preferences'
-    /// scale centre, within the zoom limits and the movement constraint.
-    /// `pointer` is the cursor in device pixels for a cursor-centred zoom.
-    fn scale_to(&mut self, target: f64, pointer: Point) -> bool {
-        self.scale_with(target, pointer, self.preferences)
+    /// Puts back the transform and position state a drag began from.
+    fn restore(&mut self, saved: (ViewTransform, PanZoom)) {
+        self.glide.cancel();
+        self.slide.cancel();
+        self.manual = saved.0;
+        self.pan_zoom = saved.1;
+        self.discard_pending_snap();
+        self.refresh_geometry();
     }
 
-    /// [`Self::scale_to`] under other preferences, which a marquee uses to
-    /// zoom about the content's own centre.
+    /// The zoom `target` from the state a drag began from, about `centre` in
+    /// device pixels, within the zoom limits and the movement constraint.
+    /// Every update starts again from `saved`, so the position is rounded
+    /// once and does not depend on how finely the pointer's moves arrive.
+    fn scale_from(&mut self, saved: (ViewTransform, PanZoom), target: f64, centre: Point) -> bool {
+        let before = self.manual;
+        self.restore(saved);
+        let about = TransformPreferences {
+            scale_center: TransformCenter::Cursor,
+            ..self.preferences
+        };
+        self.scale_with(target, centre, about);
+        self.manual != before
+    }
+
+    /// A zoom to `target` as the zoom commands make it, under `preferences`.
+    /// `pointer` is the cursor in device pixels for a cursor-centred zoom.
     fn scale_with(
         &mut self,
         target: f64,
@@ -156,32 +174,49 @@ impl Transforms {
         changed
     }
 
-    /// Turns to `angle` clockwise degrees about `pivot`, rounded to the angle
-    /// frequency, without refitting the page as the rotate commands do.
-    fn rotate_to(&mut self, angle: f64, frame: Point, pivot: Point) -> bool {
+    /// The turn to `angle` clockwise degrees about `pivot`, rounded to the
+    /// angle frequency, from the state a drag began from, without refitting
+    /// the page as the rotate commands do.
+    fn rotate_from(
+        &mut self,
+        saved: (ViewTransform, PanZoom),
+        angle: f64,
+        frame: Point,
+        pivot: Point,
+    ) -> bool {
+        let before = self.manual;
+        self.restore(saved);
         let frequency = self.preferences.angle_frequency;
         let angle = if frequency > 0.0 {
             ((angle + frequency * 0.5) / frequency).floor() * frequency
         } else {
             angle
         };
-        let delta = wrap_degrees(angle - self.manual.angle());
-        if delta == 0.0 {
-            return false;
+        let delta = wrap_degrees(angle - saved.0.angle());
+        if delta != 0.0 {
+            self.manual.rotate(delta, 0.0, frame, pivot);
+            self.turned(false);
         }
-        self.manual.rotate(delta, 0.0, frame, pivot);
-        self.turned(false);
-        true
+        self.manual != before
     }
 
-    /// Sets a flip about `pivot`, leaving the frame where the pivot puts it.
-    fn flip_to(&mut self, axis: FlipAxis, enabled: bool, frame: Point, pivot: Point) -> bool {
-        if self.manual.flipped(axis) == enabled {
-            return false;
+    /// The flip `enabled` about `pivot` from the state a drag began from,
+    /// leaving the frame where the pivot puts it.
+    fn flip_from(
+        &mut self,
+        saved: (ViewTransform, PanZoom),
+        axis: FlipAxis,
+        enabled: bool,
+        frame: Point,
+        pivot: Point,
+    ) -> bool {
+        let before = self.manual;
+        self.restore(saved);
+        if saved.0.flipped(axis) != enabled {
+            self.manual.flip(axis, enabled, frame, pivot);
+            self.turned(false);
         }
-        self.manual.flip(axis, enabled, frame, pivot);
-        self.turned(false);
-        true
+        self.manual != before
     }
 
     /// Zooms so `selection`, in device pixels, fills the view as far as the
@@ -244,6 +279,28 @@ impl Transforms {
     }
 }
 
+/// Where `PanZoom` anchors a zoom about `TransformCenter::Auto`: the point of
+/// the view at the same fraction as the content centre has of the range it
+/// can travel. A content that fills the view on an axis has no such range,
+/// and the view's middle stands in, where `PanZoom` keeps its last answer.
+pub(super) fn auto_centre(content: Rect, view: Rect) -> Point {
+    let rate = |content: (f64, f64), view: (f64, f64)| {
+        let half = 0.5 * (content.1 - content.0);
+        let (low, high) = (view.0 + half, view.1 - half);
+        if (high - low).abs() > 0.01 {
+            (0.5 * (content.0 + content.1) - low) / (high - low)
+        } else {
+            0.5
+        }
+    };
+    let x = rate((content.min.x, content.max.x), (view.min.x, view.max.x));
+    let y = rate((content.min.y, content.max.y), (view.min.y, view.max.y));
+    Point::new(
+        view.min.x + view.width() * x,
+        view.min.y + view.height() * y,
+    )
+}
+
 /// Whether `point` is inside `rect`, edges included.
 fn within(rect: &Rect, point: Point) -> bool {
     (rect.min.x..=rect.max.x).contains(&point.x) && (rect.min.y..=rect.max.y).contains(&point.y)
@@ -278,9 +335,17 @@ impl ReaderView {
         self.drag_actions.sensitivity = sensitivity.clamped();
     }
 
-    /// The drag keys that start each action.
-    pub fn set_drag_keymap(&mut self, keys: lt_input::DragKeymap) {
+    /// The drag keys that start each action. A drag in progress ends, and
+    /// what it showed goes away at once.
+    pub fn set_drag_keymap(
+        &mut self,
+        keys: lt_input::DragKeymap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.input.set_drag_keymap(keys);
+        self.flush_drag_events(window, cx);
+        cx.notify();
     }
 
     /// The rubber band of a marquee zoom in progress, in logical window
@@ -325,7 +390,7 @@ impl ReaderView {
                 }
             }
             DragPhase::Update => self.update_drag(&event, window, cx),
-            DragPhase::End => self.finish_drag(window, cx),
+            DragPhase::End => self.finish_drag(&event, window, cx),
             DragPhase::Cancel(reason) => self.abandon_drag(reason, cx),
         }
     }
@@ -359,7 +424,8 @@ impl ReaderView {
         let preferences = transforms.preferences;
         let target = transforms.manual.target(frame);
         let scale_centre = match preferences.scale_center {
-            TransformCenter::View | TransformCenter::Auto => geometry.view.center(),
+            TransformCenter::View => geometry.view.center(),
+            TransformCenter::Auto => auto_centre(geometry.content, geometry.view),
             TransformCenter::Target => geometry.content.center(),
             TransformCenter::Cursor => pointer,
         };
@@ -369,11 +435,11 @@ impl ReaderView {
             start_scale: transforms.manual.scale(),
             start_angle: transforms.manual.angle(),
             first: event.origin,
-            pointer,
             scale_centre,
             rotate_centre: preferences.rotate_center.resolve(view, target, pointer),
             flip_pivot: preferences.flip_center.resolve(view, target, pointer),
             frame,
+            flip: None,
         });
         self.pause_slideshow_on_interaction(window, cx);
         self.clear_overlap_cue();
@@ -409,13 +475,17 @@ impl ReaderView {
                 } else {
                     let to = (at.x - centre.x, at.y - centre.y);
                     let target = length(to) / length(from) * session.start_scale;
-                    changed = self.transforms.scale_to(target, session.pointer);
+                    changed =
+                        self.transforms
+                            .scale_from(session.saved, target, session.scale_centre);
                 }
             }
             DragActionId::ScaleSlider => {
                 let sweep = (at.x - session.first.x) * SCALE_SLIDER_RATE * sensitivity.scale_slider;
                 let target = 2f64.powf(sweep) * session.start_scale;
-                changed = self.transforms.scale_to(target, session.pointer);
+                changed = self
+                    .transforms
+                    .scale_from(session.saved, target, session.scale_centre);
             }
             DragActionId::Angle => {
                 let centre = Logical {
@@ -428,17 +498,23 @@ impl ReaderView {
                 } else {
                     let to = (at.x - centre.x, at.y - centre.y);
                     let angle = wrap_degrees(session.start_angle + angle_between(from, to));
-                    changed =
-                        self.transforms
-                            .rotate_to(angle, session.frame, session.rotate_centre);
+                    changed = self.transforms.rotate_from(
+                        session.saved,
+                        angle,
+                        session.frame,
+                        session.rotate_centre,
+                    );
                 }
             }
             DragActionId::AngleSlider => {
                 let sweep = (session.first.x - at.x) * ANGLE_SLIDER_RATE * sensitivity.angle_slider;
                 let angle = wrap_degrees(session.start_angle + sweep);
-                changed = self
-                    .transforms
-                    .rotate_to(angle, session.frame, session.rotate_centre);
+                changed = self.transforms.rotate_from(
+                    session.saved,
+                    angle,
+                    session.frame,
+                    session.rotate_centre,
+                );
             }
             DragActionId::FlipHorizontal => {
                 changed = self.flip_drag(&mut session, at, FlipAxis::Horizontal);
@@ -447,23 +523,7 @@ impl ReaderView {
                 changed = self.flip_drag(&mut session, at, FlipAxis::Vertical);
             }
             DragActionId::MarqueeZoom => {
-                let view = self.transforms.geometry.map(|geometry| geometry.view);
-                self.drag_actions.marquee = view.map(|view| {
-                    let view = Rect::new(
-                        view.min.x / scale,
-                        view.min.y / scale,
-                        view.max.x / scale,
-                        view.max.y / scale,
-                    );
-                    let clamp = |point: Logical| {
-                        (
-                            point.x.clamp(view.min.x, view.max.x),
-                            point.y.clamp(view.min.y, view.max.y),
-                        )
-                    };
-                    let (a, b) = (clamp(session.first), clamp(at));
-                    Rect::new(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
-                });
+                self.drag_actions.marquee = self.marquee_between(session.first, at, scale);
                 cx.notify();
             }
             // Never started as drags.
@@ -484,6 +544,7 @@ impl ReaderView {
 
     /// NeeView's flip drag: crossing the margin sideways or up and down sets
     /// the flip, and moves the mark so the next crossing is a margin further.
+    /// The flip is set on the transform the drag began from.
     fn flip_drag(&mut self, session: &mut Session, at: Logical, axis: FlipAxis) -> bool {
         let (first, now) = match axis {
             FlipAxis::Horizontal => (&mut session.first.x, at.x),
@@ -498,22 +559,29 @@ impl ReaderView {
         } else {
             return false;
         };
-        self.transforms
-            .flip_to(axis, enabled, session.frame, session.flip_pivot)
+        session.flip = Some(enabled);
+        self.transforms.flip_from(
+            session.saved,
+            axis,
+            enabled,
+            session.frame,
+            session.flip_pivot,
+        )
     }
 
-    fn finish_drag(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let marquee = self.drag_actions.marquee.take();
+    fn finish_drag(&mut self, event: &DragEvent, window: &Window, cx: &mut Context<Self>) {
+        self.drag_actions.marquee = None;
         let Some(session) = self.drag_actions.session.take() else {
             return;
         };
         self.drag_pan_remainder = Point::default();
+        // The release decides where the band ends, not the last move.
+        let scale = f64::from(window.scale_factor());
         if session.action == DragActionId::MarqueeZoom
-            && let Some(rect) = marquee
-            && rect.width() >= MARQUEE_MIN_EXTENT
-            && rect.height() >= MARQUEE_MIN_EXTENT
+            && let Some(rect) = self.marquee_between(session.first, event.at, scale)
+            && rect.width() > 0.0
+            && rect.height() > 0.0
         {
-            let scale = f64::from(window.scale_factor());
             let selection = Rect::new(
                 rect.min.x * scale,
                 rect.min.y * scale,
@@ -525,6 +593,31 @@ impl ReaderView {
             }
         }
         cx.notify();
+    }
+
+    /// The band from `from` to `to`, in logical pixels, kept inside the page
+    /// area.
+    fn marquee_between(&self, from: Logical, to: Logical, scale: f64) -> Option<Rect> {
+        let view = self.transforms.geometry?.view;
+        let view = Rect::new(
+            view.min.x / scale,
+            view.min.y / scale,
+            view.max.x / scale,
+            view.max.y / scale,
+        );
+        let clamp = |point: Logical| {
+            (
+                point.x.clamp(view.min.x, view.max.x),
+                point.y.clamp(view.min.y, view.max.y),
+            )
+        };
+        let (a, b) = (clamp(from), clamp(to));
+        Some(Rect::new(
+            a.0.min(b.0),
+            a.1.min(b.1),
+            a.0.max(b.0),
+            a.1.max(b.1),
+        ))
     }
 
     /// Ends the drag without finishing it. The view goes back to how the drag
@@ -543,12 +636,7 @@ impl ReaderView {
             DragActionId::Move | DragActionId::MarqueeZoom
         );
         if reason.restores() && moves_view {
-            let transforms = &mut self.transforms;
-            transforms.glide.cancel();
-            transforms.manual = session.saved.0;
-            transforms.pan_zoom = session.saved.1;
-            transforms.discard_pending_snap();
-            transforms.refresh_geometry();
+            self.transforms.restore(session.saved);
         }
         cx.notify();
     }

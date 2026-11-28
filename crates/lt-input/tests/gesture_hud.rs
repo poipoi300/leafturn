@@ -59,7 +59,7 @@ fn draw(router: &mut InputRouter, book: ReadOrder, strokes: &str) {
             'R' => (now.0 + 40.0, now.1),
             other => panic!("{other}"),
         };
-        router.moved(
+        router.pointer_moved(
             Context::Viewer,
             at(now.0, now.1),
             none(),
@@ -179,7 +179,7 @@ fn strokes_accumulate_and_exact_matches_follow_the_keymap_and_reading_order() {
         ]
     );
     // A second stroke narrows it: LR is bound and nothing goes on from it.
-    router.moved(Context::Viewer, at(0.0, 0.0), none(), Some(Button::Right));
+    router.pointer_moved(Context::Viewer, at(0.0, 0.0), none(), Some(Button::Right));
     let state = hud(&router, RTL).unwrap();
     assert_eq!(state.letters(), "LR");
     assert_eq!(state.exact, Some(CommandId::PreviousOnePage));
@@ -209,7 +209,7 @@ fn a_prefix_that_runs_nothing_lists_what_goes_on_from_it() {
         ]
     );
     // Drawing on gives the next prefix.
-    router.moved(Context::Viewer, at(0.0, 0.0), none(), Some(Button::Right));
+    router.pointer_moved(Context::Viewer, at(0.0, 0.0), none(), Some(Button::Right));
     let state = hud(&router, RTL).unwrap();
     assert_eq!(state.letters(), "UD");
     assert_eq!(state.exact, Some(CommandId::ReloadBook));
@@ -273,11 +273,11 @@ fn release_cancel_escape_and_focus_loss_all_dismiss_the_overlay() {
     assert_eq!(hud(&router, RTL), None);
     // A move with no button down, as after a release the window missed.
     draw(&mut router, RTL, "L");
-    router.moved(Context::Viewer, at(0.0, 0.0), none(), None);
+    router.pointer_moved(Context::Viewer, at(0.0, 0.0), none(), None);
     assert_eq!(hud(&router, RTL), None);
     // Another context taking the pointer.
     draw(&mut router, RTL, "L");
-    router.moved(
+    router.pointer_moved(
         Context::TextInput,
         at(-80.0, 0.0),
         none(),
@@ -294,7 +294,7 @@ fn replaying_the_same_events_replays_the_same_states() {
         router.press(scene(RTL), Button::Right, START, none(), 1);
         states.push(hud(&router, RTL));
         for (x, y) in [(10.0, 0.0), (-40.0, 0.0), (-40.0, 40.0), (-40.0, -40.0)] {
-            router.moved(Context::Viewer, at(x, y), none(), Some(Button::Right));
+            router.pointer_moved(Context::Viewer, at(x, y), none(), Some(Button::Right));
             states.push(hud(&router, RTL));
         }
         router.release(scene(RTL), Button::Right, none());

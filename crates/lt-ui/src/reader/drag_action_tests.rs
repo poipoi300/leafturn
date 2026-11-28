@@ -49,11 +49,21 @@ fn options(keys: DragKeymap) -> ReaderOptions {
 
 /// A five-page book on its middle page, with `keys` starting the drags.
 fn open(app: &mut TestApp, keys: DragKeymap) -> TestAppWindow<ReaderView> {
+    open_with(app, keys, |_| {})
+}
+
+fn open_with(
+    app: &mut TestApp,
+    keys: DragKeymap,
+    edit: impl FnOnce(&mut ReaderOptions),
+) -> TestAppWindow<ReaderView> {
     app.update(|cx| cx.set_reduce_motion(true));
+    let mut options = options(keys);
+    edit(&mut options);
     let mut window = app.open_window(|window, cx| {
         ReaderView::with_options(
             "Drag".into(),
-            options(keys),
+            options,
             || Ok((PAGES.try_into().unwrap(), |index| Ok(page(index)))),
             window,
             cx,
@@ -696,19 +706,91 @@ fn marquee_zoom_draws_a_band_and_zooms_to_the_selection_on_release() {
     );
 }
 
+/// The zoom that a band of `width` by `height` logical pixels asks for.
+fn band_zoom(window: &mut TestAppWindow<ReaderView>, width: f64, height: f64) -> f64 {
+    let scale = scale_factor(window);
+    let view = geometry(window).view;
+    (view.width() / (width * scale)).min(view.height() / (height * scale))
+}
+
 #[test]
-fn a_trivial_marquee_zooms_nothing_but_still_spends_the_click() {
+fn a_narrow_marquee_zooms_within_the_limits_and_a_flat_one_zooms_nothing() {
     let mut app = TestApp::new();
     let mut window = open(&mut app, marquee_keys());
     let before = manual(&window);
     let from = view_centre(&mut window);
+    let zoom = band_zoom(&mut window, 6.5, 40.0);
     down(&mut window, from, MouseButton::Left, shift());
     drag(&mut window, by(from, 6.5, 40.0), MouseButton::Left, shift());
     assert!(marquee(&window).is_some());
     up(&mut window, by(from, 6.5, 40.0), MouseButton::Left);
     assert_eq!(marquee(&window), None);
-    assert_eq!(manual(&window), before, "7 pixels is no region");
+    let expected = (before.scale() * zoom).min(ZOOM_LIMITS.1);
+    assert!(
+        close(manual(&window).scale(), expected),
+        "{} against {expected}",
+        manual(&window).scale()
+    );
     assert_spent(&mut app, &mut window);
+
+    // A band with no width has no region to zoom to.
+    let kept = manual(&window);
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Left, shift());
+    drag(&mut window, by(from, 0.0, 40.0), MouseButton::Left, shift());
+    assert_eq!(marquee(&window).unwrap().width(), 0.0);
+    up(&mut window, by(from, 0.0, 40.0), MouseButton::Left);
+    assert_eq!(manual(&window), kept);
+    assert_spent(&mut app, &mut window);
+}
+
+/// Drags a marquee from `from` to `last`, releases it at `release`, and
+/// returns the zoom it made over the start and the zoom a band of `band`
+/// logical pixels asks for.
+fn marquee_release(
+    from_offset: (f32, f32),
+    last: (f32, f32),
+    release: impl FnOnce(At) -> At,
+    band: impl FnOnce(At, f64) -> (f64, f64),
+) -> (f64, f64) {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, marquee_keys());
+    let before = manual(&window).scale();
+    let from = by(view_centre(&mut window), from_offset.0, from_offset.1);
+    let left = geometry(&window).view.min.x / scale_factor(&mut window);
+    let (width, height) = band(from, left);
+    let wanted = band_zoom(&mut window, width, height);
+    down(&mut window, from, MouseButton::Left, shift());
+    drag(
+        &mut window,
+        by(from, last.0, last.1),
+        MouseButton::Left,
+        shift(),
+    );
+    up(&mut window, release(from), MouseButton::Left);
+    assert_eq!(marquee(&window), None);
+    assert_spent(&mut app, &mut window);
+    (manual(&window).scale() / before, wanted)
+}
+
+#[test]
+fn a_marquee_zooms_to_where_the_button_came_up_not_where_it_last_moved() {
+    // Up over the page, further than the last move.
+    let (made, wanted) = marquee_release(
+        (20.0, -10.0),
+        (60.0, 30.0),
+        |from| by(from, 100.0, 80.0),
+        |_, _| (100.0, 80.0),
+    );
+    assert!(close(made, wanted), "{made} against {wanted}");
+    // Up off the window, which the band clamps to the page's left edge.
+    let (made, wanted) = marquee_release(
+        (20.0, -10.0),
+        (60.0, 30.0),
+        |from| point(px(-100.0), from.y + px(30.0)),
+        |from, left| (f64::from(f32::from(from.x)) - left, 30.0),
+    );
+    assert!(close(made, wanted), "{made} against {wanted}");
 }
 
 #[test]
@@ -903,4 +985,330 @@ fn drag_actions_wait_for_a_drawn_frame() {
         up(&mut window, by(from, 60.0, 30.0), MouseButton::Left);
     }
     assert_eq!(manual(&window), before);
+}
+
+fn angle_slider_keys() -> DragKeymap {
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::AngleSlider, key("Ctrl+Alt+LeftButton"));
+    keys
+}
+
+fn both() -> Modifiers {
+    Modifiers {
+        control: true,
+        alt: true,
+        ..NONE
+    }
+}
+
+/// A page panned off centre, then a drag by `keys`'s action to `x` pixels
+/// right of the press, in one move or in steps of one pixel.
+fn dragged(
+    keys: DragKeymap,
+    modifiers: Modifiers,
+    to: i16,
+    stepped: bool,
+) -> lt_core::view_transform::ViewTransform {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, keys);
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Left, NONE);
+    drag(&mut window, by(from, 60.0, 40.0), MouseButton::Left, NONE);
+    up(&mut window, by(from, 60.0, 40.0), MouseButton::Left);
+    down(&mut window, from, MouseButton::Left, modifiers);
+    if stepped {
+        for step in 1..=to.unsigned_abs() {
+            let x = f32::from(step).copysign(f32::from(to));
+            drag(&mut window, by(from, x, 0.0), MouseButton::Left, modifiers);
+        }
+    } else {
+        drag(
+            &mut window,
+            by(from, f32::from(to), 0.0),
+            MouseButton::Left,
+            modifiers,
+        );
+    }
+    up(&mut window, by(from, f32::from(to), 0.0), MouseButton::Left);
+    manual(&window)
+}
+
+#[test]
+fn zoom_turn_and_flip_do_not_depend_on_how_finely_the_pointer_moves() {
+    let single = dragged(DragKeymap::new(), ctrl(), 100, false);
+    let stepped = dragged(DragKeymap::new(), ctrl(), 100, true);
+    assert!(close(single.scale(), stepped.scale()));
+    assert_eq!(single, stepped, "a zoom off centre lands in one place");
+
+    let single = dragged(angle_slider_keys(), both(), -180, false);
+    let stepped = dragged(angle_slider_keys(), both(), -180, true);
+    assert!(close(single.angle(), 90.0));
+    assert_eq!(single, stepped, "a turn off centre lands in one place");
+
+    let single = dragged(DragKeymap::new(), alt(), 40, false);
+    let stepped = dragged(DragKeymap::new(), alt(), 40, true);
+    assert!(single.flipped(FlipAxis::Horizontal));
+    assert_eq!(single, stepped, "a flip off centre lands in one place");
+}
+
+#[test]
+fn going_back_to_the_start_puts_the_view_back_exactly() {
+    for (keys, modifiers, out) in [
+        (DragKeymap::new(), ctrl(), 100_i16),
+        (angle_slider_keys(), both(), -60),
+        (DragKeymap::new(), alt(), 40),
+    ] {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, keys);
+        let from = view_centre(&mut window);
+        down(&mut window, from, MouseButton::Left, NONE);
+        drag(&mut window, by(from, 60.0, 40.0), MouseButton::Left, NONE);
+        up(&mut window, by(from, 60.0, 40.0), MouseButton::Left);
+        let before = manual(&window);
+        down(&mut window, from, MouseButton::Left, modifiers);
+        let steps = out.unsigned_abs();
+        for step in (1..=steps).chain((0..steps).rev()) {
+            let x = f32::from(step).copysign(f32::from(out));
+            drag(&mut window, by(from, x, 0.0), MouseButton::Left, modifiers);
+        }
+        assert_eq!(manual(&window), before, "{modifiers:?}");
+        up(&mut window, from, MouseButton::Left);
+        assert_eq!(manual(&window), before);
+    }
+}
+
+#[test]
+fn a_second_button_over_the_slider_or_toolbar_cancels_the_drag() {
+    for over_toolbar in [false, true] {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, DragKeymap::new());
+        let before = manual(&window);
+        let from = view_centre(&mut window);
+        down(&mut window, from, MouseButton::Left, ctrl());
+        drag(&mut window, by(from, 100.0, 0.0), MouseButton::Left, ctrl());
+        assert_ne!(manual(&window), before);
+        let chrome = window.update(|view, window, _| {
+            if over_toolbar {
+                point(px(60.0), px(view.appearance.metrics().toolbar * 0.5))
+            } else {
+                let height = view.slider_drawn_height(window);
+                point(px(300.0), window.viewport_size().height - px(height * 0.5))
+            }
+        });
+        down(&mut window, chrome, MouseButton::Right, ctrl());
+        assert_eq!(
+            window.read(|view, _| view.active_drag_action()),
+            None,
+            "over the toolbar: {over_toolbar}"
+        );
+        assert_eq!(manual(&window), before, "the zoom is put back");
+        up(&mut window, chrome, MouseButton::Right);
+        up(&mut window, chrome, MouseButton::Left);
+        assert_spent(&mut app, &mut window);
+        assert_eq!(manual(&window), before);
+    }
+}
+
+fn run(window: &mut TestAppWindow<ReaderView>, command: CommandId) {
+    let invocation = command.spec().invocation(None).unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_registered(invocation, window, cx)));
+}
+
+#[test]
+fn a_view_command_in_the_middle_of_a_drag_ends_it_and_escape_cannot_undo_the_command() {
+    for command in [CommandId::ResetView, CommandId::ToggleStripMode] {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, DragKeymap::new());
+        let from = view_centre(&mut window);
+        down(&mut window, from, MouseButton::Left, ctrl());
+        drag(&mut window, by(from, 100.0, 0.0), MouseButton::Left, ctrl());
+        up(&mut window, by(from, 100.0, 0.0), MouseButton::Left);
+        let zoomed = manual(&window);
+        down(&mut window, from, MouseButton::Left, ctrl());
+        drag(&mut window, by(from, 100.0, 0.0), MouseButton::Left, ctrl());
+        let during = manual(&window);
+        assert!(during.scale() > zoomed.scale());
+        run(&mut window, command);
+        assert_eq!(
+            window.read(|view, _| view.active_drag_action()),
+            None,
+            "{command:?}"
+        );
+        let after = manual(&window);
+        window.simulate_keystroke("escape");
+        assert_eq!(manual(&window), after, "{command:?}: Escape restored");
+        if command == CommandId::ResetView {
+            assert_eq!(after, lt_core::view_transform::ViewTransform::default());
+        } else {
+            assert_eq!(after, during, "the drag's zoom stays");
+            assert!(window.read(|view, _| view.strip.enabled));
+        }
+        drag(&mut window, by(from, 300.0, 0.0), MouseButton::Left, ctrl());
+        assert_eq!(manual(&window), after, "the drag does not resume");
+        up(&mut window, by(from, 300.0, 0.0), MouseButton::Left);
+    }
+}
+
+#[test]
+fn changing_modifiers_hands_the_drag_to_the_action_they_now_start() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, DragKeymap::new());
+    let scale = scale_factor(&mut window);
+    let before = manual(&window);
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Left, NONE);
+    drag(&mut window, by(from, 30.0, 0.0), MouseButton::Left, NONE);
+    let panned = manual(&window);
+    assert!(close(panned.offset().x, before.offset().x + 30.0 * scale));
+    // Ctrl takes over from here, with the zoom measured from this point.
+    drag(&mut window, by(from, 50.0, 0.0), MouseButton::Left, ctrl());
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        Some(DragActionId::ScaleSlider)
+    );
+    assert_eq!(manual(&window), panned, "nothing moved at the hand over");
+    drag(&mut window, by(from, 150.0, 0.0), MouseButton::Left, ctrl());
+    assert!(close(manual(&window).scale(), before.scale() * 2.0));
+    // Letting go of Ctrl is a pan again, and keeps the zoom.
+    let zoomed = manual(&window);
+    drag(&mut window, by(from, 150.0, 0.0), MouseButton::Left, NONE);
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        Some(DragActionId::Move)
+    );
+    drag(&mut window, by(from, 160.0, 0.0), MouseButton::Left, NONE);
+    assert_eq!(manual(&window).scale(), zoomed.scale());
+    assert!(close(
+        manual(&window).offset().x,
+        zoomed.offset().x + 10.0 * scale
+    ));
+    up(&mut window, by(from, 160.0, 0.0), MouseButton::Left);
+    assert_spent(&mut app, &mut window);
+
+    // A modifier nothing is bound to stops the drag, and Escape then has
+    // nothing to put back.
+    let kept = manual(&window);
+    down(&mut window, from, MouseButton::Left, NONE);
+    drag(&mut window, by(from, 20.0, 0.0), MouseButton::Left, NONE);
+    let both = Modifiers {
+        control: true,
+        shift: true,
+        ..NONE
+    };
+    drag(&mut window, by(from, 60.0, 0.0), MouseButton::Left, both);
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    let stopped = manual(&window);
+    assert_ne!(stopped, kept);
+    window.simulate_keystroke("escape");
+    assert_eq!(manual(&window), stopped);
+    up(&mut window, by(from, 60.0, 0.0), MouseButton::Left);
+}
+
+#[test]
+fn an_auto_scale_centre_is_one_point_for_the_radius_and_the_zoom() {
+    use super::drag_actions::auto_centre;
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::Scale, key("Ctrl+MiddleButton"));
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, keys, |options| {
+        options.transforms.scale_center = lt_core::view_transform::TransformCenter::Auto;
+    });
+    let scale = scale_factor(&mut window);
+    let middle = view_centre(&mut window);
+    down(&mut window, middle, MouseButton::Left, NONE);
+    drag(&mut window, by(middle, 60.0, 40.0), MouseButton::Left, NONE);
+    up(&mut window, by(middle, 60.0, 40.0), MouseButton::Left);
+    let before = geometry(&window);
+    let pivot = auto_centre(before.content, before.view);
+    let off = (pivot.x - before.view.center().x).abs() + (pivot.y - before.view.center().y).abs();
+    assert!(off > 1.0, "a panned page puts the pivot off the centre");
+    #[allow(clippy::cast_possible_truncation)]
+    let at = |dx: f64| {
+        point(
+            px((pivot.x / scale + dx) as f32),
+            px((pivot.y / scale) as f32),
+        )
+    };
+    let start = manual(&window).scale();
+    down(&mut window, at(100.0), MouseButton::Middle, ctrl());
+    drag(&mut window, at(200.0), MouseButton::Middle, ctrl());
+    assert!(
+        close(manual(&window).scale(), start * 2.0),
+        "twice as far from the pivot is twice the zoom: {}",
+        manual(&window).scale()
+    );
+    // The pivot is the point the zoom holds still.
+    let content = geometry(&window).content;
+    let fraction = |point: f64, low: f64, size: f64| (point - low) / size;
+    let (u, v) = (
+        fraction(pivot.x, before.content.min.x, before.content.width()),
+        fraction(pivot.y, before.content.min.y, before.content.height()),
+    );
+    let landed = (
+        content.min.x + u * content.width(),
+        content.min.y + v * content.height(),
+    );
+    assert!((landed.0 - pivot.x).abs() <= 1.5, "{landed:?} {pivot:?}");
+    assert!((landed.1 - pivot.y).abs() <= 1.5, "{landed:?} {pivot:?}");
+    up(&mut window, at(200.0), MouseButton::Middle);
+}
+
+#[test]
+fn escape_with_the_starting_modifiers_held_cancels_and_its_repeats_stay_spent() {
+    use gpui_kit::{KeyDownEvent, KeyUpEvent};
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, DragKeymap::new());
+    let before = manual(&window);
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Left, ctrl());
+    drag(&mut window, by(from, 100.0, 0.0), MouseButton::Left, ctrl());
+    assert_ne!(manual(&window), before);
+    window.simulate_keystroke("ctrl-escape");
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    assert_eq!(manual(&window), before, "Ctrl+Escape cancels the drag");
+    assert!(window.read(|view, _| view.escape_spent));
+    let repeat = || KeyDownEvent {
+        keystroke: gpui_kit::Keystroke::parse("ctrl-escape").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    };
+    window.simulate_event(repeat());
+    window.simulate_event(repeat());
+    assert!(
+        window.read(|view, _| view.escape_spent),
+        "repeats are consumed"
+    );
+    window.simulate_event(KeyUpEvent {
+        keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+    });
+    assert!(!window.read(|view, _| view.escape_spent));
+    up(&mut window, from, MouseButton::Left);
+    assert_spent(&mut app, &mut window);
+}
+
+#[test]
+fn rebinding_the_drag_keys_clears_a_stationary_marquee_at_once() {
+    use std::{cell::Cell, rc::Rc};
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, marquee_keys());
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Left, shift());
+    drag(
+        &mut window,
+        by(from, 90.0, 60.0),
+        MouseButton::Left,
+        shift(),
+    );
+    assert!(marquee(&window).is_some());
+    let notifications = Rc::new(Cell::new(0));
+    let _observation = window.update(|_, _, cx| {
+        let notifications = Rc::clone(&notifications);
+        cx.observe_self(move |_, _| notifications.set(notifications.get() + 1))
+    });
+    window.update(|view, window, cx| view.set_drag_keymap(DragKeymap::new(), window, cx));
+    assert_eq!(marquee(&window), None, "without any further pointer move");
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    assert!(notifications.get() > 0, "and the window is told to redraw");
+    up(&mut window, by(from, 90.0, 60.0), MouseButton::Left);
+    assert_spent(&mut app, &mut window);
 }

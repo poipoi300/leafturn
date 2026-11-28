@@ -393,8 +393,9 @@ impl DragKeymap {
     }
 
     /// The action `key` starts: the first in table order that has it, as
-    /// `DragActionTable.GetAction`. The gesture is no drag action here, since
-    /// the router draws it.
+    /// `DragActionTable.GetAction`. The gesture takes part like any other, so
+    /// an action earlier in the table wins the right button from it; the
+    /// router draws the gesture itself.
     #[must_use]
     pub fn resolve(&self, key: DragKey) -> Option<DragActionId> {
         if !key.is_valid() {
@@ -402,15 +403,7 @@ impl DragKeymap {
         }
         DragActionId::ALL
             .into_iter()
-            .filter(|action| *action != DragActionId::Gesture)
             .find(|action| self.key(*action) == key)
-    }
-
-    /// Whether `buttons` held with `modifiers` is the gesture's key.
-    #[must_use]
-    pub fn is_gesture(&self, modifiers: Modifiers, buttons: Buttons) -> bool {
-        let key = self.key(DragActionId::Gesture);
-        key.is_valid() && key == DragKey::of(modifiers, buttons)
     }
 }
 
@@ -430,6 +423,8 @@ pub enum DragCancel {
     Command,
     /// The reader replaced the frame the drag was moving.
     Replaced,
+    /// The modifiers changed to another action's, which takes the drag over.
+    Modifiers,
     /// The pointer moved with no button down, so the release was missed.
     Lost,
 }
@@ -439,7 +434,7 @@ impl DragCancel {
     /// A command that ran or a new frame changes what "before" means, so
     /// those keep what the drag did.
     pub const fn restores(self) -> bool {
-        !matches!(self, Self::Command | Self::Replaced)
+        !matches!(self, Self::Command | Self::Replaced | Self::Modifiers)
     }
 }
 
@@ -650,15 +645,12 @@ mod tests {
             ("LeftButton+RightButton", Some(DragActionId::WindowMove)),
             ("Ctrl+Shift+LeftButton", None),
             ("MiddleButton", None),
-            // The gesture is drawn by the router, not resolved.
-            ("RightButton", None),
+            // The gesture is last in the table, so any action before it wins.
+            ("RightButton", Some(DragActionId::Gesture)),
         ] {
             assert_eq!(keymap.resolve(key(text)), action, "{text}");
         }
         assert_eq!(keymap.resolve(DragKey::NONE), None);
-        assert!(keymap.is_gesture(Modifiers::default(), Buttons::RIGHT));
-        assert!(!keymap.is_gesture(Modifiers::SHIFT, Buttons::RIGHT));
-        assert!(!keymap.is_gesture(Modifiers::default(), Buttons::LEFT));
     }
 
     #[test]
@@ -721,6 +713,7 @@ mod tests {
             (DragCancel::Lost, true),
             (DragCancel::Command, false),
             (DragCancel::Replaced, false),
+            (DragCancel::Modifiers, false),
         ] {
             assert_eq!(reason.restores(), restores, "{reason:?}");
         }
