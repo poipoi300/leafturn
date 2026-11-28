@@ -19769,7 +19769,7 @@ tier = "P2"
 owner = "lt-input"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Drag action `Angle` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today. Rotates about the rotate centre by the angle the pointer sweeps, waits for the pointer to leave a dead zone around the centre, rounds to `AngleFrequency` and cancels back to the starting angle."
-tests = ["test:lt-ui::angle_sweeps_about_the_view_centre_and_cancels_clean", "test:lt-ui::angle_waits_for_a_pointer_far_enough_from_the_centre", "test:lt-ui::angle_rounds_to_the_angle_frequency", "test:lt-input::each_default_key_starts_its_action_and_nothing_else_does", "test:lt-input::keys_can_be_rebound_and_unbound", "test:lt-input::drag_actions_gestures_tap_zones_and_tap_grid_round_trip_and_prune", "test:lt-input::defaults_are_neeviews", "test:lt-input::names_round_trip_and_follow_the_table_order"]
+tests = ["test:lt-ui::angle_sweeps_about_the_view_centre_and_cancels_clean", "test:lt-ui::angle_waits_for_a_pointer_far_enough_from_the_centre", "test:lt-ui::angle_drag_rounds_to_the_angle_frequency", "test:lt-input::each_default_key_starts_its_action_and_nothing_else_does", "test:lt-input::keys_can_be_rebound_and_unbound", "test:lt-input::drag_actions_gestures_tap_zones_and_tap_grid_round_trip_and_prune", "test:lt-input::defaults_are_neeviews", "test:lt-input::names_round_trip_and_follow_the_table_order"]
 
 [rows.defaults]
 bindable = true
@@ -19787,8 +19787,8 @@ source = "NeeView/MouseInput/DragActions/AngleSliderDragAction.cs"
 tier = "P2"
 owner = "lt-input"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Drag action `AngleSlider` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today. Rotates by sideways pointer movement, scaled by the action's `Sensitivity` parameter."
-tests = ["test:lt-ui::angle_slider_turns_with_sideways_movement_and_sensitivity", "test:lt-input::keys_can_be_rebound_and_unbound", "test:lt-input::defaults_are_neeviews", "test:lt-input::names_round_trip_and_follow_the_table_order"]
+expected = "Drag action `AngleSlider` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today. Rotates by sideways pointer movement, scaled by the action's `Sensitivity` parameter and rounded to `AngleFrequency`."
+tests = ["test:lt-ui::angle_slider_turns_with_sideways_movement_and_sensitivity", "test:lt-ui::angle_rounds_to_the_angle_frequency", "test:lt-input::keys_can_be_rebound_and_unbound", "test:lt-input::defaults_are_neeviews", "test:lt-input::names_round_trip_and_follow_the_table_order"]
 
 [rows.defaults]
 bindable = true

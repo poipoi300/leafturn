@@ -117,8 +117,9 @@ impl LoupeController {
             .transform(&self.config, viewport, base_display_scale)
     }
 
-    /// Applies updated live settings from `[Loupe]` or `[Mouse]`.
-    pub fn set_config(&mut self, config: LoupeConfig) {
+    /// Applies updated live settings from `[Loupe]` or `[Mouse]`. Returns
+    /// whether disabling hold-to-zoom exited an active hold.
+    pub fn set_config(&mut self, config: LoupeConfig) -> bool {
         self.config = config;
         self.state.on_config_changed(&self.config);
         if !self.config.hold_to_zoom_enabled() {
@@ -127,9 +128,10 @@ impl LoupeController {
             // phases, which then find nothing to do.
             self.cancel_hold();
             if self.state.is_hold() {
-                self.exit();
+                return self.exit();
             }
         }
+        false
     }
 
     /// Cancels any pending hold-to-zoom timer without changing active loupe state.
@@ -182,8 +184,15 @@ impl ReaderView {
     }
 
     /// Updates live loupe and mouse long-press configuration.
-    pub fn set_loupe_config(&mut self, config: LoupeConfig, cx: &mut Context<Self>) {
-        self.loupe.set_config(config);
+    pub fn set_loupe_config(
+        &mut self,
+        config: LoupeConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loupe.set_config(config) {
+            self.restate_palette(window, cx);
+        }
         cx.notify();
     }
 
@@ -341,8 +350,12 @@ impl ReaderView {
                 cx.notify();
             }
             TouchPhase::Ended | TouchPhase::Cancelled if self.loupe.is_touch_hold() => {
+                self.touch_down_on_page = None;
                 self.exit_loupe(window, cx);
                 cx.stop_propagation();
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.touch_down_on_page = None;
             }
             _ => {}
         }
@@ -351,11 +364,28 @@ impl ReaderView {
     /// The page area's own hitbox for a long press's start. GPUI hit-tests a
     /// long press at where the touch began, so chrome that occludes the page,
     /// such as the revealed overlay page slider, never reaches this listener.
+    /// Page eligibility is also recorded at `TouchDragEvent::Started` so chrome
+    /// that auto-hides before the long-press deadline cannot uncover a touch
+    /// that began on it.
     pub(super) fn touch_hold_target(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let reader = cx.entity().downgrade();
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_, hitbox, window, _| {
+                let down_reader = reader.clone();
+                let down_hitbox = hitbox.clone();
+                window.on_mouse_event(
+                    move |event: &gpui_kit::TouchDragEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.phase == TouchPhase::Started
+                            && down_hitbox.is_hovered_at(event.start_position, window)
+                        {
+                            let _ = down_reader.update(cx, |reader, _| {
+                                reader.touch_down_on_page = Some(true);
+                            });
+                        }
+                    },
+                );
                 window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && event.phase == TouchPhase::Started
@@ -381,6 +411,7 @@ impl ReaderView {
         if window.default_prevented()
             || !window.is_window_active()
             || self.touch_stale
+            || self.touch_down_on_page == Some(false)
             || self.loupe.is_active()
             || self.strip.enabled
             || !self.loupe.config.hold_to_zoom_enabled()
@@ -728,13 +759,14 @@ mod tests {
         assert_ne!(window.read(|view, _| indices(view)), before);
 
         // With LongButtonDownMode::None, pressing never arms a timer.
-        window.update(|view, _, cx| {
+        window.update(|view, window, cx| {
             view.set_loupe_config(
                 LoupeConfig {
                     long_button_down_mode: LongButtonDownMode::None,
                     long_button_down_time_ms: 20.0,
                     ..LoupeConfig::default()
                 },
+                window,
                 cx,
             );
         });
@@ -1366,12 +1398,13 @@ mod tests {
         // Disabled by Mouse.LongButtonDownMode = None.
         let mut app = TestApp::new();
         let mut window = open(&mut app, touch_options());
-        window.update(|view, _, cx| {
+        window.update(|view, window, cx| {
             view.set_loupe_config(
                 LoupeConfig {
                     long_button_down_mode: LongButtonDownMode::None,
                     ..LoupeConfig::default()
                 },
+                window,
                 cx,
             );
         });
@@ -1583,6 +1616,105 @@ mod tests {
         // The page above the bar still holds.
         long_press(&mut window, TouchPhase::Started, at(CANVAS.0, 100.0));
         assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+        long_press(&mut window, TouchPhase::Ended, at(CANVAS.0, 100.0));
+        assert!(!window.read(|view, _| view.loupe_active()));
+
+        // A raw touch that lands on the revealed slider must stay ineligible
+        // even if the slider hides before GPUI's long-press deadline fires and
+        // uncovers the page hitbox underneath.
+        window.simulate_mouse_move(at(width / 2.0, height - 1.0));
+        settle(&mut app, &mut window);
+        assert!(window.update(|view, window, _| view.slider_shown(window)));
+        window.simulate_event(TouchEvent {
+            id: TouchId(9),
+            phase: TouchPhase::Started,
+            position: on_bar,
+            ..TouchEvent::default()
+        });
+        assert_eq!(window.read(|view, _| view.touch_down_on_page), Some(false));
+        // Clear pointer hover and hide the overlaid slider BEFORE GPUI's 500 ms
+        // long-press deadline, redrawing an unoccluded page hitbox under the
+        // held finger.
+        window.simulate_mouse_move(at(width / 2.0, 80.0));
+        let hide_slider = CommandId::TogglePageSlider
+            .spec()
+            .invocation(Some(Argument::Toggle(ToggleMode::Off)))
+            .unwrap();
+        window.update(|view, window, cx| {
+            assert!(view.dispatch_registered(hide_slider, window, cx));
+        });
+        settle(&mut app, &mut window);
+        assert!(
+            !window.update(|view, window, _| view.slider_shown(window)),
+            "the slider hid while the finger was down"
+        );
+        // Now advance past GPUI's long-press deadline: the exposed page hitbox
+        // sees Started, yet must reject it because touch-down was on the bar.
+        app.advance_clock(Duration::from_millis(700));
+        settle(&mut app, &mut window);
+        assert!(
+            !window.read(|view, _| view.loupe_active()),
+            "hiding the slider must not uncover a touch that began on it"
+        );
+        assert!(
+            window.update(|_, window, _| !window.default_prevented()),
+            "a rejected long press that began on the bar stays unclaimed"
+        );
+        assert_eq!(
+            window.read(|view, _| view.touch_down_on_page),
+            None,
+            "the deferred cleanup resets touch-down tracking after Started"
+        );
+        window.simulate_event(TouchEvent {
+            id: TouchId(9),
+            phase: TouchPhase::Ended,
+            position: on_bar,
+            ..TouchEvent::default()
+        });
+        settle(&mut app, &mut window);
+        // Once the bar is hidden, a fresh raw touch at that coordinate hits
+        // the page and enters hold-to-zoom normally.
+        window.simulate_event(TouchEvent {
+            id: TouchId(10),
+            phase: TouchPhase::Started,
+            position: on_bar,
+            ..TouchEvent::default()
+        });
+        app.advance_clock(Duration::from_millis(700));
+        settle(&mut app, &mut window);
+        assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+        window.simulate_event(TouchEvent {
+            id: TouchId(10),
+            phase: TouchPhase::Ended,
+            position: on_bar,
+            ..TouchEvent::default()
+        });
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+
+        // A quick tap on the revealed bar also clears touch-down tracking, so
+        // a later synthetic long press on the page is never poisoned by it.
+        window.simulate_mouse_move(at(width / 2.0, height - 1.0));
+        settle(&mut app, &mut window);
+        assert!(window.update(|view, window, _| view.slider_shown(window)));
+        window.simulate_event(TouchEvent {
+            id: TouchId(11),
+            phase: TouchPhase::Started,
+            position: on_bar,
+            ..TouchEvent::default()
+        });
+        window.simulate_event(TouchEvent {
+            id: TouchId(11),
+            phase: TouchPhase::Ended,
+            position: on_bar,
+            ..TouchEvent::default()
+        });
+        settle(&mut app, &mut window);
+        assert_eq!(window.read(|view, _| view.touch_down_on_page), None);
+        long_press(&mut window, TouchPhase::Started, at(CANVAS.0, 100.0));
+        assert!(window.read(|view, _| view.loupe.is_touch_hold()));
+        long_press(&mut window, TouchPhase::Ended, at(CANVAS.0, 100.0));
+        assert!(!window.read(|view, _| view.loupe_active()));
     }
 
     #[test]
@@ -1636,17 +1768,39 @@ mod tests {
         let start = at(CANVAS.0, CANVAS.1);
         long_press(&mut window, TouchPhase::Started, start);
         assert!(window.read(|view, _| view.loupe.is_touch_hold()));
-        window.update(|view, _, cx| {
+        // Open the command palette while the hold is active so we verify that
+        // disabling hold-to-zoom refreshes cached palette checkmarks and
+        // loupe zoom-command availability too.
+        let palette = CommandId::CommandPalette.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_registered(palette, window, cx)));
+        let palette_state = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| {
+                let rows = view.palette_rows().0;
+                let toggle = rows
+                    .iter()
+                    .find(|row| row.id == CommandId::ToggleLoupe)
+                    .expect("ToggleLoupe in palette");
+                let scale_up = rows
+                    .iter()
+                    .find(|row| row.id == CommandId::LoupeScaleUp)
+                    .expect("LoupeScaleUp in palette");
+                (toggle.checked, scale_up.availability.is_ok())
+            })
+        };
+        assert_eq!(palette_state(&window), (Some(true), true));
+        window.update(|view, window, cx| {
             view.set_loupe_config(
                 LoupeConfig {
                     long_button_down_mode: LongButtonDownMode::None,
                     ..LoupeConfig::default()
                 },
+                window,
                 cx,
             );
         });
         assert!(!window.read(|view, _| view.loupe_active()));
         assert!(!window.read(|view, _| view.loupe.is_touch_hold()));
+        assert_eq!(palette_state(&window), (Some(false), false));
         long_press(
             &mut window,
             TouchPhase::Moved,

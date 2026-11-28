@@ -665,6 +665,7 @@ impl ReaderView {
                 let _ = reader.update(cx, |reader, _| {
                     reader.touch_press = false;
                     reader.touch_origin = None;
+                    reader.touch_down_on_page = None;
                 });
             });
         }
@@ -697,11 +698,20 @@ impl ReaderView {
                 // left unclaimed, so the touch stays a tap candidate.
                 let started = reader.clone();
                 window.on_mouse_event(move |event: &TouchDragEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Capture && event.phase == TouchPhase::Started {
-                        let _ = started.update(cx, |reader, _| {
-                            // A fresh touch is no pre-deactivation touch.
-                            reader.touch_stale = false;
-                            reader.touch_origin = Some(point(event.start_position));
+                    if phase == DispatchPhase::Capture {
+                        let _ = started.update(cx, |reader, _| match event.phase {
+                            TouchPhase::Started => {
+                                // A fresh touch is no pre-deactivation touch, and
+                                // must hit the unoccluded page hitbox during
+                                // Bubble to become hold-eligible.
+                                reader.touch_stale = false;
+                                reader.touch_origin = Some(point(event.start_position));
+                                reader.touch_down_on_page = Some(false);
+                            }
+                            TouchPhase::Ended | TouchPhase::Cancelled => {
+                                reader.touch_down_on_page = None;
+                            }
+                            TouchPhase::Moved => {}
                         });
                     }
                 });
@@ -711,10 +721,19 @@ impl ReaderView {
                 // start itself is the page's own, in `touch_hold_target`.
                 let long_pressed = reader.clone();
                 window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture && event.phase != TouchPhase::Started {
-                        let _ = long_pressed.update(cx, |reader, cx| {
-                            reader.touch_long_pressed(event, window, cx);
-                        });
+                    if phase == DispatchPhase::Capture {
+                        if event.phase == TouchPhase::Started {
+                            let finish = long_pressed.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = finish.update(cx, |reader, _| {
+                                    reader.touch_down_on_page = None;
+                                });
+                            });
+                        } else {
+                            let _ = long_pressed.update(cx, |reader, cx| {
+                                reader.touch_long_pressed(event, window, cx);
+                            });
+                        }
                     }
                 });
                 let scrolled = reader.clone();
