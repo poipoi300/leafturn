@@ -5630,10 +5630,14 @@ dependencies = [
 name = "lt-script"
 version = "0.1.0"
 dependencies = [
+ "landlock",
+ "libc",
+ "lt-codec-worker",
  "lt-command",
  "lt-core",
  "mlua",
  "rustix",
+ "seccompiler",
  "serde",
  "serde_json",
  "sha2 0.11.1",

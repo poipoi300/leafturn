@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
+use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +10,8 @@ use crate::runtime::{self, RunConfig};
 use crate::snapshot::OwnedSetting;
 use crate::{Book, CancelToken, Grant, Limits, Scalar, Script, ScriptError};
 
+#[cfg(target_os = "linux")]
+mod linux;
 mod operation;
 #[cfg(unix)]
 mod supervisor;
@@ -108,8 +111,41 @@ fn decode<T: for<'a> Deserialize<'a>>(bytes: &[u8]) -> io::Result<T> {
     Ok(frame.body)
 }
 
-/// Serves exactly one request on the dedicated worker's standard streams.
-pub fn serve() -> io::Result<()> {
+/// Starts the dedicated worker and serves exactly one request on its standard streams.
+/// Call only as the worker executable's entry point. Startup restricts the process.
+pub fn run() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if disable_core_dumps()
+        .and_then(|()| linux::confine())
+        .is_err()
+    {
+        return ExitCode::from(linux::STARTUP_REFUSED);
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if disable_core_dumps().is_err() {
+        return ExitCode::FAILURE;
+    }
+
+    match serve() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+#[cfg(unix)]
+fn disable_core_dumps() -> io::Result<()> {
+    // Crash dumps can contain the reviewed source and snapshot data.
+    use rustix::process::{Resource, Rlimit, setrlimit};
+    Ok(setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )?)
+}
+
+fn serve() -> io::Result<()> {
     let mut request = Vec::new();
     io::stdin()
         .lock()
