@@ -22,6 +22,9 @@ from the table.
 | `ppmd.7z` | `-m0=PPMd -ms=off` |
 | `ppmd-large-model.7z` | `-m0=PPMd -ms=off -mhc=off` and the model size edit below |
 | `bzip2-solid.7z` | `-m0=BZip2 -ms=on` |
+| `deflate.7z` | `-m0=Deflate -ms=off` |
+| `bcj-lzma2.7z` | `-m0=BCJ -m1=LZMA2 -ms=off` |
+| `delta-lzma2-solid.7z` | `-m0=Delta:4 -m1=LZMA2 -ms=on` |
 | `encrypted-data.7z` | `-m0=LZMA2 -pfixture -mhe=off` |
 | `encrypted-header.7z` | `-m0=LZMA2 -pfixture -mhe=on` |
 
@@ -63,6 +66,40 @@ header += crc(data) + bytes([0, 8, 13, 3, 9, len(members[0]), len(members[1]), 1
 header += b"".join(map(crc, members)) + bytes([0, 0, 5, 3, 17, len(names)]) + names + bytes([0, 0])
 start = len(data).to_bytes(8, "little") + len(header).to_bytes(8, "little") + crc(header)
 Path("copy-solid.7z").write_bytes(b"7z\xbc\xaf\x27\x1c\x00\x04" + crc(start) + start + data + header)
+```
+
+### libarchive fallback fixtures
+
+The worker hands Deflate and filter chains such as BCJ or Delta before LZMA2
+to libarchive. `deflate.7z`, `bcj-lzma2.7z` and `delta-lzma2-solid.7z` use the
+command above with the options in the table. Each chain's members are
+`chapter/頁2.png` and `page 10.png`; the Delta archive is a single solid block.
+
+`bcj2-lzma2.7z` holds only `page 10.png`, with an LZMA2 main stream behind
+BCJ2. Run this in an empty directory that holds only that image.
+
+```sh
+7z a -t7z -mmt=1 -mtm=off -mtc=off -mta=off -m0=BCJ2 -m1=LZMA2 -m2=LZMA -m3=LZMA \
+  -mb0:1 -mb0s1:2 -mb0s2:3 -ms=off bcj2-lzma2.7z 'page 10.png'
+```
+
+`bcj-lzma2-large-dictionary.7z` advertises a 128 MiB LZMA2 dictionary in both
+blocks. Build `bcj-lzma2-plain.7z` with the `bcj-lzma2.7z` command and
+`-mhc=off`, then patch the coder properties and checksums. The compressed data
+is identical.
+
+```python
+from pathlib import Path
+from zlib import crc32
+
+data = bytearray(Path("bcj-lzma2-plain.7z").read_bytes())
+header = 32 + int.from_bytes(data[12:20], "little")
+coder = bytes.fromhex("21 21 01 00")
+assert data[header:].count(coder) == 2
+data[header:] = data[header:].replace(coder, bytes.fromhex("21 21 01 1e"))
+data[28:32] = crc32(data[header:]).to_bytes(4, "little")
+data[8:12] = crc32(data[12:32]).to_bytes(4, "little")
+Path("bcj-lzma2-large-dictionary.7z").write_bytes(data)
 ```
 
 ### Optional member codecs

@@ -196,10 +196,7 @@ impl Decoder {
         match codec {
             Codec::Copy => Ok(Self::Copy(input)),
             Codec::Lzma(properties) => {
-                let &[props, a, b, c, d, ..] = properties else {
-                    return Err(Error::Other("LZMA properties too short".into()));
-                };
-                let dictionary = u32::from_le_bytes([a, b, c, d]);
+                let (props, dictionary) = lzma_properties(properties)?;
                 check_memory(
                     lzma_get_memory_usage_by_props(dictionary, props)?,
                     memory_kib,
@@ -238,7 +235,14 @@ impl Read for Decoder {
     }
 }
 
-fn check_memory(actual_kib: u32, limit_kib: usize) -> Result<(), Error> {
+pub(super) fn lzma_properties(properties: &[u8]) -> Result<(u8, u32), Error> {
+    let &[props, a, b, c, d, ..] = properties else {
+        return Err(Error::Other("LZMA properties too short".into()));
+    };
+    Ok((props, u32::from_le_bytes([a, b, c, d])))
+}
+
+pub(super) fn check_memory(actual_kib: u32, limit_kib: usize) -> Result<(), Error> {
     if actual_kib as usize > limit_kib {
         return Err(Error::MaxMemLimited {
             max_kb: limit_kib,
@@ -248,7 +252,7 @@ fn check_memory(actual_kib: u32, limit_kib: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn lzma2_dictionary(properties: &[u8]) -> Result<u32, Error> {
+pub(super) fn lzma2_dictionary(properties: &[u8]) -> Result<u32, Error> {
     // Raw 7z LZMA2 stores a dictionary-size code in the coder properties.
     match properties.first().copied() {
         None => Err(Error::Other("LZMA2 properties too short".into())),
