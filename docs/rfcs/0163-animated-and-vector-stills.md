@@ -375,7 +375,17 @@ would hold, and refuses the document as soon as the count passes the credit:
   and copies the shape's paint too where its content paints with
   `context-fill` or `context-stroke`, declared within it or inherited from
   its ancestors, by an attribute, a rule or `style`: a marker inheriting it
-  from a group had held 246.6 MB against 16.9 MB.
+  from a group had held 246.6 MB against 16.9 MB. A `use` converts its own
+  fill and stroke every time, and what it copies paints with them as
+  `context-fill` and `context-stroke`. Each shape doing so gets its own
+  copy of the paint, a pattern's content included, collected as another
+  paint server; within a marker, through a `use` too, each copy of the
+  marker does the same with the marked shape's paint. The survey resolves
+  context paint where a shape paints with it, follows a `use`'s paint for
+  cycles, and counts every such copy. Before, 1,200 rects copying a
+  pattern of 400 held 148.5 MiB; 300 shapes of a `use` in a marker held
+  516.6 MiB; and three patterns looping through `use` fills overflowed
+  usvg's stack on 250 bytes.
   A gradient or pattern copies its content for each shape it paints, and a
   clip path, mask or filter is converted again for each element it serves.
   Text may copy a paint for each glyph.
@@ -465,11 +475,22 @@ would hold, and refuses the document as soon as the count passes the credit:
   dropped link makes its price depend on where. Each filter function
   builds a filter, at 512 bytes and 1,024 ns each: 30 copies of an
   element with 5,000 `invert()` had held 66.7 MB against 17.2 MB. usvg
-  builds every filter of a list up to a value it cannot parse, then drops
-  them all: the survey prices the time each copy takes to build them, and
-  the largest such list as held while its element converts, but collects
-  none of them. Before, 30 copies of 100,000 `invert()` and a bad value
-  had held 44.3 MB against 24.8 MB. usvg then collects its tree's clip
+  builds every filter of a list up to a value it cannot parse, holding
+  them while it converts what the list names next, then drops them all:
+  the survey prices the time each copy takes to build them, and what such
+  lists hold as held only while they convert, added up through every list
+  being read at once, the most of it at any time, but collects none of
+  them. A filter in user space, which usvg caches, stays to the end.
+  Before, 30 copies of 100,000 `invert()` and a bad value had held
+  44.3 MB against 24.8 MB, and 80 nested lists, each converting the next
+  through an `feImage`, 407.4 MiB against 16.4 MiB. Each filter
+  conversion also allocates its primitives' number lists (`tableValues`,
+  `kernelMatrix`, `values`, `radius`, `baseFrequency`), at 8 bytes a
+  number for the list's growth and 16 ns a byte to parse, each `result`
+  name twice, and each input name, an input missing or naming no earlier
+  result taking a copy of the previous result: 200 rects with a table of
+  250,000 values had held 201.2 MiB, and 250 with a 500 KB result name
+  239.7 MiB. usvg then collects its tree's clip
   paths, masks, filters, linear and radial gradients and patterns into a
   list of each kind, comparing each one its tree holds with those
   collected before it, at 2 ns a pair; the survey counts every one
@@ -480,14 +501,20 @@ would hold, and refuses the document as soon as the count passes the credit:
   copies share: 40,000 rects filled with one gradient took 1.6 s more
   than with a color, 0.85 ns a pair. A shared one is not collected again,
   but each copy holding it still compares it with the list: the survey
-  counts, of each kind, the distinct ones and the visits, and charges
-  half the distinct ones for each visit. 80 filters within a pattern
-  1,800 rects paint, after 50,000 others, had run past 15 s. usvg
-  collects a clip path's or mask's own clip path or mask beside it, and
-  makes a clip path of its own, 1,024 bytes, for the viewport of a nested
-  `svg` sized by itself or its `use`, a `symbol` a `use` copies, unless
-  either overflows, a marker that does not overflow, once for each shape
-  and visited at each vertex, and an image whose aspect slices it.
+  counts, of each kind, the distinct ones and the visits, and charges a
+  new one a comparison with every one before it, and a visit again one
+  with them all, as it may have come last. 80 filters within a pattern 1,800 rects paint, after
+  50,000 others, had run past 15 s. usvg collects a clip path's or
+  mask's own clip path or mask beside it, one link read as `FuncIRI`
+  reads it, and makes a clip path of its own, 1,024 bytes, for the
+  viewport of a nested `svg` sized by itself or by a `use` above it, a
+  `symbol` a `use` copies, unless either overflows, a marker that does not
+  overflow, once for each shape and visited at each vertex, and an image,
+  or an `feImage` of one, whose aspect slices it, each time its filter
+  converts. `overflow` is read as cascaded, a rule or `style` over the
+  attribute: rules hiding the overflow of viewports and markers visible
+  by attribute had held 142.0 MiB, and 40,000 sliced filter images
+  141.4 MiB.
   Uncounted, 37,000 rects clipped by a clip path clipped in turn took
   6.71 s, and 55,000 copied viewports opened in 3.9 s; 110,000 had held
   141.89 MiB against 128 MiB. What a priced copy, marker,

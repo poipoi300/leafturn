@@ -57,7 +57,7 @@ use resvg::usvg::roxmltree::{Document, Node, NodeId};
 use simplecss::{AttributeOperator, DeclarationTokenizer, Element, PseudoClass, StyleSheet};
 use svgtypes::{
     FilterValue, FilterValueListParser, FontShorthand, FuncIRI, Length, LengthListParser,
-    LengthUnit, Transform as Matrix, ViewBox,
+    LengthUnit, NumberListParser, Transform as Matrix, ViewBox,
 };
 use ttf_parser::GlyphId;
 
@@ -167,6 +167,9 @@ const FILTER_FUNCTION_BYTES: u64 = 512;
 /// Nanoseconds usvg takes to build each filter function, beside collecting
 /// it.
 const FILTER_FUNCTION_NANOS: u64 = 1024;
+/// Bytes of a result name usvg generates for a filter primitive without
+/// one, `result` and a number.
+const RESULT_NAME_BYTES: u64 = 16;
 /// Bytes of a clip path usvg makes for a viewport, a marker or a sliced
 /// image: the clip path, its group, the rectangle it holds and its id.
 const CLIP_BYTES: u64 = 1024;
@@ -211,9 +214,9 @@ const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// The properties the survey cascades, in the order of [`Declared`]. The
 /// eight whose `url(#id)` conversion follows come first, the first five of
-/// them inherited; all but the transform and the baseline shift after them
-/// are inherited too.
-const PROPERTIES: [&str; 19] = [
+/// them inherited; all but the transform, the baseline shift and the
+/// overflow after them are inherited too.
+const PROPERTIES: [&str; 20] = [
     "fill",
     "stroke",
     "marker-start",
@@ -233,6 +236,7 @@ const PROPERTIES: [&str; 19] = [
     "writing-mode",
     "baseline-shift",
     "stroke-dasharray",
+    "overflow",
 ];
 const FILL: usize = 0;
 const STROKE: usize = 1;
@@ -253,6 +257,29 @@ const WORD_SPACING: usize = 15;
 const WRITING_MODE: usize = 16;
 const BASELINE_SHIFT: usize = 17;
 const STROKE_DASHARRAY: usize = 18;
+const OVERFLOW: usize = 19;
+
+/// What `context-fill` and `context-stroke` stand for in
+/// [`Inherited::refs`] until resolved where something paints with them,
+/// by [`Inherited::context`].
+static CONTEXT_FILL: &str = "\0context-fill";
+static CONTEXT_STROKE: &str = "\0context-stroke";
+/// What they resolve to within a marker: the marked shape's fill and
+/// stroke.
+static MARKED_FILL: &str = "\0marked-fill";
+static MARKED_STROKE: &str = "\0marked-stroke";
+
+/// What the paint `id` an element holds names, where `inherited` gives
+/// what `context-fill` and `context-stroke` resolve to.
+fn resolve_paint<'a>(inherited: &Inherited<'a>, id: Spelled<'a>) -> Option<Spelled<'a>> {
+    if id.0 == CONTEXT_FILL {
+        inherited.context[0]
+    } else if id.0 == CONTEXT_STROKE {
+        inherited.context[1]
+    } else {
+        Some(id)
+    }
+}
 
 /// Elements whose fill and stroke conversion resolves.
 const PAINTED: [&str; 10] = [
@@ -281,7 +308,7 @@ struct Value<'a> {
 }
 
 /// The cascaded values of [`PROPERTIES`] on one element.
-type Declared<'a> = [Option<Value<'a>>; 19];
+type Declared<'a> = [Option<Value<'a>>; 20];
 
 /// The properties usvg resolves `inherit` for from the parent alone, not
 /// the nearest ancestor that holds one, by their place in
@@ -294,12 +321,12 @@ const LOCAL: [usize; 4] = [CLIP_PATH, MASK, FILTER, BASELINE_SHIFT];
 const RAW: [usize; 4] = [FONT_SIZE, STROKE_WIDTH, LETTER_SPACING, WORD_SPACING];
 
 /// Whether usvg resolves `inherit` for a property from the nearest ancestor
-/// that holds it: every one but those [`LOCAL`] and `transform`, which
-/// takes no `inherit`.
+/// that holds it: every one but those [`LOCAL`], and `transform` and
+/// `overflow`, whose `inherit` the survey does not resolve.
 const fn inheritable(index: usize) -> bool {
     !matches!(
         index,
-        CLIP_PATH | MASK | FILTER | BASELINE_SHIFT | TRANSFORM
+        CLIP_PATH | MASK | FILTER | BASELINE_SHIFT | TRANSFORM | OVERFLOW
     )
 }
 
@@ -348,8 +375,8 @@ struct Declaration<'a> {
 
 /// What usvg's parse makes of `declarations` in order, for each property,
 /// where the ancestor an `inherit` copies holds `ancestry`.
-fn settle<'a>(declarations: &[Declaration<'a>], ancestry: Ancestry) -> [Outcome<'a>; 19] {
-    let mut settled = [Outcome::Absent; 19];
+fn settle<'a>(declarations: &[Declaration<'a>], ancestry: Ancestry) -> [Outcome<'a>; 20] {
+    let mut settled = [Outcome::Absent; 20];
     for declaration in declarations {
         let slot = &mut settled[declaration.index];
         let new = if declaration.value.text == "inherit" && declaration.index != TRANSFORM {
@@ -400,8 +427,14 @@ impl Hash for Spelled<'_> {
 /// What an element inherits that conversion prices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Inherited<'a> {
-    /// The ids its fill, stroke and markers name.
+    /// The ids its fill, stroke and markers name; a fill or stroke of
+    /// `context-fill` or `context-stroke` as [`CONTEXT_FILL`] or
+    /// [`CONTEXT_STROKE`].
     refs: [Option<Spelled<'a>>; 5],
+    /// What `context-fill` and `context-stroke` resolve to within it: the
+    /// fill and stroke of the `use` copying it, or within a marker
+    /// [`MARKED_FILL`] and [`MARKED_STROKE`]; none elsewhere.
+    context: [Option<Spelled<'a>>; 2],
     /// By bit, the properties its nearest ancestor holding one holds, of
     /// those [`inheritable`], and of those, the ones it holds
     /// `!important`, which an `inherit` copies.
@@ -446,6 +479,9 @@ struct Inherited<'a> {
     /// The size a `use` gives the symbol or `svg` it names, as bits; zero
     /// when it gives none.
     size: [u32; 2],
+    /// Whether the nearest `use` naming an `svg` above it gives it a width
+    /// or height, which usvg keeps for every `svg` within.
+    use_sized: bool,
     /// Its letter and word spacing, as bits.
     letter: u32,
     word: u32,
@@ -464,6 +500,7 @@ impl Default for Inherited<'_> {
     fn default() -> Self {
         Self {
             refs: [None; 5],
+            context: [None; 2],
             present: 0,
             important: 0,
             local: [None; 4],
@@ -483,6 +520,7 @@ impl Default for Inherited<'_> {
             scale: 1f32.to_bits(),
             shift: 0f32.to_bits(),
             size: [0; 2],
+            use_sized: false,
             letter: 0,
             word: 0,
             vertical: false,
@@ -595,9 +633,6 @@ struct Cascade<'a> {
 #[derive(Clone, Copy, Default)]
 struct Resource {
     bytes: u64,
-    /// Elements in a marker that paint with the marked shape's paint
-    /// (`context-fill`, `context-stroke`), copying it per instance.
-    context: u64,
     /// Nanoseconds converting it takes.
     nanos: u64,
     /// For a list of references, the clip paths, masks or filters it
@@ -605,46 +640,73 @@ struct Resource {
     built: u64,
     /// What converting it once builds that usvg collects, within it too.
     counts: Counts,
+    /// The most converting it holds at once beyond its bytes, only while
+    /// it converts: see [`Survey::pending`].
+    transient: u64,
 }
 
 /// What one `use` or `feImage` target costs each time usvg copies it: its
 /// bytes, the element tests parsing the copy makes, the nanoseconds
-/// converting it takes, and what that builds that usvg collects.
+/// converting it takes, what that builds that usvg collects, and the most
+/// it holds only while it converts.
 #[derive(Clone, Copy)]
 struct Instance {
     bytes: u64,
     work: u64,
     nanos: u64,
     counts: Counts,
+    transient: u64,
 }
 
 /// The kinds of [`Collected`].
 const KINDS: usize = 6;
+/// The slots of [`Counts`]: two for each kind, then the shapes within a
+/// marker painted with the marked shape's fill, and with its stroke.
+const COUNTS: usize = 2 * KINDS + 2;
+const MARKED_FILLS: usize = 2 * KINDS;
+const MARKED_STROKES: usize = 2 * KINDS + 1;
 
 /// Of each kind usvg collects once its tree is built, by [`Collected`]:
 /// how many distinct ones conversion builds, then how many times its tree
-/// holds one, each a visit that compares it with those collected.
-type Counts = [u64; 2 * KINDS];
+/// holds one, each a visit that compares it with those collected; then
+/// the shapes within a marker painted with the marked shape's fill and
+/// stroke, each of which takes a copy of that paint in every copy of the
+/// marker.
+type Counts = [u64; COUNTS];
 
 /// Whether usvg clips `node`, named `name`, with a clip path of its own,
-/// given its parent's context: a nested `svg` sized by itself or by the
-/// `use` copying it, or a `symbol` a `use` copies, as a viewport unless it
-/// overflows; an image whose aspect slices it.
-fn clips_viewport(node: Node, name: &str, parent: &Inherited) -> bool {
-    let overflows = || matches!(tree::attribute(node, "overflow"), Some("visible" | "auto"));
+/// given its parent's context and its cascaded `overflow`: a nested `svg`
+/// sized by itself or by a `use` above it, or a `symbol` a `use` copies,
+/// as a viewport unless it overflows; an image, or an `feImage` of one,
+/// whose aspect slices it.
+fn clips_viewport(node: Node, name: &str, parent: &Inherited, overflow: Option<Value>) -> bool {
+    let overflows =
+        || overflow.is_some_and(|overflow| matches!(overflow.text.trim(), "visible" | "auto"));
     match name {
         "svg" => {
             node.parent_element().is_some()
                 && !overflows()
-                && (parent.size.iter().any(|&side| side != 0)
+                && (parent.use_sized
                     || (tree::attribute(node, "width").is_some()
                         && tree::attribute(node, "height").is_some()))
         }
         "symbol" => !parent.clipped && !overflows(),
-        "image" => tree::attribute(node, "preserveAspectRatio")
-            .is_some_and(|aspect| aspect.contains("slice")),
+        // An image usvg decodes, or an `feImage` of one, each time its
+        // filter converts.
+        "image" | "feImage" => {
+            data_url(node).is_some()
+                && tree::attribute(node, "preserveAspectRatio")
+                    .is_some_and(|aspect| aspect.contains("slice"))
+        }
         _ => false,
     }
+}
+
+/// Whether usvg caches the filter `node` once converted, keeping it to the
+/// end of conversion: one in user space, with its primitives.
+fn cached_filter(node: Node) -> bool {
+    tree::attribute(node, "filterUnits").map(str::trim) == Some("userSpaceOnUse")
+        && tree::attribute(node, "primitiveUnits").map(str::trim) != Some("objectBoundingBox")
 }
 
 /// What converting again a resource whose conversion builds `counts`
@@ -779,17 +841,18 @@ fn price_within(
     let walk = survey.element(document.root_element(), Inherited::default(), 0)?;
     // usvg collects the clip paths, masks, filters and paint servers of its
     // tree into a list of each kind, comparing each one its tree holds with
-    // those collected before it: half the distinct ones on average.
-    let (distinct, visits) = survey.built.split_at(KINDS);
+    // those collected before it: a new one with every one before it, and
+    // one met again, which may have come last, with them all.
+    let (distinct, visits) = survey.built[..2 * KINDS].split_at(KINDS);
     let collecting = distinct
         .iter()
         .zip(visits)
         .fold(0u64, |nanos, (&distinct, &visits)| {
+            let first = distinct.saturating_mul(distinct.saturating_sub(1)) / 2;
+            let again = visits.saturating_sub(distinct).saturating_mul(distinct);
             nanos.saturating_add(
-                visits
-                    .max(distinct)
-                    .saturating_mul(distinct)
-                    .saturating_div(2)
+                first
+                    .saturating_add(again)
                     .saturating_mul(COLLECT_PAIR_NANOS),
             )
         });
@@ -798,7 +861,7 @@ fn price_within(
     let bytes = fixed
         .saturating_add(walk)
         .saturating_add(survey.stroking)
-        .saturating_add(survey.dropped_filters)
+        .saturating_add(survey.transient)
         .saturating_add(text);
     if bytes > budget {
         return Err(too_big());
@@ -941,9 +1004,13 @@ struct Survey<'a, 'input> {
     lists: HashMap<(Spelled<'a>, Edge), Resource>,
     /// Clip paths, masks and filters conversion builds, in all.
     built: Counts,
-    /// The most a filter list that fails to parse holds while usvg builds
-    /// the filters before the failure, which it then drops.
-    dropped_filters: u64,
+    /// What usvg holds now only while it converts: the filters it has
+    /// built of each list being read that fails to parse, which it drops
+    /// at the failure, through every reference converting within them.
+    pending: u64,
+    /// The most [`Self::pending`] has held, since the price being taken
+    /// for reuse began: see [`Self::open_transient`].
+    transient: u64,
     /// Elements priced so far.
     walked: u64,
     /// The largest outline usvg strokes to measure a shape.
@@ -1002,8 +1069,9 @@ impl<'a, 'input> Survey<'a, 'input> {
             scoped: HashMap::new(),
             scoped_instances: HashMap::new(),
             lists: HashMap::new(),
-            built: [0; 2 * KINDS],
-            dropped_filters: 0,
+            built: [0; COUNTS],
+            pending: 0,
+            transient: 0,
             scoped_lists: HashMap::new(),
             walked: 0,
             stroking: 0,
@@ -1062,34 +1130,54 @@ impl<'a, 'input> Survey<'a, 'input> {
             self.spend(u64::from(inherited.dash_text).saturating_mul(DASH_TEXT_NANOS))?;
         }
         let (mut paints, mut painting) = (0u64, 0u64);
-        // What the paints build that usvg collects, the servers included.
-        let mut painted: Counts = [0; 2 * KINDS];
+        // What the paints build that usvg collects, the servers included,
+        // in all and for each of fill and stroke, with its bytes.
+        let mut painted: Counts = [0; COUNTS];
+        let mut each: [(u64, Counts); 2] = [(0, [0; COUNTS]); 2];
         if PAINTED.contains(&name) || textual {
-            for (index, edge) in [(FILL, Edge::Fill), (STROKE, Edge::Stroke)] {
-                if let Some(id) = inherited.refs[index] {
-                    let paint = self.reference(id.0, node, edge, depth)?;
-                    paints = paints.saturating_add(paint.bytes);
-                    painting = painting.saturating_add(paint.nanos);
-                    let server = match self.link(id.0).map(|linked| linked.tag_name().name()) {
-                        Some("linearGradient") => Some(Collected::Linear),
-                        Some("radialGradient") => Some(Collected::Radial),
-                        Some("pattern") => Some(Collected::Pattern),
-                        _ => None,
+            for (slot, (index, edge)) in [(FILL, Edge::Fill), (STROKE, Edge::Stroke)]
+                .into_iter()
+                .enumerate()
+            {
+                let Some(id) = inherited.refs[index].and_then(|id| resolve_paint(&inherited, id))
+                else {
+                    continue;
+                };
+                // Within a marker, the marked shape's paint, which the
+                // marker prices with each copy of itself.
+                if id.0 == MARKED_FILL || id.0 == MARKED_STROKE {
+                    let marked = if id.0 == MARKED_FILL {
+                        MARKED_FILLS
+                    } else {
+                        MARKED_STROKES
                     };
-                    for (count, add) in painted.iter_mut().zip(again(paint.counts, edge)) {
-                        *count = count.saturating_add(add);
-                    }
-                    if let Some(server) = server {
-                        self.count(server, 1);
-                        for index in [server as usize, KINDS + server as usize] {
-                            painted[index] = painted[index].saturating_add(1);
-                        }
+                    self.built[marked] = self.built[marked].saturating_add(1);
+                    continue;
+                }
+                let paint = self.reference(id.0, node, edge, depth)?;
+                paints = paints.saturating_add(paint.bytes);
+                painting = painting.saturating_add(paint.nanos);
+                let server = match self.link(id.0).map(|linked| linked.tag_name().name()) {
+                    Some("linearGradient") => Some(Collected::Linear),
+                    Some("radialGradient") => Some(Collected::Radial),
+                    Some("pattern") => Some(Collected::Pattern),
+                    _ => None,
+                };
+                let mut counts = again(paint.counts, edge);
+                if let Some(server) = server {
+                    self.count(server, 1);
+                    for index in [server as usize, KINDS + server as usize] {
+                        counts[index] = counts[index].saturating_add(1);
                     }
                 }
+                for (count, add) in painted.iter_mut().zip(counts) {
+                    *count = count.saturating_add(add);
+                }
+                each[slot] = (paint.bytes, counts);
             }
         }
         if MARKABLE.contains(&name) {
-            bytes = bytes.saturating_add(self.marked(node, &inherited, paints, depth)?);
+            bytes = bytes.saturating_add(self.marked(node, &inherited, each, depth)?);
         }
         let characters = textual.then(|| self.characters(node));
         // Text may paint each glyph as its own path, copying the paint for
@@ -1103,14 +1191,33 @@ impl<'a, 'input> Survey<'a, 'input> {
                 .saturating_add(self.text(node, &inherited)?)
                 .saturating_add(self.text_nodes(node, name)?);
         }
-        if clips_viewport(node, name, &parent) {
+        if clips_viewport(node, name, &parent, cascade.declared[OVERFLOW]) {
             bytes = bytes.saturating_add(CLIP_BYTES);
             self.count(Collected::ClipPath, 1);
         }
         match name {
             "use" => {
+                // usvg converts the `use`'s own fill and stroke each time,
+                // for what it copies to paint with as `context-fill` and
+                // `context-stroke`; only a shape that does holds one.
+                let mut copying = inherited;
+                for (slot, (index, edge)) in [(FILL, Edge::Fill), (STROKE, Edge::Stroke)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let paint = inherited.refs[index].and_then(|id| resolve_paint(&inherited, id));
+                    if let Some(id) = paint
+                        && id.0 != MARKED_FILL
+                        && id.0 != MARKED_STROKE
+                    {
+                        let counted = self.built;
+                        self.reference(id.0, node, edge, depth)?;
+                        self.built = counted;
+                    }
+                    copying.context[slot] = paint;
+                }
                 if let Some(id) = tree::xml_href(node) {
-                    bytes = bytes.saturating_add(self.instance(id, node, inherited, depth)?);
+                    bytes = bytes.saturating_add(self.instance(id, node, copying, depth)?);
                 }
             }
             "feImage" => {
@@ -1172,7 +1279,8 @@ impl<'a, 'input> Survey<'a, 'input> {
             bytes,
             work: self.matches - matches,
             nanos: self.nanos - nanos,
-            counts: [0; 2 * KINDS],
+            counts: [0; COUNTS],
+            transient: 0,
         };
         self.expansions.insert(target.id(), copy);
         Ok(bytes)
@@ -1656,12 +1764,15 @@ impl<'a, 'input> Survey<'a, 'input> {
         }) {
             self.dropped |= dropped;
             self.add_counts(priced.counts, 1);
+            self.replay_transient(priced.transient);
             self.spend(priced.nanos)?;
             return Ok(priced.bytes);
         }
         let (nanos, outer) = (self.nanos, std::mem::take(&mut self.dropped));
         let before = self.built;
+        let held = self.open_transient();
         let priced = self.read_list(node, list.0, edge, depth);
+        let transient = self.close_transient(held);
         let dropped = self.dropped;
         self.dropped |= outer;
         let priced = priced?;
@@ -1669,6 +1780,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         let priced = Resource {
             nanos: self.nanos - nanos,
             counts: self.counted_since(before),
+            transient,
             ..priced
         };
         if dropped {
@@ -1719,6 +1831,27 @@ impl<'a, 'input> Survey<'a, 'input> {
         since
     }
 
+    /// Starts taking a price kept for reuse: what it holds only while it
+    /// converts is measured from what is held so far. Answers the most
+    /// held before, for [`Self::close_transient`].
+    fn open_transient(&mut self) -> u64 {
+        std::mem::replace(&mut self.transient, self.pending)
+    }
+
+    /// Ends taking a price, answering the most it held at once beyond what
+    /// was held when it began.
+    fn close_transient(&mut self, outer: u64) -> u64 {
+        let within = self.transient.saturating_sub(self.pending);
+        self.transient = self.transient.max(outer);
+        within
+    }
+
+    /// Reuses a price that held `within` at most beyond what was held when
+    /// it was taken, on top of what is held now.
+    fn replay_transient(&mut self, within: u64) {
+        self.transient = self.transient.max(self.pending.saturating_add(within));
+    }
+
     /// Reads `list` for [`Self::listed`] as usvg parses it.
     fn read_list(
         &mut self,
@@ -1741,36 +1874,43 @@ impl<'a, 'input> Survey<'a, 'input> {
                 ..Resource::default()
             });
         }
-        // usvg builds every filter before a value it cannot parse, then
-        // drops them all, and the list with them.
-        let mut built = 0u64;
-        let mut whole = true;
+        // usvg builds every filter before a value it cannot parse, holding
+        // them through the conversions of those after, then drops them
+        // all, and the list with them, which then builds nothing it
+        // collects. A filter it caches, in user space, stays.
+        let malformed = FilterValueListParser::from(list).any(|value| value.is_err());
+        let (counted, base) = (self.built, self.pending);
+        let (mut built, mut held) = (0u64, 0u64);
         for value in FilterValueListParser::from(list) {
             let Ok(value) = value else {
-                whole = false;
                 break;
             };
-            if let FilterValue::Url(id) = value {
+            let (cost, cached) = if let FilterValue::Url(id) = value {
                 // Only a link to a filter builds one.
-                if self
-                    .link(id)
-                    .is_some_and(|linked| linked.has_tag_name("filter"))
-                {
+                let linked = self.link(id).filter(|linked| linked.has_tag_name("filter"));
+                if linked.is_some() {
                     built += 1;
                 }
                 self.spend(FILTER_REF_NANOS)?;
                 let resource = self.reference(id, node, edge, depth)?;
-                bytes = bytes.saturating_add(resource.bytes);
+                (resource.bytes, linked.is_some_and(cached_filter))
             } else {
                 built += 1;
                 self.spend(FILTER_FUNCTION_NANOS)?;
-                bytes = bytes.saturating_add(FILTER_FUNCTION_BYTES);
+                (FILTER_FUNCTION_BYTES, false)
+            };
+            if malformed && !cached {
+                held = held.saturating_add(cost);
+                self.pending = base.saturating_add(held);
+                self.transient = self.transient.max(self.pending);
+            } else {
+                bytes = bytes.saturating_add(cost);
             }
         }
-        if !whole {
-            // Held only while the element converts.
-            self.dropped_filters = self.dropped_filters.max(bytes);
-            return Ok(Resource::default());
+        self.pending = base;
+        if malformed {
+            self.built = counted;
+            built = 0;
         }
         Ok(Resource {
             bytes,
@@ -1779,12 +1919,15 @@ impl<'a, 'input> Survey<'a, 'input> {
         })
     }
 
-    /// The markers a shape copies at its vertices.
+    /// The markers a shape copies at its vertices, with `paints`, the
+    /// bytes of its fill and stroke and what each builds that usvg
+    /// collects, which each copy of a marker's shape painting with them
+    /// copies.
     fn marked(
         &mut self,
         node: Node<'a, 'input>,
         inherited: &Inherited<'a>,
-        paints: u64,
+        paints: [(u64, Counts); 2],
         depth: usize,
     ) -> Result<u64, ProviderError> {
         let shape = self.shape(node, inherited);
@@ -1796,22 +1939,38 @@ impl<'a, 'input> Survey<'a, 'input> {
                 continue;
             };
             let marker = self.reference(id.0, node, Edge::Marker, depth)?;
-            let each = marker
-                .bytes
-                .saturating_add(marker.context.saturating_mul(paints));
+            // Its shapes painting with this shape's paints, through the
+            // copies within it too, count for this shape alone.
+            let shapes = [marker.counts[MARKED_FILLS], marker.counts[MARKED_STROKES]];
+            let mut own = marker.counts;
+            for slot in [MARKED_FILLS, MARKED_STROKES] {
+                self.built[slot] = self.built[slot].saturating_sub(marker.counts[slot]);
+                own[slot] = 0;
+            }
+            let each = shapes
+                .iter()
+                .zip(paints)
+                .fold(marker.bytes, |each, (&shapes, (paint, _))| {
+                    each.saturating_add(shapes.saturating_mul(paint))
+                });
             bytes = bytes.saturating_add(each.saturating_mul(copies));
             // Converting the marker once is counted already.
             self.spend(marker.nanos.saturating_mul(copies - 1))?;
-            self.add_counts(marker.counts, copies - 1);
+            self.add_counts(own, copies - 1);
+            // Each copy of each such shape gets its own copy of the paint,
+            // with the paint servers within it.
+            for (&shapes, (_, counts)) in shapes.iter().zip(paints) {
+                self.add_counts(counts, shapes.saturating_mul(copies));
+            }
             if marker.bytes > 0
                 && let Some(marker) = self.link(id.0)
             {
                 // Unless it overflows, usvg clips the marker with one clip
                 // path for the shape, which each copy holds.
-                if matches!(
-                    tree::attribute(marker, "overflow"),
-                    None | Some("hidden" | "scroll")
-                ) {
+                let overflow = self.cascade(marker)?.declared[OVERFLOW];
+                if overflow
+                    .is_none_or(|overflow| matches!(overflow.text.trim(), "hidden" | "scroll"))
+                {
                     bytes = bytes.saturating_add(CLIP_BYTES);
                     self.count(Collected::ClipPath, 1);
                     self.visit(Collected::ClipPath, copies - 1);
@@ -1896,6 +2055,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         if let Some(&resource) = self.resources.get(&node.id()) {
             self.add_counts(again(resource.counts, edge), 1);
+            self.replay_transient(resource.transient);
             self.spend(resource.nanos)?;
             return Ok(resource);
         }
@@ -1903,6 +2063,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         if let Some(&resource) = self.scoped.get(&(node.id(), edge, around)) {
             self.dropped = true;
             self.add_counts(again(resource.counts, edge), 1);
+            self.replay_transient(resource.transient);
             self.spend(resource.nanos)?;
             return Ok(resource);
         }
@@ -1915,11 +2076,14 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         let (nanos, before) = (self.nanos, self.built);
         let outer = self.open_frame(node.id(), edge);
+        let held = self.open_transient();
         let resource = self.content(node, depth + 1);
+        let transient = self.close_transient(held);
         let dropped = self.close_frame(outer);
         let resource = Resource {
             nanos: self.nanos - nanos,
             counts: self.counted_since(before),
+            transient,
             ..resource?
         };
         if dropped {
@@ -2028,7 +2192,10 @@ impl<'a, 'input> Survey<'a, 'input> {
             } else {
                 (0, Collected::ClipPath)
             };
-            for id in local[slot].iter().flat_map(|(value, _)| urls(value.0)) {
+            // One link, read as usvg reads it, and nothing after it.
+            if let Some((value, _)) = local[slot]
+                && let Ok(FuncIRI(id)) = FuncIRI::from_str(value.0)
+            {
                 bytes = bytes.saturating_add(self.reference(id, node, edge, depth)?.bytes);
                 // usvg collects the linked one beside this one.
                 if self
@@ -2041,6 +2208,9 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         let mut inherited = self.context(node)?;
         inherited.clipped = name == "clipPath";
+        if name == "marker" {
+            inherited.context = [Some(Spelled(MARKED_FILL)), Some(Spelled(MARKED_STROKE))];
+        }
         inherited.unbounded = match name {
             "marker" | "pattern" => true,
             "mask" => tree::attribute(node, "maskContentUnits")
@@ -2050,43 +2220,110 @@ impl<'a, 'input> Survey<'a, 'input> {
         for child in node.children().filter(Node::is_element) {
             bytes = bytes.saturating_add(self.element(child, inherited, depth + 1)?);
         }
-        let context = if name == "marker" && self.uses_context_paint(node)? {
-            node.descendants().skip(1).filter(Node::is_element).count() as u64
-        } else {
-            0
-        };
+        if name == "filter" {
+            bytes = bytes.saturating_add(self.primitive_payloads(node)?);
+        }
         Ok(Resource {
             bytes,
-            context,
             ..Resource::default()
         })
     }
 
-    /// Whether anything in a marker paints with the marked shape's paint:
-    /// declares it, from an attribute, a rule or `style`, or inherits it
-    /// from the marker's ancestors.
-    fn uses_context_paint(&mut self, marker: Node<'a, 'input>) -> Result<bool, ProviderError> {
-        let ancestors = marker.ancestors().skip(1).filter(Node::is_element);
-        let within = marker.descendants().filter(Node::is_element);
-        for node in ancestors.chain(within) {
-            let cascade = self.cascade(node)?;
-            for index in [FILL, STROKE] {
-                let context = |value: Option<Value>| {
-                    value.is_some_and(|value| value.text.trim_start().starts_with("context-"))
-                };
-                // Under an important ancestor, a later declaration may win.
-                let outcomes = [Ancestry::None, Ancestry::Plain, Ancestry::Important].map(
-                    |ancestry| match self.outcome(node.id(), &cascade, index, ancestry) {
-                        Outcome::Fixed(value) => Some(value),
-                        _ => None,
-                    },
-                );
-                if context(cascade.declared[index]) || outcomes.into_iter().any(context) {
-                    return Ok(true);
-                }
+    /// What usvg allocates for the primitives of `filter` each time it
+    /// converts it, beyond their elements: every number list it parses,
+    /// kept or not, at 8 bytes a number for the list's growth, and the time
+    /// parsing takes; each `result` name, which it copies twice; and each
+    /// input name, which it copies, and for an input missing or naming no
+    /// earlier result, the previous primitive's result it clones instead,
+    /// having compared the name with every earlier result.
+    fn primitive_payloads(&mut self, filter: Node<'a, 'input>) -> Result<u64, ProviderError> {
+        let mut bytes = 0u64;
+        let mut results: HashSet<&str> = HashSet::new();
+        let mut earlier = 0u64;
+        let mut previous = None;
+        let mut compared = 0u64;
+        for child in filter.children() {
+            let Some(name) = tree::known(child) else {
+                continue;
+            };
+            let lists: &[&str] = match name {
+                "feColorMatrix" => &["values"],
+                "feConvolveMatrix" => &["kernelMatrix"],
+                "feMorphology" => &["radius"],
+                "feTurbulence" => &["baseFrequency"],
+                _ => &[],
+            };
+            let functions = (name == "feComponentTransfer")
+                .then(|| {
+                    child
+                        .children()
+                        .filter(|function| tree::known(*function).is_some())
+                })
+                .into_iter()
+                .flatten()
+                .filter_map(|function| tree::attribute(function, "tableValues"));
+            for list in lists
+                .iter()
+                .filter_map(|&list| tree::attribute(child, list))
+                .chain(functions)
+            {
+                let numbers = NumberListParser::from(list)
+                    .take_while(Result::is_ok)
+                    .count() as u64;
+                bytes = bytes.saturating_add(numbers.saturating_mul(8));
+                self.spend((list.len() as u64).saturating_mul(LIST_TEXT_NANOS))?;
             }
+            let inputs: &[&str] = match name {
+                "feBlend" | "feComposite" | "feDisplacementMap" => &["in", "in2"],
+                "feFlood" | "feImage" | "feTurbulence" | "feMerge" => &[],
+                name if name.starts_with("fe") && !name.starts_with("feFunc") => &["in"],
+                _ => continue,
+            };
+            let merged = (name == "feMerge")
+                .then(|| {
+                    child
+                        .children()
+                        .filter(|node| node.has_tag_name("feMergeNode"))
+                })
+                .into_iter()
+                .flatten()
+                .map(|node| tree::attribute(node, "in"));
+            for input in inputs
+                .iter()
+                .map(|&input| tree::attribute(child, input))
+                .chain(merged)
+            {
+                let copied = match input {
+                    None => previous.unwrap_or(0),
+                    Some(
+                        "SourceGraphic" | "SourceAlpha" | "BackgroundImage" | "BackgroundAlpha"
+                        | "FillPaint" | "StrokePaint",
+                    ) => 0,
+                    Some(input) => {
+                        compared = compared.saturating_add(earlier);
+                        let unknown = if results.contains(input) {
+                            0
+                        } else {
+                            previous.unwrap_or(0)
+                        };
+                        (input.len() as u64).saturating_add(unknown)
+                    }
+                };
+                bytes = bytes.saturating_add(copied);
+            }
+            let result = match tree::attribute(child, "result") {
+                Some(result) => {
+                    results.insert(result);
+                    result.len() as u64
+                }
+                None => RESULT_NAME_BYTES,
+            };
+            bytes = bytes.saturating_add(result.saturating_mul(2));
+            previous = Some(result);
+            earlier += 1;
         }
-        Ok(false)
+        self.spend(compared.saturating_mul(COLLECT_PAIR_NANOS))?;
+        Ok(bytes)
     }
 
     /// A `use` or `feImage` target, copied whole with what the reference
@@ -2121,6 +2358,13 @@ impl<'a, 'input> Survey<'a, 'input> {
             self.spend(self.tree.search(node))?;
         }
         let inherited = match (edge, node.parent_element()) {
+            // usvg keeps the size a `use` gives an `svg` for every `svg`
+            // within, until another such `use`.
+            (Edge::Use, _) if node.has_tag_name("svg") => Inherited {
+                use_sized: tree::attribute(reference, "width").is_some()
+                    || tree::attribute(reference, "height").is_some(),
+                ..inherited
+            },
             (Edge::Use, _) => inherited,
             // A span of copied text inherits through the `use` that
             // copies it.
@@ -2145,6 +2389,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             // Each copy is parsed and converted again.
             self.dropped |= dropped;
             self.add_counts(instance.counts, 1);
+            self.replay_transient(instance.transient);
             self.work(instance.work)?;
             self.spend(instance.nanos)?;
             return Ok(instance.bytes);
@@ -2154,7 +2399,9 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
         let (matches, nanos, before) = (self.matches, self.nanos, self.built);
         let outer = self.open_frame(node.id(), edge);
+        let held = self.open_transient();
         let bytes = self.element(node, inherited, depth + 1);
+        let transient = self.close_transient(held);
         let dropped = self.close_frame(outer);
         let bytes = bytes?;
         let instance = Instance {
@@ -2162,6 +2409,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             work: self.matches - matches,
             nanos: self.nanos - nanos,
             counts: self.counted_since(before),
+            transient,
         };
         if dropped {
             self.scoped_instances
@@ -2298,13 +2546,14 @@ impl<'a, 'input> Survey<'a, 'input> {
         let inherits = declarations
             .iter()
             .filter(|declaration| {
-                declaration.value.text == "inherit" && declaration.index != TRANSFORM
+                declaration.value.text == "inherit"
+                    && !matches!(declaration.index, TRANSFORM | OVERFLOW)
             })
             .fold(0u32, |bits, declaration| bits | 1 << declaration.index);
         if inherits != 0 {
             let plain = settle(&declarations, Ancestry::Plain);
             let important = settle(&declarations, Ancestry::Important);
-            for index in (0..19).filter(|index| inherits & 1 << index != 0) {
+            for index in (0..20).filter(|index| inherits & 1 << index != 0) {
                 self.outcomes.insert(
                     (node.id(), index),
                     [settled[index], plain[index], important[index]],
@@ -2331,7 +2580,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         node: Node<'a, 'input>,
     ) -> Result<Inherited<'a>, ProviderError> {
         let cascade = self.cascade(node)?;
-        let mut own = [None; 19];
+        let mut own = [None; 20];
         let mut handed = parent;
         for (index, slot_value) in own.iter_mut().enumerate() {
             let bit = 1u32 << index;
@@ -2598,7 +2847,11 @@ fn inherit<'a>(
     };
     for (index, slot) in inherited.refs.iter_mut().enumerate() {
         if let Some(text) = own(index) {
-            *slot = urls(text).next().map(Spelled);
+            *slot = match text {
+                "context-fill" if index <= STROKE => Some(Spelled(CONTEXT_FILL)),
+                "context-stroke" if index <= STROKE => Some(Spelled(CONTEXT_STROKE)),
+                _ => urls(text).next().map(Spelled),
+            };
         }
     }
     if let Some(text) = own(STROKE) {

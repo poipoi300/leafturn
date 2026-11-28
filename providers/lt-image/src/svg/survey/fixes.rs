@@ -116,15 +116,15 @@ type Key = (NodeId, bool, bool, bool, Option<(At, bool)>, At);
 /// One walk's state: what each element with an id holds, by where it lies,
 /// the targets of `use` elements being copied, what each element holds in
 /// place by property, with what it hands its children, the same for the
-/// elements above a span of copied text, by copy, and the times an
-/// element's filter list names an id.
+/// elements above a span of copied text, by copy and property, and the
+/// times an element's filter list names an id.
 struct Walk<'a> {
     property: usize,
     kind: &'static str,
     known: HashMap<Key, Within>,
     open: HashSet<NodeId>,
     placed: HashMap<(NodeId, usize), (Resolved<'a>, Resolved<'a>)>,
-    copied: HashMap<(NodeId, usize), (Resolved<'a>, Resolved<'a>)>,
+    copied: HashMap<(NodeId, usize, usize), (Resolved<'a>, Resolved<'a>)>,
     named: HashMap<(NodeId, At), u64>,
 }
 
@@ -492,7 +492,7 @@ impl<'a, 'input> Survey<'a, 'input> {
                 around = self.placed(walk, element, property)?.1;
                 break;
             };
-            let key = (element.id(), Rc::as_ptr(&copy) as usize);
+            let key = (element.id(), Rc::as_ptr(&copy) as usize, property);
             if let Some(&(_, handed)) = walk.copied.get(&key) {
                 around = handed;
                 break;
@@ -513,7 +513,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             walk.copied.insert(key, (value, handed));
             around = handed;
         }
-        Ok(walk.copied[&(node.id(), Rc::as_ptr(chain) as usize)])
+        Ok(walk.copied[&(node.id(), Rc::as_ptr(chain) as usize, property)])
     }
 
     /// For the `feImage` element `node`, whose parent in usvg's tree has

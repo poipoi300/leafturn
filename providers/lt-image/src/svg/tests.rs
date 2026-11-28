@@ -1504,6 +1504,21 @@ fn what_a_copied_span_inherits_is_read_through_its_use() {
 }
 
 #[test]
+fn a_copied_span_inherits_its_filter_apart_from_its_fill() {
+    // A fill read first through the same copy had answered for the filter
+    // list 400 `feImage` elements read, 200,000 blurs: 10.5 s.
+    let svg = svg_of(&format!(
+        r##"<metadata><text id="t" filter="inherit"><tspan id="r" filter="inherit">a</tspan></text></metadata><pattern id="unused"><use href="#t" filter="{}"/></pattern><rect width="1" height="1" fill="url(#r)"/><defs><filter id="f">{}</filter></defs>"##,
+        "blur(1px) ".repeat(200_000),
+        r##"<feImage href="#r"/>"##.repeat(400)
+    ));
+    assert_eq!(
+        within(5.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
 fn a_copied_span_links_back_through_what_its_use_gives_it() {
     // A pattern whose rect links to a span of copied text, whose 10,000
     // spans inherit the fill the `use` that copies it gives: each links
@@ -1516,6 +1531,53 @@ fn a_copied_span_links_back_through_what_its_use_gives_it() {
     ));
     assert_eq!(
         within(5.0, painted),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_shared_filter_collected_late_is_compared_with_every_one_before_it() {
+    // 60 filters within a pattern 1,800 rects paint, collected after
+    // 40,000 others: each copy's are compared with all 40,000 before they
+    // match, not half.
+    let svg = svg_of(&format!(
+        r##"{}<rect width="1" height="1" filter="{}"/><defs><pattern id="p" width="1" height="1">{}</pattern></defs>{}"##,
+        credit(),
+        "invert(1) ".repeat(40_000),
+        r#"<rect width="1" height="1" filter="invert(1)"/>"#.repeat(60),
+        r#"<rect width="5" height="5" fill="url(#p)"/>"#.repeat(1800)
+    ));
+    assert_eq!(
+        within(5.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_use_paints_what_it_copies_with_its_own_paint() {
+    // The paint a `use` gives what it copies as `context-fill` loops back
+    // through patterns: usvg's stack overflowed on 250 bytes. usvg
+    // converts a `use`'s paint whether or not anything paints with it.
+    for paint in ["context-fill", "red"] {
+        let looped = svg_of(&format!(
+            r##"<defs><pattern id="p1" width="1" height="1"><use href="#r" fill="url(#p2)"/></pattern><pattern id="p2" width="1" height="1"><use href="#r" fill="url(#p3)"/></pattern><pattern id="p3" width="1" height="1"><use href="#r" fill="url(#p1)"/></pattern><rect id="r" width="1" height="1" fill="{paint}"/></defs><use href="#r" fill="url(#p1)"/>"##
+        ));
+        assert!(
+            matches!(within(3.0, looped), Some(Err(ProviderError::Corrupt(_)))),
+            "{paint}"
+        );
+    }
+    // 500 rects filled and stroked with the gradients of each of 100
+    // `use` elements copying them: a gradient for each, 100,000, which
+    // usvg collected in 11.1 s.
+    let collected = svg_of(&format!(
+        r##"{}<defs><linearGradient id="g"><stop offset="0"/><stop offset="1" stop-color="red"/></linearGradient><g id="s">{}</g></defs>{}"##,
+        credit(),
+        r#"<rect width="5" height="5" fill="context-fill" stroke="context-stroke"/>"#.repeat(500),
+        r##"<use href="#s" fill="url(#g)" stroke="url(#g)"/>"##.repeat(100)
+    ));
+    assert_eq!(
+        within(5.0, collected),
         Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
     );
 }

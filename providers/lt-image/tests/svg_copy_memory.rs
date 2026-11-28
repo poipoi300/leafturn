@@ -330,3 +330,190 @@ fn a_copied_span_inherits_through_the_use_that_copies_it() {
         "{opened:?}, held {held} of {credit}"
     );
 }
+
+/// What a span of copied text inherits is found by property: a fill read
+/// first through the same copy had answered for the filter list, and
+/// 1,000 `feImage` elements gathered their filter 20,000 times each, which
+/// held 192.4 MiB.
+#[test]
+fn a_copied_span_inherits_each_property_apart() {
+    let svg = svg_of(&format!(
+        r##"<metadata><text id="t" filter="inherit"><tspan id="r" filter="inherit">a</tspan></text></metadata><pattern id="unused"><use href="#t" filter="{}"/></pattern><rect width="1" height="1" fill="url(#r)"/><defs><filter id="f">{}</filter></defs>"##,
+        "url(#f) ".repeat(20_000),
+        r##"<feImage href="#r"/>"##.repeat(1000)
+    ));
+    let credit = SvgProvider::input_credit(svg.len() as u64);
+    let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = SvgProvider::default().open(source).map(|_| ());
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    println!("by property: {opened:?}, held {held} against a credit of {credit}");
+    assert!(
+        matches!(opened, Err(ProviderError::LimitExceeded(_))) && held <= credit,
+        "{opened:?}, held {held} of {credit}"
+    );
+}
+
+/// Opens `svg`, answering how it opened, what it held at most and its
+/// credit.
+fn opened(svg: String) -> (Result<(), ProviderError>, u64, u64) {
+    let credit = SvgProvider::input_credit(svg.len() as u64);
+    let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = SvgProvider::default().open(source).map(|_| ());
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    (opened, held, credit)
+}
+
+/// Asserts `svg` is refused for a limit, holding no more than its credit.
+fn refused_within_credit(label: &str, svg: String) {
+    let (opened, held, credit) = opened(svg);
+    println!("{label}: {opened:?}, held {held} against a credit of {credit}");
+    assert!(
+        matches!(opened, Err(ProviderError::LimitExceeded(_))) && held <= credit,
+        "{label}: {opened:?}, held {held} of {credit}"
+    );
+}
+
+/// A comment that gives a document the most credit.
+fn credit() -> String {
+    format!("<!--{}-->", "x".repeat(14 << 20))
+}
+
+/// usvg reads `overflow` as cascaded, a rule over an attribute: 49,500
+/// copied viewports, and markers on 50,000 paths, each `visible` by
+/// attribute but hidden by a rule, opened unpriced.
+#[test]
+fn a_rule_hiding_overflow_clips_viewports_and_markers() {
+    refused_within_credit(
+        "viewports",
+        svg_of(&format!(
+            r##"{}<style>svg svg {{ overflow: hidden }}</style><defs><g id="a">{}</g><g id="b">{}</g></defs><use href="#b"/>"##,
+            credit(),
+            r#"<svg width="1" height="1" overflow="visible"/>"#.repeat(110),
+            r##"<use href="#a"/>"##.repeat(450)
+        )),
+    );
+    refused_within_credit(
+        "markers",
+        svg_of(&format!(
+            r##"{}<style>marker {{ overflow: hidden }}</style><defs><marker id="m" overflow="visible"><rect width="1" height="1"/></marker></defs>{}"##,
+            credit(),
+            r##"<path d="M0 0 L1 1" marker-start="url(#m)"/>"##.repeat(50_000)
+        )),
+    );
+}
+
+/// usvg keeps the size a `use` gives an `svg` for every `svg` within, and
+/// clips each: 75,000 copies of a nested one sized only that way opened
+/// unpriced, holding 103.7 MB.
+#[test]
+fn a_use_sizes_every_svg_within_what_it_names() {
+    refused_within_credit(
+        "nested",
+        svg_of(&format!(
+            r##"{}<defs><svg id="s" width="1" height="1"><g>{}</g></svg></defs>{}"##,
+            credit(),
+            "<svg/>".repeat(150),
+            r##"<use href="#s" width="1" height="1"/>"##.repeat(500)
+        )),
+    );
+}
+
+/// An `feImage` of an image whose aspect slices it gets a clip path of its
+/// own each time its filter converts: 40,000 rects with one bounding-box
+/// filter held 198.6 MB of a 128 MiB credit.
+#[test]
+fn every_sliced_filter_image_is_clipped() {
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    refused_within_credit(
+        "sliced",
+        svg_of(&format!(
+            r##"{}<defs><filter id="f"><feImage href="{PNG}" preserveAspectRatio="xMidYMid slice"/></filter></defs>{}"##,
+            credit(),
+            r#"<rect width="5" height="5" filter="url(#f)"/>"#.repeat(40_000)
+        )),
+    );
+}
+
+/// usvg parses a primitive's number lists, and copies its result and input
+/// names, each time a bounding-box filter converts: 200 rects with a table
+/// of 250,000 values held 201.2 MiB, and 250 with a 500 KB result name
+/// another primitive takes held 239.7 MiB.
+#[test]
+fn what_filter_primitives_copy_is_priced_per_conversion() {
+    refused_within_credit(
+        "table",
+        svg_of(&format!(
+            r##"<defs><filter id="f"><feComponentTransfer><feFuncR type="table" tableValues="{}"/></feComponentTransfer></filter></defs>{}"##,
+            "0 ".repeat(250_000),
+            r#"<rect width="5" height="5" filter="url(#f)"/>"#.repeat(200)
+        )),
+    );
+    let name = "r".repeat(500_000);
+    refused_within_credit(
+        "names",
+        svg_of(&format!(
+            r##"<defs><filter id="f"><feFlood result="{name}"/><feOffset in="{name}"/></filter></defs>{}"##,
+            r#"<rect width="5" height="5" filter="url(#f)"/>"#.repeat(250)
+        )),
+    );
+}
+
+/// usvg holds the filters each list that fails to parse built before the
+/// failure while it converts what the list names next, through every
+/// level: 80 levels, each building 35 copies of a filter, then naming one
+/// whose image converts the next level, held 407.4 MiB of 16.4 MiB.
+#[test]
+fn lists_that_fail_to_parse_hold_their_filters_through_every_level() {
+    let levels: String = (0..80)
+        .map(|level| {
+            let next = if level < 79 {
+                format!(" url(#f{})", level + 1)
+            } else {
+                String::new()
+            };
+            format!(
+                r##"<g id="g{level}" filter="{}{next} bad()"><rect width="1" height="1"/></g><filter id="f{level}"><feImage href="#g{level}"/></filter>"##,
+                "url(#big) ".repeat(35)
+            )
+        })
+        .collect();
+    refused_within_credit(
+        "levels",
+        svg_of(&format!(
+            r#"<defs><filter id="big">{}</filter></defs>{levels}"#,
+            "<feFlood/>".repeat(100)
+        )),
+    );
+}
+
+/// Each shape a `use` copies that paints with `context-fill` gets its own
+/// copy of the `use`'s paint, a pattern's content too: 1,200 rects with a
+/// pattern of 400 held 148.5 MiB. Within a marker, the shapes of a `use`
+/// paint with the marked shape's, each a copy of it: 300 at a few
+/// vertices of a path filled with the pattern held 516.6 MiB.
+#[test]
+fn context_paint_through_a_use_is_copied_for_every_shape() {
+    let pattern = format!(
+        r#"<pattern id="p" width="1" height="1">{}</pattern>"#,
+        r#"<rect width="1" height="1"/>"#.repeat(400)
+    );
+    refused_within_credit(
+        "use",
+        svg_of(&format!(
+            r##"<defs>{pattern}<g id="g">{}</g></defs><use href="#g" fill="url(#p)"/>"##,
+            r#"<rect width="1" height="1" fill="context-fill"/>"#.repeat(1200)
+        )),
+    );
+    refused_within_credit(
+        "marker",
+        svg_of(&format!(
+            r##"<defs>{pattern}<g id="many">{}</g><marker id="m"><use href="#many" fill="context-fill"/></marker></defs><path fill="url(#p)" marker-mid="url(#m)" d="M0 0{}"/>"##,
+            r#"<rect width="1" height="1" fill="context-fill"/>"#.repeat(300),
+            " L1 1".repeat(10)
+        )),
+    );
+}

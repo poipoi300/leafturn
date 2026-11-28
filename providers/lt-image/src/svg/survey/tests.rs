@@ -804,11 +804,12 @@ fn clip_paths_masks_filters_and_images_cost_their_content_per_use() {
         Ok(elements(1 + 1 + 2))
     );
     assert_eq!(with(r#"<g mask="url(#m)"/>"#), Ok(elements(1 + 1)));
-    // Two primitives, the rect the image renders, and the filter the
-    // function builds.
+    // Two primitives with the two copies of each one's generated result
+    // name, the rect the image renders, and the filter the function
+    // builds.
     assert_eq!(
         with(r#"<g filter="url(#f) blur(2px)"/>"#),
-        Ok(elements(1 + 2 + 1) + FILTER_FUNCTION_BYTES)
+        Ok(elements(1 + 2 + 1) + 2 * 2 * RESULT_NAME_BYTES + FILTER_FUNCTION_BYTES)
     );
 }
 
@@ -853,8 +854,9 @@ fn reference_cycles_are_refused_unless_usvg_breaks_them() {
         price_of(
             r##"<filter id="f"><feImage href="#r"/></filter><rect id="r" filter="url(#f)"/>"##
         ),
-        // In place 1 + 2 + 1; the rect's filter: its image and the rect again.
-        Ok(elements(4 + 1 + 1))
+        // In place 1 + 2 + 1; the rect's filter: its image and the rect
+        // again, and its result name twice.
+        Ok(elements(4 + 1 + 1) + 2 * RESULT_NAME_BYTES)
     );
     // A price taken while a reference was dropped is reused only while
     // what decided the drop stays open:
@@ -2236,4 +2238,75 @@ fn an_inherit_copies_a_relative_length_to_resolve_again() {
         .unwrap();
     let font = f32::from_bits(survey.context(child).unwrap().font);
     assert!((font - 144.0).abs() < 1e-3, "{font}");
+}
+
+#[test]
+fn a_clip_path_links_its_own_clip_path_as_usvg_reads_one_link() {
+    let clipped = |link: &str| {
+        price_of(&format!(
+            r##"<defs><clipPath id="c2"><rect/><rect/></clipPath><clipPath id="c1"{link}><rect/></clipPath></defs><rect clip-path="url(#c1)"/>"##
+        ))
+    };
+    let unlinked = clipped("").unwrap();
+    let linked = clipped(r##" clip-path="url(#c2)""##).unwrap();
+    assert!(linked > unlinked, "{linked} {unlinked}");
+    // Spaces within the quotes are read as usvg reads them; a second link
+    // makes the value one usvg cannot parse.
+    assert_eq!(clipped(r##" clip-path="url(' #c2 ')""##), Ok(linked));
+    assert_eq!(clipped(r##" clip-path="url(#c2) url(#c2)""##), Ok(unlinked));
+}
+
+#[test]
+fn a_list_that_fails_to_parse_keeps_only_the_filters_usvg_caches() {
+    let filters = r#"<defs><filter id="o"><feFlood/></filter><filter id="u" filterUnits="userSpaceOnUse"><feFlood/></filter></defs>"#;
+    let base = price_of(filters).unwrap();
+    let twice = |list: &str| {
+        price_of(&format!(
+            r#"{filters}<g filter="{list}"/><g filter="{list}"/>"#
+        ))
+        .map(|price| price - base)
+    };
+    let held = twice("url(#o)").unwrap();
+    assert_eq!(twice("url(#u)"), Ok(held));
+    let groups = twice("none").unwrap();
+    let filter = (held - groups) / 2;
+    // A filter usvg caches stays after the list fails, as in a list that
+    // parses; a bounding-box one, and a function, are held only while each
+    // element converts, never both at once.
+    assert_eq!(twice("url(#u) bad()"), Ok(held));
+    assert_eq!(twice("url(#o) bad()"), Ok(groups + filter));
+    assert_eq!(twice("invert(1) bad()"), Ok(groups + FILTER_FUNCTION_BYTES));
+    // Nothing of a list that fails is collected.
+    let text = document(&format!(
+        r#"{filters}<g filter="url(#u) url(#o) invert(1) bad()"/>"#
+    ));
+    let document = parsed(&text);
+    let mut survey = surveying(&document);
+    survey
+        .element(document.root_element(), Inherited::default(), 0)
+        .unwrap();
+    assert_eq!(survey.built, [0; COUNTS]);
+}
+
+#[test]
+fn every_copy_of_a_marker_shape_painting_with_the_marked_paint_is_collected() {
+    // A path with five vertices filled with a gradient, marked by a marker
+    // whose shapes paint with that fill: one in the marker, then three
+    // through a `use` within it.
+    let collected = |content: &str| {
+        let text = document(&format!(
+            r##"<defs><linearGradient id="g"><stop/></linearGradient><g id="k"><rect fill="context-fill"/><rect fill="context-fill"/><rect fill="context-fill"/></g><marker id="m" overflow="visible">{content}</marker></defs><path fill="url(#g)" marker-mid="url(#m)" d="M0 0 L1 1 L2 0"/>"##
+        ));
+        let document = parsed(&text);
+        let mut survey = surveying(&document);
+        survey
+            .element(document.root_element(), Inherited::default(), 0)
+            .unwrap();
+        survey.built[Collected::Linear as usize]
+    };
+    assert_eq!(collected(r#"<rect fill="context-fill"/>"#), 1 + 5);
+    assert_eq!(
+        collected(r##"<use href="#k" fill="context-fill"/>"##),
+        1 + 5 * 3
+    );
 }
