@@ -95,7 +95,7 @@ impl Reveal {
             |_, (), _, _| {},
         )
         .absolute()
-        .size_full()
+        .inset_0()
     }
 
     /// Notes where `focus` is, and, if it was asked for and is not wholly in

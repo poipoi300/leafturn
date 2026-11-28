@@ -4601,6 +4601,7 @@ fn the_focused_control_is_brought_into_view_at_the_smallest_window() {
     window.draw();
     window.update(|view, window, cx| view.reveal_focus(window, cx));
     window.draw();
+    let after_draw = window.read(|view, _| view.scroll.offset().y);
     assert!(!in_view(&window, |view| view
         .shortcuts
         .taps
@@ -4610,6 +4611,13 @@ fn the_focused_control_is_brought_into_view_at_the_smallest_window() {
     window.read(|view, _| assert!(view.shortcuts.reveal.pending()));
     let asked = window.update(|_, window, cx| window.simulate_next_frame(cx));
     assert!(asked >= 1, "the draw asked for a follow-up");
+    window.read(|view, _| {
+        assert!(
+            view.scroll.offset().y < after_draw,
+            "on_next_frame must scroll past the row-level draw offset ({after_draw:?}), got {:?}",
+            view.scroll.offset().y
+        );
+    });
     window.draw();
     window.draw();
     visible(&window, |view| view.shortcuts.taps.grid.bottom.clone());
@@ -4635,6 +4643,27 @@ fn the_focused_control_is_brought_into_view_at_the_smallest_window() {
     frame(&mut window);
     window.update(|view, window, cx| {
         view.record_drag(DragActionId::Gesture, window, cx);
+    });
+    for _ in 0..3 {
+        frame(&mut window);
+    }
+    // The probe reports the exact outer border box (origin and size) of padded
+    // controls, not shifted by the control's padding.
+    window.read(|view, _| {
+        assert_eq!(
+            view.shortcuts.reveal.bounds_of(&view.shortcuts.drags.pad),
+            view.recorder_parts.bounds_for_item(0),
+            "pad probe must match the padded pad's outer bounds"
+        );
+        assert_eq!(
+            view.shortcuts
+                .reveal
+                .bounds_of(&view.shortcuts.drags.cancel),
+            view.recorder_parts.bounds_for_item(1),
+            "button probe must match the padded button's outer bounds"
+        );
+    });
+    window.update(|view, window, cx| {
         view.drag_pad_pressed(
             &mouse_down(MouseButton::Left, plain(), 5.0, 5.0),
             window,
