@@ -549,7 +549,7 @@ fn wheel_turns_respect_axis_reverse_limits_and_focused_text() {
     // the buttons.
     assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
     input.press(at, Button::Left, ORIGIN, none(), 1);
-    input.release_elsewhere(Button::Left);
+    input.release_elsewhere(at, Button::Left);
     assert!(input.held().is_empty());
     input.press(at, Button::Right, ORIGIN, none(), 1);
     input.reset();
@@ -786,6 +786,284 @@ fn a_move_with_no_button_ends_a_stale_press_and_preserves_a_waiting_key_sequence
     assert_eq!(
         id(input.wheel(at, none(), false, -NOTCH)),
         CommandId::NextScrollPage
+    );
+}
+
+#[test]
+fn a_live_right_drag_uses_the_gesture_threshold_and_preset_reversal() {
+    use InputScheme::{TypeA, TypeB, TypeC};
+    use PageReadOrder::{LeftToRight, RightToLeft};
+
+    let at = scene(RTL, 0);
+    let mut input = router(Preset::default());
+    for (distance, expected) in [(5.0, Some(CommandId::PreviousPage)), (29.0, None)] {
+        input.press(at, Button::Right, ORIGIN, none(), 1);
+        input.moved(
+            at.context,
+            Point {
+                x: ORIGIN.x - distance,
+                ..ORIGIN
+            },
+            none(),
+            Some(Button::Right),
+        );
+        let outcome = input.release(at, Button::Right, none());
+        if let Some(command) = expected {
+            assert_eq!(id(outcome), command);
+        } else {
+            assert_eq!(outcome, Outcome::Unbound);
+        }
+    }
+    for (scheme, order, book, expected) in [
+        (TypeA, RightToLeft, RTL, CommandId::NextPage),
+        (TypeA, RightToLeft, LTR, CommandId::PreviousPage),
+        (TypeB, LeftToRight, LTR, CommandId::PreviousPage),
+        (TypeC, LeftToRight, RTL, CommandId::NextPage),
+    ] {
+        let mut input = router(preset(scheme, order));
+        let at = scene(book, 0);
+        input.press(at, Button::Right, ORIGIN, none(), 1);
+        for distance in [18.0, 30.0, 60.0] {
+            input.moved(
+                at.context,
+                Point {
+                    x: ORIGIN.x - distance,
+                    ..ORIGIN
+                },
+                none(),
+                Some(Button::Right),
+            );
+        }
+        assert_eq!(
+            run(input.release(at, Button::Right, none())),
+            (expected, Some(Argument::Reversible(true)), 1)
+        );
+    }
+}
+
+const LEFT_STROKE_END: Point = Point { x: 10.0, ..ORIGIN };
+
+fn draw_left(input: &mut InputRouter, scene: Scene) {
+    assert_eq!(
+        input.press(scene, Button::Right, ORIGIN, none(), 1),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        input.moved(scene.context, LEFT_STROKE_END, none(), Some(Button::Right)),
+        None
+    );
+}
+
+#[test]
+fn a_press_inside_a_drawn_gesture_finishes_it_and_spends_both_releases() {
+    let at = scene(RTL, 0);
+    let mut overrides = Overrides::default();
+    overrides.set(
+        slot(CommandId::BookmarkToggle),
+        vec![bind("RightButton+LeftClick", None)],
+    );
+    let mut input = InputRouter::new(InputSettings::default(), &overrides).unwrap();
+
+    // Before any stroke, the same two buttons are an ordinary mouse chord.
+    input.press(at, Button::Right, ORIGIN, none(), 1);
+    assert_eq!(
+        input.press(at, Button::Left, ORIGIN, none(), 1),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        id(input.release(at, Button::Left, none())),
+        CommandId::BookmarkToggle
+    );
+    assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
+
+    for button in [Button::Left, Button::Middle] {
+        draw_left(&mut input, at);
+        assert_eq!(
+            input.press(at, button, LEFT_STROKE_END, none(), 1),
+            Outcome::Cancelled
+        );
+        // LC has no preset binding, and a middle press cancels L outright.
+        assert_eq!(input.release(at, button, none()), Outcome::Unbound);
+        input.moved(at.context, ORIGIN, none(), Some(Button::Right));
+        assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
+    }
+    assert!(input.held().is_empty());
+}
+
+#[test]
+fn only_a_bound_wheel_turn_spends_a_drawn_gesture() {
+    let at = scene(RTL, 0);
+    let mut input = router(Preset::default());
+    draw_left(&mut input, at);
+    assert_eq!(run(input.wheel(at, none(), false, NOTCH / 2.0)).2, 0);
+    assert!(input.held().contains(Button::Right));
+    input.moved(at.context, ORIGIN, none(), Some(Button::Right));
+    assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
+
+    draw_left(&mut input, at);
+    assert_eq!(input.wheel(at, none(), true, NOTCH), Outcome::Unbound);
+    assert_eq!(
+        id(input.release(at, Button::Right, none())),
+        CommandId::NextPage
+    );
+}
+
+#[test]
+fn a_modified_drag_cannot_supply_a_later_unmodified_stroke() {
+    let at = scene(RTL, 0);
+    let ctrl = chord("Ctrl+a").modifiers;
+    let mut overrides = Overrides::default();
+    overrides.set(
+        slot(CommandId::BookmarkToggle),
+        vec![bind("Ctrl+RightClick", None)],
+    );
+    let mut input = InputRouter::new(InputSettings::default(), &overrides).unwrap();
+
+    input.press(at, Button::Right, ORIGIN, none(), 1);
+    input.moved(
+        at.context,
+        Point {
+            x: ORIGIN.x + 100.0,
+            ..ORIGIN
+        },
+        ctrl,
+        Some(Button::Right),
+    );
+    input.moved(
+        at.context,
+        Point {
+            x: ORIGIN.x + 99.0,
+            ..ORIGIN
+        },
+        none(),
+        Some(Button::Right),
+    );
+    assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
+
+    input.press(at, Button::Right, ORIGIN, none(), 1);
+    input.moved(
+        at.context,
+        Point {
+            x: ORIGIN.x + 4.0,
+            ..ORIGIN
+        },
+        ctrl,
+        Some(Button::Right),
+    );
+    assert_eq!(
+        id(input.release(at, Button::Right, ctrl)),
+        CommandId::BookmarkToggle
+    );
+}
+
+#[test]
+fn a_drag_without_a_stroke_or_a_scope_change_cannot_rearm_a_click_chord() {
+    let at = scene(RTL, 0);
+    let loupe = Scene {
+        context: Context::ViewerLoupe {
+            wheel_scaling: true,
+        },
+        ..at
+    };
+    let mut overrides = Overrides::default();
+    overrides.set(
+        slot(CommandId::BookmarkToggle),
+        vec![
+            bind("RightButton+LeftClick", None),
+            bind("RightButton+LeftDoubleClick", None),
+        ],
+    );
+    let mut input = InputRouter::new(InputSettings::default(), &overrides).unwrap();
+    for (end, second_press, expected) in [
+        (
+            Point {
+                x: ORIGIN.x + 6.0,
+                ..ORIGIN
+            },
+            at,
+            Outcome::Unbound,
+        ),
+        (
+            Point {
+                x: ORIGIN.x + 40.0,
+                y: ORIGIN.y + 40.0,
+            },
+            at,
+            Outcome::Unbound,
+        ),
+        (LEFT_STROKE_END, loupe, Outcome::Cancelled),
+    ] {
+        for count in [1, 2] {
+            input.press(at, Button::Right, ORIGIN, none(), 1);
+            input.moved(at.context, end, none(), Some(Button::Right));
+            assert!(input.captures_mouse_press());
+            assert_eq!(
+                input.press(second_press, Button::Left, end, none(), count),
+                expected
+            );
+            assert_eq!(
+                input.release(second_press, Button::Left, none()),
+                Outcome::Unbound
+            );
+            assert_eq!(
+                input.release(second_press, Button::Right, none()),
+                Outcome::Unbound
+            );
+            assert!(input.held().is_empty());
+        }
+    }
+}
+
+#[test]
+fn live_gestures_follow_the_viewer_scope_and_cancel_with_lost_buttons() {
+    let at = scene(RTL, 0);
+    let mut input = router(Preset::default());
+    let ctrl = chord("Ctrl+a").modifiers;
+    let loupe = Scene {
+        context: Context::ViewerLoupe {
+            wheel_scaling: true,
+        },
+        ..at
+    };
+    for (scope, modifiers, expected) in [
+        (at, ctrl, Outcome::Unbound),
+        (loupe, none(), Outcome::Unbound),
+        (typing(0), none(), Outcome::Captured),
+    ] {
+        input.press(scope, Button::Right, ORIGIN, modifiers, 1);
+        input.moved(
+            scope.context,
+            LEFT_STROKE_END,
+            modifiers,
+            Some(Button::Right),
+        );
+        assert_eq!(input.release(scope, Button::Right, modifiers), expected);
+    }
+
+    // An already drawn stroke still finishes if a key modifier changes.
+    draw_left(&mut input, at);
+    assert_eq!(
+        id(input.release(at, Button::Right, ctrl)),
+        CommandId::NextPage
+    );
+
+    draw_left(&mut input, at);
+    input.reset();
+    assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
+
+    for (context, pressed) in [
+        (Context::Viewer, None),
+        (Context::Viewer, Some(Button::Middle)),
+        (Context::TextInput, Some(Button::Right)),
+        (loupe.context, Some(Button::Right)),
+    ] {
+        draw_left(&mut input, at);
+        input.moved(context, ORIGIN, none(), pressed);
+        assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
+    }
+    assert_eq!(
+        id(click(&mut input, at, Button::Right)),
+        CommandId::PreviousPage
     );
 }
 

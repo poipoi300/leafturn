@@ -1,11 +1,11 @@
 //! Turning key, mouse and wheel events into registered commands.
 //!
-//! The window system's events arrive already reduced to chords, buttons and
-//! rotation units. The router applies the keymap, the reading-order reversal,
-//! key repeat, access keys and the wheel rules, and answers with what the
-//! reader should do. It tracks the buttons held, the click or drag in progress,
-//! the two wheel counters and the key sequence waiting for its next chord. It
-//! holds no clock, window or focus: the caller supplies the context and time.
+//! The window system's events arrive already reduced to chords, buttons,
+//! pointer positions and rotation units. The router applies the keymap,
+//! reading-order reversal, key repeat, access keys and wheel rules. It tracks
+//! held buttons, the click, drag or gesture in progress, the two wheel
+//! counters and any pending key sequence. The caller supplies the context
+//! and time.
 //!
 //! [`InputRouter::explain`] answers what any input would do, with the same
 //! rules and without changing that state, for the binding inspector.
@@ -18,7 +18,7 @@ use lt_core::book_setting::ReadOrder;
 use crate::{
     chord::{Chord, Key, Modifiers, NamedKey},
     focus::VIEWER_LOUPE_SCOPE,
-    gesture::{Gesture, TapZone},
+    gesture::{Gesture, GestureBuilder, MINIMUM_GESTURE_DISTANCE, TapZone},
     inspect::{
         Bound, Continuation, Explanation, Input, Scope, Shadowed, ShadowedBy, Verdict, reports,
     },
@@ -107,9 +107,8 @@ pub enum Outcome {
     /// The chords so far start a key sequence: the router waits for the next
     /// chord, and [`InputRouter::continuations`] lists what can follow.
     Pending(KeySequence),
-    /// The key sequence that was waiting ended without a command: Escape or a
-    /// chord that continues nothing. The chord that ended it does nothing
-    /// else. A chord pressed after the wait timed out starts afresh instead.
+    /// A key sequence or drawn mouse gesture ended without a command. The
+    /// event that ended it does nothing else.
     Cancelled,
     /// The key is a repeat of one that runs once. Consume it and do nothing.
     Held,
@@ -163,6 +162,7 @@ pub struct InputRouter {
     settings: InputSettings,
     keymap: Keymap,
     mouse: MouseRecognizer,
+    mouse_gesture: Option<GestureBuilder>,
     vertical: WheelCounter,
     horizontal: WheelCounter,
     pending: Option<Pending>,
@@ -179,6 +179,7 @@ impl InputRouter {
             settings,
             keymap: Keymap::new(settings.preset, overrides)?,
             mouse: MouseRecognizer::default(),
+            mouse_gesture: None,
             vertical: WheelCounter::default(),
             horizontal: WheelCounter::default(),
             pending: None,
@@ -333,14 +334,36 @@ impl InputRouter {
     ) -> Outcome {
         self.pending = None;
         if scene.context.in_text() {
+            self.mouse_gesture = None;
             return Outcome::Captured;
         }
-        let Some(trigger) = self.mouse.press(button, at, modifiers, click_count) else {
-            return Outcome::Unbound;
-        };
-        let outcome = self.mouse_binding(scene, trigger, Source::Discrete);
-        if outcome.consumed() {
+        let drawn = self.mouse_gesture.take();
+        let was_armed = self.mouse.armed();
+        let double = self.mouse.press(button, at, modifiers, click_count);
+        if scene.context == Context::Viewer
+            && button == Button::Right
+            && self.mouse.held().without(Button::Right).is_empty()
+            && modifiers == Modifiers::default()
+        {
+            self.mouse_gesture = Some(GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, at));
+        } else if let Some(mut drawn) = drawn.filter(|drawn| !was_armed || !drawn.is_empty()) {
             self.mouse.cancel();
+            if drawn.is_empty() {
+                return Outcome::Unbound;
+            }
+            // Another press ends a drawn gesture. The left button can submit
+            // a click stroke while the viewer still owns the gesture.
+            if scene.context == Context::Viewer && button == Button::Left {
+                drawn.click();
+                return self.finish_mouse_gesture(scene, drawn);
+            }
+            return Outcome::Cancelled;
+        }
+        let outcome = double.map_or(Outcome::Unbound, |trigger| {
+            self.mouse_binding(scene, trigger, Source::Discrete)
+        });
+        if outcome.consumed() {
+            self.cancel_click();
         }
         outcome
     }
@@ -349,7 +372,12 @@ impl InputRouter {
     pub fn release(&mut self, scene: Scene, button: Button, modifiers: Modifiers) -> Outcome {
         if scene.context.in_text() {
             self.mouse.release_elsewhere(button);
+            self.mouse_gesture = None;
             return Outcome::Captured;
+        }
+        if let Some(drawn) = self.released_gesture(scene.context, button) {
+            self.mouse.release_elsewhere(button);
+            return self.finish_mouse_gesture(scene, drawn);
         }
         match self.mouse.release(button, modifiers) {
             Some(trigger) => self.mouse_binding(scene, trigger, Source::Discrete),
@@ -357,9 +385,31 @@ impl InputRouter {
         }
     }
 
-    /// A button came up away from the page.
-    pub fn release_elsewhere(&mut self, button: Button) {
+    /// A button came up away from the page. A captured gesture can still
+    /// finish here, but an ordinary click cannot.
+    pub fn release_elsewhere(&mut self, scene: Scene, button: Button) -> Outcome {
         self.mouse.release_elsewhere(button);
+        self.released_gesture(scene.context, button)
+            .map_or(Outcome::Unbound, |drawn| {
+                self.finish_mouse_gesture(scene, drawn)
+            })
+    }
+
+    fn released_gesture(&mut self, context: Context, button: Button) -> Option<GestureBuilder> {
+        if context != Context::Viewer {
+            self.mouse_gesture = None;
+        }
+        if button != Button::Right {
+            return None;
+        }
+        self.mouse_gesture.take().filter(|drawn| !drawn.is_empty())
+    }
+
+    fn finish_mouse_gesture(&mut self, scene: Scene, drawn: GestureBuilder) -> Outcome {
+        match drawn.gesture().map(|gesture| self.gesture(scene, gesture)) {
+            Some(outcome) if outcome.consumed() => outcome,
+            _ => Outcome::Cancelled,
+        }
     }
 
     /// The pointer moved. Returns the delta for NeeView's default Move drag,
@@ -374,7 +424,17 @@ impl InputRouter {
     ) -> Option<Point> {
         if pressed.is_none() {
             self.mouse.reset();
+            self.mouse_gesture = None;
             return None;
+        }
+        if let Some(drawn) = self.mouse_gesture.as_mut() {
+            if context != Context::Viewer || pressed != Some(Button::Right) {
+                self.cancel_click();
+            } else if modifiers == Modifiers::default() || !drawn.is_empty() {
+                drawn.moved(at);
+            } else {
+                self.mouse_gesture = None;
+            }
         }
         let delta = self.mouse.moved(at)?;
         let held = self.mouse.held();
@@ -394,14 +454,16 @@ impl InputRouter {
     /// The window lost focus: no button is down, and no key sequence waits.
     pub fn reset(&mut self) {
         self.mouse.reset();
+        self.mouse_gesture = None;
         self.pending = None;
         self.spent = None;
     }
 
     /// Spends the current pointer gesture without forgetting held buttons,
     /// such as when a long-press timer activates hold-to-zoom loupe mode.
-    pub const fn cancel_click(&mut self) {
+    pub fn cancel_click(&mut self) {
         self.mouse.cancel();
+        self.mouse_gesture = None;
     }
 
     /// Stops a drag when the reader replaces the frame it was moving.
@@ -412,6 +474,13 @@ impl InputRouter {
     /// The buttons that are down, for the reader's own chords.
     pub const fn held(&self) -> crate::Buttons {
         self.mouse.held()
+    }
+
+    /// A right-button drag has passed the click distance and takes the next
+    /// press even if the pointer is currently over reader chrome.
+    #[must_use]
+    pub fn captures_mouse_press(&self) -> bool {
+        self.mouse_gesture.is_some() && !self.mouse.armed()
     }
 
     /// A wheel turned. `units` is the rotation in 120-unit notches' worth:
@@ -427,6 +496,7 @@ impl InputRouter {
     ) -> Outcome {
         self.pending = None;
         if scene.context.in_text() {
+            self.mouse_gesture = None;
             return Outcome::Captured;
         }
         if units == 0.0 || units.is_nan() {
@@ -453,7 +523,7 @@ impl InputRouter {
                 .invocation(None)
                 .expect("loupe scale commands take no argument");
             let notches = self.vertical.count(units, scene.at, false);
-            self.mouse.cancel();
+            self.cancel_click();
             return Outcome::Run {
                 invocation,
                 times: notches.unsigned_abs().min(MAX_NOTCHES),
@@ -484,7 +554,7 @@ impl InputRouter {
         };
         let notches = counter.count(units, scene.at, limit);
         // A wheel that ran a command took the gesture from the buttons held.
-        self.mouse.cancel();
+        self.cancel_click();
         Outcome::Run {
             invocation,
             times: notches.unsigned_abs().min(MAX_NOTCHES),
@@ -871,6 +941,49 @@ mod tests {
             .with_sequence("Ctrl+K G F", CommandId::FirstPage)
             .with_sequence("Ctrl+K G L", CommandId::LastPage);
         router
+    }
+
+    #[test]
+    fn a_bound_click_stroke_runs_on_left_press_and_spends_the_releases() {
+        let mut router = InputRouter::new(InputSettings::default(), &Overrides::default()).unwrap();
+        router.keymap = router.keymap.with_gesture("LC", CommandId::NextPage);
+        let start = Point { x: 80.0, y: 40.0 };
+        let end = Point { x: 40.0, ..start };
+        let modifiers = Modifiers::default();
+        for (book, command) in [
+            (ReadOrder::RightToLeft, CommandId::NextPage),
+            (ReadOrder::LeftToRight, CommandId::PreviousPage),
+        ] {
+            let scene = Scene { book, ..scene(0) };
+            for button in [Button::Left, Button::Middle] {
+                assert_eq!(
+                    router.press(scene, Button::Right, start, modifiers, 1),
+                    Outcome::Unbound
+                );
+                assert!(!router.captures_mouse_press());
+                assert_eq!(
+                    router.moved(scene.context, end, modifiers, Some(Button::Right)),
+                    None
+                );
+                assert!(router.captures_mouse_press());
+                let outcome = router.press(scene, button, end, modifiers, 1);
+                if button == Button::Left {
+                    assert!(matches!(
+                        outcome,
+                        Outcome::Run { invocation, times: 1 } if invocation.id() == command
+                    ));
+                } else {
+                    assert_eq!(outcome, Outcome::Cancelled);
+                }
+                assert!(!router.captures_mouse_press());
+                assert_eq!(router.release(scene, button, modifiers), Outcome::Unbound);
+                assert_eq!(
+                    router.release(scene, Button::Right, modifiers),
+                    Outcome::Unbound
+                );
+                assert!(router.held().is_empty());
+            }
+        }
     }
 
     #[test]

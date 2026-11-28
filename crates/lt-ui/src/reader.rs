@@ -2942,6 +2942,9 @@ impl Render for ReaderView {
                         self.inspector.probes(),
                         cx,
                     )
+                    // A right press here must never start a page gesture.
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Right, cx.listener(Self::button_released_away))
                     .on_key_down(cx.listener(Self::toolbar_key))
                     .children(self.sort_button(ink, compact, cx))
                     .children(self.page_list.button(ink, compact, metrics, cx))
