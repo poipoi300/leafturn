@@ -113,69 +113,28 @@ pub(super) fn span(node: Node, name: &str) -> bool {
                 .is_some_and(|parent| parent.tag_name().name() == "text"))
 }
 
-/// Copies within copies usvg's links are followed through; deeper ones
-/// the survey refuses before conversion.
-const COPY_DEPTH: usize = 1024;
-
-/// The spans with an id that a copy of `target` holds, in usvg's tree
-/// order, the last of each id, through the copies within it; `open` holds
-/// the targets being copied, which usvg does not copy again within.
-fn copied_spans<'a, 'input>(
-    target: Node<'a, 'input>,
-    ids: &HashMap<&'a str, (Node<'a, 'input>, u64)>,
-    known_spans: &mut HashMap<NodeId, Rc<[Span<'a, 'input>]>>,
-    open: &mut Vec<NodeId>,
-) -> Rc<[Span<'a, 'input>]> {
-    if let Some(spans) = known_spans.get(&target.id()) {
-        return Rc::clone(spans);
-    }
-    let mut found = Vec::new();
-    if open.len() < COPY_DEPTH {
-        open.push(target.id());
-        let mut stack = vec![(target, false)];
-        while let Some((node, textual)) = stack.pop() {
-            let Some(name) = known(node) else {
-                continue;
-            };
-            if name == "style" || (textual && !span(node, name)) {
-                continue;
-            }
-            if textual {
-                if let Some(id) = attribute(node, "id") {
-                    found.push((id, node));
-                }
-                if name == "tref" {
-                    continue;
-                }
-            }
-            if name == "use" && !textual {
-                if let Some(&(copied, _)) = xml_href(node).and_then(|id| ids.get(id))
-                    && !open.contains(&copied.id())
-                {
-                    found.extend(copied_spans(copied, ids, known_spans, open).iter());
-                }
-                continue;
-            }
-            let textual = textual || name == "text";
-            stack.extend(node.children().rev().map(|child| (child, textual)));
-        }
-        open.pop();
-    }
-    // The last of each id stands.
-    let mut seen = HashSet::new();
-    let mut spans: Vec<Span> = found
-        .into_iter()
-        .rev()
-        .filter(|&(id, _)| seen.insert(id))
-        .collect();
-    spans.reverse();
-    let spans: Rc<[Span]> = spans.into();
-    known_spans.insert(target.id(), Rc::clone(&spans));
-    spans
+/// The `use` elements a span in usvg's tree is copied through: the one
+/// that copies `target`, and the copy that one lies in, up to a `use` in
+/// place.
+pub(super) struct Chain<'a, 'input> {
+    pub copier: Node<'a, 'input>,
+    pub target: Node<'a, 'input>,
+    pub outer: Option<Rc<Chain<'a, 'input>>>,
 }
 
-/// A span with its id.
-type Span<'a, 'input> = (&'a str, Node<'a, 'input>);
+/// Where the content of each node of `document` ends: the number of its
+/// last descendant, or its own, by node number in document order.
+fn ends(document: &Document) -> Vec<usize> {
+    let nodes: Vec<Node> = document.descendants().collect();
+    let mut ends = vec![0usize; document.root().id().get_usize() + nodes.len()];
+    for node in nodes.iter().rev() {
+        let at = node.id().get_usize();
+        ends[at] = node
+            .last_child()
+            .map_or(at, |child| ends[child.id().get_usize()]);
+    }
+    ends
+}
 
 /// The time usvg takes to parse `node` once: to read each of its
 /// attributes, and for a `use`, to look its link up by two names and
@@ -227,14 +186,24 @@ pub(super) struct Tree<'a, 'input> {
     /// The `tref` elements usvg copies text into: those it keeps within a
     /// `text` element.
     pub trefs: HashSet<NodeId>,
-    /// usvg's links: each id to the last element with it that usvg parses
-    /// in place.
+    /// usvg's links: each id to the last element with it in usvg's tree,
+    /// in place or a span of copied text.
     pub links: HashMap<&'a str, Node<'a, 'input>>,
+    /// For each id linked to a span of copied text, the `use` elements
+    /// that copy it there.
+    pub copied: HashMap<&'a str, Rc<Chain<'a, 'input>>>,
     /// The first element of the XML with each id, which a `use` or `tref`
     /// names, and the nodes usvg's search for it visits.
     pub ids: HashMap<&'a str, (Node<'a, 'input>, u64)>,
     /// Nodes in the XML, which a search for a missing id visits.
     pub nodes: u64,
+    /// Where each node's content ends, by node number: the number of its
+    /// last descendant in document order.
+    pub ends: Vec<usize>,
+    /// The `use` elements of the SVG namespace that link to each element,
+    /// by node number, as usvg's check for a `use` that leads back finds
+    /// them.
+    uses_to: HashMap<NodeId, Vec<usize>>,
     /// What usvg's search of the XML within an element for a `use` that
     /// leads back takes, as a running total in document order: see
     /// [`Self::search`].
@@ -266,12 +235,9 @@ impl<'a, 'input> Tree<'a, 'input> {
         // Elements a kept `use` copies, which usvg keeps wherever they lie
         // in the XML: within an element it drops, or a `use`'s children.
         let mut copied = HashSet::new();
-        // The elements usvg parses in place, which keep their ids.
-        let mut placed = HashSet::new();
-        // Each node with whether it lies within a `text` element and
-        // whether it is reached through a `use`'s copy.
-        let mut stack = vec![(document.root_element(), false, false)];
-        while let Some((node, textual, copy)) = stack.pop() {
+        // Each node with whether it lies within a `text` element.
+        let mut stack = vec![(document.root_element(), false)];
+        while let Some((node, textual)) = stack.pop() {
             let Some(name) = known(node) else {
                 continue;
             };
@@ -279,56 +245,142 @@ impl<'a, 'input> Tree<'a, 'input> {
                 continue;
             }
             kept.insert(node.id());
-            if !copy {
-                placed.insert(node.id());
-            }
             if textual && name == "tref" {
                 trefs.insert(node.id());
             } else if name == "use" {
                 if let Some(&(target, _)) = xml_href(node).and_then(|id| ids.get(id))
                     && copied.insert(target.id())
                 {
-                    stack.push((target, false, true));
+                    stack.push((target, false));
                 }
             } else {
                 let textual = textual || name == "text";
-                stack.extend(node.children().map(|child| (child, textual, copy)));
+                stack.extend(node.children().map(|child| (child, textual)));
             }
         }
-        // usvg links each id to the last element with it in its tree's
-        // order. It drops the ids of what a `use` copies, but the spans of
-        // copied text keep theirs, which lie where the `use` in place that
-        // copies them does, just after it. Walking from the end, the first
-        // of an id found stands, and a target copied later already stands.
-        let mut links = HashMap::new();
-        let mut copies = HashMap::new();
-        let mut applied = HashSet::new();
-        let placed_nodes: Vec<Node> = document
-            .descendants()
-            .filter(|node| placed.contains(&node.id()))
-            .collect();
-        for &node in placed_nodes.iter().rev() {
-            if node.has_tag_name("use")
+        let ends = ends(document);
+        let mut uses_to: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for node in document.descendants() {
+            if node.has_tag_name((SVG_NS, "use"))
                 && let Some(&(target, _)) = xml_href(node).and_then(|id| ids.get(id))
-                && target != node
-                && applied.insert(target.id())
             {
-                let spans = copied_spans(target, &ids, &mut copies, &mut Vec::new());
-                for &(id, span) in spans.iter().rev() {
-                    links.entry(id).or_insert(span);
-                }
-            }
-            if let Some(id) = attribute(node, "id") {
-                links.entry(id).or_insert(node);
+                uses_to
+                    .entry(target.id())
+                    .or_default()
+                    .push(node.id().get_usize());
             }
         }
-        Self {
+        let mut tree = Self {
             kept,
             trefs,
-            links,
+            links: HashMap::new(),
+            copied: HashMap::new(),
             ids,
             nodes,
+            ends,
+            uses_to,
             searched,
+        };
+        tree.link(document);
+        tree
+    }
+
+    /// Links each id to the last element with it in usvg's tree. usvg
+    /// drops the ids of what a `use` copies, but the spans of copied text
+    /// keep theirs, and lie where the `use` that copies them does, just
+    /// after it. Walking usvg's tree from its end, the first of an id met
+    /// stands. A copy holds the same whatever copies it, as usvg skips a
+    /// `use` that leads back to itself, so a target already copied later
+    /// adds nothing and is not walked again.
+    fn link(&mut self, document: &'a Document<'input>) {
+        // Each node with whether it lies within a `text` element, the
+        // copy it lies in, and whether its content has been walked.
+        let mut stack = vec![(document.root_element(), false, None, false)];
+        let mut applied = HashSet::new();
+        while let Some((node, textual, chain, walked)) = stack.pop() {
+            let Some(name) = known(node) else {
+                continue;
+            };
+            if name == "style" || (textual && !span(node, name)) {
+                continue;
+            }
+            if walked {
+                let Some(id) = attribute(node, "id") else {
+                    continue;
+                };
+                match chain {
+                    None => {
+                        self.links.entry(id).or_insert(node);
+                    }
+                    Some(chain) if textual && !self.links.contains_key(id) => {
+                        self.links.insert(id, node);
+                        self.copied.insert(id, chain);
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
+            stack.push((node, textual, chain.clone(), true));
+            if textual && name == "tref" {
+                continue;
+            }
+            if name == "use" {
+                if let Some(target) = self.copies(node)
+                    && applied.insert(target.id())
+                {
+                    let chain = Rc::new(Chain {
+                        copier: node,
+                        target,
+                        outer: chain,
+                    });
+                    stack.push((target, false, Some(chain), false));
+                }
+                continue;
+            }
+            let textual = textual || name == "text";
+            stack.extend(
+                node.children()
+                    .filter(Node::is_element)
+                    .map(|child| (child, textual, chain.clone(), false)),
+            );
+        }
+    }
+
+    /// What the `use` element `node` copies in usvg's tree: the first
+    /// element of the XML with the id it names, when usvg knows it, unless
+    /// that is the `use` itself, or a `use` anywhere within it, whatever
+    /// usvg drops, links back to the `use` or to it.
+    pub(super) fn copies(&self, node: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+        let &(target, _) = xml_href(node).and_then(|id| self.ids.get(id))?;
+        let skipped = target == node
+            || known(target).is_none()
+            || self.leads(node, target)
+            || self.leads(target, target);
+        (!skipped).then_some(target)
+    }
+
+    /// Whether a `use` of the SVG namespace within `within` links to
+    /// `target`.
+    fn leads(&self, target: Node, within: Node) -> bool {
+        let Some(uses) = self.uses_to.get(&target.id()) else {
+            return false;
+        };
+        let start = within.id().get_usize();
+        let first = uses.partition_point(|&at| at <= start);
+        uses.get(first).is_some_and(|&at| at <= self.ends[start])
+    }
+
+    /// The node usvg's tree holds above `node` within the copy `chain`
+    /// makes: its parent in the XML, or at the copy's root, the `use`
+    /// that makes it, with the copy that `use` lies in.
+    pub(super) fn copy_parent(
+        node: Node<'a, 'input>,
+        chain: &Rc<Chain<'a, 'input>>,
+    ) -> Option<(Node<'a, 'input>, Option<Rc<Chain<'a, 'input>>>)> {
+        if node == chain.target {
+            Some((chain.copier, chain.outer.clone()))
+        } else {
+            Some((node.parent_element()?, Some(Rc::clone(chain))))
         }
     }
 
@@ -336,14 +388,10 @@ impl<'a, 'input> Tree<'a, 'input> {
     /// all of the XML within it, whatever it drops, and resolve the link
     /// of every `use` in there, for one that leads back to the `use`.
     pub(super) fn search(&self, target: Node) -> u64 {
-        let mut last = target;
-        while let Some(child) = last.last_child() {
-            last = child;
-        }
         // Nodes are numbered in document order, so those within `target`
         // follow it up to its last descendant.
-        let total = |node: Node| self.searched[node.id().get_usize() + 1];
-        total(last) - total(target)
+        let at = target.id().get_usize();
+        self.searched[self.ends[at] + 1] - self.searched[at + 1]
     }
 
     /// Refuses a gradient, pattern or filter whose `href` templates loop.

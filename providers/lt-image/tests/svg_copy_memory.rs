@@ -190,6 +190,29 @@ fn text_usvg_never_draws_is_never_listed() {
     assert!(report.is_empty(), "{report}");
 }
 
+/// usvg builds every filter of a list before the value it cannot parse,
+/// then drops them: 100,000 filter functions before `bad()` held 43 MB at
+/// once against 24.4 MB, and 30 copies took seconds.
+#[test]
+fn a_filter_list_that_fails_to_parse_is_priced_up_to_the_failure() {
+    let svg = svg_of(&format!(
+        r##"<defs><rect id="r" width="5" height="5" filter="{}bad()"/></defs>{}"##,
+        "invert(1) ".repeat(100_000),
+        r##"<use href="#r"/>"##.repeat(30)
+    ));
+    let credit = SvgProvider::input_credit(svg.len() as u64);
+    let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = SvgProvider::default().open(source).map(|_| ());
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    println!("a failed list: {opened:?}, held {held} against a credit of {credit}");
+    assert!(
+        matches!(opened, Err(ProviderError::LimitExceeded(_))) && held <= credit,
+        "{opened:?}, held {held} of {credit}"
+    );
+}
+
 /// A short id is looked up without keeping an entry for each place it is
 /// named: 3,000,000 names of one had grown the survey's table of links
 /// past 128 MiB.
@@ -207,4 +230,103 @@ fn every_name_of_a_short_id_keeps_nothing() {
     let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
     println!("short names: {opened:?}, held {held} against a credit of {credit}");
     assert!(held <= credit, "{opened:?}, held {held} of {credit}");
+}
+
+/// usvg clips every nested `svg` a `use` copies with a clip path of its
+/// own, and collects them all: 110,000 copies of an empty one held 141.89
+/// MiB of a 128 MiB credit and took 13.3 s; 55,000 opened, unpriced.
+#[test]
+fn the_clip_path_of_every_copied_viewport_is_priced() {
+    // 110 viewports copied 500 times, past a comment giving the most
+    // credit, so that what the copies build is all that can refuse them.
+    let svg = svg_of(&format!(
+        r##"<!--{}--><defs><g id="a">{}</g><g id="b">{}</g></defs><use href="#b"/>"##,
+        "x".repeat(14 << 20),
+        r#"<svg width="1" height="1"/>"#.repeat(110),
+        r##"<use href="#a"/>"##.repeat(500)
+    ));
+    let credit = SvgProvider::input_credit(svg.len() as u64);
+    let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = SvgProvider::default().open(source).map(|_| ());
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    println!("viewports: {opened:?}, held {held} against a credit of {credit}");
+    assert!(
+        matches!(opened, Err(ProviderError::LimitExceeded(_))) && held <= credit,
+        "{opened:?}, held {held} of {credit}"
+    );
+}
+
+/// 1,200 targets, each copying the one before, the first text of 5,000
+/// named spans: listing every target's spans kept 6,000,000 before the
+/// survey could refuse the copies.
+#[test]
+fn a_chain_of_copies_lists_its_spans_once() {
+    let chain: String = (1..=1200)
+        .map(|at| format!(r##"<g id="t{at}"><use href="#t{}"/></g>"##, at - 1))
+        .collect();
+    let spans: String = (0..5000)
+        .map(|at| format!(r#"<tspan id="s{at}"/>"#))
+        .collect();
+    let svg = svg_of(&format!(
+        r#"<metadata><text id="t0">{spans}</text></metadata><defs>{chain}</defs>"#
+    ));
+    let credit = SvgProvider::input_credit(svg.len() as u64);
+    let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = SvgProvider::default().open(source).map(|_| ());
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    println!("a chain: {opened:?}, held {held} against a credit of {credit}");
+    assert!(
+        matches!(opened, Err(ProviderError::LimitExceeded(_))) && held <= credit,
+        "{opened:?}, held {held} of {credit}"
+    );
+}
+
+/// usvg skips a `use` when a `use` anywhere within what it names, within
+/// `metadata` too, links back to that: the span such a `use` would copy
+/// hid the pattern 1,200 rects paint, which held 148.27 MiB of 17.3 MB.
+#[test]
+fn a_use_usvg_skips_never_shadows_a_paint_server() {
+    let svg = svg_of(&format!(
+        r##"<defs><pattern id="p" width="1" height="1">{}</pattern></defs><pattern id="unused2"><metadata><g id="g"><text><tspan id="p"/></text><metadata><use href="#g"/></metadata></g></metadata></pattern><pattern id="unused"><use href="#g"/></pattern>{}"##,
+        r#"<rect width="1" height="1"/>"#.repeat(400),
+        r#"<rect width="5" height="5" fill="url(#p)"/>"#.repeat(1200)
+    ));
+    let credit = SvgProvider::input_credit(svg.len() as u64);
+    let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = SvgProvider::default().open(source).map(|_| ());
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    println!("a skipped use: {opened:?}, held {held} against a credit of {credit}");
+    assert!(
+        matches!(opened, Err(ProviderError::LimitExceeded(_))) && held <= credit,
+        "{opened:?}, held {held} of {credit}"
+    );
+}
+
+/// A span of copied text inherits its filter list through the `use` that
+/// copies it: 1,000 `feImage` elements linking to the span gathered their
+/// group 20,000 times each, which held 192.38 MiB of 18.2 MB.
+#[test]
+fn a_copied_span_inherits_through_the_use_that_copies_it() {
+    let svg = svg_of(&format!(
+        r##"<metadata><text id="t" filter="inherit"><tspan id="r" filter="inherit">a</tspan></text></metadata><pattern id="unused"><use href="#t" filter="{}"/></pattern><g id="f">{}</g>"##,
+        "url(#f) ".repeat(20_000),
+        r##"<feImage href="#r"/>"##.repeat(1000)
+    ));
+    let credit = SvgProvider::input_credit(svg.len() as u64);
+    let source: Box<dyn ByteSource> = Box::new(Memory(svg.into_bytes()));
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = SvgProvider::default().open(source).map(|_| ());
+    let held = (PEAK.load(Ordering::Relaxed) - baseline) as u64;
+    println!("an inherited list: {opened:?}, held {held} against a credit of {credit}");
+    assert!(
+        matches!(opened, Err(ProviderError::LimitExceeded(_))) && held <= credit,
+        "{opened:?}, held {held} of {credit}"
+    );
 }

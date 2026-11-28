@@ -1458,6 +1458,142 @@ fn what_a_copy_builds_is_collected_for_every_copy() {
 }
 
 #[test]
+fn the_clip_path_a_clip_path_links_is_collected_too() {
+    // 60,000 rects clipped by a clip path that is clipped in turn: usvg
+    // collects both for each, and comparing 120,000 takes longer than
+    // converting them could hold; uncounted, the sub-clip let 37,000 open
+    // in 6.71 s.
+    let svg = svg_of(&format!(
+        r##"{}<defs><clipPath id="c2"><rect width="5" height="5"/></clipPath><clipPath id="c1" clipPathUnits="objectBoundingBox" clip-path="url(#c2)"><rect width="1" height="1"/></clipPath></defs>{}"##,
+        credit(),
+        r#"<rect width="5" height="5" clip-path="url(#c1)"/>"#.repeat(60_000)
+    ));
+    assert_eq!(
+        within(5.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_use_usvg_skips_never_hides_a_looping_template() {
+    // The span a `use` usvg skips would copy hid `p2`, whose templates
+    // loop: usvg's walk never ended.
+    let svg = svg_of(
+        r##"<defs><pattern id="p1" xlink:href="#p2"/><pattern id="p2" xlink:href="#p3"/><pattern id="p3" xlink:href="#p2" width="2" height="2"><rect width="1" height="1"/></pattern></defs><pattern id="unused2"><metadata><g id="g"><text><tspan id="p2"/></text><metadata><use href="#g"/></metadata></g></metadata></pattern><pattern id="unused"><use href="#g"/></pattern><rect width="5" height="5" fill="url(#p1)"/>"##,
+    );
+    assert!(matches!(
+        within(3.0, svg),
+        Some(Err(ProviderError::Corrupt(_)))
+    ));
+}
+
+#[test]
+fn what_a_copied_span_inherits_is_read_through_its_use() {
+    // 400 `feImage` elements linking to a span of copied text whose filter
+    // list, 200,000 blurs, it inherits from the `use` that copies it: usvg
+    // reads the list for each, which took over 15 s.
+    let images = svg_of(&format!(
+        r##"<metadata><text id="t" filter="inherit"><tspan id="r" filter="inherit">a</tspan></text></metadata><pattern id="unused"><use href="#t" filter="{}"/></pattern><g id="f">{}</g>"##,
+        "blur(1px) ".repeat(200_000),
+        r##"<feImage href="#r"/>"##.repeat(400)
+    ));
+    assert_eq!(
+        within(5.0, images),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_copied_span_links_back_through_what_its_use_gives_it() {
+    // A pattern whose rect links to a span of copied text, whose 10,000
+    // spans inherit the fill the `use` that copies it gives: each links
+    // back to the pattern, a pass of usvg's for each, which opened in 10 s
+    // with the span read where it lies in the XML.
+    let painted = svg_of(&format!(
+        r##"{}<metadata><text id="t"><tspan id="r">{}</tspan></text></metadata><defs><pattern id="p" width="1" height="1"><rect width="1" height="1" fill="url(#r)"/></pattern></defs><use href="#t" fill="url(#p)"/>"##,
+        credit(),
+        r#"<tspan fill="inherit">a</tspan>"#.repeat(10_000)
+    ));
+    assert_eq!(
+        within(5.0, painted),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn every_copy_of_a_pattern_visits_its_shared_filters_as_usvg_collects() {
+    // 80 filters within a pattern 1,800 rects paint, after 50,000 others:
+    // the copies share the 80, but usvg compares each copy's with every
+    // filter collected, which took over 15 s.
+    let svg = svg_of(&format!(
+        r##"{}<rect width="1" height="1" filter="{}"/><defs><pattern id="p" width="1" height="1">{}</pattern></defs>{}"##,
+        credit(),
+        "invert(1) ".repeat(50_000),
+        r#"<rect width="1" height="1" filter="invert(1)"/>"#.repeat(80),
+        r#"<rect width="5" height="5" fill="url(#p)"/>"#.repeat(1800)
+    ));
+    assert_eq!(
+        within(5.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn every_text_node_a_tref_copies_is_read_once_for_the_fonts() {
+    // 2,000 nested groups around a megabyte of text, each named by a
+    // `tref`: the text was read again for each.
+    let open: String = (0..2000).map(|at| format!(r#"<g id="a{at}">"#)).collect();
+    let trefs: String = (0..2000)
+        .map(|at| format!(r##"<tref href="#a{at}"/>"##))
+        .collect();
+    let svg = svg_of(&format!(
+        "<defs>{open}<text>{}</text>{}</defs><text>{trefs}</text>",
+        "a".repeat(1 << 20),
+        "</g>".repeat(2000)
+    ));
+    let start = std::time::Instant::now();
+    let opening = std::thread::spawn(move || {
+        SvgProvider::new(SvgFonts::System)
+            .open(Box::new(Bytes(svg.into_bytes())))
+            .map(drop)
+    });
+    while !opening.is_finished() && start.elapsed().as_secs_f64() < 2.0 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(opening.is_finished(), "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_marker_inherits_the_context_paint_of_its_ancestors() {
+    // A marker under a group filled with `context-fill` copies the marked
+    // path's pattern of 400 rects at each of 2,000 vertices: 246.6 MB held
+    // against 16.9 MB.
+    let pattern = format!(
+        r#"<pattern id="p" width="1" height="1">{}</pattern>"#,
+        r#"<rect width="1" height="1"/>"#.repeat(400)
+    );
+    let d = format!("M0 0{}", " L1 1".repeat(2000));
+    for (sheet, group, paint) in [
+        ("", r#"fill="context-fill""#, "fill"),
+        ("", r#"stroke="context-stroke""#, "stroke"),
+        (
+            "<style>g.c{fill:context-fill}</style>",
+            r#"class="c""#,
+            "fill",
+        ),
+    ] {
+        let svg = svg_of(&format!(
+            r##"{sheet}<defs>{pattern}<g {group}><marker id="m"><rect width="5" height="5"/></marker></g></defs><path {paint}="url(#p)" marker-mid="url(#m)" d="{d}"/>"##
+        ));
+        assert_eq!(
+            within(5.0, svg),
+            Some(Err(ProviderError::LimitExceeded(Limit::Memory))),
+            "{group}"
+        );
+    }
+}
+
+#[test]
 fn an_inherited_list_is_read_once() {
     // 3,000 children inheriting a list of 10,000 links: each child had the
     // list read again, 10.6 s for a clip path. usvg reads one link of a

@@ -226,24 +226,28 @@ fn markers_are_copied_at_every_vertex_they_may_take() {
     let marker = r#"<defs><marker id="m"><rect/><rect/></marker></defs>"#;
     let base = elements(5);
     let marked = |body: &str| price_of(&format!("{marker}{body}")).map(|price| price - base);
-    // Two segments, a subpath and the two ends: five mid-markers of two rects.
+    // Two segments, a subpath and the two ends: five mid-markers of two
+    // rects, which share the clip path usvg makes for each marker.
     assert_eq!(
         marked(r#"<path marker-mid="url(#m)" d="M0 0 L10 10 L20 0"/>"#),
-        Ok(elements(1 + 5 * 2) + 3 * POINT_BYTES)
+        Ok(elements(1 + 5 * 2) + 3 * POINT_BYTES + CLIP_BYTES)
     );
     assert_eq!(
         marked(r#"<line style="marker: url(#m)"/>"#),
-        Ok(elements(1 + (1 + 4 + 1) * 2) + 3 * copy("url(#m)"))
+        Ok(elements(1 + (1 + 4 + 1) * 2) + 3 * copy("url(#m)") + 3 * CLIP_BYTES)
     );
     assert_eq!(
         marked(r#"<polygon marker-start="url(#m)" marker-end="url(#m)" points="0,0 1,1 2,0"/>"#),
-        Ok(elements(1 + 2 * 2) + 3 * POINT_BYTES)
+        Ok(elements(1 + 2 * 2) + 3 * POINT_BYTES + 2 * CLIP_BYTES)
     );
     // A marker inherited by its own content is skipped there, as usvg does.
     let inherited = r#"<svg xmlns="http://www.w3.org/2000/svg" marker-end="url(#m)">
         <defs><marker id="m"><path d="M0 0"/></marker></defs><line/></svg>"#;
     // svg, defs, marker and path; the line and the one path it copies.
-    assert_eq!(converting(inherited), Ok(elements(4 + 1 + 1) + POINT_BYTES));
+    assert_eq!(
+        converting(inherited),
+        Ok(elements(4 + 1 + 1) + POINT_BYTES + CLIP_BYTES)
+    );
     // A marker painting with the shape's paint copies that paint too.
     let context = format!(
         r#"{PATTERN}<defs><marker id="c"><rect fill="context-stroke"/></marker></defs>
@@ -257,7 +261,7 @@ fn markers_are_copied_at_every_vertex_they_may_take() {
     });
     assert_eq!(
         price_of(&context),
-        Ok(elements(9 + 1 + 3 + 1 + 3) + stroking(&line, PEN, HERE))
+        Ok(elements(9 + 1 + 3 + 1 + 3) + stroking(&line, PEN, HERE) + CLIP_BYTES)
     );
     // A long path of markers outgrows a small budget.
     let points = "1 1 ".repeat(2000);
@@ -1013,7 +1017,11 @@ fn urls_hrefs_and_lengths_are_read_as_usvg_reads_them() {
     assert_eq!(length("x", 12.0, 0.0), None);
     assert_eq!(font_size("200%", 12.0, 0.0), Some(24.0));
     assert_eq!(font_size("larger", 10.0, 0.0), Some(12.0));
-    assert_eq!(font_size("xx-large", 10.0, 0.0), Some(32.0));
+    // usvg scales the parent's size for the absolute keywords too.
+    assert_eq!(
+        font_size("xx-large", 10.0, 0.0),
+        Some(10.0 * 1.2f32.powi(3))
+    );
     assert_eq!(font_size("2em", 10.0, 0.0), Some(20.0));
     assert_eq!(spacing("normal", 10.0, 0.0), 0.0);
     assert_eq!(spacing("-2em", 10.0, 0.0), 20.0);
@@ -2215,4 +2223,17 @@ fn an_inherit_copies_a_relative_length_to_resolve_again() {
         let font = f32::from_bits(survey.context(child).unwrap().font);
         assert_eq!(font, DEFAULT_FONT_SIZE * factor, "{parent}");
     }
+    // usvg scales the parent's size by 1.2 for each step a keyword lies
+    // from `medium`: `large` under 100 is 120, and its copy 144.
+    let text = document(
+        r#"<g font-size="100"><g font-size="large"><g id="c" font-size="inherit"/></g></g>"#,
+    );
+    let document = parsed(&text);
+    let mut survey = surveying(&document);
+    let child = document
+        .descendants()
+        .find(|node| node.attribute("id") == Some("c"))
+        .unwrap();
+    let font = f32::from_bits(survey.context(child).unwrap().font);
+    assert!((font - 144.0).abs() < 1e-3, "{font}");
 }

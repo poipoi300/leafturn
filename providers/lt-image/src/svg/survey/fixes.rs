@@ -26,6 +26,7 @@
 //! into one list of them all.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use lt_format_api::{Limit, ProviderError};
 use resvg::usvg::roxmltree::{Node, NodeId};
@@ -35,6 +36,7 @@ use super::{
     Ancestry, CLIP_PATH, FILL, FILTER, HREF_NANOS, MASK, MAX_DEPTH, MAX_NANOS, Outcome, STROKE,
     Survey, too_big, tree, urls,
 };
+use tree::{Chain, Tree};
 
 /// Nanoseconds usvg takes per element of its tree on one of these walks:
 /// a pattern of 200 links to a group of 1,000 elements took 7 ms a pass in
@@ -113,7 +115,8 @@ type Key = (NodeId, bool, bool, bool, Option<(At, bool)>, At);
 
 /// One walk's state: what each element with an id holds, by where it lies,
 /// the targets of `use` elements being copied, what each element holds in
-/// place by property, with what it hands its children, and the times an
+/// place by property, with what it hands its children, the same for the
+/// elements above a span of copied text, by copy, and the times an
 /// element's filter list names an id.
 struct Walk<'a> {
     property: usize,
@@ -121,6 +124,7 @@ struct Walk<'a> {
     known: HashMap<Key, Within>,
     open: HashSet<NodeId>,
     placed: HashMap<(NodeId, usize), (Resolved<'a>, Resolved<'a>)>,
+    copied: HashMap<(NodeId, usize), (Resolved<'a>, Resolved<'a>)>,
     named: HashMap<(NodeId, At), u64>,
 }
 
@@ -172,6 +176,7 @@ impl<'a, 'input> Survey<'a, 'input> {
                 known: HashMap::new(),
                 open: HashSet::new(),
                 placed: HashMap::new(),
+                copied: HashMap::new(),
                 named: HashMap::new(),
             };
             let place = Place {
@@ -335,22 +340,52 @@ impl<'a, 'input> Survey<'a, 'input> {
         own.walk = own
             .walk
             .saturating_add((value.len() as u64).saturating_mul(HREF_NANOS));
-        let Some(linked) = urls(value).next().and_then(|id| self.link(id)) else {
+        let Some((id, linked)) = urls(value).next().and_then(|id| Some((id, self.link(id)?)))
+        else {
             return Ok((own, resolved));
         };
         if linked.has_tag_name(walk.kind) {
             own.back = 1;
         }
         if follow {
-            let around = self.placed_context(walk, linked, walk.property)?;
-            let place = Place {
-                textual: false,
-                follow: false,
-                copy: false,
-                parent: linked
-                    .parent_element()
-                    .and_then(|parent| tree::attribute(parent, "id"))
-                    .unwrap_or_default(),
+            let (around, place) = match self.tree.copied.get(id).cloned() {
+                // A span of copied text inherits through the `use` that
+                // copies it. Its parent there, a span too, keeps its id,
+                // unless it is the `text` element.
+                Some(chain) => {
+                    let around = match Tree::copy_parent(linked, &chain) {
+                        Some((parent, Some(copy))) => {
+                            self.in_copy(walk, parent, &copy, walk.property)?.1
+                        }
+                        Some((parent, None)) => self.placed(walk, parent, walk.property)?.1,
+                        None => None,
+                    };
+                    let parent = linked
+                        .parent_element()
+                        .filter(|parent| !parent.has_tag_name("text"))
+                        .and_then(|parent| tree::attribute(parent, "id"))
+                        .unwrap_or_default();
+                    let place = Place {
+                        textual: true,
+                        follow: false,
+                        copy: true,
+                        parent,
+                    };
+                    (around, place)
+                }
+                None => {
+                    let around = self.placed_context(walk, linked, walk.property)?;
+                    let place = Place {
+                        textual: false,
+                        follow: false,
+                        copy: false,
+                        parent: linked
+                            .parent_element()
+                            .and_then(|parent| tree::attribute(parent, "id"))
+                            .unwrap_or_default(),
+                    };
+                    (around, place)
+                }
             };
             let named = self.within(walk, linked, place, around, depth + 1)?;
             own.linked_walk = named.walk;
@@ -438,6 +473,49 @@ impl<'a, 'input> Survey<'a, 'input> {
         }
     }
 
+    /// The value `property` holds on `node` within the copy `chain` makes,
+    /// and what `inherit` resolves to in its children: as [`Self::placed`],
+    /// through the `use` elements that make the copy.
+    fn in_copy(
+        &mut self,
+        walk: &mut Walk<'a>,
+        node: Node<'a, 'input>,
+        chain: &Rc<Chain<'a, 'input>>,
+        property: usize,
+    ) -> Result<(Resolved<'a>, Resolved<'a>), ProviderError> {
+        let mut path = Vec::new();
+        let mut around = None;
+        let mut next = Some((node, Some(Rc::clone(chain))));
+        while let Some((element, copy)) = next {
+            let Some(copy) = copy else {
+                // The `use` in place that makes the outermost copy.
+                around = self.placed(walk, element, property)?.1;
+                break;
+            };
+            let key = (element.id(), Rc::as_ptr(&copy) as usize);
+            if let Some(&(_, handed)) = walk.copied.get(&key) {
+                around = handed;
+                break;
+            }
+            if path.len() > MAX_DEPTH {
+                return Err(too_big());
+            }
+            next = Tree::copy_parent(element, &copy);
+            path.push((element, key));
+        }
+        for (element, key) in path.into_iter().rev() {
+            let value = self.value(element, property, around)?;
+            let handed = if inherited(property) {
+                value.or(around)
+            } else {
+                value
+            };
+            walk.copied.insert(key, (value, handed));
+            around = handed;
+        }
+        Ok(walk.copied[&(node.id(), Rc::as_ptr(chain) as usize)])
+    }
+
     /// For the `feImage` element `node`, whose parent in usvg's tree has
     /// the id `parent`: the time usvg takes to resolve its link and read the
     /// filter list of what it names, and the times it gathers that
@@ -451,8 +529,12 @@ impl<'a, 'input> Survey<'a, 'input> {
         let link = tree::attribute(node, "href").map_or(0, str::len) as u64;
         let mut nanos = link.saturating_mul(HREF_NANOS);
         let mut gathered = 0;
-        if let Some(linked) = tree::href(node).and_then(|id| self.link(id))
-            && let Some((list, _)) = self.placed_value(walk, linked, FILTER)?
+        if let Some(id) = tree::href(node)
+            && let Some(linked) = self.link(id)
+            && let Some((list, _)) = match self.tree.copied.get(id).cloned() {
+                Some(chain) => self.in_copy(walk, linked, &chain, FILTER)?.0,
+                None => self.placed_value(walk, linked, FILTER)?,
+            }
         {
             nanos = nanos.saturating_add((list.len() as u64).saturating_mul(FILTER_LIST_NANOS));
             gathered = *walk

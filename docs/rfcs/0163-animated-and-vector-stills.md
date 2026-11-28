@@ -371,7 +371,11 @@ namespaces took 24.8 s. After parsing, `survey` prices what usvg's conversion
 would hold, and refuses the document as soon as the count passes the credit:
 
 - **Copies.** A `use` copies what it names, and usvg parses the copy again.
-  A marker copies its content at every vertex of every shape that names it.
+  A marker copies its content at every vertex of every shape that names it,
+  and copies the shape's paint too where its content paints with
+  `context-fill` or `context-stroke`, declared within it or inherited from
+  its ancestors, by an attribute, a rule or `style`: a marker inheriting it
+  from a group had held 246.6 MB against 16.9 MB.
   A gradient or pattern copies its content for each shape it paints, and a
   clip path, mask or filter is converted again for each element it serves.
   Text may copy a paint for each glyph.
@@ -461,15 +465,32 @@ would hold, and refuses the document as soon as the count passes the credit:
   dropped link makes its price depend on where. Each filter function
   builds a filter, at 512 bytes and 1,024 ns each: 30 copies of an
   element with 5,000 `invert()` had held 66.7 MB against 17.2 MB. usvg
-  then collects its tree's clip paths, masks, filters, linear and radial
-  gradients and patterns into a list of each kind, comparing each with
-  every one before it, at 2 ns a pair; the survey counts every one
+  builds every filter of a list up to a value it cannot parse, then drops
+  them all: the survey prices the time each copy takes to build them, and
+  the largest such list as held while its element converts, but collects
+  none of them. Before, 30 copies of 100,000 `invert()` and a bad value
+  had held 44.3 MB against 24.8 MB. usvg then collects its tree's clip
+  paths, masks, filters, linear and radial gradients and patterns into a
+  list of each kind, comparing each one its tree holds with those
+  collected before it, at 2 ns a pair; the survey counts every one
   conversion builds, a shared one too: 120,000 filter functions took
   14.1 s. usvg gives every path an `objectBoundingBox` paint server
   paints its own copy, and copies the paint servers within a pattern's
   content for each, but not its clip paths, masks and filters, which the
   copies share: 40,000 rects filled with one gradient took 1.6 s more
-  than with a color, 0.85 ns a pair. What a priced copy, marker,
+  than with a color, 0.85 ns a pair. A shared one is not collected again,
+  but each copy holding it still compares it with the list: the survey
+  counts, of each kind, the distinct ones and the visits, and charges
+  half the distinct ones for each visit. 80 filters within a pattern
+  1,800 rects paint, after 50,000 others, had run past 15 s. usvg
+  collects a clip path's or mask's own clip path or mask beside it, and
+  makes a clip path of its own, 1,024 bytes, for the viewport of a nested
+  `svg` sized by itself or its `use`, a `symbol` a `use` copies, unless
+  either overflows, a marker that does not overflow, once for each shape
+  and visited at each vertex, and an image whose aspect slices it.
+  Uncounted, 37,000 rects clipped by a clip path clipped in turn took
+  6.71 s, and 55,000 copied viewports opened in 3.9 s; 110,000 had held
+  141.89 MiB against 128 MiB. What a priced copy, marker,
   resource or list builds is counted again wherever its price is reused,
   as many times as its bytes are: 1,000 copies of a group with 100
   filter functions, and a pattern of 50 rects filled and stroked with a
@@ -480,7 +501,9 @@ would hold, and refuses the document as soon as the count passes the credit:
   279 MB against 128 MiB. An inherited font size, stroke width or spacing
   is copied as written and resolves again at the element, as usvg's
   copy does: `font-size="inherit"` under `200%` is four times its
-  grandparent's.
+  grandparent's. usvg scales the parent's font size by 1.2 for each step
+  a named size lies from `medium`, the absolute ones too: `large` and
+  then `inherit` under `100px` is 144px.
 - **Recursive resources.** Once its tree is built, usvg breaks fills and
   strokes into patterns, and clip paths, masks and filters into their own
   kind, that lead back. For each, it walks every element of the tree for
@@ -533,7 +556,20 @@ would hold, and refuses the document as soon as the count passes the credit:
     drops its ids. The spans of copied text (`tspan`, `a`, `tref` and
     `textPath`) keep theirs, where the `use` in place that copies them
     lies, and the last of an id in usvg's tree order stands: an `feImage`
-    linking to such a span had held 50.6 MB against 18.1 MB. A `use` or
+    linking to such a span had held 50.6 MB against 18.1 MB. usvg skips a
+    `use` naming itself, or whose target holds anywhere in its XML, within
+    `metadata` too, a `use` naming the target or that `use`; the survey
+    skips it too before it links a span. Copied, such a span had hidden
+    the pattern 1,200 rects paint, holding 148.27 MiB against 17.3 MB, and
+    a template loop that hung usvg. What a copy holds then depends only on
+    its target, so the links are found in one walk of usvg's tree from its
+    end, each target copied once: listing every target's spans had kept
+    6,000,000 for a chain of 300 targets ending in 20,000 spans. A span
+    linked this way inherits through the `use` elements that copy it, as
+    usvg's copy does: read where the XML holds it, a filter list 1,000
+    `feImage` elements inherited had held 192.38 MiB against 18.2 MB, and
+    10,000 spans inheriting a link back to a pattern opened in 10 s. A
+    `use` or
     `tref` takes the first element of the XML. The ids `feImage` elements
     are compared with are read in the namespaces usvg copies, and a walk
     in a copy is kept apart from one in place.
@@ -625,7 +661,9 @@ The survey's own font reading counts too. Every face is read once for the
 distinct characters of the text usvg may draw, at 16 µs a face and 64 ns a
 character, gathered in a set of every character: a list of the whole
 document's had held 210 MB for 30 MB of `desc`. Without faces nothing is
-gathered. A text
+gathered. Each text node is read once, however many targets of a `tref`
+hold it: 2,000 nested groups named by a `tref` each had read a megabyte
+of text 2,000 times. A text
 element's glyphs are looked up once, however many spans it has. The survey
 looks the names of each distinct `font-family` value up once, in an index
 of the faces' family names, instead of scanning every face for each. It
