@@ -369,12 +369,12 @@ mod tests {
     }
 
     #[test]
-    fn revision_three_cannot_enter_the_revision_four_exchange() {
+    fn revision_four_cannot_enter_the_revision_five_exchange() {
         let mut frame = encode(&HostMessage::Close { session: 1 }).unwrap();
-        assert_eq!(&frame[4..HEADER_BYTES], &[4, 0]);
-        frame[4..HEADER_BYTES].copy_from_slice(&3_u16.to_le_bytes());
+        assert_eq!(&frame[4..HEADER_BYTES], &[5, 0]);
+        frame[4..HEADER_BYTES].copy_from_slice(&4_u16.to_le_bytes());
         let header = frame[..HEADER_BYTES].try_into().unwrap();
-        assert!(matches!(payload_len(header), Err(WireError::Version(3))));
+        assert!(matches!(payload_len(header), Err(WireError::Version(4))));
     }
 
     #[test]

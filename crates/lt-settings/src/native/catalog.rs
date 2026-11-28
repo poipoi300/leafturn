@@ -95,7 +95,7 @@ impl Page {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Setting {
     /// `Table.Key` in `settings.toml`. The table may be dotted, as
-    /// `Image.Standard` is.
+    /// `Image.Standard` is, and so may the key.
     pub path: &'static str,
     /// The page that shows it.
     pub page: Page,
@@ -242,13 +242,25 @@ impl Setting {
     /// The `settings.toml` table.
     #[must_use]
     pub fn table(&self) -> &'static str {
-        self.path.rsplit_once('.').expect("paths are Table.Key").0
+        self.split().0
     }
 
     /// The key within its table.
     #[must_use]
     pub fn key(&self) -> &'static str {
-        self.path.rsplit_once('.').expect("paths are Table.Key").1
+        self.split().1
+    }
+
+    /// A table may be dotted, as `Image.Standard` is, and so may a key, as
+    /// `CustomBackground.Color` is, so the table is the longest native table
+    /// the path starts with.
+    fn split(&self) -> (&'static str, &'static str) {
+        let path = self.path;
+        schema::TABLES
+            .into_iter()
+            .filter_map(|table| Some((table, path.strip_prefix(table)?.strip_prefix('.')?)))
+            .max_by_key(|(table, _)| table.len())
+            .expect("paths are Table.Key")
     }
 
     /// The current value.
@@ -1608,6 +1620,40 @@ mod tests {
         .refining("Background.BackgroundType", "Black");
         assert_eq!(&built, black);
         assert!(!find("Theme.ThemeType").unwrap().row_matches("charcoal"));
+    }
+
+    #[test]
+    fn dotted_tables_and_dotted_keys_split_at_the_native_table() {
+        let setting = |path| Setting {
+            path,
+            page: Page::Book,
+            label: "",
+            description: "",
+            control: Control::Toggle,
+            neeview: None,
+            refines: None,
+        };
+        for (path, table, key) in [
+            (
+                "Image.Standard.IsAnimatedGifEnabled",
+                "Image.Standard",
+                "IsAnimatedGifEnabled",
+            ),
+            (
+                "Background.CustomBackground.Color",
+                "Background",
+                "CustomBackground.Color",
+            ),
+            ("Slider.IsEnabled", "Slider", "IsEnabled"),
+        ] {
+            assert_eq!((setting(path).table(), setting(path).key()), (table, key));
+        }
+        let unwritten = setting("Image.Standard.IsAnimatedGifEnabled");
+        assert_eq!(
+            unwritten.default_value(),
+            SettingValue::Bool(true),
+            "{unwritten:?}"
+        );
     }
 
     #[test]
