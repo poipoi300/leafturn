@@ -416,7 +416,11 @@ would hold, and refuses the document as soon as the count passes the credit:
   in each kind it builds, each the most of any, checked against the credit
   as the count grows. Priced in the survey's order, a mask converted
   before the `use` whose pattern a pattern within it took had held
-  159.2 MiB against 16.1 MiB.
+  159.2 MiB against 16.1 MiB. Such shapes in a marker are counted so too,
+  besides the marked shape's paint each copy takes: 101 copies of a
+  marker holding a pattern a `use` had cached with another had held
+  156.11 MiB. So is every copy text makes of a paint, each copy's shapes
+  painting with the caller's paint as the first copy's do.
   A gradient or pattern copies its content for each shape it paints, and a
   clip path, mask or filter is converted again for each element it serves.
   Text copies a span's paints into its chunk and its laid-out span, into
@@ -466,7 +470,14 @@ would hold, and refuses the document as soon as the count passes the credit:
   raised at each nested `svg` and each `symbol` a `use` sizes, to its
   view box and its size, which may be a percentage of the viewport around
   or in its own `em`, and in a resource to its caller's; a stroke width
-  or spacing written as a percentage resolves again there. A nested `svg`
+  or spacing written as a percentage resolves again there. The root's
+  viewport is its view box, or without one its size, a percentage of
+  usvg's default 100 and `em` its own font size: 40 rounded rects in a
+  root 10^30 % or 100 em at a font size of 10^28 had held 171.92 MiB
+  against 16 MiB. usvg resolves a percentage against one side of the
+  viewport and the survey against the larger, so a basic shape whose
+  estimated length is past any `f32` is refused rather than taken to draw
+  nothing. A nested `svg`
   10^28 % wide, a symbol a `use` made 10^27 wide and an `svg` 10^7 em
   wide at a font size of 10^20 had each made 20 rounded rects arcs usvg
   took 220 ms to convert, past what the renderer then refused.
@@ -688,8 +699,13 @@ would hold, and refuses the document as soon as the count passes the credit:
   Each length in `em` or `ex` of a filter function, and a shadow without
   a colour, walks every ancestor at every conversion of the list, up to a
   value that fails too: 200 rects inheriting 500 shadows 900 groups down
-  had taken 11 s. A stop of `currentColor` looks for its colour through
-  every ancestor, at 32 ns a level. A rule's walks are counted once for
+  had taken 11 s. usvg makes a `tref` a span holding one text node of the
+  text it copies, resolved the same way: 2,000 of them 950 levels down
+  under 150 shifts of `1em` had taken 9.987 s. A stop of `currentColor`,
+  or of `inherit`, which may copy it from the gradient, looks for its
+  colour through every ancestor, at 32 ns a level: 200 rects of a gradient
+  of no radius, never cached, with 2,000 stops inheriting it 900 levels
+  down, had run past 15 s. A rule's walks are counted once for
   the sheet: scanning a 10 MB declaration for each element it matched
   would read 100 GB. Before, 50,000 rects 900
   groups deep took 9.4 s; 2,000 rects there under a dash list of 100 in
@@ -939,7 +955,13 @@ after many short ones hides none of them. 600 contours each ending after
 5,000 dashes of 0.0001 before one of 10^10 had held 278 MiB against 3 MiB.
 A list whose shortest dash is under 2^-23 of the longest contour, where
 tiny-skia's distance in `f32` stops advancing, is refused as taking too
-long. Bands are as
+long. An offset that starts the pattern partway through a period may
+reach into one more period on each contour, whose dashes are counted too.
+Each dash holds the outline of a lone dash of its pen at the device's
+resolution, its caps included, at 64 bytes a verb (36 measured) and at
+least 512 bytes: round caps 10,000 pixels wide are 68 verbs, and 120,000
+such dashes, though drawn nowhere, had held 279 MiB against 58.7 MiB.
+Bands are as
 tall as the band and its layers allow
 within 32 MiB, beside 96 MiB for the render's tiles, filters, rasters and
 outlines. When the windows below need taller bands, a render takes the
@@ -966,9 +988,24 @@ The last band renders as many rows as the others, past the target's bottom,
 so that every band fits its layers to the same windows. When no band height
 within memory meets these needs, the render is refused for memory rather
 than drawn wrong or left to panic. Coordinates past `i64` saturate in the
-plan's edges and pixel sizes, and a filter region or subregion no `i32`
-rectangle holds is refused for memory: a 117-byte path to 10^20 had
-panicked in a debug build.
+plan's edges and pixel sizes: a 117-byte path to 10^20 had panicked in a
+debug build. resvg rounds a filtered layer's box, its filter regions
+joined, and every region and subregion into `i32` pixels once it has
+moved them to a layer's origin, which lies within five windows of each
+layer around, or to an `feImage`'s subregion, and subtracts one from
+another; so each must lie within 2^29 device pixels of the origin, past
+the subregions of the `feImage` elements around, or the render is refused
+for memory. resvg 0.46 also computes each primitive in `i32` or `f32`
+where large values overflow or stop being finite, and panics, the
+overflows in a debug build: a device deviation, radius, offset or
+displacement scale past 2^29; turbulence with a seed of -2^31, or whose
+noise coordinates at its last octave, or stitching tile doubled for each
+octave, pass `i32`; a gamma transfer of a negative exponent, which raises
+zero to it; and a transfer, colour matrix, arithmetic composite or
+convolution whose coefficients could sum past `f32`. Each is refused for
+memory. An `feImage` fits the layers within it to its region, however
+wide, not to five targets: 50 translucent groups in a region 1,000
+pixels square on a canvas of one had held 194.56 MiB against 27.71 MiB.
 
 resvg renders the whole tree once per band and culls nothing. The second
 walk charges each piece of work once for every band that does it. A row of
@@ -998,6 +1035,7 @@ while other work ran, and rounded up by about half again or more:
 | A filter region's pixel set up; a fixed-work primitive's pixel | 16; 64 |
 | A Gaussian blur's pixel, as box blurs or as the IIR filter below a deviation of 2 | 128; 768 |
 | Per pixel: each merge input, turbulence octave, morphology cell, kernel cell | 32, 64, 9, 3 |
+| Per pixel: each step wrapping a kernel cell left of or above the region back into it, a width or height at a time | 2 |
 
 tiny-skia's anti-aliasing walks each edge four times a row. A span
 narrower than a pixel does not advance the run search's start, so a row of

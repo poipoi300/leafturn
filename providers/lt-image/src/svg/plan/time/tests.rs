@@ -54,7 +54,8 @@ fn passes_count_the_rows_columns_and_renders_each_draws() {
             renders: 5,
             depth: 0,
             whole: None,
-            cols: 100
+            cols: 100,
+            window: None
         }
     );
     // Straight in the bands, each row of the target is drawn once.
@@ -76,7 +77,8 @@ fn passes_count_the_rows_columns_and_renders_each_draws() {
             renders: 3,
             depth: 1,
             whole: None,
-            cols: 40
+            cols: 40,
+            window: None
         }
     );
     assert_eq!(inside.rows(BANDS, 0, 100), 3 * 50);

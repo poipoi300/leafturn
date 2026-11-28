@@ -2255,3 +2255,202 @@ fn a_rule_is_read_for_its_walks_once_however_many_elements_it_matches() {
         Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
     );
 }
+
+/// Opens `svg` and renders it whole.
+fn opened_and_rendered(svg: &str) -> Result<(), ProviderError> {
+    let mut session = open(svg)?;
+    render(session.as_mut(), DecodeTarget::Full).map(|_| ())
+}
+
+/// Filters whose values resvg computes past `i32` or into infinities.
+fn extreme_filters() -> Vec<String> {
+    let filtered = |filter: &str, primitive: &str| {
+        svg_of(&format!(
+            r##"<filter id="f" {filter}>{primitive}</filter><rect width="10" height="10" fill="white" filter="url(#f)"/>"##
+        ))
+    };
+    let user = r#"filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="-1000" y="0" width="2000" height="10""#;
+    let far = r#"filterUnits="userSpaceOnUse" x="-1500000000" y="0" width="1000" height="10""#;
+    let documents = [
+        // Two filters far apart join into a layer past `i32`.
+        svg_of(&format!(
+            r##"<filter id="a" {far}><feFlood/></filter><filter id="b" filterUnits="userSpaceOnUse" x="1500000000" y="0" width="1000" height="10"><feFlood/></filter><rect width="1" height="1" filter="url(#a) url(#b)"/>"##
+        )),
+        // A subregion moved to the region's origin.
+        filtered(
+            user,
+            r#"<feFlood x="2147483008" y="0" width="512" height="10"/>"#,
+        ),
+        filtered("", r#"<feGaussianBlur stdDeviation="1e20"/>"#),
+        filtered("", r#"<feMorphology radius="3e9"/>"#),
+        filtered("", r#"<feOffset dx="3e9"/>"#),
+        filtered("", r#"<feTurbulence seed="-2147483648"/>"#),
+        filtered(
+            "",
+            r#"<feTurbulence baseFrequency="0.1" numOctaves="35" stitchTiles="stitch"/>"#,
+        ),
+        filtered("", r#"<feTurbulence baseFrequency="1e10"/>"#),
+        filtered(
+            "",
+            r#"<feComponentTransfer><feFuncR type="gamma" exponent="-1"/></feComponentTransfer>"#,
+        ),
+        filtered(
+            "",
+            r#"<feComponentTransfer><feFuncA type="linear" slope="3e38" intercept="3e38"/></feComponentTransfer>"#,
+        ),
+        filtered(
+            "",
+            r#"<feColorMatrix values="3e38 3e38 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0"/>"#,
+        ),
+        filtered(
+            "",
+            r#"<feComposite in2="SourceGraphic" operator="arithmetic" k1="3e38" k2="3e38"/>"#,
+        ),
+        filtered(
+            "",
+            r#"<feConvolveMatrix order="3" kernelMatrix="1 1 1 1 1 1 1 1 1" divisor="1e-38"/>"#,
+        ),
+    ];
+    documents.into()
+}
+
+#[test]
+fn filter_values_past_what_resvg_computes_are_refused_not_panicked_on() {
+    for svg in extreme_filters() {
+        match opened_and_rendered(&svg) {
+            Ok(()) | Err(ProviderError::LimitExceeded(_)) => {}
+            Err(error) => panic!("{error:?} for {svg}"),
+        }
+    }
+}
+
+#[test]
+fn every_dash_holds_the_outline_of_its_caps() {
+    // Each of 120,000 dashes is cut with two round caps 10,000 pixels
+    // wide, 68 verbs, though none is drawn: 279 MiB.
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><path d="M0 -50000 L240000 -50000" stroke="black" stroke-width="10000" stroke-linecap="round" stroke-dasharray="1 1"/></svg>"#;
+    assert_eq!(
+        opened_and_rendered(svg),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+}
+
+#[test]
+fn an_fe_image_fits_its_layers_to_its_region() {
+    // 50 translucent groups each take a layer of the 1,000 by 1,000 region
+    // the filter renders the image into, on a canvas of one pixel: 195 MiB.
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><defs><g id="k">{}<rect width="1000" height="1000"/>{}</g></defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1000" height="1000"><feImage href="#k"/></filter><rect width="1" height="1" filter="url(#f)"/></svg>"##,
+        r#"<g opacity="0.5">"#.repeat(50),
+        "</g>".repeat(50)
+    );
+    assert_eq!(
+        opened_and_rendered(&svg),
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    );
+}
+
+#[test]
+fn a_wrapping_kernel_counts_every_step_back_into_the_region() {
+    // A region one pixel wide wraps each of 40,000 cells left of it back a
+    // pixel at a time: past 15 s.
+    let kernel = ["0"; 40_000].join(" ");
+    let svg = svg_of(&format!(
+        r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1" height="40"><feConvolveMatrix order="40000 1" targetX="39999" edgeMode="wrap" kernelMatrix="{kernel}"/></filter><rect width="1" height="40" filter="url(#f)"/>"##
+    ));
+    let start = std::time::Instant::now();
+    assert_eq!(
+        opened_and_rendered(&svg),
+        Err(ProviderError::LimitExceeded(Limit::Deadline))
+    );
+    assert!(start.elapsed().as_secs_f64() < 2.0);
+}
+
+#[test]
+fn the_root_viewport_takes_its_own_percentages_and_em() {
+    // Without a view box, the root resolves a percentage against usvg's
+    // default 100 and `em` against its own font size: 40 rounded rects as
+    // wide as 10^30 made usvg hold 171.92 MiB against a 16 MiB credit.
+    let rects = r#"<rect width="100%" height="100%" rx="50%" ry="50%"/>"#.repeat(40);
+    for root in [
+        r#"width="1e30%" height="1e30%""#,
+        r#"font-size="1e28" width="100em" height="100em""#,
+    ] {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {root}>{rects}</svg>"#);
+        assert_eq!(
+            within(2.0, svg),
+            Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+        );
+    }
+}
+
+#[test]
+fn a_percentage_past_the_survey_bound_is_refused_not_dropped() {
+    // usvg resolves the height against the viewport's height of 100, 10^20
+    // and finite, though against the larger side it would not be.
+    let rects = r#"<rect width="100%" height="1e20%" rx="50%" ry="50%"/>"#.repeat(40);
+    let svg = svg_of(&format!(r#"<svg width="1e30" height="100">{rects}</svg>"#));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+    );
+}
+
+#[test]
+fn a_marker_shape_keeps_the_paint_a_cached_pattern_was_converted_with() {
+    // The `use` caches `#p2` holding `#p1`'s 1,500 rects; each of the
+    // marker's 101 copies takes a copy of it, whatever the path paints
+    // with: 156 MiB.
+    let svg = svg_of(&format!(
+        r##"<defs><pattern id="p1">{}</pattern><pattern id="p2"><rect fill="context-fill"/></pattern><g id="u"><rect fill="url(#p2)"/></g><marker id="m"><rect fill="url(#p2)"/></marker></defs><use href="#u" fill="url(#p1)"/><path d="M0 0{}" fill="none" stroke="none" marker-mid="url(#m)"/>"##,
+        "<rect/>".repeat(1500),
+        " L1 1".repeat(100)
+    ));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Memory)))
+    );
+}
+
+#[test]
+fn a_tref_resolves_its_copied_text_through_every_ancestor() {
+    // usvg makes each of 2,000 `tref` elements a span of one text node,
+    // resolved through 950 ancestors and 150 baseline shifts: 9.987 s.
+    let shifted = r#"<tspan baseline-shift="1em">"#.repeat(150);
+    refused_in_time(svg_of(&format!(
+        r##"<defs><text id="s">a</text></defs>{}"##,
+        deep(
+            800,
+            &format!(
+                "<text>{shifted}{}{}</text>",
+                r##"<tref href="#s"/>"##.repeat(2000),
+                "</tspan>".repeat(150)
+            )
+        )
+    )));
+}
+
+#[test]
+fn a_stop_inheriting_current_color_looks_for_it_through_every_ancestor() {
+    // A gradient of no radius comes out a colour, never cached: for each
+    // of 200 rects, each of its 2,000 stops inherits `currentColor` and
+    // looks for the colour through 900 ancestors, past 15 s.
+    let stops: String = (0..2000)
+        .map(|stop| {
+            format!(
+                r#"<stop offset="{}" stop-color="inherit"/>"#,
+                f64::from(stop) / 2000.0
+            )
+        })
+        .collect();
+    refused_in_time(svg_of(&format!(
+        "{}{}",
+        deep(
+            900,
+            &format!(
+                r#"<radialGradient id="g" r="0" stop-color="currentColor">{stops}</radialGradient>"#
+            )
+        ),
+        r##"<rect width="1" height="1" fill="url(#g)"/>"##.repeat(200)
+    )));
+}

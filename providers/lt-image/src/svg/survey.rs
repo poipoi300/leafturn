@@ -1293,9 +1293,9 @@ impl<'a, 'input> Survey<'a, 'input> {
             })
             .collect();
         let current_stops = sheet.rules.iter().any(|rule| {
-            rule.declarations.iter().any(|declaration| {
-                declaration.name == "stop-color" && declaration.value == "currentColor"
-            })
+            rule.declarations
+                .iter()
+                .any(|declaration| declaration.name == "stop-color" && current(declaration.value))
         });
         Self {
             tree,
@@ -1527,10 +1527,20 @@ impl<'a, 'input> Survey<'a, 'input> {
         // Converting a paint once is counted already.
         bytes = bytes.saturating_add(paints.saturating_mul(copies));
         self.spend(painting.saturating_mul(copies - 1))?;
-        self.add_counts(painted, collected - 1);
-        // Every copy of a paint copies what its shapes took for its caller.
-        self.built[DEFERRED] = self.built[DEFERRED]
-            .saturating_add(painted[DEFERRED].saturating_mul(copies.saturating_sub(collected)));
+        // Every copy of a paint holds what its shapes take for their caller:
+        // each shape painting with this element's paint gets a copy, which
+        // the shapes counted are resolved to as the first copy's were.
+        let extra = copies.saturating_sub(1);
+        let mut kept = painted;
+        for slot in [CALLER_FILLS, CALLER_STROKES, DEFERRED] {
+            kept[slot] = 0;
+        }
+        self.add_counts(kept, collected.saturating_sub(1));
+        let before = self.callers();
+        for slot in [CALLER_FILLS, CALLER_STROKES, DEFERRED] {
+            self.built[slot] = self.built[slot].saturating_add(painted[slot].saturating_mul(extra));
+        }
+        self.resolve_callers(before, &inherited, node, depth)?;
         if textual {
             bytes = bytes
                 .saturating_add(self.text(node, &inherited)?)
@@ -1694,6 +1704,12 @@ impl<'a, 'input> Survey<'a, 'input> {
             self.built[standing] = before[slot];
             if let Some(outer) = inherited.context[slot].and_then(symbolic) {
                 self.built[outer] = self.built[outer].saturating_add(shapes);
+                // Within a marker they paint with the marked shape's paint,
+                // unless usvg cached the resource with another caller's.
+                if matches!(outer, MARKED_FILLS | MARKED_STROKES) {
+                    self.built[DEFERRED] = self.built[DEFERRED].saturating_add(shapes);
+                    self.check_callers()?;
+                }
                 continue;
             }
             if let Some(id) = inherited.context[slot] {
@@ -2232,6 +2248,26 @@ impl<'a, 'input> Survey<'a, 'input> {
             }
             let advance =
                 ADVANCE_REACH * font + f32::from_bits(own.letter) + f32::from_bits(own.word);
+            // usvg makes a `tref` a span holding one text node of the text
+            // it copies.
+            if element.has_tag_name("tref")
+                && self.tree.trefs.contains(&element.id())
+                && let Some(copied) = self.copied(element).0
+            {
+                let characters = copied
+                    .descendants()
+                    .filter(Node::is_text)
+                    .filter_map(|node| node.text())
+                    .map(|text| text.chars().count())
+                    .sum::<usize>();
+                if characters > 0 {
+                    carry += 2.0 * characters as f32 * advance;
+                    self.walk(
+                        TEXT_NODE_WALK_NANOS.saturating_add(shifts.saturating_mul(EM_WALK_NANOS)),
+                        level,
+                    )?;
+                }
+            }
             for child in element.children() {
                 if child.is_element() {
                     // Only spans usvg keeps place glyphs: never a `text`
@@ -2341,6 +2377,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         }) {
             self.dropped |= dropped;
             self.add_counts(priced.counts, 1);
+            self.check_callers()?;
             self.replay_transient(priced.transient);
             self.spend(priced.nanos)?;
             self.walk(priced.per_level, self.level)?;
@@ -2568,6 +2605,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             // Converting the marker once is counted already.
             self.spend(marker.nanos.saturating_mul(copies - 1))?;
             self.add_counts(own, copies - 1);
+            self.check_callers()?;
             // Each copy of each such shape gets its own copy of the paint,
             // with the paint servers within it; a paint that stands for an
             // outer marker's or caller's passes them on.
@@ -2686,6 +2724,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         let conditions = self.conditions;
         if let Some(&resource) = self.resources.get(&(node.id(), conditions)) {
             self.add_counts(again(resource.counts, edge), 1);
+            self.check_callers()?;
             self.replay_transient(resource.transient);
             self.spend(resource.nanos)?;
             return Ok(resource);
@@ -2694,6 +2733,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         if let Some(&resource) = self.scoped.get(&(node.id(), edge, around, conditions)) {
             self.dropped = true;
             self.add_counts(again(resource.counts, edge), 1);
+            self.check_callers()?;
             self.replay_transient(resource.transient);
             self.spend(resource.nanos)?;
             return Ok(resource);
@@ -2895,13 +2935,14 @@ impl<'a, 'input> Survey<'a, 'input> {
     }
 
     /// Whether the stop `stop` may cascade a `stop-color` of
-    /// `currentColor`: its attribute, its `style` or a rule says so.
+    /// `currentColor`: its attribute, its `style` or a rule says so, or
+    /// says `inherit`, which usvg resolves from the gradient around.
     fn current_color(&self, stop: Node) -> bool {
         self.current_stops
-            || tree::attribute(stop, "stop-color") == Some("currentColor")
+            || tree::attribute(stop, "stop-color").is_some_and(current)
             || stop.attribute("style").is_some_and(|style| {
                 DeclarationTokenizer::from(style).any(|declaration| {
-                    declaration.name == "stop-color" && declaration.value == "currentColor"
+                    declaration.name == "stop-color" && current(declaration.value)
                 })
             })
     }
@@ -3271,6 +3312,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             // Each copy is parsed and converted again.
             self.dropped |= dropped;
             self.add_counts(instance.counts, 1);
+            self.check_callers()?;
             self.replay_transient(instance.transient);
             self.work(instance.work)?;
             self.spend(instance.nanos)?;
@@ -3959,9 +4001,16 @@ fn placed<'a>(
             let view_box =
                 tree::attribute(node, "viewBox").and_then(|value| ViewBox::from_str(value).ok());
             let symbol = name == "symbol";
+            // The root's percentages take its view box's sides, or usvg's
+            // default size of 100 by 100 without one.
             let side = |index: usize, name: &str, view: f64| {
                 let own = tree::attribute(node, name)
                     .and_then(|value| Length::from_str(value.trim()).ok());
+                let view = if root && view_box.is_none() {
+                    100.0
+                } else {
+                    view
+                };
                 match own {
                     _ if symbol && given[index] > 0.0 => given[index],
                     _ if !symbol && sizing[index] > 0.0 => sizing[index],
@@ -3975,12 +4024,10 @@ fn placed<'a>(
             };
             let views = view_box.map_or((0.0, 0.0), |view_box| (view_box.w, view_box.h));
             let (width, height) = (side(0, "width", views.0), side(1, "height", views.1));
-            // What a nested viewport resolves percentages against: its
-            // view box, or its size, sized as usvg sizes it.
-            if !root {
-                let view = narrow(views.0.abs().max(views.1.abs()));
-                rebase(&mut inherited, percent.max(width).max(height).max(view));
-            }
+            // What a viewport resolves percentages against: its view box, or
+            // its size, sized as usvg sizes it, the root's in its own `em`.
+            let view = narrow(views.0.abs().max(views.1.abs()));
+            rebase(&mut inherited, percent.max(width).max(height).max(view));
             if let Some(view_box) = view_box {
                 // Aligning the view box moves it at most the viewport's size.
                 bound = bound
@@ -3998,6 +4045,12 @@ fn placed<'a>(
     }
     bound.store(&mut inherited);
     inherited
+}
+
+/// Whether a `stop-color` of `value` may be `currentColor` once usvg
+/// resolves it: that, or `inherit`, which may copy it.
+fn current(value: &str) -> bool {
+    matches!(value, "currentColor" | "inherit")
 }
 
 /// The state of usvg's an element inheriting `inherited` converts the

@@ -2730,3 +2730,17 @@ fn a_generated_result_name_skips_the_names_given() {
     // naming it is known, and one naming `result11` takes the last result.
     assert_eq!(payload("result11") - payload("result10"), RESULT_NAME_BYTES);
 }
+
+#[test]
+fn every_copy_of_a_text_paint_resolves_its_callers_paint() {
+    // Without faces, usvg keeps a span's paint in each of its ten chunks,
+    // each a copy of `#p2` whose shape takes a copy of `#p1`.
+    let priced = |fill: &str| {
+        price_of(&format!(
+            r##"<defs><pattern id="p1">{}</pattern><pattern id="p2"><rect fill="context-fill"/></pattern><g id="t"><text fill="url(#p2)" x="0 1 2 3 4 5 6 7 8 9">abcdefghij</text></g></defs><use href="#t" fill="{fill}"/>"##,
+            "<rect/>".repeat(10)
+        ))
+        .unwrap()
+    };
+    assert!(priced("url(#p1)") - priced("none") >= 10 * elements(10));
+}

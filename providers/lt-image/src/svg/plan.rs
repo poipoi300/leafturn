@@ -62,6 +62,10 @@ const FILL_BYTES: u64 = 1024;
 /// tiny-skia's scratch per dash of a straight path, round caps included;
 /// 368 measured.
 const DASH_BYTES: u64 = 512;
+/// tiny-skia's scratch per outline verb of a dash: 120,000 dashes of 68
+/// verbs each, round caps 10,000 pixels wide, held 279 MiB, 36 bytes a
+/// verb.
+const DASH_VERB_BYTES: u64 = 64;
 /// tiny-skia's scratch per dash of a curved path.
 const CURVED_DASH_BYTES: u64 = 4 << 10;
 /// The most dashes tiny-skia makes of a path; past it, it draws none.
@@ -73,6 +77,13 @@ const DASH_STEPS: f32 = (1 << 23) as f32;
 /// Outline verbs tiny-skia strokes each dash into, besides its sides: a
 /// rectangle's corners, or a curve's offset quads and caps.
 const DASH_VERBS: u64 = 16;
+/// The farthest from the origin, in device pixels, a filter's region or a
+/// filtered layer may lie, and the largest device deviation, radius or
+/// offset a primitive may take. resvg rounds them into `i32` pixels after
+/// moving them to a layer's origin, which lies within five windows of
+/// each layer around, or to an `feImage`'s subregion, and adds them to
+/// sizes; past `i32` its rounding or its arithmetic panics.
+const MAX_REACH: f32 = (1u32 << 29) as f32;
 /// The longest miter in half pens: tiny-skia bevels a turn within 1/4096
 /// of reversing, so a miter's half angle is at least 0.65 degrees.
 const MITER_RATIO: f32 = 89.0;
@@ -94,9 +105,9 @@ pub(super) struct Layers {
 }
 
 impl Layers {
-    /// A pixmap of `extent`, as wide as five targets of `width` at most.
-    fn of(extent: Extent, width: u32) -> Self {
-        let row = extent.cols().min(u64::from(width) * 5).saturating_mul(4);
+    /// A pixmap of `extent`, as wide as `window` columns at most.
+    fn of(extent: Extent, window: u64) -> Self {
+        let row = extent.cols().min(window).saturating_mul(4);
         Self {
             area: row.saturating_mul(extent.rows()),
             row,
@@ -239,7 +250,7 @@ impl Plan {
         bands: Bands,
         budget: u64,
     ) -> Result<u64, ProviderError> {
-        let mut walk = Walk::new(bands.width, Some(bands), budget);
+        let mut walk = Walk::new(Some(bands), budget);
         walk.outlines = std::mem::take(&mut self.outlines);
         walk.rasters = std::mem::take(&mut self.rasters);
         let pixels = u64::from(bands.width) * u64::from(bands.rows) * u64::from(bands.count);
@@ -247,7 +258,12 @@ impl Plan {
             .charge(
                 time::RENDER_NANOS.saturating_add(pixels.saturating_mul(time::BAND_PIXEL_NANOS)),
             )
-            .and_then(|()| walk.nodes(root, Scope::band(transform, Pass::banded(bands))));
+            .and_then(|()| {
+                walk.nodes(
+                    root,
+                    Scope::band(transform, Pass::banded(bands), bands.width),
+                )
+            });
         self.outlines = std::mem::take(&mut walk.outlines);
         self.rasters = std::mem::take(&mut walk.rasters);
         timed.map(|_| walk.nanos)
@@ -264,8 +280,11 @@ impl Plan {
 /// for an outline too large to count or an embedded SVG, which parsing
 /// drops.
 pub(super) fn plan(root: &Group, transform: Transform, width: u32) -> Result<Plan, ProviderError> {
-    let mut walk = Walk::new(width, None, u64::MAX);
-    let peak = walk.nodes(root, Scope::band(transform, Pass::banded(Bands::default())))?;
+    let mut walk = Walk::new(None, u64::MAX);
+    let peak = walk.nodes(
+        root,
+        Scope::band(transform, Pass::banded(Bands::default()), width),
+    )?;
     Ok(Plan {
         peak,
         windows: walk.windows,
@@ -385,11 +404,19 @@ struct Scope {
     chain: u64,
     /// How the second walk counts the node's work.
     pass: Pass,
+    /// The most columns resvg gives a layer: five targets in the band and
+    /// a pattern's tile, an `feImage`'s region within it.
+    window: u64,
+    /// How far, in device pixels, the origin resvg draws in may lie from
+    /// the plan's, beyond the layers' own: the subregions of the
+    /// `feImage` elements around.
+    reach: f32,
 }
 
 impl Scope {
-    /// Straight in the band, under `transform`, drawn over `pass`.
-    fn band(transform: Transform, pass: Pass) -> Self {
+    /// Straight in a band `width` wide, under `transform`, drawn over
+    /// `pass`.
+    fn band(transform: Transform, pass: Pass, width: u32) -> Self {
         Self {
             transform,
             frame: Frame::Band,
@@ -398,11 +425,21 @@ impl Scope {
             anchor: None,
             chain: 0,
             pass,
+            window: u64::from(width) * 5,
+            reach: 0.0,
         }
     }
 
-    /// A pixmap rendered whole, its windows starting at its own origin.
-    fn whole(transform: Transform, frame: Frame, pass: Pass) -> Self {
+    /// A pixmap rendered whole within `self`, its windows starting at its
+    /// own origin, `window` columns wide at most and its origin `reach`
+    /// from the plan's.
+    fn whole(
+        self,
+        transform: Transform,
+        frame: Frame,
+        pass: Pass,
+        (window, reach): (u64, f32),
+    ) -> Self {
         Self {
             transform,
             frame,
@@ -411,6 +448,8 @@ impl Scope {
             anchor: None,
             chain: 0,
             pass,
+            window,
+            reach,
         }
     }
 
@@ -431,8 +470,6 @@ impl Scope {
 /// A walk over the tree: the first finds the peak and the windows, the
 /// second, given bands, prices their time.
 struct Walk {
-    /// The target's width.
-    width: u32,
     /// The bands, in the second walk only.
     bands: Option<Bands>,
     /// Nodes visited.
@@ -453,14 +490,14 @@ struct Walk {
     windows: Windows,
     /// The edges of the path being priced.
     edges: time::Edges,
+    /// Outline verbs of a lone dash, by pen and resolution.
+    dash_outlines: HashMap<(u32, bool, u32), u64>,
 }
 
 impl Walk {
-    /// A walk over a target `width` wide, pricing `bands` within `budget`
-    /// nanoseconds when given them.
-    fn new(width: u32, bands: Option<Bands>, budget: u64) -> Self {
+    /// A walk, pricing `bands` within `budget` nanoseconds when given them.
+    fn new(bands: Option<Bands>, budget: u64) -> Self {
         Self {
-            width,
             bands,
             visits: 0,
             stroked: 0,
@@ -471,6 +508,7 @@ impl Walk {
             budget,
             windows: Windows::default(),
             edges: time::Edges::default(),
+            dash_outlines: HashMap::new(),
         }
     }
 
@@ -509,10 +547,7 @@ impl Walk {
         transform: Transform,
     ) -> Result<u64, ProviderError> {
         let res_scale = resolution(transform);
-        let pen = Pen {
-            width: stroke.width().get(),
-            round: stroke.linejoin() == LineJoin::Round || stroke.linecap() == LineCap::Round,
-        };
+        let pen = pen(stroke);
         let key = (
             std::ptr::from_ref(data),
             res_scale.to_bits(),
@@ -555,12 +590,26 @@ impl Walk {
         let curved = data
             .segments()
             .any(|segment| matches!(segment, PathSegment::QuadTo(..) | PathSegment::CubicTo(..)));
-        let each = if curved {
+        let base = if curved {
             CURVED_DASH_BYTES
         } else {
             DASH_BYTES
         };
-        Ok(outline.saturating_add(each.saturating_mul(dashes)))
+        // Wide round caps split into many quads, wherever the dash lies.
+        let caps = self
+            .dash_verbs(stroke, transform)
+            .saturating_mul(DASH_VERB_BYTES);
+        Ok(outline.saturating_add(base.max(caps).saturating_mul(dashes)))
+    }
+
+    /// Outline verbs of a lone straight dash of `stroke` under
+    /// `transform`, its caps included, counted once per pen and resolution.
+    fn dash_verbs(&mut self, stroke: &Stroke, transform: Transform) -> u64 {
+        let (pen, res_scale) = (pen(stroke), resolution(transform));
+        *self
+            .dash_outlines
+            .entry((pen.width.to_bits(), pen.round, res_scale.to_bits()))
+            .or_insert_with(|| stroke::dash_verbs(pen, res_scale))
     }
 
     /// `render::render_nodes`.
@@ -596,9 +645,14 @@ impl Walk {
             return Ok(Peak::default());
         };
         let filtered = !group.filters().is_empty();
+        // resvg rounds a filtered layer's box, its filter regions joined,
+        // with tiny-skia's panicking `to_int_rect`.
+        if filtered {
+            bounded(bbox, scope.reach)?;
+        }
         let extent = Extent::layer(bbox, filtered);
         self.windows_for(group, extent, scope);
-        let layer = Layers::of(extent, self.width);
+        let layer = Layers::of(extent, scope.window);
         let inside = self.layer(extent, scope)?;
         let inner = scope.inside(extent, inside.pass);
         let mut peak = self.nodes(group, inner)?;
@@ -656,7 +710,7 @@ impl Walk {
         };
         let pass = scope.pass;
         let renders = pass.layer_renders(bands, extent.top, extent.bottom);
-        let cols = extent.cols().min(u64::from(bands.width) * 5);
+        let cols = extent.cols().min(scope.window);
         let inner = pass.inside(renders, cols);
         let pixels = cols.saturating_mul(inner.rows(bands, extent.top, extent.bottom));
         let composited = if pass.depth == 0 && pass.whole.is_none() {
@@ -832,10 +886,13 @@ impl Walk {
         let pixels = pass
             .cols(bands, extent.left, extent.right)
             .saturating_mul(pass.rows(bands, extent.top, extent.bottom));
+        let dash_verbs = DASH_VERBS.max(self.dash_verbs(stroke, scope.transform));
         let made = verbs
             .saturating_mul(time::STROKE_NANOS + time::SEGMENT_NANOS)
-            .saturating_add(dashes.saturating_mul(time::DASH_NANOS));
-        let built = verbs.saturating_add(dashes.saturating_mul(DASH_VERBS));
+            .saturating_add(dashes.saturating_mul(
+                time::DASH_NANOS.max(dash_verbs.saturating_mul(time::STROKE_NANOS)),
+            ));
+        let built = verbs.saturating_add(dashes.saturating_mul(dash_verbs));
         self.charge(
             pass.renders
                 .saturating_mul(made)
@@ -957,10 +1014,11 @@ impl Walk {
         let tile = (u64::from(width), u64::from(height));
         let renders = scope.pass.renders;
         self.charge(renders.saturating_mul((tile.0 * tile.1).saturating_mul(time::TILE_NANOS)))?;
-        let content = Scope::whole(
+        let content = scope.whole(
             Transform::from_scale(sx, sy),
             Frame::Tile,
             Pass::whole(renders, tile),
+            (scope.window, scope.reach),
         );
         let content = self.nodes(pattern.root(), content)?;
         Ok(content.and(Peak::bytes(rgba(width, height))))
@@ -1054,12 +1112,18 @@ impl Walk {
         let Some(region) = filter.rect().transform(transform) else {
             return Ok(Peak::default());
         };
-        let region = int_rect(region)?;
-        // resvg cuts every primitive's subregion the same way.
+        let region = bounded(region, scope.reach)?;
+        // resvg cuts every primitive's subregion the same way, moves it to
+        // the region's origin, and computes each primitive in `i32` and
+        // `f32` pixels.
+        let mut subregions = Vec::with_capacity(filter.primitives().len());
         for primitive in filter.primitives() {
-            if let Some(subregion) = primitive.rect().transform(transform) {
-                int_rect(subregion)?;
-            }
+            let subregion = match primitive.rect().transform(transform) {
+                Some(subregion) => Some(bounded(subregion, scope.reach)?),
+                None => None,
+            };
+            computable(primitive.kind(), transform, region)?;
+            subregions.push(subregion);
         }
         // Rounding a shifted layer can add a pixel each way.
         let (width, height) = (
@@ -1074,18 +1138,27 @@ impl Walk {
         // The region is the layer, at most, in every render reaching it.
         let processed = layer_pixels.min(scope.pass.renders.saturating_mul(pixels));
         let mut per_pixel = time::FILTER_NANOS;
-        for primitive in filter.primitives() {
+        for (primitive, subregion) in filter.primitives().iter().zip(subregions) {
             per_pixel = per_pixel.saturating_add(time::primitive_nanos(
                 primitive.kind(),
                 (width, height),
                 (sx, sy),
             ));
             if let filter::Kind::Image(image) = primitive.kind() {
-                // Its layers are clipped to the region, not to the band.
-                let content = Scope::whole(
+                // Its layers are clipped to the region, not to the band,
+                // and drawn from the subregion's origin.
+                #[expect(clippy::cast_precision_loss, reason = "a reach within 2^29")]
+                let offset = subregion.map_or(0.0, |subregion| {
+                    (subregion
+                        .left()
+                        .unsigned_abs()
+                        .max(subregion.top().unsigned_abs())) as f32
+                });
+                let content = scope.whole(
                     Transform::from_scale(sx, sy),
                     Frame::Region,
-                    Pass::whole(scope.pass.renders, (u64::from(width), u64::from(height))),
+                    Pass::region(scope.pass.renders, (u64::from(width), u64::from(height))),
+                    (u64::from(width), scope.reach + offset),
                 );
                 let content = self.nodes(image.root(), content)?;
                 fixed = fixed
@@ -1231,6 +1304,9 @@ struct Nib {
     dash_period: f32,
     /// Dashes a period of the pattern holds.
     period: u64,
+    /// Whether the dash offset starts the pattern partway through a period,
+    /// so that a contour may reach into one more.
+    shifted: bool,
     /// Half the pen in user units, and how they map to the device.
     half: f32,
     transform: Transform,
@@ -1272,6 +1348,10 @@ impl Nib {
             period: stroke
                 .dasharray()
                 .map_or(0, |array| (array.len() / 2) as u64),
+            shifted: shifted(
+                stroke,
+                stroke.dasharray().map_or(0.0, |array| array.iter().sum()),
+            ),
             half: stroke.width().get() / 2.0,
             transform,
         }
@@ -1341,6 +1421,7 @@ impl Nib {
         // Each period, a part of one included, holds all its dashes,
         // however they are spread through it.
         let ends = whole((piece.length / self.dash_period).min(MAX_DASHES))
+            .saturating_add(u64::from(self.shifted && piece.first))
             .saturating_mul(self.period)
             .min(whole(MAX_DASHES))
             .saturating_mul(2);
@@ -1374,6 +1455,14 @@ impl Nib {
             count: ends.saturating_mul(self.cap),
             ..along
         });
+    }
+}
+
+/// What of `stroke` sets the size of its outline.
+fn pen(stroke: &Stroke) -> Pen {
+    Pen {
+        width: stroke.width().get(),
+        round: stroke.linejoin() == LineJoin::Round || stroke.linecap() == LineCap::Round,
     }
 }
 
@@ -1460,12 +1549,18 @@ fn dashes(data: &PathData, stroke: &Stroke) -> Result<u64, ProviderError> {
         .copied()
         .filter(|&interval| interval > 0.0)
         .fold(f32::INFINITY, f32::min);
+    // A pattern its offset starts partway through may begin a contour in
+    // one period and end it in another.
+    let shifted = u64::from(shifted(stroke, period));
     let (mut average, mut count, mut longest) = (0.0f32, 0u64, 0.0f32);
     for contour in contour_lengths(data) {
         #[expect(clippy::cast_precision_loss, reason = "an estimate, as tiny-skia's")]
         let share = contour * pairs as f32 / period;
         average += share;
-        count = count.saturating_add(whole(contour / period).saturating_mul(pairs));
+        if contour > 0.0 {
+            let periods = whole(contour / period).saturating_add(shifted);
+            count = count.saturating_add(periods.saturating_mul(pairs));
+        }
         longest = longest.max(contour);
     }
     if average > MAX_DASHES {
@@ -1475,6 +1570,12 @@ fn dashes(data: &PathData, stroke: &Stroke) -> Result<u64, ProviderError> {
         return Err(ProviderError::LimitExceeded(Limit::Deadline));
     }
     Ok(count)
+}
+
+/// Whether `stroke`'s dash offset starts its pattern of length `period`
+/// partway through a period.
+fn shifted(stroke: &Stroke, period: f32) -> bool {
+    period > 0.0 && stroke.dashoffset().rem_euclid(period) != 0.0
 }
 
 /// A float cast as resvg casts it: saturating, nothing for not a number.
@@ -1683,11 +1784,188 @@ fn rgba(width: u32, height: u32) -> u64 {
 }
 
 /// `rect` in whole pixels as tiny-skia's `to_int_rect` rounds it, which
-/// panics, and resvg with it, for a box past the reach of an `i32`.
+/// panics, and resvg with it, for a box past the reach of an `i32`, once
+/// resvg has moved it as far as `reach` and any layer's origin: within
+/// [`MAX_REACH`] of the origin.
 ///
 /// # Errors
 ///
-/// [`Limit::Memory`] for such a box, larger than anything drawn.
+/// [`Limit::Memory`] for a box farther out, larger than anything drawn.
+fn bounded(rect: NonZeroRect, reach: f32) -> Result<IntRect, ProviderError> {
+    let within = |low: f32, high: f32| low - reach >= -MAX_REACH && high + reach <= MAX_REACH;
+    if !(within(rect.left(), rect.right()) && within(rect.top(), rect.bottom())) {
+        return Err(beyond());
+    }
+    int_rect(rect)
+}
+
+/// A value of the render past what resvg can compute: refused as larger
+/// than anything drawn.
+fn beyond() -> ProviderError {
+    ProviderError::LimitExceeded(Limit::Memory)
+}
+
+/// Refuses a primitive of `kind`, under `transform` over `region`, whose
+/// values resvg 0.46 would compute past `i32` pixels or into a value that
+/// is not finite, where its arithmetic, rounding or assertions panic.
+///
+/// # Errors
+///
+/// [`Limit::Memory`] for such a primitive.
+fn computable(
+    kind: &filter::Kind,
+    transform: Transform,
+    region: IntRect,
+) -> Result<(), ProviderError> {
+    let (sx, sy) = transform.get_scale();
+    // A deviation, radius or offset on the device: a box blur's widths
+    // and a morphology window add to it in `i32`, and an offset image is
+    // placed with `to_int_rect`.
+    let device = |x: f32, y: f32| {
+        let (x, y) = ((x * sx).abs(), (y * sy).abs());
+        if x <= MAX_REACH && y <= MAX_REACH {
+            Ok(())
+        } else {
+            Err(beyond())
+        }
+    };
+    // Sums of values over colours within 0 and 1 stay finite.
+    let finite = |values: &[f32]| {
+        let sum: f64 = values.iter().map(|value| f64::from(value.abs())).sum();
+        if sum <= f64::from(f32::MAX) / 4.0 {
+            Ok(())
+        } else {
+            Err(beyond())
+        }
+    };
+    match kind {
+        filter::Kind::GaussianBlur(blur) => device(blur.std_dev_x().get(), blur.std_dev_y().get()),
+        filter::Kind::DropShadow(shadow) => {
+            device(shadow.std_dev_x().get(), shadow.std_dev_y().get())?;
+            device(shadow.dx(), shadow.dy())
+        }
+        filter::Kind::Offset(offset) => device(offset.dx(), offset.dy()),
+        filter::Kind::Morphology(morphology) => {
+            device(morphology.radius_x().get(), morphology.radius_y().get())
+        }
+        filter::Kind::DisplacementMap(map) => device(map.scale(), map.scale()),
+        filter::Kind::Turbulence(turbulence) => turbulent(turbulence, transform, region),
+        filter::Kind::ComponentTransfer(transfer) => [
+            transfer.func_r(),
+            transfer.func_g(),
+            transfer.func_b(),
+            transfer.func_a(),
+        ]
+        .into_iter()
+        .try_for_each(|function| match function {
+            filter::TransferFunction::Identity | filter::TransferFunction::Discrete(_) => Ok(()),
+            filter::TransferFunction::Table(values) => finite(values),
+            filter::TransferFunction::Linear { slope, intercept } => finite(&[*slope, *intercept]),
+            // Zero to a negative power is infinite.
+            filter::TransferFunction::Gamma {
+                amplitude,
+                exponent,
+                offset,
+            } => {
+                if exponent.is_sign_negative() && *exponent != 0.0 {
+                    return Err(beyond());
+                }
+                finite(&[*amplitude, *offset])
+            }
+        }),
+        filter::Kind::ColorMatrix(matrix) => match matrix.kind() {
+            filter::ColorMatrixKind::Matrix(values) => values.chunks(5).try_for_each(&finite),
+            filter::ColorMatrixKind::Saturate(value) => finite(&[value.get(), value.get()]),
+            _ => Ok(()),
+        },
+        filter::Kind::Composite(composite) => match composite.operator() {
+            filter::CompositeOperator::Arithmetic { k1, k2, k3, k4 } => finite(&[k1, k2, k3, k4]),
+            _ => Ok(()),
+        },
+        // Each output divides the kernel's sum by the divisor and adds the
+        // bias, the alpha's times the bias again.
+        filter::Kind::ConvolveMatrix(convolve) => {
+            let matrix = convolve.matrix();
+            let kernel: f64 = (0..matrix.rows())
+                .flat_map(|row| (0..matrix.columns()).map(move |column| (column, row)))
+                .map(|(column, row)| f64::from(matrix.get(column, row).abs()))
+                .sum();
+            let alpha = kernel / f64::from(convolve.divisor().get().abs())
+                + f64::from(convolve.bias().abs());
+            let colour = alpha * (1.0 + f64::from(convolve.bias().abs()));
+            if colour <= f64::from(f32::MAX) / 4.0 {
+                Ok(())
+            } else {
+                Err(beyond())
+            }
+        }
+        // A surface's normal squared stays finite.
+        filter::Kind::DiffuseLighting(lighting) => device(lighting.surface_scale(), 0.0),
+        filter::Kind::SpecularLighting(lighting) => device(lighting.surface_scale(), 0.0),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses turbulence whose integer lattice resvg would push past `i32`:
+/// a seed it negates, a noise coordinate past the lattice's range at the
+/// last octave, or a stitching tile that doubles past it.
+fn turbulent(
+    turbulence: &filter::Turbulence,
+    transform: Transform,
+    region: IntRect,
+) -> Result<(), ProviderError> {
+    if turbulence.seed() == i32::MIN {
+        return Err(beyond());
+    }
+    let octaves = turbulence.num_octaves();
+    if octaves == 0 {
+        return Ok(());
+    }
+    let (sx, sy) = transform.get_scale();
+    let limit = f64::from(i32::MAX) - 4096.0 - 2.0;
+    let doubled = 2f64.powi(i32::try_from(octaves - 1).unwrap_or(i32::MAX));
+    let axis = |start: i32, size: u32, offset: f32, scale: f32, frequency: f32| {
+        let size = f64::from(size);
+        // One pixel more each way, for how the layer's shift rounds.
+        let from = f64::from(start) - f64::from(offset) - 1.0;
+        let farthest = from.abs().max((from + size + 2.0).abs()) / f64::from(scale.abs());
+        let mut frequency = f64::from(frequency);
+        if turbulence.stitch_tiles() && frequency != 0.0 {
+            // Stitching rounds the frequency to whole tiles, up at most.
+            frequency += 1.0 / size;
+            let width = size * frequency + 0.5;
+            let wrap = size * frequency + 4096.0 + width;
+            if width * doubled * 2.0 > f64::from(i32::MAX)
+                || 2.0 * (4096.0 + (wrap - 4096.0) * doubled) > f64::from(i32::MAX)
+            {
+                return false;
+            }
+        }
+        let reach = farthest * frequency * doubled;
+        reach.is_finite() && reach <= limit
+    };
+    // resvg draws nothing when either scale is nearly zero.
+    if sx.abs() < f32::EPSILON || sy.abs() < f32::EPSILON {
+        return Ok(());
+    }
+    if axis(
+        region.x(),
+        region.width(),
+        transform.tx,
+        sx,
+        turbulence.base_frequency_x().get(),
+    ) && axis(
+        region.y(),
+        region.height(),
+        transform.ty,
+        sy,
+        turbulence.base_frequency_y().get(),
+    ) {
+        Ok(())
+    } else {
+        Err(beyond())
+    }
+}
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,

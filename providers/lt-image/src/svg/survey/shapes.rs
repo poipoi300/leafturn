@@ -67,9 +67,30 @@ pub(super) fn shape(node: Node, font: f32, percent: f32, max_points: u64) -> Sha
             }
             shape
         }
+        _ if unbounded(node, font, percent) => Shape {
+            runaway: true,
+            ..Shape::default()
+        },
         _ => basic(node, font, percent)
             .map_or_else(Shape::default, |(ops, exact)| count(&ops, exact)),
     }
+}
+
+/// Whether a length of a basic shape, in units the survey resolves only as
+/// large as usvg could, comes out larger than any `f32`: usvg resolves a
+/// percentage against one side of its viewport, which may hold the shape
+/// though the survey's bound on both does not, so it is refused rather
+/// than taken to draw nothing.
+fn unbounded(node: Node, font: f32, percent: f32) -> bool {
+    [
+        "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "x1", "y1", "x2", "y2",
+    ]
+    .into_iter()
+    .filter_map(|name| attribute(node, name).and_then(|text| Length::from_str(text).ok()))
+    .any(|length| {
+        !matches!(length.unit, LengthUnit::None | LengthUnit::Px)
+            && !convert(length, font, percent).0.is_finite()
+    })
 }
 
 /// `node`'s path as usvg builds it, none when usvg builds none.

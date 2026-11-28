@@ -41,12 +41,13 @@ fn peak(body: &str, scale: f32) -> Result<Peak, ProviderError> {
 /// Nodes the first walk visits.
 fn visits(body: &str, scale: f32) -> Result<u64, ProviderError> {
     let drawing = tree(body);
-    let mut walk = Walk::new(side(scale), None, u64::MAX);
+    let mut walk = Walk::new(None, u64::MAX);
     walk.nodes(
         drawing.root(),
         Scope::band(
             Transform::from_scale(scale, scale),
             Pass::banded(Bands::default()),
+            side(scale),
         ),
     )?;
     Ok(walk.visits)
@@ -182,10 +183,10 @@ fn strokes_are_counted_at_the_device_resolution_and_huge_curves_refused() {
     let pattern = r#"<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><path d="M0 0 C10 0 10 10 0 10" stroke="red"/></pattern>
         <rect width="9" height="9" fill="url(#p)"/><rect width="9" height="9" fill="url(#p)"/>"#;
     let drawing = tree(pattern);
-    let mut walk = Walk::new(100, None, u64::MAX);
+    let mut walk = Walk::new(None, u64::MAX);
     walk.nodes(
         drawing.root(),
-        Scope::band(Transform::identity(), Pass::banded(Bands::default())),
+        Scope::band(Transform::identity(), Pass::banded(Bands::default()), 100),
     )
     .unwrap();
     assert_eq!((walk.outlines.len(), walk.stroked), (1, 1));
@@ -202,22 +203,22 @@ fn stroking_work_is_bounded() {
     let curves = "C1 1 2 1 3 0 ".repeat(1000);
     let paths = format!(r#"<path d="M0 0 {curves}" stroke="red"/>"#).repeat(5);
     let drawing = tree(&paths);
-    let mut walk = Walk::new(100, None, u64::MAX);
+    let mut walk = Walk::new(None, u64::MAX);
     walk.stroked = MAX_STROKED - 4000;
     assert_eq!(
         walk.nodes(
             drawing.root(),
-            Scope::band(Transform::identity(), Pass::banded(Bands::default()))
+            Scope::band(Transform::identity(), Pass::banded(Bands::default()), 100)
         ),
         Err(ProviderError::LimitExceeded(Limit::Deadline))
     );
     // Tracing edges is bounded the same way.
-    let mut walk = Walk::new(100, Some(Bands::default()), u64::MAX);
+    let mut walk = Walk::new(Some(Bands::default()), u64::MAX);
     walk.traced = MAX_TRACED - 4000;
     assert_eq!(
         walk.nodes(
             drawing.root(),
-            Scope::band(Transform::identity(), Pass::banded(Bands::default()))
+            Scope::band(Transform::identity(), Pass::banded(Bands::default()), 100)
         ),
         Err(ProviderError::LimitExceeded(Limit::Deadline))
     );
@@ -276,8 +277,8 @@ fn layers_are_cut_to_five_bands_and_five_targets() {
         right: 1000,
         bottom: 300,
     };
-    // As wide as five targets of 100 at most, as tall as five bands.
-    let layers = Layers::of(wide, 100);
+    // As wide as its window, five targets of 100 here, as tall as five bands.
+    let layers = Layers::of(wide, 500);
     assert_eq!(
         layers,
         Layers {
@@ -542,7 +543,7 @@ fn filter_primitives_cost_their_measured_time_over_the_region() {
     );
     // A window is never wider than the region.
     more(
-        r#"<feMorphology radius="1e30 1"/>"#,
+        r#"<feMorphology radius="1e6 1"/>"#,
         1.0,
         101 * 2 * time::WINDOW_NANOS,
     );
@@ -909,4 +910,25 @@ fn every_copy_of_an_image_reads_its_raster_once() {
     plan.time(drawing.root(), Transform::identity(), bands, u64::MAX)
         .unwrap();
     assert_eq!(plan.rasters.len(), 1);
+}
+
+#[test]
+fn a_dash_offset_may_start_a_contour_partway_through_a_period() {
+    let dashed = |offset: &str| {
+        let drawing = tree(&format!(
+            r#"<path d="M0 0 L9 0" stroke="red" stroke-dasharray="4 6" stroke-dashoffset="{offset}"/>"#
+        ));
+        let Node::Path(path) = &drawing.root().children()[0] else {
+            panic!("a path");
+        };
+        let stroke = path.stroke().unwrap();
+        (
+            dashes(path.data(), stroke).unwrap(),
+            Nib::of(stroke, Transform::identity()).shifted,
+        )
+    };
+    // Shifted by 2, tiny-skia draws 0 to 2 and 8 to 9 of the line.
+    assert_eq!(dashed("2"), (2, true));
+    assert_eq!(dashed("0"), (1, false));
+    assert_eq!(dashed("-10"), (1, false));
 }

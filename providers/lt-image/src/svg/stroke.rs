@@ -251,6 +251,19 @@ fn measure(points: &[Point]) -> (f32, f32) {
 }
 
 /// Verbs tiny-skia strokes one segment into.
+/// Verbs of the outline tiny-skia strokes a lone straight dash into with
+/// `pen` at `res_scale`: its sides and both caps, a round cap's conics
+/// split into more quads the wider the pen lies on the device.
+pub(super) fn dash_verbs(pen: Pen, res_scale: f32) -> u64 {
+    pen.stroke().map_or(0, |stroke| {
+        stroked(
+            &[Point::zero(), Point::from_xy(1.0, 0.0)],
+            &stroke,
+            res_scale,
+        )
+    })
+}
+
 fn stroked(points: &[Point], stroke: &Stroke, res_scale: f32) -> u64 {
     let mut builder = PathBuilder::new();
     builder.move_to(points[0].x, points[0].y);

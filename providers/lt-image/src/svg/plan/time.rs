@@ -120,6 +120,9 @@ pub(super) const OCTAVE_NANOS: u64 = 64;
 pub(super) const WINDOW_NANOS: u64 = 9;
 /// A pixel of each cell of a convolution kernel: 1.6 to 1.8.
 pub(super) const KERNEL_NANOS: u64 = 3;
+/// A step wrapping a convolution's cell back into the region, an addition
+/// and a comparison.
+const WRAP_NANOS: u64 = 2;
 /// A pixel of a PNG decoded: 4.3 paletted, 8.3 RGBA, 11 at 16 bits and 14
 /// interlaced, on noise.
 pub(super) const PNG_NANOS: u64 = 32;
@@ -181,6 +184,9 @@ pub(super) struct Pass {
     pub whole: Option<(u64, u64)>,
     /// The widest the target is, for the run search.
     pub cols: u64,
+    /// The columns and rows resvg fits a layer within, an `feImage`'s
+    /// region; `None` for five bands, in the bands and a pattern's tile.
+    pub window: Option<(u64, u64)>,
 }
 
 impl Pass {
@@ -191,6 +197,7 @@ impl Pass {
             depth: 0,
             whole: None,
             cols: u64::from(bands.width),
+            window: None,
         }
     }
 
@@ -201,7 +208,22 @@ impl Pass {
             depth: 0,
             whole: Some((cols, rows)),
             cols,
+            window: None,
         }
+    }
+
+    /// An `feImage`'s region of `cols` by `rows` rendered whole `renders`
+    /// times, which fits its layers to itself.
+    pub(super) fn region(renders: u64, (cols, rows): (u64, u64)) -> Self {
+        Self {
+            window: Some((cols, rows)),
+            ..Self::whole(renders, (cols, rows))
+        }
+    }
+
+    /// The most rows a layer's window holds.
+    fn window_rows(self, bands: Bands) -> u64 {
+        self.window.map_or(bands.window(), |(_, rows)| rows)
     }
 
     /// Rows between `top` and `bottom` drawn over every render.
@@ -216,7 +238,9 @@ impl Pass {
             (None, depth) => (depth * 5)
                 .saturating_mul(rows)
                 .min(self.renders.saturating_mul(rows.min(bands.window()))),
-            (Some(_), _) => self.renders.saturating_mul(rows.min(bands.window())),
+            (Some(_), _) => self
+                .renders
+                .saturating_mul(rows.min(self.window_rows(bands))),
         }
     }
 
@@ -228,7 +252,10 @@ impl Pass {
                 left.max(0),
                 right.min(i64::try_from(width).unwrap_or(i64::MAX)),
             ),
-            _ => span(left, right).min(u64::from(bands.width) * 5),
+            _ => span(left, right).min(
+                self.window
+                    .map_or(u64::from(bands.width) * 5, |(cols, _)| cols),
+            ),
         }
     }
 
@@ -274,6 +301,7 @@ impl Pass {
             depth: self.depth + 1,
             whole: self.whole,
             cols,
+            window: self.window,
         }
     }
 }
@@ -316,10 +344,28 @@ pub(super) fn primitive_nanos(
         }
         filter::Kind::ConvolveMatrix(convolve) => {
             let matrix = convolve.matrix();
-            PRIMITIVE_NANOS.saturating_add(
-                (u64::from(matrix.columns()) * u64::from(matrix.rows()))
-                    .saturating_mul(KERNEL_NANOS),
-            )
+            let (columns, rows) = (u64::from(matrix.columns()), u64::from(matrix.rows()));
+            let mut nanos =
+                PRIMITIVE_NANOS.saturating_add((columns * rows).saturating_mul(KERNEL_NANOS));
+            if convolve.edge_mode() == filter::EdgeMode::Wrap {
+                // resvg wraps a cell left of or above the region a width or
+                // height at a time, the column's steps again in every row
+                // of the kernel and the row's in every column. The region
+                // may lie a pixel narrower than priced.
+                let steps = |target: u32, size: u32| {
+                    // The sum of `ceil(d / size)` for `d` from 1 to `target`.
+                    let target = u64::from(target);
+                    let size = u64::from(size.saturating_sub(1).max(1));
+                    let (whole, rest) = (target / size, target % size);
+                    size.saturating_mul(whole.saturating_mul(whole + 1) / 2)
+                        .saturating_add((whole + 1).saturating_mul(rest))
+                };
+                let wrapped = rows
+                    .saturating_mul(steps(matrix.target_x(), width))
+                    .saturating_add(columns.saturating_mul(steps(matrix.target_y(), height)));
+                nanos = nanos.saturating_add(wrapped.saturating_mul(WRAP_NANOS));
+            }
+            nanos
         }
         _ => PRIMITIVE_NANOS,
     }
