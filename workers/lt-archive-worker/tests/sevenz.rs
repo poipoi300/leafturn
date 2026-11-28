@@ -117,6 +117,9 @@ fn opens_7z_and_cb7_books_and_decodes_pngs_in_both_directions() {
         "stored.7z",
         "ppmd.7z",
         "bzip2-solid.7z",
+        "deflate.7z",
+        "bcj-lzma2.7z",
+        "delta-lzma2-solid.7z",
     ] {
         let mut stills = Registry::default();
         stills
@@ -289,4 +292,74 @@ fn encrypted_headers_and_members_return_password_required() {
         session.read_member(2, MEMBER_BYTES),
         Err(ProviderError::PasswordRequired)
     );
+}
+
+#[test]
+fn reads_deflate_and_filter_chains_through_the_confined_worker() {
+    let mut worker = worker();
+    let confinement = worker.stats().confinement;
+    assert!(confinement.no_new_privs && confinement.seccomp && confinement.landlock_abi >= 1);
+
+    let first = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-64-adam7.png");
+    let second = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
+    for (name, access) in [
+        ("deflate.7z", AccessClass::Random),
+        ("bcj-lzma2.7z", AccessClass::Random),
+        ("delta-lzma2-solid.7z", AccessClass::SolidGroup),
+    ] {
+        let source = FileSource::open(&fixture(name)).unwrap();
+        let mut session = worker.open(Box::new(source)).unwrap();
+        let page = session.list(2, 2).unwrap();
+        assert!(page.entries.iter().all(|entry| entry.access == access));
+        // The worker's UTF-8 locale keeps non-ASCII names intact end to end.
+        assert_eq!(page.entries[0].raw_name, "chapter/頁2.png".as_bytes());
+        // Solid archives read forward, backward and repeatedly.
+        for (token, expected) in [
+            (2, first.as_slice()),
+            (3, second.as_slice()),
+            (2, first.as_slice()),
+            (3, second.as_slice()),
+            (3, second.as_slice()),
+            (2, first.as_slice()),
+        ] {
+            let size = u32::try_from(expected.len()).unwrap();
+            assert_eq!(
+                session.read_member(token, size - 1),
+                Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+            );
+            assert_eq!(session.read_member(token, size).unwrap(), expected);
+        }
+    }
+    let stats = worker.stats();
+    assert_eq!((stats.spawns, stats.failures), (1, 0));
+}
+
+#[test]
+fn leaves_bcj2_with_an_lzma2_stream_unsupported() {
+    // libarchive buffers every BCJ2 side stream in full, so only the native
+    // decoder, which bounds each stream, reads BCJ2.
+    let mut worker = worker();
+    let source = FileSource::open(&fixture("bcj2-lzma2.7z")).unwrap();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    assert_eq!(
+        session.read_member(0, MEMBER_BYTES),
+        Err(ProviderError::Unsupported)
+    );
+}
+
+#[test]
+fn rejects_filtered_lzma2_dictionaries_over_the_memory_limit() {
+    let mut worker = worker();
+    let source = FileSource::open(&fixture("bcj-lzma2-large-dictionary.7z")).unwrap();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    for token in [2, 3] {
+        assert_eq!(
+            session.read_member(token, MEMBER_BYTES),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        );
+    }
+    // The worker survives the rejection and still serves other archives.
+    let source = FileSource::open(&fixture("bcj-lzma2.7z")).unwrap();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    assert!(session.read_member(3, MEMBER_BYTES).is_ok());
 }

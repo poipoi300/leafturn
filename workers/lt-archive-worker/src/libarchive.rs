@@ -1,4 +1,4 @@
-//! Narrow, read-only libarchive bindings for RAR, TAR, LHA and streamed ZIP.
+//! Narrow, read-only libarchive bindings for RAR, TAR, LHA, 7z and streamed ZIP.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::NonNull;
@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn archive_read_support_format_rar5(archive: *mut Archive) -> c_int;
     fn archive_read_support_format_tar(archive: *mut Archive) -> c_int;
     fn archive_read_support_format_lha(archive: *mut Archive) -> c_int;
+    fn archive_read_support_format_7zip(archive: *mut Archive) -> c_int;
     fn archive_read_support_format_zip_streamable(archive: *mut Archive) -> c_int;
     fn archive_read_set_seek_callback(archive: *mut Archive, seek: Seek) -> c_int;
     fn archive_read_open2(
@@ -120,6 +121,30 @@ unsafe extern "C" fn seek(_: *mut Archive, input: *mut c_void, offset: i64, when
     position
 }
 
+/// Sorts libarchive's 7z failures, which carry only a message, into the
+/// worker's typed errors.
+fn sevenzip_error(message: String) -> ProviderError {
+    if message.starts_with("Crypto codec not supported") || message.contains(" is encrypted") {
+        ProviderError::PasswordRequired
+    } else if message.starts_with("Truncated 7") {
+        ProviderError::Truncated
+    } else if message.starts_with("No memory")
+        || message.starts_with("Can't allocate")
+        || message.starts_with("Couldn't allocate")
+    {
+        ProviderError::LimitExceeded(Limit::Memory)
+    } else if message.starts_with("Unknown codec ID")
+        || message.starts_with("Unexpected codec ID")
+        || message.starts_with("Unsupported")
+        || message.contains("codec is unsupported")
+        || message.contains("not supported")
+    {
+        ProviderError::Unsupported
+    } else {
+        ProviderError::Corrupt(message)
+    }
+}
+
 /// Which libarchive readers a [`Reader`] enables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -129,6 +154,8 @@ pub(crate) enum Format {
     Tar,
     /// LHA/LZH.
     Lha,
+    /// 7z, for members whose coder chains the native decoder rejects.
+    SevenZip,
     /// ZIP read from its local headers in sequence, without the central directory.
     ZipStream,
 }
@@ -190,6 +217,7 @@ impl Reader {
                 }
                 Format::Tar => self.check(archive_read_support_format_tar(raw))?,
                 Format::Lha => self.check(archive_read_support_format_lha(raw))?,
+                Format::SevenZip => self.check(archive_read_support_format_7zip(raw))?,
                 Format::ZipStream => self.check(archive_read_support_format_zip_streamable(raw))?,
             }
             self.check(archive_read_set_seek_callback(raw, seek))?;
@@ -292,6 +320,43 @@ impl Reader {
         }
     }
 
+    /// Reads exactly the next `bytes` of the entry, handing each chunk to
+    /// `sink`. No chunk crosses a multiple of `boundary` counted from
+    /// `position`, which advances as bytes arrive, so a failure after some
+    /// data never discards bytes that were already copied: the caller knows
+    /// exactly where the stream stopped. An entry that ends early is truncated.
+    pub fn read_exact_with(
+        &mut self,
+        bytes: u64,
+        position: &mut u64,
+        boundary: u64,
+        mut sink: impl FnMut(&[u8]),
+    ) -> Result<(), ProviderError> {
+        let mut buffer = vec![0; BLOCK_BYTES];
+        let mut remaining = bytes;
+        while remaining != 0 {
+            let request = remaining
+                .min(boundary - *position % boundary)
+                .min(buffer.len() as u64);
+            // SAFETY: the handle is live and the buffer has request writable bytes.
+            let read = unsafe {
+                archive_read_data(
+                    self.raw(),
+                    buffer.as_mut_ptr().cast(),
+                    usize::try_from(request).expect("a chunk fits the buffer"),
+                )
+            };
+            let count = usize::try_from(read).map_err(|_| self.error())?;
+            if count == 0 {
+                return Err(ProviderError::Truncated);
+            }
+            sink(&buffer[..count]);
+            remaining -= count as u64;
+            *position += count as u64;
+        }
+        Ok(())
+    }
+
     fn raw(&self) -> *mut Archive {
         self.archive.expect("reader started").as_ptr()
     }
@@ -324,12 +389,13 @@ impl Reader {
                     .into_owned()
             },
         );
-        // libarchive reports unavailable LHA codecs as a file-format warning.
-        if self.format == Format::Lha && message.starts_with("Unsupported lzh compression method -")
-        {
-            ProviderError::Unsupported
-        } else {
-            ProviderError::Corrupt(message)
+        match self.format {
+            // libarchive reports unavailable LHA codecs as a file-format warning.
+            Format::Lha if message.starts_with("Unsupported lzh compression method -") => {
+                ProviderError::Unsupported
+            }
+            Format::SevenZip => sevenzip_error(message),
+            _ => ProviderError::Corrupt(message),
         }
     }
 
@@ -375,6 +441,59 @@ mod tests {
             assert_eq!(seek(archive, data, -9, libc::SEEK_CUR), -1);
             assert_eq!(seek(archive, data, 0, -1), -1);
             assert_eq!(seek(archive, data, 1, libc::SEEK_SET), 1);
+        }
+    }
+
+    #[test]
+    fn sevenzip_messages_map_to_typed_errors() {
+        for (message, expected) in [
+            (
+                "The file content is encrypted, but currently not supported",
+                ProviderError::PasswordRequired,
+            ),
+            (
+                "Crypto codec not supported yet (ID: 0x6F10701)",
+                ProviderError::PasswordRequired,
+            ),
+            ("Truncated 7-Zip file body", ProviderError::Truncated),
+            (
+                "No memory for 7-Zip decompression",
+                ProviderError::LimitExceeded(Limit::Memory),
+            ),
+            (
+                "Can't allocate 7zip data",
+                ProviderError::LimitExceeded(Limit::Memory),
+            ),
+            (
+                "Couldn't allocate memory",
+                ProviderError::LimitExceeded(Limit::Memory),
+            ),
+            ("Unknown codec ID: 40109", ProviderError::Unsupported),
+            ("Unexpected codec ID: 3", ProviderError::Unsupported),
+            (
+                "Unsupported filter 3030103 for 40108",
+                ProviderError::Unsupported,
+            ),
+            ("LZMA codec is unsupported", ProviderError::Unsupported),
+            ("DEFLATE codec is unsupported", ProviderError::Unsupported),
+            (
+                "The folder is encoded with many filters, but currently not supported",
+                ProviderError::Unsupported,
+            ),
+            (
+                "The file content is compressed twice with chained compressors (Deflate and BZip2), which is not supported",
+                ProviderError::Unsupported,
+            ),
+            (
+                "Unsupported form of BCJ2 streams",
+                ProviderError::Unsupported,
+            ),
+            (
+                "7-Zip bad CRC: 0x1 should be 0x2",
+                ProviderError::Corrupt("7-Zip bad CRC: 0x1 should be 0x2".into()),
+            ),
+        ] {
+            assert_eq!(sevenzip_error(message.into()), expected, "{message}");
         }
     }
 
