@@ -9,7 +9,7 @@
 //! the pointer. It never takes focus and never answers the pointer.
 
 use gpui_kit::{
-    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent,
     ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use lt_input::{Chord, GestureHudState, Outcome};
@@ -101,18 +101,29 @@ impl ReaderView {
     /// Shows, refreshes or hides the overlay for the gesture the router has
     /// in progress. Called wherever input can change it.
     pub(super) fn sync_gesture_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refresh_gesture_hud(window, cx) {
+            cx.notify();
+        }
+    }
+
+    /// [`Self::sync_gesture_hud`] without the redraw, for the frame that is
+    /// already being drawn. Returns whether the overlay changed.
+    pub(super) fn refresh_gesture_hud(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let scene = self.scene(window, cx);
-        // An overlay or loupe mode that took the pointer ends the gesture
-        // for good, not just while it is open.
+        // An overlay, a text field or loupe mode that took the pointer ends
+        // the gesture for good, not just while it holds it.
         self.input.end_gesture_outside_viewer(scene.context);
         let state = self
             .input
             .gesture_hud(scene)
             .filter(|state| !state.strokes.is_empty());
-        if state != self.gesture_hud {
-            self.gesture_hud = state;
-            cx.notify();
-        }
+        let changed = state != self.gesture_hud;
+        self.gesture_hud = state;
+        changed
     }
 
     /// Escape while the overlay shows abandons the gesture, wherever the
@@ -125,7 +136,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         if !event.is_held {
-            self.gesture_escape_held = false;
+            self.escape_spent = false;
         }
         if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
             return;
@@ -133,7 +144,7 @@ impl ReaderView {
         // Repeats of the Escape that cancelled the gesture stay consumed, so
         // none reaches a panel or a repeating binding after the overlay is
         // gone. Another key press ends that.
-        if self.gesture_escape_held && event.is_held {
+        if self.escape_spent && event.is_held {
             cx.stop_propagation();
             return;
         }
@@ -149,10 +160,18 @@ impl ReaderView {
         let scene = self.scene(window, cx);
         let outcome = self.input.key(scene, chord, event.is_held);
         let consumed = !matches!(outcome, Outcome::Captured | Outcome::Unbound);
-        self.gesture_escape_held = matches!(outcome, Outcome::Cancelled);
+        // A repeat can be what cancels it: the repeats after it are spent too.
+        self.escape_spent = matches!(outcome, Outcome::Cancelled | Outcome::Held);
         self.apply_input(outcome, window, cx);
         if consumed {
             cx.stop_propagation();
+        }
+    }
+
+    /// Escape came up: its repeats are over, and the next press is a new one.
+    pub(super) fn gesture_key_up(&mut self, event: &KeyUpEvent) {
+        if event.keystroke.key == "escape" {
+            self.escape_spent = false;
         }
     }
 

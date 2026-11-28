@@ -461,6 +461,19 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
+        // A mouse press sets the window's input modality to the mouse before
+        // it is dispatched, so a left press under touch modality is the one
+        // GPUI synthesizes for a recognised tap, and only that. It is spent
+        // on its release without touching the mouse's state.
+        self.touch_press = button == Button::Left && window.last_input_was_touch();
+        if self.touch_press {
+            let scene = self.scene(window, cx);
+            if scene.context.in_viewer() {
+                self.focus.focus(window, cx);
+                self.pause_slideshow_on_interaction(window, cx);
+            }
+            return;
+        }
         self.drag_pan_remainder = DevicePoint::default();
         let scene = self.scene(window, cx);
         if scene.context.in_viewer() {
@@ -496,14 +509,48 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
+        if button == Button::Left && std::mem::take(&mut self.touch_press) {
+            self.touch_tapped(event, window, cx);
+            return;
+        }
         if self.input.held().contains(button) {
             self.drag_pan_remainder = DevicePoint::default();
         }
         self.loupe.cancel_hold();
         let was_hold = self.loupe.is_hold();
         let scene = self.scene(window, cx);
-        // A touch tap runs its zone's binding, not the mouse's click. The
-        // page area leaves out the toolbar, the slider, the filmstrip and
+        let outcome = self
+            .input
+            .release(scene, button, modifiers(event.modifiers));
+        if was_hold {
+            if !self.input.held().contains(Button::Left) {
+                self.exit_loupe(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.apply_input(outcome, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The release of the press GPUI synthesizes for a recognised touch tap:
+    /// the tap runs its zone's binding. Mouse state is never touched, so a
+    /// physical button held across the tap still clicks when it comes up, and
+    /// the tap's `click_count`, which GPUI raises for quick taps, never makes
+    /// a mouse double click.
+    ///
+    /// GPUI reports a tap only for a finger that stayed within its own touch
+    /// slop, and its synthesized press and release both carry the lift
+    /// position, so the reader cannot measure the press-to-release distance
+    /// itself. Only backends that emit `TouchEvent` reach this: in the GPUI
+    /// this builds on, iOS, the web and Apple's fast backend. Wayland, X11 and
+    /// Windows report a touch screen as emulated mouse clicks, which keep their
+    /// `LeftClick` binding. A native Windows touch tap needs `WM_POINTER`
+    /// support upstream in `gpui-fast-windows`, tracked as a follow-up.
+    fn touch_tapped(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let scene = self.scene(window, cx);
+        // The page area leaves out the toolbar, the slider, the filmstrip and
         // docked panels, so a tap on those is never a zone tap.
         let scale = f64::from(window.scale_factor());
         let page = self.viewport_rect(window);
@@ -513,25 +560,12 @@ impl ReaderView {
             width: page.width() / scale,
             height: page.height() / scale,
         };
-        let outcome = if window.last_input_was_touch() {
-            self.input.release_tap(
-                scene,
-                button,
-                modifiers(event.modifiers),
-                point(event.position),
-                area,
-            )
-        } else {
-            self.input
-                .release(scene, button, modifiers(event.modifiers))
-        };
-        if was_hold {
-            if !self.input.held().contains(Button::Left) {
-                self.exit_loupe(window, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
+        let outcome = self.input.touch_tap(
+            scene,
+            modifiers(window.modifiers()),
+            point(event.position),
+            area,
+        );
         if self.apply_input(outcome, window, cx) {
             cx.stop_propagation();
         }
@@ -545,6 +579,10 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A synthesized touch release away from the page is no tap.
+        if event.button == MouseButton::Left && std::mem::take(&mut self.touch_press) {
+            return;
+        }
         self.loupe.cancel_hold();
         if let Some(button) = button(event.button)
             && self.input.held().contains(button)

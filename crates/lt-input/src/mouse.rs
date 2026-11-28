@@ -70,15 +70,6 @@ impl MouseRecognizer {
         matches!(self.motion, Motion::Pressed(_))
     }
 
-    /// Whether a button pressed and not yet moved has since been released, or
-    /// would be, further than the drag distance from where it went down, on
-    /// either axis. The pointer can jump that far between two events.
-    pub fn strayed(&self, at: Point) -> bool {
-        matches!(self.motion, Motion::Pressed(start)
-            if (at.x - start.x).abs() > self.drag_distance
-                || (at.y - start.y).abs() > self.drag_distance)
-    }
-
     /// A button went down. `click_count` is the system's count of presses in
     /// a row, 1 for an ordinary press. Returns the double click the press
     /// makes, which the caller runs if it is bound and then answers with

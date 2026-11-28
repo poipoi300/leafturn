@@ -406,35 +406,6 @@ impl InputRouter {
 
     /// A button came up over the page.
     pub fn release(&mut self, scene: Scene, button: Button, modifiers: Modifiers) -> Outcome {
-        self.release_at(scene, button, modifiers, None)
-    }
-
-    /// A touch was lifted at `at`, inside the page `area`: the synthesized
-    /// release of a touch tap. A plain primary tap in the viewer is not the
-    /// mouse's click: it runs what the zone [`Self::tap_grid`] puts `at` in is
-    /// bound to, and when nothing is bound to the centre zone, what the
-    /// quarter under it is bound to, as NeeView does. A tap that moved past
-    /// the drag distance between press and release and a tap off the page run
-    /// nothing, and anything that is not a plain primary tap in the normal
-    /// viewer is an ordinary release.
-    pub fn release_tap(
-        &mut self,
-        scene: Scene,
-        button: Button,
-        modifiers: Modifiers,
-        at: Point,
-        area: TapArea,
-    ) -> Outcome {
-        self.release_at(scene, button, modifiers, Some((at, area)))
-    }
-
-    fn release_at(
-        &mut self,
-        scene: Scene,
-        button: Button,
-        modifiers: Modifiers,
-        tap: Option<(Point, TapArea)>,
-    ) -> Outcome {
         if scene.context.in_text() {
             self.mouse.release_elsewhere(button);
             self.mouse_gesture = None;
@@ -444,23 +415,41 @@ impl InputRouter {
             self.mouse.release_elsewhere(button);
             return self.finish_mouse_gesture(scene, drawn);
         }
-        let strayed = tap.is_some_and(|(at, _)| self.mouse.strayed(at));
-        let Some(trigger) = self.mouse.release(button, modifiers) else {
-            return Outcome::Unbound;
-        };
-        let plain = modifiers == Modifiers::default() && trigger.held.is_empty();
-        match tap {
-            Some((at, area))
-                if plain && button == Button::Left && scene.context == Context::Viewer =>
-            {
-                if strayed {
-                    Outcome::Unbound
-                } else {
-                    self.tap_at(scene, at, area)
-                }
-            }
-            _ => self.mouse_binding(scene, trigger, Source::Discrete),
+        match self.mouse.release(button, modifiers) {
+            Some(trigger) => self.mouse_binding(scene, trigger, Source::Discrete),
+            None => Outcome::Unbound,
         }
+    }
+
+    /// A finger was lifted at `at`, inside the page `area`, without moving
+    /// past the touch slop. A tap is not the mouse's click and shares none of
+    /// its state: it never presses, releases or double-clicks a button, so a
+    /// mouse button held while a finger taps still clicks when it comes up.
+    ///
+    /// A plain tap in the normal viewer runs what the zone [`Self::tap_grid`]
+    /// puts `at` in is bound to, and when nothing is bound to the centre zone,
+    /// what the quarter under it is bound to, as NeeView does. It ends a
+    /// waiting key sequence. A tap while a mouse button is held, with a
+    /// modifier down, off the page or in loupe mode runs nothing, and a text
+    /// field takes it.
+    pub fn touch_tap(
+        &mut self,
+        scene: Scene,
+        modifiers: Modifiers,
+        at: Point,
+        area: TapArea,
+    ) -> Outcome {
+        self.pending = None;
+        if scene.context.in_text() {
+            return Outcome::Captured;
+        }
+        if scene.context != Context::Viewer
+            || modifiers != Modifiers::default()
+            || !self.mouse.held().is_empty()
+        {
+            return Outcome::Unbound;
+        }
+        self.tap_at(scene, at, area)
     }
 
     /// The tap in the page `area` at `at`.
@@ -1178,12 +1167,9 @@ mod tests {
             height: 200.0,
         };
         let modifiers = Modifiers::default();
-        let mut tap = |at: Point| {
-            router.press(scene(0), Button::Left, at, modifiers, 1);
-            match router.release_tap(scene(0), Button::Left, modifiers, at, area) {
-                Outcome::Run { invocation, .. } => Some(invocation.id()),
-                _ => None,
-            }
+        let mut tap = |at: Point| match router.touch_tap(scene(0), modifiers, at, area) {
+            Outcome::Run { invocation, .. } => Some(invocation.id()),
+            _ => None,
         };
         // Inside the centre third it wins over the quarter, on either side of
         // the middle, and the quarters outside it are untouched.

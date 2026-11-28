@@ -1823,3 +1823,122 @@ fn a_grid_that_mirrors_follows_the_books_reading_order() {
         assert_eq!(shown(&window), [expected], "{book:?}");
     }
 }
+
+#[test]
+fn a_mouse_press_held_across_a_touch_still_clicks_when_it_comes_up() {
+    // Type A: the mouse's LeftClick turns forward wherever it lands, and a
+    // touch on the right of the page would turn back.
+    for tapped_between in [false, true] {
+        let mut app = TestApp::new();
+        let mut window = open(
+            &mut app,
+            touch_options(ReadOrder::RightToLeft, InputScheme::TypeA),
+        );
+        let right = in_page(&mut window, 0.9, 0.2);
+        window.simulate_mouse_down(right, MouseButton::Left);
+        // A finger lands, and perhaps lifts, while the button is down. The
+        // window's modality is now touch, though the press was the mouse's.
+        if tapped_between {
+            tap(&mut window, right);
+        } else {
+            touch(&mut window, TouchPhase::Started, right);
+        }
+        assert!(window.update(|_, window, _| window.last_input_was_touch()));
+        window.simulate_mouse_up(right, MouseButton::Left);
+        settle(&mut app, &mut window);
+        assert_eq!(
+            shown(&window),
+            [START + 1],
+            "the mouse's own LeftClick ran (tapped between: {tapped_between})"
+        );
+        assert!(window.read(|view, _| view.input.held().is_empty()));
+    }
+}
+
+#[test]
+fn two_quick_touch_taps_are_zone_taps_and_never_a_mouse_double_click() {
+    // A bound LeftDoubleClick turns to the first page. GPUI gives the second
+    // tap a click count of two, which must not reach it.
+    let double = Assignment {
+        trigger: "LeftDoubleClick".parse().unwrap(),
+        argument: None,
+    };
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(
+        Slot {
+            command: CommandId::FirstPage,
+            variant: 0,
+        },
+        vec![double],
+    );
+    let build = |app: &mut TestApp| {
+        open(
+            app,
+            options(
+                ReadOrder::RightToLeft,
+                InputSettings {
+                    reverse_page_move: false,
+                    ..settings(InputScheme::TypeB, PageReadOrder::RightToLeft)
+                },
+                &overrides,
+            ),
+        )
+    };
+    let mut app = TestApp::new();
+    let mut window = build(&mut app);
+    let left = in_page(&mut window, 0.1, 0.2);
+    tap(&mut window, left);
+    tap(&mut window, left);
+    settle(&mut app, &mut window);
+    assert_eq!(
+        shown(&window),
+        [START + 2],
+        "two forward turns, not the first page"
+    );
+
+    // The binding does work for a mouse double click.
+    let mut app = TestApp::new();
+    let mut window = build(&mut app);
+    let at = in_page(&mut window, 0.1, 0.2);
+    window.simulate_mouse_down(at, MouseButton::Left);
+    window.simulate_mouse_up(at, MouseButton::Left);
+    let press = MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    };
+    dispatch_mouse(&mut app, &window, press);
+    window.simulate_mouse_up(at, MouseButton::Left);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [0], "the mouse double click ran FirstPage");
+}
+
+#[test]
+fn a_touch_is_a_tap_within_gpuis_slop_and_a_pan_beyond_it() {
+    // GPUI's recognizer owns the tap-versus-drag decision for touch: its
+    // synthesized press and release both carry the lift position, so the
+    // reader cannot measure a distance of its own. The slop is 8 pixels.
+    for (travel, taps) in [
+        (0.0, true),
+        (5.0, true),
+        (6.0, true),
+        (8.0, true),
+        (9.0, false),
+    ] {
+        let mut app = TestApp::new();
+        let mut window = open(
+            &mut app,
+            touch_options(ReadOrder::RightToLeft, InputScheme::TypeB),
+        );
+        let start = in_page(&mut window, 0.1, 0.2);
+        let end = start + point(px(travel), px(0.0));
+        touch(&mut window, TouchPhase::Started, start);
+        touch(&mut window, TouchPhase::Moved, end);
+        touch(&mut window, TouchPhase::Ended, end);
+        settle(&mut app, &mut window);
+        let expected = if taps { START + 1 } else { START };
+        assert_eq!(shown(&window), [expected], "{travel}px of travel");
+    }
+}

@@ -319,13 +319,9 @@ fn command(outcome: Outcome) -> Option<CommandId> {
     }
 }
 
-/// A touch pressed and lifted at `at`.
+/// A finger lifted at `at`.
 fn tap(router: &mut InputRouter, book: ReadOrder, at: Point) -> Outcome {
-    assert_eq!(
-        router.press(scene(book), Button::Left, at, none(), 1),
-        Outcome::Unbound
-    );
-    router.release_tap(scene(book), Button::Left, none(), at, AREA)
+    router.touch_tap(scene(book), none(), at, AREA)
 }
 
 #[test]
@@ -366,6 +362,33 @@ fn a_touch_tap_runs_its_zone_and_the_mouse_click_keeps_its_binding() {
 }
 
 #[test]
+fn a_tap_while_a_mouse_button_is_down_leaves_the_mouse_click_alone() {
+    let mut router = router();
+    let right = Point { x: 360.0, y: 80.0 };
+    // The mouse presses on the right of the page and a finger taps meanwhile.
+    router.press(scene(RTL), Button::Left, right, none(), 1);
+    assert_eq!(
+        tap(&mut router, RTL, right),
+        Outcome::Unbound,
+        "a chord is in progress"
+    );
+    assert!(
+        router.held().contains(Button::Left),
+        "the press is still down"
+    );
+    // The mouse releases where it pressed: its own LeftClick, not a zone.
+    let click = router.release(scene(RTL), Button::Left, none());
+    assert_eq!(command(click), Some(CommandId::NextPage));
+    assert!(router.held().is_empty());
+    // And a tap leaves no state behind for the mouse to find.
+    assert!(!router.captures_mouse_press());
+    assert_eq!(
+        router.release(scene(RTL), Button::Left, none()),
+        Outcome::Unbound
+    );
+}
+
+#[test]
 fn an_unbound_centre_falls_through_to_the_quarter_under_it() {
     let mut router = router();
     // No preset binds the centre zone, so its taps go to the quarters.
@@ -389,106 +412,47 @@ fn an_unbound_centre_falls_through_to_the_quarter_under_it() {
 }
 
 #[test]
-fn a_touch_that_strayed_past_the_drag_distance_is_no_tap() {
-    let mut router = router();
-    let at = Point { x: 40.0, y: 80.0 };
-    // The pointer jumped between press and release with no move between.
-    for (dx, dy, taps) in [
-        (5.0, 0.0, true),
-        (6.0, 0.0, false),
-        (0.0, -6.0, false),
-        (-5.0, 5.0, true),
-    ] {
-        router.press(scene(RTL), Button::Left, at, none(), 1);
-        let lifted = Point {
-            x: at.x + dx,
-            y: at.y + dy,
-        };
-        let outcome = router.release_tap(scene(RTL), Button::Left, none(), lifted, AREA);
-        assert_eq!(
-            command(outcome).is_some(),
-            taps,
-            "({dx}, {dy}) gave {outcome:?}"
-        );
-        if !taps {
-            assert_eq!(outcome, Outcome::Unbound);
-        }
-        assert!(router.held().is_empty());
-    }
-    // A move past the distance is a drag, and the release after it is none.
-    router.press(scene(RTL), Button::Left, at, none(), 1);
-    let moved = Point {
-        x: at.x + 6.0,
-        ..at
-    };
-    assert!(
-        router
-            .moved(Context::Viewer, moved, none(), Some(Button::Left))
-            .is_some()
-    );
-    assert_eq!(
-        router.release_tap(scene(RTL), Button::Left, none(), moved, AREA),
-        Outcome::Unbound
-    );
-}
-
-#[test]
-fn only_a_plain_primary_touch_on_the_page_taps() {
+fn only_a_plain_touch_on_the_page_in_the_viewer_taps() {
     let mut router = router();
     let left = Point { x: 40.0, y: 80.0 };
     let shift = Modifiers {
         shift: true,
         ..none()
     };
-    // Another button is an ordinary release: the right click is PreviousPage.
-    router.press(scene(RTL), Button::Right, left, none(), 1);
     assert_eq!(
-        command(router.release_tap(scene(RTL), Button::Right, none(), left, AREA)),
-        Some(CommandId::PreviousPage),
-        "a right click keeps its binding"
+        router.touch_tap(scene(RTL), shift, left, AREA),
+        Outcome::Unbound,
+        "a modifier makes it a chord"
     );
-    // A modifier or another held button makes it a chord, not a tap.
-    router.press(scene(RTL), Button::Left, left, shift, 1);
-    assert_eq!(
-        router.release_tap(scene(RTL), Button::Left, shift, left, AREA),
-        Outcome::Unbound
-    );
-    router.press(scene(RTL), Button::Middle, left, none(), 1);
-    router.press(scene(RTL), Button::Left, left, none(), 1);
-    assert_eq!(
-        router.release_tap(scene(RTL), Button::Left, none(), left, AREA),
-        Outcome::Unbound
-    );
-    router.reset();
-    // Text fields take it, and off the page area it is nothing.
+    // Text fields take it, and a loupe does not run a zone.
     let typing = Scene {
         context: Context::TextInput,
         ..scene(RTL)
     };
-    router.press(typing, Button::Left, left, none(), 1);
     assert_eq!(
-        router.release_tap(typing, Button::Left, none(), left, AREA),
+        router.touch_tap(typing, none(), left, AREA),
         Outcome::Captured
     );
-    router.press(scene(RTL), Button::Left, left, none(), 1);
-    let toolbar = Point { x: 40.0, y: 10.0 };
-    assert_eq!(
-        router.release_tap(scene(RTL), Button::Left, none(), toolbar, AREA),
-        Outcome::Unbound
-    );
-    // A tap in loupe mode is an ordinary release, never a zone.
     let loupe = Scene {
         context: Context::ViewerLoupe {
             wheel_scaling: false,
         },
         ..scene(RTL)
     };
-    router.press(loupe, Button::Left, left, none(), 1);
     assert_eq!(
-        command(router.release_tap(loupe, Button::Left, none(), left, AREA)),
-        Some(CommandId::NextPage),
-        "the click's own binding"
+        router.touch_tap(loupe, none(), left, AREA),
+        Outcome::Unbound
     );
+    // Off the page area, such as over the toolbar, it is nothing.
+    let toolbar = Point { x: 40.0, y: 10.0 };
+    assert_eq!(tap(&mut router, RTL, toolbar), Outcome::Unbound);
+    let beyond = Point { x: 401.0, y: 80.0 };
+    assert_eq!(tap(&mut router, RTL, beyond), Outcome::Unbound);
+    // A right press holds a gesture, and a tap beside it does nothing.
+    router.press(scene(RTL), Button::Right, left, none(), 1);
+    assert_eq!(tap(&mut router, RTL, left), Outcome::Unbound);
+    router.reset();
+    assert!(command(tap(&mut router, RTL, left)).is_some());
 }
 
 #[test]

@@ -346,7 +346,7 @@ fn escape_ends_a_waiting_sequence_and_its_repeats_stay_consumed() {
     assert!(window.read(|view, _| view.input.pending().is_none()));
     // Held repeats of that Escape reach no panel and no binding: the capture
     // phase takes them, before anything focused can hear them.
-    assert!(window.read(|view, _| view.gesture_escape_held));
+    assert!(window.read(|view, _| view.escape_spent));
     for _ in 0..3 {
         let result = dispatch_key(&mut app, &window, escape(true));
         assert!(
@@ -356,7 +356,7 @@ fn escape_ends_a_waiting_sequence_and_its_repeats_stay_consumed() {
     }
     // A fresh press is an ordinary key again.
     window.simulate_keystroke("a");
-    assert!(!window.read(|view, _| view.gesture_escape_held));
+    assert!(!window.read(|view, _| view.escape_spent));
     let result = dispatch_key(&mut app, &window, escape(true));
     assert!(result.propagate, "once another key was pressed");
     window.simulate_mouse_up(start(), MouseButton::Right);
@@ -424,4 +424,145 @@ fn rows_say_how_many_longer_gestures_go_on() {
         ]
     );
     assert!(hud.spoken().contains("Releasing runs nothing"));
+}
+
+#[test]
+fn a_tracked_text_field_that_gains_focus_ends_the_gesture_even_if_focus_returns() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    let field = window.update(|view, _, cx| {
+        let field = cx.focus_handle();
+        view.track_text_input(field.clone());
+        field
+    });
+    draw_left(&mut window);
+    window.update(|_, window, cx| field.focus(window, cx));
+    window.draw();
+    assert!(window.update(|view, window, cx| view.scene(window, cx).context.in_text()));
+    assert_eq!(hud(&window), None, "the field took the pointer");
+    // Focus is back on the page before the button comes up.
+    window.update(|view, window, cx| view.focus.focus(window, cx));
+    window.draw();
+    assert!(window.update(|view, window, cx| !view.scene(window, cx).context.in_text()));
+    window.simulate_mouse_up(start() + point(px(-40.0), px(0.0)), MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START], "the stale gesture does not run");
+    assert!(window.read(|view, _| view.input.held().is_empty()));
+}
+
+#[test]
+fn a_direct_loupe_dispatch_ends_the_gesture_for_good() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    draw_left(&mut window);
+    let on = CommandId::LoupeOn.spec().invocation(None).unwrap();
+    // Read inside the call: no frame is drawn between it and the answer.
+    let shown_after = window.update(|view, window, cx| {
+        assert!(view.dispatch_loupe(on, window, cx));
+        view.gesture_hud()
+    });
+    assert!(window.read(|view, _| view.loupe_active()));
+    assert_eq!(shown_after, None);
+    let off = CommandId::LoupeOff.spec().invocation(None).unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_loupe(off, window, cx)));
+    window.simulate_mouse_up(start() + point(px(-40.0), px(0.0)), MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START]);
+}
+
+fn escape_up(app: &mut TestApp, window: &TestAppWindow<ReaderView>) {
+    let event = gpui_kit::KeyUpEvent {
+        keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+    };
+    app.update(|cx| {
+        cx.update_window(window.handle().into(), |_, window, cx| {
+            window.dispatch_event(gpui_kit::InputEvent::to_platform_input(event), cx)
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn an_escape_repeat_that_cancels_the_gesture_spends_the_repeats_after_it() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    draw_left(&mut window);
+    // The cancelling event is itself a repeat, such as an Escape held down
+    // before the gesture was drawn.
+    let result = dispatch_key(&mut app, &window, escape(true));
+    assert!(!result.propagate);
+    window.draw();
+    assert_eq!(hud(&window), None);
+    assert!(window.read(|view, _| view.escape_spent));
+    for _ in 0..3 {
+        let result = dispatch_key(&mut app, &window, escape(true));
+        assert!(!result.propagate, "later repeats are consumed too");
+    }
+    window.simulate_mouse_up(start(), MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START], "nothing ran");
+}
+
+#[test]
+fn escape_coming_up_ends_the_suppression() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    draw_left(&mut window);
+    dispatch_key(&mut app, &window, escape(false));
+    assert!(window.read(|view, _| view.escape_spent));
+    escape_up(&mut app, &window);
+    assert!(
+        !window.read(|view, _| view.escape_spent),
+        "key up clears it"
+    );
+    window.simulate_mouse_up(start(), MouseButton::Right);
+    settle(&mut app, &mut window);
+}
+
+#[test]
+fn losing_the_window_ends_the_suppression_with_the_router() {
+    let mut app = TestApp::new();
+    let mut other = app.open_window(|_, _| gpui_kit::Empty);
+    let mut window = open(&mut app);
+    window.update(|_, window, _| window.activate_window());
+    settle(&mut app, &mut window);
+    draw_left(&mut window);
+    dispatch_key(&mut app, &window, escape(false));
+    assert!(window.read(|view, _| view.escape_spent));
+    other.update(|_, window, _| window.activate_window());
+    settle(&mut app, &mut window);
+    assert!(!window.update(|_, window, _| window.is_window_active()));
+    assert!(!window.read(|view, _| view.escape_spent));
+    // The router forgot the key too, so a repeat is an ordinary key again.
+    assert!(window.read(|view, _| view.input.held().is_empty()));
+}
+
+#[test]
+fn held_repeats_of_a_cancelling_escape_do_not_close_an_inspector_opened_since() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    window.update(|_, window, _| window.activate_window());
+    settle(&mut app, &mut window);
+    draw_left(&mut window);
+    dispatch_key(&mut app, &window, escape(false));
+    window.simulate_mouse_up(start(), MouseButton::Right);
+    settle(&mut app, &mut window);
+    // The inspector opens between two repeats of the same held Escape.
+    let open_inspector = CommandId::BindingInspector.spec().invocation(None).unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_registered(open_inspector, window, cx)));
+    settle(&mut app, &mut window);
+    assert!(window.read(|view, _| view.inspector_open()));
+    for _ in 0..3 {
+        dispatch_key(&mut app, &window, escape(true));
+        window.draw();
+        assert!(
+            window.read(|view, _| view.inspector_open()),
+            "a held repeat of the cancelling Escape closed the inspector"
+        );
+    }
+    // Once it comes up, a new Escape closes it as it always did.
+    escape_up(&mut app, &window);
+    dispatch_key(&mut app, &window, escape(false));
+    settle(&mut app, &mut window);
+    assert!(!window.read(|view, _| view.inspector_open()));
 }

@@ -6,8 +6,9 @@ use std::{
 
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, CursorStyle, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, NavigationDirection, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
+    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, NavigationDirection, ParentElement as _,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
+    px, rgba,
 };
 use lt_command::{Argument, CommandId, InputSettings, Invocation, ToggleMode, TurnDirection};
 use lt_core::{
@@ -991,8 +992,11 @@ pub struct ReaderView {
     /// What the right-button gesture being drawn would do, once it has a
     /// stroke.
     gesture_hud: Option<lt_input::GestureHudState>,
-    /// The Escape that cancelled the gesture may still repeat.
-    gesture_escape_held: bool,
+    /// The Escape that cancelled a gesture may still repeat, and until it comes
+    /// up or another key goes down its repeats belong to nobody.
+    escape_spent: bool,
+    /// The press just dispatched is the one GPUI synthesizes for a touch tap.
+    touch_press: bool,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1309,6 +1313,8 @@ impl ReaderView {
                 }
                 view.forget_inspector_input();
                 view.sync_which_key(window, cx);
+                view.escape_spent = false;
+                view.touch_press = false;
                 view.sync_gesture_hud(window, cx);
                 view.end_drag(window, cx);
             }
@@ -1412,7 +1418,8 @@ impl ReaderView {
             binding_inspector: binding_inspector::Inspector::new(),
             which_key: which_key::WhichKey::default(),
             gesture_hud: None,
-            gesture_escape_held: false,
+            escape_spent: false,
+            touch_press: false,
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
@@ -2567,6 +2574,9 @@ impl gpui_kit::EventEmitter<SpreadShiftChanged> for ReaderView {}
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_maximize(window);
+        // A text field that gained focus, or loupe mode, under a gesture ends
+        // it, even if focus is back on the page before the button comes up.
+        self.refresh_gesture_hud(window, cx);
         // Whether the overlaid slider is up decides what is drawn below.
         self.sync_slider_overlay(window, cx);
         // An open palette ranks its rows by the interface language's names.
@@ -2645,6 +2655,9 @@ impl Render for ReaderView {
                 // it, before the sequence would take it.
                 reader.gesture_key(event, window, cx);
                 reader.sequence_key(event, window, cx);
+            }))
+            .capture_key_up(cx.listener(|reader, event: &KeyUpEvent, _, _| {
+                reader.gesture_key_up(event);
             }))
             .on_key_down(cx.listener(Self::key_down))
             .child(self.slider_pointer_tracker(cx))
