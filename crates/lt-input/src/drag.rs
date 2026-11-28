@@ -441,12 +441,15 @@ impl DragCancel {
 /// How far a drag in the router has got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragPhase {
-    /// The pointer crossed the drag distance. The event carries the move from
-    /// the press.
+    /// The action started. The event carries the move from where its
+    /// [`DragEvent::origin`] is, which is the press when the pointer crossed
+    /// the drag distance, and the pointer itself when the modifiers handed an
+    /// earlier drag over, so that move is zero then.
     Start,
     /// The pointer moved. The event carries the move since the last event.
     Update,
-    /// The button came up and the drag finished.
+    /// The button came up and the drag finished. The event is where it came
+    /// up, and carries the move from the last event.
     End,
     /// The drag was abandoned.
     Cancel(DragCancel),
@@ -459,12 +462,16 @@ pub struct DragEvent {
     pub action: DragActionId,
     /// Which step.
     pub phase: DragPhase,
-    /// Where the button went down.
+    /// Where the action started: where the button went down, or where the
+    /// pointer was when a change of modifiers started this action in a drag
+    /// already running.
     pub origin: Point,
-    /// Where the pointer is. For an end or cancel, where it last was.
+    /// Where the pointer is. For an end, where the button came up, which may
+    /// be somewhere it never moved to. For a cancel, where it last was.
     pub at: Point,
-    /// How far it moved since the previous event, or since the press for the
-    /// start. Zero for an end or cancel.
+    /// How far it moved since the previous event, or since `origin` for the
+    /// start. For an end, how far the release is from the last event. Zero
+    /// for a cancel.
     pub delta: Point,
 }
 
@@ -482,7 +489,7 @@ pub struct ActiveDrag {
     pub action: DragActionId,
     /// The buttons held when it started.
     pub buttons: Buttons,
-    /// Where the button went down.
+    /// Where the action started, as [`DragEvent::origin`].
     pub origin: Point,
     /// Where the pointer was last seen.
     pub last: Point,

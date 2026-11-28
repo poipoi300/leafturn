@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use lt_core::{
     geom::{Point, Rect},
-    pan_zoom::{PanZoom, ViewContext, Zoom},
+    pan_zoom::{PanZoom, ViewContext, ZOOM_LIMITS, Zoom},
     view_transform::{FlipAxis, TransformCenter, TransformPreferences, ViewTransform},
 };
 use lt_input::{DragActionId, DragCancel, DragEvent, DragPhase, mouse::Point as Logical};
@@ -88,15 +88,13 @@ struct Session {
     /// NeeView's `Context.First`, in logical pixels: where the sweep is
     /// measured from. `Scale`, `Angle` and the flips move it.
     first: Logical,
-    /// The zoom centre in device pixels, resolved once when the drag began so
-    /// the radius `Scale` measures and the point the zoom holds still agree.
+    /// The zoom centre in device pixels, resolved once when the drag began. It
+    /// is what the radius `Scale` measures from, and the zoom, which starts
+    /// from the same state each update, resolves it to the same point.
     scale_centre: Point,
     rotate_centre: Point,
     flip_pivot: Point,
     frame: Point,
-    /// The flip the drag has last set, which the flip actions apply to the
-    /// transform the drag began from.
-    flip: Option<bool>,
 }
 
 /// The drag actions' state on the reader.
@@ -118,8 +116,10 @@ impl Transforms {
         self.refresh_geometry();
     }
 
-    /// The zoom `target` from the state a drag began from, about `centre` in
-    /// device pixels, within the zoom limits and the movement constraint.
+    /// The zoom `target` from the state a drag began from, about the
+    /// preferences' scale centre (`pointer` is the cursor in device pixels for
+    /// a cursor-centred one), within the zoom limits and the movement
+    /// constraint.
     /// Every update starts again from `saved`, so the position is rounded
     /// once and does not depend on how finely the pointer's moves arrive.
     fn scale_from(&mut self, saved: (ViewTransform, PanZoom), target: f64, centre: Point) -> bool {
@@ -144,9 +144,12 @@ impl Transforms {
         let (Some(geometry), start) = (self.geometry, self.manual.scale()) else {
             return false;
         };
-        if !target.is_finite() || target <= 0.0 {
+        if target.is_nan() {
             return false;
         }
+        // The limit is on the zoom itself, so a target past it, or none at
+        // all, is the nearest zoom allowed.
+        let target = target.clamp(ZOOM_LIMITS.0, ZOOM_LIMITS.1);
         let (zoom_in, fraction) = if target >= start {
             (true, target / start - 1.0)
         } else {
@@ -279,28 +282,6 @@ impl Transforms {
     }
 }
 
-/// Where `PanZoom` anchors a zoom about `TransformCenter::Auto`: the point of
-/// the view at the same fraction as the content centre has of the range it
-/// can travel. A content that fills the view on an axis has no such range,
-/// and the view's middle stands in, where `PanZoom` keeps its last answer.
-pub(super) fn auto_centre(content: Rect, view: Rect) -> Point {
-    let rate = |content: (f64, f64), view: (f64, f64)| {
-        let half = 0.5 * (content.1 - content.0);
-        let (low, high) = (view.0 + half, view.1 - half);
-        if (high - low).abs() > 0.01 {
-            (0.5 * (content.0 + content.1) - low) / (high - low)
-        } else {
-            0.5
-        }
-    };
-    let x = rate((content.min.x, content.max.x), (view.min.x, view.max.x));
-    let y = rate((content.min.y, content.max.y), (view.min.y, view.max.y));
-    Point::new(
-        view.min.x + view.width() * x,
-        view.min.y + view.height() * y,
-    )
-}
-
 /// Whether `point` is inside `rect`, edges included.
 fn within(rect: &Rect, point: Point) -> bool {
     (rect.min.x..=rect.max.x).contains(&point.x) && (rect.min.y..=rect.max.y).contains(&point.y)
@@ -425,7 +406,7 @@ impl ReaderView {
         let target = transforms.manual.target(frame);
         let scale_centre = match preferences.scale_center {
             TransformCenter::View => geometry.view.center(),
-            TransformCenter::Auto => auto_centre(geometry.content, geometry.view),
+            TransformCenter::Auto => transforms.pan_zoom.auto_zoom_centre(geometry),
             TransformCenter::Target => geometry.content.center(),
             TransformCenter::Cursor => pointer,
         };
@@ -439,7 +420,6 @@ impl ReaderView {
             rotate_centre: preferences.rotate_center.resolve(view, target, pointer),
             flip_pivot: preferences.flip_center.resolve(view, target, pointer),
             frame,
-            flip: None,
         });
         self.pause_slideshow_on_interaction(window, cx);
         self.clear_overlap_cue();
@@ -559,7 +539,6 @@ impl ReaderView {
         } else {
             return false;
         };
-        session.flip = Some(enabled);
         self.transforms.flip_from(
             session.saved,
             axis,

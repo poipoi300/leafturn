@@ -500,7 +500,7 @@ fn changing_the_modifiers_mid_drag_hands_it_to_the_action_they_now_start() {
 }
 
 #[test]
-fn a_modifier_that_starts_nothing_stops_the_drag_and_spends_the_click() {
+fn a_modifier_that_starts_nothing_pauses_the_drag_and_it_resumes_when_the_key_matches_again() {
     let mut router = router();
     router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
     move_with(&mut router, 120.0, 100.0, "", Button::Left);
@@ -510,10 +510,116 @@ fn a_modifier_that_starts_nothing_stops_the_drag_and_spends_the_click() {
         [DragPhase::Start, DragPhase::Cancel(DragCancel::Modifiers)]
     );
     assert_eq!(router.active_drag(), None);
-    move_with(&mut router, 160.0, 100.0, "", Button::Left);
-    assert_eq!(router.take_drag_events(), [], "it does not start again");
+    move_with(&mut router, 150.0, 100.0, "Ctrl+Shift", Button::Left);
+    assert_eq!(router.take_drag_events(), [], "nothing is bound to it");
+    // Letting go of both modifiers starts the pan again from where the
+    // pointer is, as NeeView resolves the key on the next move.
+    move_with(&mut router, 160.0, 90.0, "", Button::Left);
+    let events = router.take_drag_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        (events[0].action, events[0].phase),
+        (DragActionId::Move, DragPhase::Start)
+    );
+    assert_eq!(events[0].origin, at(160.0, 90.0));
+    assert_eq!(events[0].delta, Point::default());
+    move_with(&mut router, 170.0, 90.0, "", Button::Left);
+    assert_eq!(router.take_drag_events()[0].delta, at(10.0, 0.0));
+    // Another action's modifiers can take it up too, from a pause.
+    move_with(&mut router, 170.0, 90.0, "Ctrl+Alt", Button::Left);
+    router.take_drag_events();
+    move_with(&mut router, 175.0, 90.0, "Ctrl", Button::Left);
+    assert_eq!(
+        router.take_drag_events()[0].action,
+        DragActionId::ScaleSlider
+    );
     assert_eq!(
         router.release(scene(), Button::Left, Modifiers::default()),
+        Outcome::Unbound
+    );
+    assert_eq!(phases(&router.take_drag_events()), [DragPhase::End]);
+}
+
+#[test]
+fn a_paused_drag_spends_the_click_and_ends_with_its_buttons_or_context() {
+    let paused = || {
+        let mut router = router();
+        router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+        move_with(&mut router, 120.0, 100.0, "", Button::Left);
+        move_with(&mut router, 130.0, 100.0, "Ctrl+Shift", Button::Left);
+        router.take_drag_events();
+        router
+    };
+    // Released while paused: no click, and the next press is fresh.
+    let mut router = paused();
+    assert_eq!(
+        router.release(scene(), Button::Left, Modifiers::default()),
+        Outcome::Unbound
+    );
+    move_with(&mut router, 190.0, 100.0, "", Button::Left);
+    assert_eq!(router.take_drag_events(), []);
+    // A context that takes the pointer ends the pause for good.
+    let mut router = paused();
+    router.pointer_moved(
+        Context::TextInput,
+        at(140.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Left),
+    );
+    move_with(&mut router, 150.0, 100.0, "", Button::Left);
+    assert_eq!(router.take_drag_events(), []);
+    // So does another button, and losing focus.
+    let mut router = paused();
+    router.press(
+        scene(),
+        Button::Right,
+        at(140.0, 100.0),
+        Modifiers::default(),
+        1,
+    );
+    move_with(&mut router, 150.0, 100.0, "", Button::Left);
+    assert_eq!(router.take_drag_events(), []);
+    let mut router = paused();
+    router.reset();
+    move_with(&mut router, 150.0, 100.0, "", Button::Left);
+    assert_eq!(router.take_drag_events(), []);
+}
+
+#[test]
+fn releasing_a_modifier_before_the_threshold_still_draws_the_gesture() {
+    let mut router = router();
+    // Ctrl+Right is nothing, so no stroke is armed at the press.
+    router.press(scene(), Button::Right, ORIGIN, mods("Ctrl"), 1);
+    assert!(!router.captures_mouse_press());
+    // Ctrl comes up, and the sweep past the threshold is a right drag.
+    router.pointer_moved(
+        Context::Viewer,
+        at(160.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Right),
+    );
+    assert_eq!(router.take_drag_events(), []);
+    assert!(router.captures_mouse_press(), "the gesture has begun");
+    let state = router.gesture_hud(scene()).expect("a stroke");
+    assert_eq!(state.letters(), "R");
+    // The stroke runs what a gesture to the right does.
+    let outcome = router.release(scene(), Button::Right, Modifiers::default());
+    assert!(
+        matches!(outcome, Outcome::Run { .. }),
+        "released as a gesture: {outcome:?}"
+    );
+    // A bound drag key that Ctrl+Right is not stays what it was.
+    let mut router = self::router();
+    router.press(scene(), Button::Right, ORIGIN, mods("Ctrl"), 1);
+    router.pointer_moved(
+        Context::Viewer,
+        at(160.0, 100.0),
+        mods("Ctrl"),
+        Some(Button::Right),
+    );
+    assert!(!router.captures_mouse_press());
+    assert_eq!(
+        router.release(scene(), Button::Right, mods("Ctrl")),
         Outcome::Unbound
     );
 }
@@ -528,6 +634,17 @@ fn escape_cancels_a_drag_with_its_modifiers_still_held_and_repeats_stay_spent() 
     assert_eq!(
         phases(&router.take_drag_events()),
         [DragPhase::Cancel(DragCancel::Escape)]
+    );
+    // Letting go of Ctrl with Escape still held leaves its repeats spent, until
+    // another key goes down.
+    let escape_repeat = |router: &mut InputRouter| router.key(scene(), escape(), true);
+    assert_eq!(escape_repeat(&mut router), Outcome::Held);
+    assert_eq!(escape_repeat(&mut router), Outcome::Held);
+    router.key(scene(), "x".parse().unwrap(), false);
+    assert_ne!(
+        escape_repeat(&mut router),
+        Outcome::Held,
+        "a new key ends it"
     );
     // With no drag, a modified Escape is an ordinary key.
     assert_ne!(

@@ -1204,41 +1204,36 @@ fn changing_modifiers_hands_the_drag_to_the_action_they_now_start() {
     up(&mut window, by(from, 60.0, 0.0), MouseButton::Left);
 }
 
-#[test]
-fn an_auto_scale_centre_is_one_point_for_the_radius_and_the_zoom() {
-    use super::drag_actions::auto_centre;
-    let mut keys = DragKeymap::new();
-    keys.bind(DragActionId::Scale, key("Ctrl+MiddleButton"));
-    let mut app = TestApp::new();
-    let mut window = open_with(&mut app, keys, |options| {
-        options.transforms.scale_center = lt_core::view_transform::TransformCenter::Auto;
-    });
-    let scale = scale_factor(&mut window);
-    let middle = view_centre(&mut window);
-    down(&mut window, middle, MouseButton::Left, NONE);
-    drag(&mut window, by(middle, 60.0, 40.0), MouseButton::Left, NONE);
-    up(&mut window, by(middle, 60.0, 40.0), MouseButton::Left);
-    let before = geometry(&window);
-    let pivot = auto_centre(before.content, before.view);
-    let off = (pivot.x - before.view.center().x).abs() + (pivot.y - before.view.center().y).abs();
-    assert!(off > 1.0, "a panned page puts the pivot off the centre");
+/// A radial scale drag about the auto centre of `window`, which must be
+/// open with that centre. Returns the pivot, in device pixels, and checks that
+/// the zoom measures from it and holds it still.
+fn auto_scale_holds_its_pivot(window: &mut TestAppWindow<ReaderView>) -> lt_core::geom::Point {
+    let scale = scale_factor(window);
+    let before = geometry(window);
+    let pivot = window.read(|view, _| view.transforms.pan_zoom.auto_zoom_centre(before));
+    // Out from the pivot towards the page's middle, off its row.
+    let toward = |pivot: f64, middle: f64| if pivot > middle { -1.0 } else { 1.0 };
+    let centre = before.view.center();
+    let (sx, sy) = (toward(pivot.x, centre.x), toward(pivot.y, centre.y));
     #[allow(clippy::cast_possible_truncation)]
-    let at = |dx: f64| {
+    let at = |radius: f64| {
         point(
-            px((pivot.x / scale + dx) as f32),
-            px((pivot.y / scale) as f32),
+            px((pivot.x / scale + sx * radius) as f32),
+            px((pivot.y / scale + sy * 40.0) as f32),
         )
     };
-    let start = manual(&window).scale();
-    down(&mut window, at(100.0), MouseButton::Middle, ctrl());
-    drag(&mut window, at(200.0), MouseButton::Middle, ctrl());
+    let start = manual(window).scale();
+    down(window, at(100.0), MouseButton::Middle, ctrl());
+    drag(window, at(200.0), MouseButton::Middle, ctrl());
+    let expected = 200.0_f64.hypot(40.0) / 100.0_f64.hypot(40.0);
     assert!(
-        close(manual(&window).scale(), start * 2.0),
-        "twice as far from the pivot is twice the zoom: {}",
-        manual(&window).scale()
+        close(manual(window).scale(), start * expected),
+        "the radius is measured from the pivot: {} against {}",
+        manual(window).scale(),
+        start * expected
     );
     // The pivot is the point the zoom holds still.
-    let content = geometry(&window).content;
+    let content = geometry(window).content;
     let fraction = |point: f64, low: f64, size: f64| (point - low) / size;
     let (u, v) = (
         fraction(pivot.x, before.content.min.x, before.content.width()),
@@ -1250,7 +1245,120 @@ fn an_auto_scale_centre_is_one_point_for_the_radius_and_the_zoom() {
     );
     assert!((landed.0 - pivot.x).abs() <= 1.5, "{landed:?} {pivot:?}");
     assert!((landed.1 - pivot.y).abs() <= 1.5, "{landed:?} {pivot:?}");
-    up(&mut window, at(200.0), MouseButton::Middle);
+    up(window, at(200.0), MouseButton::Middle);
+    pivot
+}
+
+fn auto_keys() -> DragKeymap {
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::Scale, key("Ctrl+MiddleButton"));
+    keys
+}
+
+#[test]
+fn an_auto_scale_centre_is_one_point_for_the_radius_and_the_zoom() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, auto_keys(), |options| {
+        options.transforms.scale_center = lt_core::view_transform::TransformCenter::Auto;
+    });
+    let middle = view_centre(&mut window);
+    down(&mut window, middle, MouseButton::Left, NONE);
+    drag(&mut window, by(middle, 60.0, 40.0), MouseButton::Left, NONE);
+    up(&mut window, by(middle, 60.0, 40.0), MouseButton::Left);
+    let centre = geometry(&window).view.center();
+    let pivot = auto_scale_holds_its_pivot(&mut window);
+    let off = (pivot.x - centre.x).abs() + (pivot.y - centre.y).abs();
+    assert!(off > 1.0, "a panned page puts the pivot off the centre");
+}
+
+#[test]
+fn an_auto_scale_centre_on_an_exact_fit_axis_keeps_the_edge_the_frame_was_placed_at() {
+    use lt_core::pan_zoom::{HorizontalOrigin, VerticalOrigin};
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, auto_keys(), |options| {
+        options.transforms.scale_center = lt_core::view_transform::TransformCenter::Auto;
+        options.transforms.view_horizontal_origin = HorizontalOrigin::Right;
+        options.transforms.view_vertical_origin = VerticalOrigin::Top;
+    });
+    let geometry = geometry(&window);
+    let exact = |content: f64, view: f64| (content - view).abs() < 0.5;
+    assert!(
+        exact(geometry.content.width(), geometry.view.width())
+            || exact(geometry.content.height(), geometry.view.height()),
+        "a fitted page fills the view on one axis: {geometry:?}"
+    );
+    // Nothing has moved the page, so the frame still follows its origin and
+    // that axis has no travel to read the pivot from.
+    let pivot = auto_scale_holds_its_pivot(&mut window);
+    let centre = geometry.view.center();
+    let on_exact_axis_off_centre = (exact(geometry.content.width(), geometry.view.width())
+        && (pivot.x - centre.x).abs() > 1.0)
+        || (exact(geometry.content.height(), geometry.view.height())
+            && (pivot.y - centre.y).abs() > 1.0);
+    assert!(
+        on_exact_axis_off_centre,
+        "the placement edge, not the middle: {pivot:?} in {:?}",
+        geometry.view
+    );
+}
+
+#[test]
+fn a_radial_scale_onto_its_pivot_goes_to_the_smallest_zoom_and_comes_back_out() {
+    let mut keys = DragKeymap::new();
+    keys.bind(DragActionId::Scale, key("Ctrl+MiddleButton"));
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, keys);
+    let start = manual(&window).scale();
+    let middle = view_centre(&mut window);
+    down(
+        &mut window,
+        by(middle, 100.0, 0.0),
+        MouseButton::Middle,
+        ctrl(),
+    );
+    drag(
+        &mut window,
+        by(middle, 50.0, 0.0),
+        MouseButton::Middle,
+        ctrl(),
+    );
+    assert!(close(manual(&window).scale(), start * 0.5));
+    drag(&mut window, middle, MouseButton::Middle, ctrl());
+    assert!(
+        close(manual(&window).scale(), ZOOM_LIMITS.0),
+        "on the pivot is the least zoom, not the starting size: {}",
+        manual(&window).scale()
+    );
+    drag(
+        &mut window,
+        by(middle, 50.0, 0.0),
+        MouseButton::Middle,
+        ctrl(),
+    );
+    assert!(close(manual(&window).scale(), start * 0.5));
+    up(&mut window, by(middle, 50.0, 0.0), MouseButton::Middle);
+}
+
+#[test]
+fn a_quarter_turn_key_in_the_middle_of_a_drag_ends_it_and_keeps_the_turn() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, DragKeymap::new());
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Left, ctrl());
+    drag(&mut window, by(from, 100.0, 0.0), MouseButton::Left, ctrl());
+    let zoomed = manual(&window).scale();
+    assert!(zoomed > 1.0);
+    window.simulate_keystroke("shift-]");
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    let turned = manual(&window);
+    assert_eq!(turned.angle(), 90.0);
+    window.simulate_keystroke("escape");
+    assert_eq!(manual(&window), turned, "Escape keeps the quarter turn");
+    drag(&mut window, by(from, 200.0, 0.0), MouseButton::Left, ctrl());
+    assert_eq!(manual(&window), turned, "and the drag does not resume");
+    // The turn refits the page, so the zoom is the refit's, and Escape kept it.
+    assert_ne!(turned.scale(), 1.0);
+    up(&mut window, by(from, 200.0, 0.0), MouseButton::Left);
 }
 
 #[test]
@@ -1278,6 +1386,15 @@ fn escape_with_the_starting_modifiers_held_cancels_and_its_repeats_stay_spent() 
         window.read(|view, _| view.escape_spent),
         "repeats are consumed"
     );
+    // Ctrl comes up with Escape still held: its repeats are plain Escapes.
+    let plain = || KeyDownEvent {
+        keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    };
+    window.simulate_event(plain());
+    assert!(window.read(|view, _| view.escape_spent), "still consumed");
+    assert_eq!(manual(&window), before);
     window.simulate_event(KeyUpEvent {
         keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
     });

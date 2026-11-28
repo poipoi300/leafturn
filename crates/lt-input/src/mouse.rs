@@ -69,6 +69,12 @@ impl MouseRecognizer {
         self.held
     }
 
+    /// Whether the pointer has moved past the drag distance and the click is
+    /// spent, until the buttons come up or something cancels it.
+    pub const fn dragging(&self) -> bool {
+        matches!(self.motion, Motion::Dragging(_))
+    }
+
     /// Whether a release would fire a click.
     pub const fn armed(&self) -> bool {
         matches!(self.motion, Motion::Pressed(_))

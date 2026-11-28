@@ -182,6 +182,13 @@ pub struct InputRouter {
     /// has no key-up event, so its repeats are told apart from new presses
     /// until another chord is pressed.
     spent: Option<Chord>,
+    /// Escape cancelled a drag, and repeats of the key stay spent whatever
+    /// modifiers it is held with until another key goes down.
+    spent_escape: bool,
+    /// A drag stopped because its modifiers matched no action, with the
+    /// buttons it held. The click stays spent, and a move with modifiers that
+    /// match an action starts it from there.
+    stalled: Option<crate::Buttons>,
 }
 
 impl InputRouter {
@@ -201,6 +208,8 @@ impl InputRouter {
             horizontal: WheelCounter::default(),
             pending: None,
             spent: None,
+            spent_escape: false,
+            stalled: None,
         })
     }
 
@@ -251,6 +260,7 @@ impl InputRouter {
         self.settings = settings;
         self.pending = None;
         self.spent = None;
+        self.spent_escape = false;
         Ok(())
     }
 
@@ -270,7 +280,7 @@ impl InputRouter {
         {
             // The cancelling Escape ends a waiting key sequence too, and its
             // repeats stay spent until another chord is pressed.
-            self.abandon_drag(DragCancel::Escape);
+            self.spent_escape |= self.abandon_drag(DragCancel::Escape);
             self.cancel_click();
             self.pending = None;
             self.spent = Some(chord);
@@ -294,11 +304,15 @@ impl InputRouter {
         }
         // The key that ended a sequence, held down, does not run as a
         // plain key of its own.
-        if repeat && self.spent == Some(chord) {
+        if repeat
+            && (self.spent == Some(chord)
+                || (self.spent_escape && chord.key == Key::Named(NamedKey::Escape)))
+        {
             return Outcome::Held;
         }
         if !repeat {
             self.spent = None;
+            self.spent_escape = false;
         }
         match self.route_key(scene.context, chord) {
             KeyRoute::Captured(_) => Outcome::Captured,
@@ -612,7 +626,8 @@ impl InputRouter {
                 let moved = self.mouse.moved(at);
                 // As in NeeView, the key is resolved again whenever the
                 // modifiers change: another action takes the drag over from
-                // here, and if none is bound the drag stops.
+                // here, and if none is bound the drag waits for modifiers that
+                // match one, with its click spent.
                 let wanted = self.drag_action(DragKey::of(modifiers, active.buttons));
                 if wanted == Some(active.action) {
                     if let Some(delta) = moved {
@@ -623,22 +638,47 @@ impl InputRouter {
                 self.abandon_drag(DragCancel::Modifiers);
                 if let Some(action) = wanted {
                     self.begin_drag(action, active.buttons, at, at, Point::default());
-                    return;
+                } else {
+                    self.stalled = Some(active.buttons);
                 }
+                return;
             }
             self.mouse.cancel();
+            return;
+        }
+        if let Some(buttons) = self.stalled {
+            if context != Context::Viewer || !self.mouse.dragging() || self.mouse.held() != buttons
+            {
+                self.stalled = None;
+                self.mouse.cancel();
+                return;
+            }
+            self.mouse.moved(at);
+            if let Some(action) = self.drag_action(DragKey::of(modifiers, buttons)) {
+                self.begin_drag(action, buttons, at, at, Point::default());
+            }
             return;
         }
         let Some(delta) = self.mouse.moved(at) else {
             return;
         };
         let held = self.mouse.held();
-        let action = (context == Context::Viewer
+        let resolved = (context == Context::Viewer
             && self.mouse_gesture.is_none()
             && pressed.is_some_and(|button| held.contains(button)))
-        .then(|| self.drag_action(DragKey::of(modifiers, held)))
+        .then(|| self.drags.resolve(DragKey::of(modifiers, held)))
         .flatten();
-        let Some(action) = action else {
+        if resolved == Some(DragActionId::Gesture) {
+            // The buttons and modifiers became the gesture's only now, such as
+            // by letting go of a modifier after pressing: the stroke is drawn
+            // from the press, and the click is spent.
+            let mut drawn = GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, self.pressed_at);
+            drawn.moved(at);
+            self.mouse_gesture = Some(drawn);
+            self.mouse.cancel();
+            return;
+        }
+        let Some(action) = resolved.filter(|action| action.starts_drag()) else {
             self.mouse.cancel();
             return;
         };
@@ -663,6 +703,7 @@ impl InputRouter {
         at: Point,
         delta: Point,
     ) {
+        self.stalled = None;
         self.drag = Some(ActiveDrag {
             action,
             buttons,
@@ -746,6 +787,8 @@ impl InputRouter {
         self.mouse_gesture = None;
         self.pending = None;
         self.spent = None;
+        self.spent_escape = false;
+        self.stalled = None;
     }
 
     /// Spends the current pointer gesture without forgetting held buttons,

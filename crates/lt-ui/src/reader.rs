@@ -2303,7 +2303,7 @@ impl ReaderView {
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
-        if !typing && !event.is_held && self.transform_key(key, modifiers.shift, cx) {
+        if !typing && !event.is_held && self.transform_key(key, modifiers.shift, window, cx) {
             self.pause_slideshow_on_interaction(window, cx);
             cx.stop_propagation();
             return;
