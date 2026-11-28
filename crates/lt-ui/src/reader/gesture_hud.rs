@@ -102,6 +102,9 @@ impl ReaderView {
     /// in progress. Called wherever input can change it.
     pub(super) fn sync_gesture_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scene = self.scene(window, cx);
+        // An overlay or loupe mode that took the pointer ends the gesture
+        // for good, not just while it is open.
+        self.input.end_gesture_outside_viewer(scene.context);
         let state = self
             .input
             .gesture_hud(scene)
@@ -121,10 +124,20 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.gesture_hud.is_none()
-            || event.keystroke.key != "escape"
-            || event.keystroke.modifiers.modified()
-        {
+        if !event.is_held {
+            self.gesture_escape_held = false;
+        }
+        if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+            return;
+        }
+        // Repeats of the Escape that cancelled the gesture stay consumed, so
+        // none reaches a panel or a repeating binding after the overlay is
+        // gone. Another key press ends that.
+        if self.gesture_escape_held && event.is_held {
+            cx.stop_propagation();
+            return;
+        }
+        if self.gesture_hud.is_none() {
             return;
         }
         let Ok(chord) = Chord::from_event(
@@ -136,6 +149,7 @@ impl ReaderView {
         let scene = self.scene(window, cx);
         let outcome = self.input.key(scene, chord, event.is_held);
         let consumed = !matches!(outcome, Outcome::Captured | Outcome::Unbound);
+        self.gesture_escape_held = matches!(outcome, Outcome::Cancelled);
         self.apply_input(outcome, window, cx);
         if consumed {
             cx.stop_propagation();

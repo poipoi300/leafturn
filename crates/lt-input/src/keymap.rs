@@ -518,6 +518,18 @@ impl Keymap {
         self
     }
 
+    /// Binds a tap zone the default presets leave alone.
+    #[cfg(test)]
+    pub(crate) fn with_tap(mut self, zone: TapZone, command: CommandId) -> Self {
+        let slot = Slot {
+            command,
+            variant: 0,
+        };
+        self.taps
+            .insert(zone, slot.binding(None).expect("a test's command"));
+        self
+    }
+
     /// What the mouse gesture runs.
     pub fn gesture(&self, gesture: &Gesture) -> Option<&Binding> {
         self.gestures.get(gesture)

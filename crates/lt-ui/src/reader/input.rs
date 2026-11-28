@@ -287,6 +287,19 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let ran = self.run_registered(command, window, cx);
+        // The command may have opened an overlay, entered loupe mode or
+        // changed the reading order under a gesture in progress.
+        self.sync_gesture_hud(window, cx);
+        ran
+    }
+
+    fn run_registered(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(owner) = Owner::of(command.id()) else {
             // The application runs the book and bookmark commands, and
             // closing itself, for the reader.
@@ -489,9 +502,9 @@ impl ReaderView {
         self.loupe.cancel_hold();
         let was_hold = self.loupe.is_hold();
         let scene = self.scene(window, cx);
-        // A plain click that nothing is bound to is a tap in the page's
-        // zone grid. The page area leaves out the toolbar, the slider, the
-        // filmstrip and docked panels, so a click on those is never a tap.
+        // A touch tap runs its zone's binding, not the mouse's click. The
+        // page area leaves out the toolbar, the slider, the filmstrip and
+        // docked panels, so a tap on those is never a zone tap.
         let scale = f64::from(window.scale_factor());
         let page = self.viewport_rect(window);
         let area = TapArea {
@@ -500,13 +513,18 @@ impl ReaderView {
             width: page.width() / scale,
             height: page.height() / scale,
         };
-        let outcome = self.input.release_tap(
-            scene,
-            button,
-            modifiers(event.modifiers),
-            point(event.position),
-            area,
-        );
+        let outcome = if window.last_input_was_touch() {
+            self.input.release_tap(
+                scene,
+                button,
+                modifiers(event.modifiers),
+                point(event.position),
+                area,
+            )
+        } else {
+            self.input
+                .release(scene, button, modifiers(event.modifiers))
+        };
         if was_hold {
             if !self.input.held().contains(Button::Left) {
                 self.exit_loupe(window, cx);

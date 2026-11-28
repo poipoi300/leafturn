@@ -1,4 +1,7 @@
-use gpui_kit::{Modifiers, MouseButton, MouseMoveEvent, TestApp, TestAppWindow, point, px};
+use gpui_kit::{
+    AppContext, KeyDownEvent, Modifiers, MouseButton, MouseMoveEvent, TestApp, TestAppWindow,
+    point, px,
+};
 use lt_command::{CommandId, InputScheme, InputSettings, PageReadOrder, Preset};
 use lt_core::book_setting::{BookSetting, ReadOrder};
 use lt_input::{InputRouter, Overrides};
@@ -227,22 +230,138 @@ fn a_release_away_from_the_page_and_a_lost_focus_dismiss_it() {
     assert_eq!(hud(&window), None);
 }
 
+fn draw_left(window: &mut TestAppWindow<ReaderView>) {
+    window.simulate_mouse_down(start(), MouseButton::Right);
+    held_move(window, -40.0, 0.0);
+    assert!(hud(window).is_some());
+}
+
 #[test]
-fn a_text_field_that_takes_the_pointer_ends_the_overlay() {
+fn an_overlay_that_opens_under_a_gesture_ends_it_for_good() {
     let mut app = TestApp::new();
     let mut window = open(&mut app);
-    window.simulate_mouse_down(start(), MouseButton::Right);
-    held_move(&mut window, -40.0, 0.0);
-    assert!(hud(&window).is_some());
+    draw_left(&mut window);
+    // Opened by a direct dispatch, with no pointer event in between.
     let palette = CommandId::CommandPalette.spec().invocation(None).unwrap();
     window.update(|view, window, cx| assert!(view.dispatch_registered(palette, window, cx)));
-    settle(&mut app, &mut window);
     assert!(window.read(|view, _| view.palette_open()));
-    held_move(&mut window, -80.0, 0.0);
     assert_eq!(hud(&window), None, "no overlay over a text field");
+    // Closed again before the button comes up, the stale gesture must not run.
+    window.update(|view, window, cx| view.close_palette(window, cx));
+    settle(&mut app, &mut window);
+    assert_eq!(hud(&window), None);
+    window.simulate_mouse_up(start() + point(px(-40.0), px(0.0)), MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START], "the release runs nothing");
+    assert!(window.read(|view, _| view.input.held().is_empty()));
+}
+
+#[test]
+fn loupe_mode_that_starts_under_a_gesture_ends_it_for_good() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    draw_left(&mut window);
+    let toggle = CommandId::ToggleLoupe
+        .spec()
+        .invocation(Some(lt_command::Argument::Toggle(
+            lt_command::ToggleMode::Toggle,
+        )))
+        .unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_registered(toggle, window, cx)));
+    assert!(window.read(|view, _| view.loupe_active()));
+    assert_eq!(hud(&window), None);
+    window.update(|view, window, cx| assert!(view.dispatch_registered(toggle, window, cx)));
+    window.simulate_mouse_up(start() + point(px(-40.0), px(0.0)), MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START], "the release runs nothing");
+}
+
+#[test]
+fn a_reading_order_that_changes_mid_gesture_updates_the_overlay() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    draw_left(&mut window);
+    assert_eq!(
+        hud(&window).unwrap().matched,
+        Some(title(CommandId::NextPage))
+    );
+    let toggle = CommandId::ToggleReadOrder.spec().invocation(None).unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_registered(toggle, window, cx)));
+    // The new order arrives with the loaded frame.
+    settle(&mut app, &mut window);
+    assert_eq!(
+        window.read(|view, _| view.transforms.book.read_order),
+        ReadOrder::LeftToRight
+    );
+    let state = hud(&window).expect("the gesture goes on");
+    assert_eq!(
+        state.matched,
+        Some(title(CommandId::PreviousPage)),
+        "the left stroke now turns back"
+    );
+    // Release runs what the overlay says.
+    window.simulate_mouse_up(start() + point(px(-40.0), px(0.0)), MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START - 1]);
+}
+
+fn escape(is_held: bool) -> KeyDownEvent {
+    KeyDownEvent {
+        keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+        is_held,
+        prefer_character_input: false,
+    }
+}
+
+fn dispatch_key(
+    app: &mut TestApp,
+    window: &TestAppWindow<ReaderView>,
+    event: KeyDownEvent,
+) -> gpui_kit::DispatchEventResult {
+    app.update(|cx| {
+        cx.update_window(window.handle().into(), |_, window, cx| {
+            window.dispatch_event(gpui_kit::InputEvent::to_platform_input(event), cx)
+        })
+        .unwrap()
+    })
+}
+
+#[test]
+fn escape_ends_a_waiting_sequence_and_its_repeats_stay_consumed() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    draw_left(&mut window);
+    // A key sequence starts beside the gesture.
+    window.simulate_keystroke("ctrl-k");
+    window.draw();
+    assert!(window.read(|view, _| view.which_key().is_some()));
+    let result = dispatch_key(&mut app, &window, escape(false));
+    assert!(!result.propagate, "Escape is spent on the gesture");
+    window.draw();
+    assert_eq!(hud(&window), None);
+    assert!(
+        window.read(|view, _| view.which_key().is_none()),
+        "the sequence ended"
+    );
+    assert!(window.read(|view, _| view.input.pending().is_none()));
+    // Held repeats of that Escape reach no panel and no binding: the capture
+    // phase takes them, before anything focused can hear them.
+    assert!(window.read(|view, _| view.gesture_escape_held));
+    for _ in 0..3 {
+        let result = dispatch_key(&mut app, &window, escape(true));
+        assert!(
+            !result.propagate,
+            "a repeat of the cancelling Escape is consumed"
+        );
+    }
+    // A fresh press is an ordinary key again.
+    window.simulate_keystroke("a");
+    assert!(!window.read(|view, _| view.gesture_escape_held));
+    let result = dispatch_key(&mut app, &window, escape(true));
+    assert!(result.propagate, "once another key was pressed");
     window.simulate_mouse_up(start(), MouseButton::Right);
     settle(&mut app, &mut window);
-    assert_eq!(shown(&window), [START], "and nothing ran");
+    assert_eq!(shown(&window), [START]);
 }
 
 #[test]

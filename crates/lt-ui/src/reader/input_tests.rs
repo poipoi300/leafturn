@@ -4,7 +4,8 @@ use super::tests::{indices, page};
 use super::{ReaderOptions, ReaderView};
 use gpui_kit::{
     AppContext, DispatchEventResult, InputEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestApp, TestAppWindow, point, px,
+    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestApp, TestAppWindow, TouchEvent,
+    TouchId, TouchPhase, point, px,
 };
 use lt_command::{Argument, CommandId, InputScheme, InputSettings, PageReadOrder, Preset};
 use lt_core::{
@@ -559,14 +560,13 @@ fn input_turns_distinct_pages_in_both_directions_through_reader_commands() {
             Click(MouseButton::Right),
             START - 1,
         ),
-        // Type B turns with the wheel and binds no click, so a plain left
-        // click is a tap, and the left half of the page turns forward.
+        // Type B turns with the wheel and binds no click.
         (
-            "tap B",
+            "click B",
             RTL,
             settings(TypeB, RightToLeft),
             Click(MouseButton::Left),
-            START + 1,
+            START,
         ),
         (
             "click B",
@@ -811,7 +811,9 @@ fn a_palette_scrim_receives_the_first_press_during_a_gesture() {
     window.simulate_keystroke("ctrl-shift-p");
     settle(&mut app, &mut window);
     assert!(window.read(|view, _| view.palette_open()));
-    assert!(window.read(|view, _| view.input.captures_mouse_press()));
+    // The palette took over, so the gesture is abandoned and no longer
+    // claims the next press.
+    assert!(!window.read(|view, _| view.input.captures_mouse_press()));
 
     window.simulate_click(point(px(4.0), px(4.0)), MouseButton::Left);
     assert!(!window.read(|view, _| view.palette_open()));
@@ -1580,16 +1582,16 @@ fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
     assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
 }
 
-// Taps: a plain primary click that nothing is bound to lands in a zone.
+// Touch taps: a plain tap runs the binding of the zone it lands in, and the
+// mouse's click keeps its own binding.
 
-fn tap_options(book: ReadOrder) -> ReaderOptions {
-    // Type B binds no click, so a plain click is free to be a tap, and the
-    // reversal is off so the zones, not the reading order, decide the page.
+fn touch_options(book: ReadOrder, scheme: InputScheme) -> ReaderOptions {
+    // Reversal is off so the zones, not the reading order, decide the page.
     options(
         book,
         InputSettings {
             reverse_page_move: false,
-            ..settings(InputScheme::TypeB, PageReadOrder::RightToLeft)
+            ..settings(scheme, PageReadOrder::RightToLeft)
         },
         &Overrides::default(),
     )
@@ -1615,15 +1617,32 @@ fn in_page(
     })
 }
 
+fn touch(
+    window: &mut TestAppWindow<ReaderView>,
+    phase: TouchPhase,
+    at: gpui_kit::Point<gpui_kit::Pixels>,
+) {
+    window.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase,
+        position: at,
+        ..TouchEvent::default()
+    });
+}
+
+/// A finger put down and lifted at `at`.
 fn tap(window: &mut TestAppWindow<ReaderView>, at: gpui_kit::Point<gpui_kit::Pixels>) {
-    window.simulate_mouse_down(at, MouseButton::Left);
-    window.simulate_mouse_up(at, MouseButton::Left);
+    touch(window, TouchPhase::Started, at);
+    touch(window, TouchPhase::Ended, at);
 }
 
 #[test]
-fn a_tap_runs_the_binding_of_the_zone_it_lands_in() {
+fn a_touch_tap_runs_the_binding_of_the_zone_it_lands_in() {
     let mut app = TestApp::new();
-    let mut window = open(&mut app, tap_options(ReadOrder::RightToLeft));
+    let mut window = open(
+        &mut app,
+        touch_options(ReadOrder::RightToLeft, InputScheme::TypeB),
+    );
     for (x, y, expected) in [
         // The left of the page turns forward in a right-to-left book.
         (0.1, 0.2, START + 1),
@@ -1631,13 +1650,13 @@ fn a_tap_runs_the_binding_of_the_zone_it_lands_in() {
         // The right turns back.
         (0.9, 0.2, START + 1),
         (0.9, 0.9, START),
-        // The centre binds nothing, but the lower middle is the lower right.
-        (0.5, 0.3, START),
-        (0.4, 0.2, START),
+        // Nothing is bound to the centre, so a tap there falls through to the
+        // quarter under it: the upper right, then the upper left.
+        (0.55, 0.3, START - 1),
+        (0.45, 0.3, START),
+        // The lower middle is outside the centre.
         (0.6, 0.9, START - 1),
-        // Either side of the centre third's left edge.
         (0.32, 0.2, START),
-        (0.34, 0.2, START),
         (0.31, 0.9, START + 1),
     ] {
         let at = in_page(&mut window, x, y);
@@ -1648,108 +1667,119 @@ fn a_tap_runs_the_binding_of_the_zone_it_lands_in() {
 }
 
 #[test]
-fn a_drag_past_the_distance_is_no_tap_and_one_within_it_still_is() {
+fn a_mouse_click_keeps_its_binding_and_a_touch_tap_uses_the_zone() {
+    // Type B binds no click: the mouse does nothing and the touch turns.
     let mut app = TestApp::new();
-    let mut window = open_unbounded_with(&mut app, tap_options(ReadOrder::RightToLeft));
-    let start = in_page(&mut window, 0.1, 0.2);
-    let before = offset(&window);
-    window.simulate_mouse_down(start, MouseButton::Left);
-    let end = start + point(px(6.0), px(0.0));
-    held_move(&mut window, end, MouseButton::Left);
-    assert_ne!(offset(&window), before, "past the distance it pans");
-    window.simulate_mouse_up(end, MouseButton::Left);
+    let mut window = open(
+        &mut app,
+        touch_options(ReadOrder::RightToLeft, InputScheme::TypeB),
+    );
+    let left = in_page(&mut window, 0.1, 0.2);
+    window.simulate_mouse_down(left, MouseButton::Left);
+    window.simulate_mouse_up(left, MouseButton::Left);
     settle(&mut app, &mut window);
-    assert_eq!(shown(&window), [START], "a drag is not a tap");
-
-    // Exactly the distance still clicks, and so taps.
-    window.simulate_mouse_down(start, MouseButton::Left);
-    let near = start + point(px(5.0), px(-5.0));
-    held_move(&mut window, near, MouseButton::Left);
-    window.simulate_mouse_up(near, MouseButton::Left);
+    assert_eq!(
+        shown(&window),
+        [START],
+        "a mouse click on Type B does nothing"
+    );
+    tap(&mut window, left);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START + 1], "a touch on Type B turns");
+    // A mouse event after the touch is a mouse again.
+    window.simulate_mouse_down(left, MouseButton::Left);
+    window.simulate_mouse_up(left, MouseButton::Left);
     settle(&mut app, &mut window);
     assert_eq!(shown(&window), [START + 1]);
 
-    // A drag that returns to where it began is still a drag.
-    window.simulate_mouse_down(start, MouseButton::Left);
-    held_move(
-        &mut window,
-        start + point(px(40.0), px(0.0)),
-        MouseButton::Left,
+    // Type A binds the left click to NextPage wherever it lands. A touch on
+    // the right runs its zone's PreviousPage instead, and once.
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        touch_options(ReadOrder::RightToLeft, InputScheme::TypeA),
     );
-    held_move(&mut window, start, MouseButton::Left);
-    window.simulate_mouse_up(start, MouseButton::Left);
+    let right = in_page(&mut window, 0.9, 0.2);
+    window.simulate_mouse_down(right, MouseButton::Left);
+    window.simulate_mouse_up(right, MouseButton::Left);
     settle(&mut app, &mut window);
-    assert_eq!(shown(&window), [START + 1], "no tap after a drag");
-}
-
-fn open_unbounded_with(app: &mut TestApp, options: ReaderOptions) -> TestAppWindow<ReaderView> {
-    open(
-        app,
-        ReaderOptions {
-            transforms: TransformPreferences {
-                movement: MovementConstraint::None,
-                ..TransformPreferences::default()
-            },
-            ..options
-        },
-    )
-}
-
-/// What a click at `at` does to the page, with every tap in the centre, where
-/// nothing is bound, and with the grid NeeView has.
-fn tap_results(
-    at: impl Fn(&TestAppWindow<ReaderView>) -> gpui_kit::Point<gpui_kit::Pixels>,
-) -> [Vec<usize>; 2] {
-    let everywhere = lt_input::TapZoneGrid::new(
-        0.5,
-        0.5,
-        Some(lt_input::TapRect {
-            left: 0.0,
-            top: 0.0,
-            right: 1.0,
-            bottom: 1.0,
-        }),
-        false,
-    )
-    .unwrap();
-    [true, false].map(|control| {
-        let mut app = TestApp::new();
-        let mut window = open(&mut app, tap_options(ReadOrder::RightToLeft));
-        if control {
-            window.update(|view, _, _| view.input.set_tap_grid(everywhere));
-        }
-        let point = at(&window);
-        tap(&mut window, point);
-        settle(&mut app, &mut window);
-        shown(&window)
-    })
+    assert_eq!(shown(&window), [START + 1], "the click turns forward");
+    tap(&mut window, right);
+    settle(&mut app, &mut window);
+    assert_eq!(
+        shown(&window),
+        [START],
+        "the right-side touch turns back, once"
+    );
 }
 
 #[test]
-fn clicks_on_the_toolbar_and_the_slider_are_never_taps() {
-    let toolbar = |window: &TestAppWindow<ReaderView>| {
-        // The left of the toolbar, which would be a left zone if it were part
-        // of the page.
+fn a_touch_that_moves_is_no_tap() {
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        touch_options(ReadOrder::RightToLeft, InputScheme::TypeB),
+    );
+    let start = in_page(&mut window, 0.1, 0.2);
+    touch(&mut window, TouchPhase::Started, start);
+    let end = start + point(px(60.0), px(0.0));
+    touch(&mut window, TouchPhase::Moved, end);
+    touch(&mut window, TouchPhase::Ended, end);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START], "a swipe does not tap a zone");
+}
+
+/// Where the page is after a touch tap at the point `at` finds.
+fn shown_after_tap(
+    at: impl Fn(&mut TestAppWindow<ReaderView>) -> gpui_kit::Point<gpui_kit::Pixels>,
+) -> Vec<usize> {
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        touch_options(ReadOrder::RightToLeft, InputScheme::TypeB),
+    );
+    let at = at(&mut window);
+    tap(&mut window, at);
+    settle(&mut app, &mut window);
+    shown(&window)
+}
+
+#[test]
+fn taps_on_the_toolbar_and_the_slider_never_reach_a_zone() {
+    // The toolbar is not the page: a tap on it leaves the page where it was,
+    // though the same x on the page would turn it.
+    let toolbar = |window: &mut TestAppWindow<ReaderView>| {
         window.read(|view, _| point(px(60.0), px(view.appearance.metrics().toolbar * 0.5)))
     };
-    let [control, real] = tap_results(toolbar);
-    assert_eq!(real, control, "the toolbar is not the page");
-    assert_eq!(real, [START]);
-    let slider = |window: &TestAppWindow<ReaderView>| {
+    assert_eq!(shown_after_tap(toolbar), [START]);
+    // A slider tap scrubs, and no zone adds a turn to it: the result is what
+    // a mouse click on the slider gives, which has no zones.
+    let slider = |window: &mut TestAppWindow<ReaderView>| {
         window.read(|view, _| {
             let track = view.page_slider.track.get().expect("the slider is visible");
             point(track.left() + px(2.0), track.center().y)
         })
     };
-    let [control, real] = tap_results(slider);
-    assert_eq!(real, control, "a slider click scrubs and nothing taps");
-    assert_ne!(real, [START], "the slider scrubbed");
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        touch_options(ReadOrder::RightToLeft, InputScheme::TypeB),
+    );
+    let at = slider(&mut window);
+    window.simulate_click(at, MouseButton::Left);
+    settle(&mut app, &mut window);
+    let clicked = shown(&window);
+    assert_ne!(clicked, [START], "the slider scrubbed");
+    assert_eq!(shown_after_tap(slider), clicked);
 }
 
 #[test]
-fn taps_stay_out_of_loupe_mode_and_open_overlays() {
+fn touch_taps_stay_out_of_loupe_mode_and_open_overlays() {
     let mut app = TestApp::new();
-    let mut window = open(&mut app, tap_options(ReadOrder::RightToLeft));
+    let mut window = open(
+        &mut app,
+        touch_options(ReadOrder::RightToLeft, InputScheme::TypeB),
+    );
     let at = in_page(&mut window, 0.1, 0.2);
     let toggle = CommandId::ToggleLoupe
         .spec()
@@ -1760,7 +1790,7 @@ fn taps_stay_out_of_loupe_mode_and_open_overlays() {
     assert!(window.read(|view, _| view.loupe_active()));
     tap(&mut window, at);
     settle(&mut app, &mut window);
-    assert_eq!(shown(&window), [START], "loupe mode owns the click");
+    assert_eq!(shown(&window), [START], "loupe mode owns the tap");
     window.update(|view, window, cx| assert!(view.dispatch_registered(toggle, window, cx)));
     assert!(!window.read(|view, _| view.loupe_active()));
 
@@ -1771,7 +1801,7 @@ fn taps_stay_out_of_loupe_mode_and_open_overlays() {
     assert!(window.read(|view, _| view.palette_open()));
     tap(&mut window, at);
     settle(&mut app, &mut window);
-    assert_eq!(shown(&window), [START], "the palette takes the click");
+    assert_eq!(shown(&window), [START], "the palette takes the tap");
 }
 
 #[test]
@@ -1785,30 +1815,11 @@ fn a_grid_that_mirrors_follows_the_books_reading_order() {
         (ReadOrder::RightToLeft, START + 1),
     ] {
         let mut app = TestApp::new();
-        let mut window = open(&mut app, tap_options(book));
+        let mut window = open(&mut app, touch_options(book, InputScheme::TypeB));
         window.update(|view, _, _| view.input.set_tap_grid(grid));
         let at = in_page(&mut window, 0.5, 0.2);
         tap(&mut window, at);
         settle(&mut app, &mut window);
         assert_eq!(shown(&window), [expected], "{book:?}");
     }
-}
-
-#[test]
-fn a_tap_is_not_added_to_a_bound_click() {
-    // Type A binds the left click, so the click turns one page and the zone
-    // adds nothing.
-    let mut app = TestApp::new();
-    let mut window = open(
-        &mut app,
-        options(
-            ReadOrder::RightToLeft,
-            settings(InputScheme::TypeA, PageReadOrder::RightToLeft),
-            &Overrides::default(),
-        ),
-    );
-    let at = in_page(&mut window, 0.1, 0.2);
-    tap(&mut window, at);
-    settle(&mut app, &mut window);
-    assert_eq!(shown(&window), [START + 1]);
 }

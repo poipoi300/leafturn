@@ -991,6 +991,8 @@ pub struct ReaderView {
     /// What the right-button gesture being drawn would do, once it has a
     /// stroke.
     gesture_hud: Option<lt_input::GestureHudState>,
+    /// The Escape that cancelled the gesture may still repeat.
+    gesture_escape_held: bool,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1410,6 +1412,7 @@ impl ReaderView {
             binding_inspector: binding_inspector::Inspector::new(),
             which_key: which_key::WhichKey::default(),
             gesture_hud: None,
+            gesture_escape_held: false,
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
@@ -1899,6 +1902,9 @@ impl ReaderView {
                 cx.emit(SpreadShiftChanged(loaded.book.single_first_page));
             }
         }
+        // A gesture held across a change of reading order shows the command
+        // it would now run.
+        self.sync_gesture_hud(window, cx);
         if !loaded.refinement {
             let reordered = match (&self.page_list.listing, &loaded.listing) {
                 (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
@@ -2635,8 +2641,10 @@ impl Render for ReaderView {
             .text_color(ink)
             .capture_key_down(cx.listener(|reader, event: &KeyDownEvent, window, cx| {
                 reader.slider_edge_key_down(cx);
-                reader.sequence_key(event, window, cx);
+                // Escape ends a gesture, and the key sequence waiting beside
+                // it, before the sequence would take it.
                 reader.gesture_key(event, window, cx);
+                reader.sequence_key(event, window, cx);
             }))
             .on_key_down(cx.listener(Self::key_down))
             .child(self.slider_pointer_tracker(cx))

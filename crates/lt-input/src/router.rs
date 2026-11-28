@@ -239,7 +239,11 @@ impl InputRouter {
                 .as_ref()
                 .is_some_and(|drawn| !drawn.is_empty())
         {
+            // The cancelling Escape ends a waiting key sequence too, and its
+            // repeats stay spent until another chord is pressed.
             self.cancel_click();
+            self.pending = None;
+            self.spent = Some(chord);
             return if repeat {
                 Outcome::Held
             } else {
@@ -405,11 +409,14 @@ impl InputRouter {
         self.release_at(scene, button, modifiers, None)
     }
 
-    /// A button came up over the page at `at`, inside the page `area`. It is
-    /// [`Self::release`], and a plain primary click that nothing is bound to
-    /// is a tap in the zone [`Self::tap_grid`] puts `at` in, which runs what
-    /// that zone is bound to. A click that is bound, a drag, a gesture and a
-    /// release in loupe mode or a text field are never taps.
+    /// A touch was lifted at `at`, inside the page `area`: the synthesized
+    /// release of a touch tap. A plain primary tap in the viewer is not the
+    /// mouse's click: it runs what the zone [`Self::tap_grid`] puts `at` in is
+    /// bound to, and when nothing is bound to the centre zone, what the
+    /// quarter under it is bound to, as NeeView does. A tap that moved past
+    /// the drag distance between press and release and a tap off the page run
+    /// nothing, and anything that is not a plain primary tap in the normal
+    /// viewer is an ordinary release.
     pub fn release_tap(
         &mut self,
         scene: Scene,
@@ -437,24 +444,37 @@ impl InputRouter {
             self.mouse.release_elsewhere(button);
             return self.finish_mouse_gesture(scene, drawn);
         }
+        let strayed = tap.is_some_and(|(at, _)| self.mouse.strayed(at));
         let Some(trigger) = self.mouse.release(button, modifiers) else {
             return Outcome::Unbound;
         };
-        let outcome = self.mouse_binding(scene, trigger, Source::Discrete);
         let plain = modifiers == Modifiers::default() && trigger.held.is_empty();
         match tap {
             Some((at, area))
-                if outcome == Outcome::Unbound
-                    && plain
-                    && button == Button::Left
-                    && scene.context == Context::Viewer =>
+                if plain && button == Button::Left && scene.context == Context::Viewer =>
             {
-                self.tap_grid
-                    .zone_in(area, at, scene.book)
-                    .map_or(outcome, |zone| self.tap(scene, zone))
+                if strayed {
+                    Outcome::Unbound
+                } else {
+                    self.tap_at(scene, at, area)
+                }
             }
-            _ => outcome,
+            _ => self.mouse_binding(scene, trigger, Source::Discrete),
         }
+    }
+
+    /// The tap in the page `area` at `at`.
+    fn tap_at(&mut self, scene: Scene, at: Point, area: TapArea) -> Outcome {
+        let Some((x, y)) = area.fraction(at) else {
+            return Outcome::Unbound;
+        };
+        let grid = self.tap_grid.for_order(scene.book);
+        let mut zone = grid.at(x, y);
+        // The centre is tried first, and gives way when nothing is bound.
+        if zone == TapZone::Center && self.keymap.tap(zone).is_none() {
+            zone = grid.quadrant_at(x, y);
+        }
+        self.tap(scene, zone)
     }
 
     /// A button came up away from the page. A captured gesture can still
@@ -536,6 +556,18 @@ impl InputRouter {
     pub fn cancel_click(&mut self) {
         self.mouse.cancel();
         self.mouse_gesture = None;
+    }
+
+    /// Abandons the mouse gesture in progress when input is no longer going
+    /// to the normal viewer, such as when a text overlay or loupe mode takes
+    /// over: the button's later release then runs nothing, even if the viewer
+    /// has input again by then. Returns whether one was abandoned.
+    pub fn end_gesture_outside_viewer(&mut self, context: Context) -> bool {
+        let abandon = context != Context::Viewer && self.mouse_gesture.is_some();
+        if abandon {
+            self.cancel_click();
+        }
+        abandon
     }
 
     /// Stops a drag when the reader replaces the frame it was moving.
@@ -1131,6 +1163,102 @@ mod tests {
         let state = router.gesture_hud(scene(0)).unwrap();
         assert_eq!(state.strokes.len(), crate::gesture::MAX_STROKES);
         assert!(state.next.is_empty());
+    }
+
+    #[test]
+    fn a_bound_centre_zone_takes_the_tap_before_the_quarter_under_it() {
+        let mut router = InputRouter::new(InputSettings::default(), &Overrides::default()).unwrap();
+        router.keymap = router
+            .keymap
+            .with_tap(TapZone::Center, CommandId::FirstPage);
+        let area = TapArea {
+            left: 0.0,
+            top: 0.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let modifiers = Modifiers::default();
+        let mut tap = |at: Point| {
+            router.press(scene(0), Button::Left, at, modifiers, 1);
+            match router.release_tap(scene(0), Button::Left, modifiers, at, area) {
+                Outcome::Run { invocation, .. } => Some(invocation.id()),
+                _ => None,
+            }
+        };
+        // Inside the centre third it wins over the quarter, on either side of
+        // the middle, and the quarters outside it are untouched.
+        assert_eq!(tap(Point { x: 180.0, y: 40.0 }), Some(CommandId::FirstPage));
+        assert_eq!(tap(Point { x: 220.0, y: 40.0 }), Some(CommandId::FirstPage));
+        assert_eq!(tap(Point { x: 20.0, y: 40.0 }), Some(CommandId::NextPage));
+        // Below the centre's three quarters is the quarter again.
+        assert_eq!(
+            tap(Point { x: 200.0, y: 180.0 }),
+            Some(CommandId::PreviousPage)
+        );
+    }
+
+    #[test]
+    fn escape_that_cancels_a_gesture_also_ends_a_sequence_and_its_repeats_stay_spent() {
+        let mut router = grouped();
+        let at = Point { x: 80.0, y: 40.0 };
+        let modifiers = Modifiers::default();
+        router.press(scene(0), Button::Right, at, modifiers, 1);
+        router.moved(
+            Context::Viewer,
+            Point { x: 40.0, ..at },
+            modifiers,
+            Some(Button::Right),
+        );
+        assert!(router.gesture_hud(scene(0)).is_some());
+        // A key sequence starts beside the gesture.
+        assert!(matches!(
+            router.key(scene(10), chord("Ctrl+K"), false),
+            Outcome::Pending(_)
+        ));
+        let escape = chord("Escape");
+        assert_eq!(router.key(scene(20), escape, false), Outcome::Cancelled);
+        assert_eq!(
+            router.pending(),
+            None,
+            "the sequence ended with the gesture"
+        );
+        assert!(router.gesture_hud(scene(20)).is_none());
+        // Held Escape repeats stay consumed, as they would under a bound,
+        // repeating Escape, until a fresh key is pressed.
+        assert_eq!(router.key(scene(30), escape, true), Outcome::Held);
+        assert_eq!(router.key(scene(40), escape, true), Outcome::Held);
+        assert_eq!(
+            router.release(scene(50), Button::Right, modifiers),
+            Outcome::Unbound
+        );
+        router.key(scene(60), chord("a"), false);
+        assert_ne!(router.key(scene(70), escape, true), Outcome::Held);
+    }
+
+    #[test]
+    fn a_gesture_is_abandoned_for_good_when_another_context_takes_the_pointer() {
+        let mut router = InputRouter::new(InputSettings::default(), &Overrides::default()).unwrap();
+        let at = Point { x: 80.0, y: 40.0 };
+        let modifiers = Modifiers::default();
+        router.press(scene(0), Button::Right, at, modifiers, 1);
+        router.moved(
+            Context::Viewer,
+            Point { x: 40.0, ..at },
+            modifiers,
+            Some(Button::Right),
+        );
+        assert!(!router.end_gesture_outside_viewer(Context::Viewer));
+        assert!(router.end_gesture_outside_viewer(Context::TextInput));
+        // Back in the viewer, the release runs nothing.
+        assert_eq!(router.gesture_hud(scene(0)), None);
+        assert_eq!(
+            router.release(scene(0), Button::Right, modifiers),
+            Outcome::Unbound
+        );
+        assert!(
+            !router.end_gesture_outside_viewer(Context::TextInput),
+            "none left"
+        );
     }
 
     #[test]

@@ -6,8 +6,8 @@ use std::time::Duration;
 use lt_command::{CommandId, InputSettings};
 use lt_core::book_setting::ReadOrder;
 use lt_input::{
-    Assignment, Button, Chord, Context, GestureHudState, GestureNext, InputRouter, Modifiers,
-    Outcome, Overrides, Scene, Slot, Stroke, TapArea, TapZone, TapZoneGrid, Trigger, mouse::Point,
+    Button, Chord, Context, GestureHudState, GestureNext, InputRouter, Modifiers, Outcome,
+    Overrides, Scene, Stroke, TapArea, TapZone, TapZoneGrid, mouse::Point,
 };
 
 const RTL: ReadOrder = ReadOrder::RightToLeft;
@@ -310,39 +310,7 @@ fn replaying_the_same_events_replays_the_same_states() {
     assert_eq!(letters, ["", "", "L", "LD", "LDU", "-"]);
 }
 
-// Taps.
-
-fn unbound_click_router(grid: Option<TapZoneGrid>) -> InputRouter {
-    let settings = InputSettings::default();
-    // Move the left click away from the page-turn pair, so a plain click is
-    // free to be a tap.
-    let mut overrides = Overrides::new(settings.preset);
-    for command in [CommandId::NextPage, CommandId::PreviousPage] {
-        overrides.set(
-            Slot {
-                command,
-                variant: 0,
-            },
-            vec![Assignment {
-                trigger: Trigger::Key("F9".parse().unwrap()),
-                argument: None,
-            }],
-        );
-    }
-    let mut router = InputRouter::new(settings, &overrides).unwrap();
-    if let Some(grid) = grid {
-        router.set_tap_grid(grid);
-    }
-    router
-}
-
-fn tap(router: &mut InputRouter, book: ReadOrder, at: Point) -> Outcome {
-    assert_eq!(
-        router.press(scene(book), Button::Left, at, none(), 1),
-        Outcome::Unbound
-    );
-    router.release_tap(scene(book), Button::Left, none(), at, AREA)
-}
+// Touch taps.
 
 fn command(outcome: Outcome) -> Option<CommandId> {
     match outcome {
@@ -351,33 +319,41 @@ fn command(outcome: Outcome) -> Option<CommandId> {
     }
 }
 
+/// A touch pressed and lifted at `at`.
+fn tap(router: &mut InputRouter, book: ReadOrder, at: Point) -> Outcome {
+    assert_eq!(
+        router.press(scene(book), Button::Left, at, none(), 1),
+        Outcome::Unbound
+    );
+    router.release_tap(scene(book), Button::Left, none(), at, AREA)
+}
+
 #[test]
-fn an_unbound_primary_click_is_a_tap_in_the_zone_it_lands_in() {
-    let mut router = unbound_click_router(None);
-    // The presets bind the quarters on the left and right, and not the centre.
+fn a_touch_tap_runs_its_zone_and_the_mouse_click_keeps_its_binding() {
+    let mut router = router();
     let left = Point { x: 40.0, y: 80.0 };
     let right = Point { x: 360.0, y: 80.0 };
-    let low_left = Point { x: 40.0, y: 220.0 };
-    let low_right = Point { x: 360.0, y: 220.0 };
-    let centre = Point { x: 200.0, y: 120.0 };
-    // Bindings are NextPage on the left and PreviousPage on the right in a
-    // right-to-left book, and reversed in a left-to-right one.
+    let lower_right = Point { x: 360.0, y: 220.0 };
+    // The presets bind LeftClick to NextPage wherever it lands, and the right
+    // zones to PreviousPage. A mouse click on the right turns forward; a touch
+    // there turns back, and runs once.
+    for at in [right, lower_right] {
+        router.press(scene(RTL), Button::Left, at, none(), 1);
+        let click = router.release(scene(RTL), Button::Left, none());
+        assert_eq!(command(click), Some(CommandId::NextPage), "mouse {at:?}");
+        let touch = tap(&mut router, RTL, at);
+        assert_eq!(
+            command(touch),
+            Some(CommandId::PreviousPage),
+            "touch {at:?}"
+        );
+        assert!(matches!(touch, Outcome::Run { times: 1, .. }));
+    }
     assert_eq!(
         command(tap(&mut router, RTL, left)),
         Some(CommandId::NextPage)
     );
-    assert_eq!(
-        command(tap(&mut router, RTL, low_left)),
-        Some(CommandId::NextPage)
-    );
-    assert_eq!(
-        command(tap(&mut router, RTL, right)),
-        Some(CommandId::PreviousPage)
-    );
-    assert_eq!(
-        command(tap(&mut router, RTL, low_right)),
-        Some(CommandId::PreviousPage)
-    );
+    // A left-to-right book reverses the partners, as it does the click.
     assert_eq!(
         command(tap(&mut router, LTR, left)),
         Some(CommandId::PreviousPage)
@@ -386,32 +362,64 @@ fn an_unbound_primary_click_is_a_tap_in_the_zone_it_lands_in() {
         command(tap(&mut router, LTR, right)),
         Some(CommandId::NextPage)
     );
-    assert_eq!(
-        tap(&mut router, RTL, centre),
-        Outcome::Unbound,
-        "nothing in the centre"
-    );
     assert!(router.held().is_empty());
 }
 
 #[test]
-fn a_bound_click_a_drag_and_everything_else_never_taps() {
-    // The default LeftClick is bound, so it runs and no tap follows.
+fn an_unbound_centre_falls_through_to_the_quarter_under_it() {
     let mut router = router();
-    let left = Point { x: 40.0, y: 80.0 };
-    let outcome = tap(&mut router, RTL, left);
-    assert_eq!(command(outcome), Some(CommandId::NextPage));
-    let Outcome::Run { times, .. } = outcome else {
-        unreachable!()
-    };
-    assert_eq!(times, 1, "one page, not the click's and the zone's");
+    // No preset binds the centre zone, so its taps go to the quarters.
+    let upper_left = Point { x: 180.0, y: 80.0 };
+    let upper_right = Point { x: 220.0, y: 80.0 };
+    let lower = Point { x: 200.0, y: 200.0 };
+    assert_eq!(router.tap_grid().at(0.45, 0.2), TapZone::Center);
+    assert_eq!(
+        command(tap(&mut router, RTL, upper_left)),
+        Some(CommandId::NextPage)
+    );
+    assert_eq!(
+        command(tap(&mut router, RTL, upper_right)),
+        Some(CommandId::PreviousPage)
+    );
+    // The lower middle is outside the centre and always was a quarter.
+    assert_eq!(
+        command(tap(&mut router, RTL, lower)),
+        Some(CommandId::PreviousPage)
+    );
+}
 
-    let mut router = unbound_click_router(None);
-    // A drag past the distance is no click.
-    router.press(scene(RTL), Button::Left, left, none(), 1);
+#[test]
+fn a_touch_that_strayed_past_the_drag_distance_is_no_tap() {
+    let mut router = router();
+    let at = Point { x: 40.0, y: 80.0 };
+    // The pointer jumped between press and release with no move between.
+    for (dx, dy, taps) in [
+        (5.0, 0.0, true),
+        (6.0, 0.0, false),
+        (0.0, -6.0, false),
+        (-5.0, 5.0, true),
+    ] {
+        router.press(scene(RTL), Button::Left, at, none(), 1);
+        let lifted = Point {
+            x: at.x + dx,
+            y: at.y + dy,
+        };
+        let outcome = router.release_tap(scene(RTL), Button::Left, none(), lifted, AREA);
+        assert_eq!(
+            command(outcome).is_some(),
+            taps,
+            "({dx}, {dy}) gave {outcome:?}"
+        );
+        if !taps {
+            assert_eq!(outcome, Outcome::Unbound);
+        }
+        assert!(router.held().is_empty());
+    }
+    // A move past the distance is a drag, and the release after it is none.
+    router.press(scene(RTL), Button::Left, at, none(), 1);
     let moved = Point {
-        x: left.x + 6.0,
-        ..left
+        x: at.x + 6.0,
+        ..at
     };
     assert!(
         router
@@ -422,33 +430,24 @@ fn a_bound_click_a_drag_and_everything_else_never_taps() {
         router.release_tap(scene(RTL), Button::Left, none(), moved, AREA),
         Outcome::Unbound
     );
-    // Within the distance it still is one.
-    router.press(scene(RTL), Button::Left, left, none(), 1);
-    let near = Point {
-        x: left.x + 5.0,
-        y: left.y - 5.0,
-    };
-    assert_eq!(
-        router.moved(Context::Viewer, near, none(), Some(Button::Left)),
-        None
-    );
-    assert_eq!(
-        command(router.release_tap(scene(RTL), Button::Left, none(), near, AREA)),
-        Some(CommandId::NextPage)
-    );
-    // Other buttons, modifiers, held buttons, loupe mode and text fields.
+}
+
+#[test]
+fn only_a_plain_primary_touch_on_the_page_taps() {
+    let mut router = router();
+    let left = Point { x: 40.0, y: 80.0 };
     let shift = Modifiers {
         shift: true,
         ..none()
     };
-    for button in [Button::Right, Button::Middle] {
-        router.press(scene(RTL), button, left, none(), 1);
-        assert_eq!(
-            router.release_tap(scene(RTL), button, none(), left, AREA),
-            Outcome::Unbound,
-            "{button:?}"
-        );
-    }
+    // Another button is an ordinary release: the right click is PreviousPage.
+    router.press(scene(RTL), Button::Right, left, none(), 1);
+    assert_eq!(
+        command(router.release_tap(scene(RTL), Button::Right, none(), left, AREA)),
+        Some(CommandId::PreviousPage),
+        "a right click keeps its binding"
+    );
+    // A modifier or another held button makes it a chord, not a tap.
     router.press(scene(RTL), Button::Left, left, shift, 1);
     assert_eq!(
         router.release_tap(scene(RTL), Button::Left, shift, left, AREA),
@@ -458,21 +457,10 @@ fn a_bound_click_a_drag_and_everything_else_never_taps() {
     router.press(scene(RTL), Button::Left, left, none(), 1);
     assert_eq!(
         router.release_tap(scene(RTL), Button::Left, none(), left, AREA),
-        Outcome::Unbound,
-        "a click with another button held is a chord"
-    );
-    router.reset();
-    let loupe = Scene {
-        context: Context::ViewerLoupe {
-            wheel_scaling: false,
-        },
-        ..scene(RTL)
-    };
-    router.press(loupe, Button::Left, left, none(), 1);
-    assert_eq!(
-        router.release_tap(loupe, Button::Left, none(), left, AREA),
         Outcome::Unbound
     );
+    router.reset();
+    // Text fields take it, and off the page area it is nothing.
     let typing = Scene {
         context: Context::TextInput,
         ..scene(RTL)
@@ -482,18 +470,24 @@ fn a_bound_click_a_drag_and_everything_else_never_taps() {
         router.release_tap(typing, Button::Left, none(), left, AREA),
         Outcome::Captured
     );
-    // Off the page area, such as over the toolbar, is no tap.
     router.press(scene(RTL), Button::Left, left, none(), 1);
     let toolbar = Point { x: 40.0, y: 10.0 };
     assert_eq!(
         router.release_tap(scene(RTL), Button::Left, none(), toolbar, AREA),
         Outcome::Unbound
     );
-    // And a plain release is never a tap.
-    router.press(scene(RTL), Button::Left, left, none(), 1);
+    // A tap in loupe mode is an ordinary release, never a zone.
+    let loupe = Scene {
+        context: Context::ViewerLoupe {
+            wheel_scaling: false,
+        },
+        ..scene(RTL)
+    };
+    router.press(loupe, Button::Left, left, none(), 1);
     assert_eq!(
-        router.release(scene(RTL), Button::Left, none()),
-        Outcome::Unbound
+        command(router.release_tap(loupe, Button::Left, none(), left, AREA)),
+        Some(CommandId::NextPage),
+        "the click's own binding"
     );
 }
 
@@ -501,39 +495,29 @@ fn a_bound_click_a_drag_and_everything_else_never_taps() {
 fn an_edited_grid_moves_the_zones_and_a_mirroring_one_follows_the_book() {
     // A narrow left column of a quarter, mirrored for right-to-left books.
     let grid = TapZoneGrid::new(0.25, 0.5, None, true).unwrap();
-    let mut router = unbound_click_router(Some(grid));
+    let mut router = router();
+    router.set_tap_grid(grid);
     assert_eq!(router.tap_grid(), &grid);
-    // At 30% of the width: right of the split in a left-to-right book...
-    let at = Point { x: 120.0, y: 80.0 };
-    assert_eq!(
-        command(tap(&mut router, LTR, at)),
-        Some(CommandId::NextPage)
-    );
-    // ... and inside the mirrored left column of a right-to-left one.
-    assert_eq!(
-        command(tap(&mut router, RTL, at)),
-        Some(CommandId::NextPage)
-    );
-    // 80% of the width: the right side in LTR; mirrored, the right side too.
-    let far = Point { x: 320.0, y: 80.0 };
-    assert_eq!(
-        command(tap(&mut router, LTR, far)),
-        Some(CommandId::NextPage)
-    );
-    // The two orders differ where the narrow column is: 10% of the width.
+    // Presets run backwards for a left-to-right book, so compare the zones.
+    let zone = |router: &InputRouter, book, at| router.tap_grid().zone_in(AREA, at, book);
+    let middle = Point { x: 200.0, y: 80.0 };
     let edge = Point { x: 40.0, y: 80.0 };
+    assert_eq!(zone(&router, LTR, middle), Some(TapZone::R1));
+    assert_eq!(zone(&router, RTL, middle), Some(TapZone::L1), "mirrored");
+    // The router taps the same zones: with the book reading right to left the
+    // middle is on the left, which turns forward.
     assert_eq!(
-        command(tap(&mut router, LTR, edge)),
-        Some(CommandId::PreviousPage)
+        command(tap(&mut router, RTL, middle)),
+        Some(CommandId::NextPage)
     );
     assert_eq!(
         command(tap(&mut router, RTL, edge)),
         Some(CommandId::NextPage)
     );
-    // The column the mirror moved to is on the right.
-    let mirrored_column = Point { x: 380.0, y: 80.0 };
+    // The narrow column is on the right of a mirrored grid, past 0.75.
+    let narrow = Point { x: 380.0, y: 80.0 };
     assert_eq!(
-        command(tap(&mut router, RTL, mirrored_column)),
+        command(tap(&mut router, RTL, narrow)),
         Some(CommandId::PreviousPage)
     );
     // Reconfiguring keeps the grid.
@@ -542,9 +526,4 @@ fn an_edited_grid_moves_the_zones_and_a_mirroring_one_follows_the_book() {
         .reconfigure(settings, &Overrides::new(settings.preset))
         .unwrap();
     assert_eq!(router.tap_grid(), &grid);
-    // Sanity: tap zones follow the same grid the router reports.
-    assert_eq!(
-        router.tap_grid().zone_in(AREA, edge, RTL),
-        Some(TapZone::L1)
-    );
 }

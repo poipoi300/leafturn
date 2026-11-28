@@ -66,7 +66,7 @@ pub enum TapZoneGridError {
 /// The view splits at `column` into left and right, and at `row` into upper
 /// and lower. The centre rectangle, when there is one, takes precedence over
 /// the quarters it overlaps. A point on a split line belongs to the right or
-/// lower side.
+/// lower side, in screen coordinates whether or not the grid is mirrored.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TapZoneGrid {
     column: f64,
@@ -170,9 +170,10 @@ impl TapZoneGrid {
         self.flipped
     }
 
-    /// The grid reflected about the vertical middle of the view, with the
-    /// left and right zones swapped so each name still says which side of the
-    /// screen it is on. Mirroring twice gives the grid back.
+    /// The grid reflected about the vertical middle of the view. Zone names
+    /// stay on their side of the screen: the zone on the left is still `L1` or
+    /// `L2`, so the narrow column that was on the left is on the right and
+    /// named for it. Mirroring twice gives the grid back.
     #[must_use]
     pub const fn mirrored(mut self) -> Self {
         self.flipped = !self.flipped;
@@ -190,21 +191,41 @@ impl TapZoneGrid {
         }
     }
 
-    /// The zone a touch at `x` and `y`, as fractions of the view's width and
-    /// height, lands in.
-    #[must_use]
-    pub fn at(&self, x: f64, y: f64) -> TapZone {
+    /// The split line and centre rectangle in screen coordinates. A mirrored
+    /// grid has its edges reflected here, once, so the tie rules on the
+    /// struct hold in screen coordinates and no sample is ever reflected.
+    fn edges(&self) -> (f64, Option<TapRect>) {
         if self.flipped {
-            return self.zone(1.0 - x, y).mirrored();
+            (
+                1.0 - self.column,
+                self.center.map(|rect| TapRect {
+                    left: 1.0 - rect.right,
+                    right: 1.0 - rect.left,
+                    ..rect
+                }),
+            )
+        } else {
+            (self.column, self.center)
         }
-        self.zone(x, y)
     }
 
-    fn zone(&self, x: f64, y: f64) -> TapZone {
-        if self.center.is_some_and(|center| center.contains(x, y)) {
+    /// The zone a touch at `x` and `y`, as fractions of the view's width and
+    /// height, lands in. The centre rectangle takes precedence over the
+    /// quarter it overlaps.
+    #[must_use]
+    pub fn at(&self, x: f64, y: f64) -> TapZone {
+        if self.edges().1.is_some_and(|center| center.contains(x, y)) {
             return TapZone::Center;
         }
-        match (x < self.column, y < self.row) {
+        self.quadrant_at(x, y)
+    }
+
+    /// The quarter a touch at `x` and `y` lands in, ignoring the centre
+    /// rectangle: where a tap goes when nothing is bound to the centre zone,
+    /// as NeeView falls through to `GetTouchAreaLast`.
+    #[must_use]
+    pub fn quadrant_at(&self, x: f64, y: f64) -> TapZone {
+        match (x < self.edges().0, y < self.row) {
             (true, true) => TapZone::L1,
             (true, false) => TapZone::L2,
             (false, true) => TapZone::R1,
@@ -403,6 +424,41 @@ mod tests {
             (TapZone::Center, TapZone::Center),
         ] {
             assert_eq!(zone.mirrored(), partner);
+        }
+    }
+
+    #[test]
+    fn a_mirrored_grid_keeps_the_tie_rules_in_screen_coordinates() {
+        // Every value is exact in binary, so each edge is hit exactly.
+        let grid = TapZoneGrid::new(0.25, 0.5, Some(rect(0.5, 0.0, 0.75, 0.5)), true)
+            .unwrap()
+            .mirrored();
+        // The split moved from 0.25 to 0.75, and it still belongs to the
+        // right side.
+        assert_eq!(grid.at(0.75, 0.9), TapZone::R2);
+        assert_eq!(grid.at(0.749, 0.9), TapZone::L2);
+        assert_eq!(grid.at(0.25, 0.9), TapZone::L2);
+        // The centre moved from (0.5, 0.75) to (0.25, 0.5): both side edges
+        // are outside it, the top edge is inside and the bottom is outside.
+        assert_eq!(grid.at(0.25, 0.1), TapZone::L1, "the left edge is outside");
+        assert_eq!(grid.at(0.5, 0.1), TapZone::L1, "the right edge is outside");
+        assert_eq!(grid.at(0.375, 0.1), TapZone::Center);
+        assert_eq!(grid.at(0.375, 0.0), TapZone::Center, "the top is inside");
+        assert_eq!(grid.at(0.375, 0.5), TapZone::L2, "the bottom is outside");
+        // With the centre out of the way the same points fall to the quarters.
+        assert_eq!(grid.quadrant_at(0.375, 0.1), TapZone::L1);
+        assert_eq!(grid.quadrant_at(0.8, 0.1), TapZone::R1);
+        assert_eq!(grid.quadrant_at(0.75, 0.5), TapZone::R2);
+        // The unmirrored grid keeps the rules it documents.
+        let plain = TapZoneGrid::new(0.25, 0.5, Some(rect(0.5, 0.0, 0.75, 0.5)), true).unwrap();
+        assert_eq!(plain.at(0.25, 0.9), TapZone::R2);
+        assert_eq!(plain.at(0.75, 0.1), TapZone::R1);
+        assert_eq!(plain.at(0.5, 0.1), TapZone::R1);
+        // Mirroring twice restores every answer.
+        for x in [0.0, 0.25, 0.5, 0.625, 0.75, 1.0] {
+            for y in [0.0, 0.25, 0.5, 1.0] {
+                assert_eq!(grid.mirrored().at(x, y), plain.at(x, y), "({x}, {y})");
+            }
         }
     }
 
