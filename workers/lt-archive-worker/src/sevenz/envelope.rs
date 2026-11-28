@@ -141,7 +141,7 @@ pub(super) enum Packed {
         start: u64,
     },
     /// Bytes read once already, so that every pass decodes the same stream.
-    Memory(Arc<[u8]>),
+    Memory(Arc<Vec<u8>>),
 }
 
 /// Reads real source bytes under a budget, which a short budget clamps and an
@@ -174,7 +174,7 @@ pub(super) fn fetch(
     budget: &AtomicU64,
     start: u64,
     len: u64,
-) -> Result<Arc<[u8]>, ProviderError> {
+) -> Result<Arc<Vec<u8>>, ProviderError> {
     let len = usize::try_from(len).map_err(|_| ProviderError::LimitExceeded(Limit::Memory))?;
     let mut bytes = Vec::new();
     bytes
@@ -190,7 +190,7 @@ pub(super) fn fetch(
         }
         bytes.extend_from_slice(&chunk[..read]);
     }
-    Ok(bytes.into())
+    Ok(Arc::new(bytes))
 }
 
 /// The envelope's bytes: its start header, the block's packed range, then its

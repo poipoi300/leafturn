@@ -47,6 +47,11 @@ pub(super) struct Folder {
     pub dictionary: u8,
     /// Bytes the header claims for the packed stream beyond what it holds.
     pub claimed_extra: u64,
+    /// Extra bytes of LZMA2 properties after the dictionary byte.
+    pub padded_properties: usize,
+    /// The size the header declares for the first coder, when it is not the
+    /// block's.
+    pub first_coder_size: Option<usize>,
 }
 
 impl Folder {
@@ -58,6 +63,8 @@ impl Folder {
             garbage: false,
             dictionary: 12,
             claimed_extra: 0,
+            padded_properties: 0,
+            first_coder_size: None,
         }
     }
 }
@@ -146,22 +153,34 @@ pub(super) fn archive(specs: &[Spec], folders: &[Folder]) -> (Vec<u8>, Vec<Range
         body.extend(stream);
 
         // Coders in decode order, then the bind pair joining them.
+        let lzma2 = |out: &mut Vec<u8>| {
+            out.extend([2, 0x21, 0x21]);
+            number(out, 1 + folder.padded_properties);
+            out.push(folder.dictionary);
+            out.extend(vec![0; folder.padded_properties]);
+        };
         match folder.chain {
             Chain::Deflate => unpack_info.extend([1, 3, 4, 1, 8]),
             Chain::Lzma2Bcj => {
-                unpack_info.extend([2, 0x21, 0x21, 1, folder.dictionary, 4, 3, 3, 1, 3, 1, 0]);
+                lzma2(&mut unpack_info);
+                unpack_info.extend([4, 3, 3, 1, 3, 1, 0]);
             }
             Chain::Lzma2Delta => {
-                unpack_info.extend([2, 0x21, 0x21, 1, folder.dictionary, 0x21, 3, 1, 3, 1, 0]);
+                lzma2(&mut unpack_info);
+                unpack_info.extend([0x21, 3, 1, 3, 1, 0]);
             }
         }
         // Every coder's output has the declared size; the surplus is not declared.
-        for _ in 0..if matches!(folder.chain, Chain::Deflate) {
+        for coder in 0..if matches!(folder.chain, Chain::Deflate) {
             1
         } else {
             2
         } {
-            number(&mut coder_sizes, declared);
+            let size = folder
+                .first_coder_size
+                .filter(|_| coder == 0)
+                .unwrap_or(declared);
+            number(&mut coder_sizes, size);
         }
         number(&mut counts, members.len());
         for member in &members[..members.len() - 1] {

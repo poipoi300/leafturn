@@ -22,6 +22,7 @@ mod member_codec;
 #[cfg(test)]
 mod test_archive;
 
+const START_HEADER_LEN: usize = 32;
 const SIGNATURE: &[u8] = b"7z\xbc\xaf\x27\x1c";
 // The decoder uses signed positions for its bounded seeks.
 const MAX_SOURCE_BYTES: u64 = i64::MAX.unsigned_abs();
@@ -79,6 +80,10 @@ impl FormatProvider for SevenzProvider {
 struct ArchiveSource<'a> {
     reader: SourceReader<'a>,
     first_error: Option<ReadError>,
+    /// Where the next read starts, mirrored from the reader.
+    position: u64,
+    /// The start header exactly as the parser was served it.
+    start: [u8; START_HEADER_LEN],
 }
 
 impl<'a> ArchiveSource<'a> {
@@ -86,7 +91,25 @@ impl<'a> ArchiveSource<'a> {
         Self {
             reader: SourceReader::new(source, READ_CHUNK).with_read_budget(read_budget),
             first_error: None,
+            position: 0,
+            start: [0; START_HEADER_LEN],
         }
+    }
+
+    /// Where the archive's own header starts, from the start header the parser
+    /// read. A start header that is all zero is one the parser recovers from by
+    /// scanning for the header, so its offset is unknown.
+    fn header_start(&self) -> Result<Option<u64>, ProviderError> {
+        let crc = &self.start[8..12];
+        let next_header = &self.start[12..];
+        if crc.iter().chain(next_header).all(|&byte| byte == 0) {
+            return Ok(None);
+        }
+        let offset = u64::from_le_bytes(next_header[..8].try_into().expect("eight bytes"));
+        offset
+            .checked_add(member_codec::SIGNATURE_HEADER_BYTES)
+            .map(Some)
+            .ok_or_else(|| ProviderError::Corrupt("header offset is out of range".into()))
     }
 
     fn finish<T>(self, result: Result<T, Error>) -> Result<T, ProviderError> {
@@ -101,25 +124,36 @@ impl<'a> ArchiveSource<'a> {
 
 impl Read for ArchiveSource<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(buf).inspect_err(|error| {
+        let count = self.reader.read(buf).inspect_err(|error| {
             if self.first_error.is_none() {
                 self.first_error = source_error(error).cloned();
             }
-        })
+        })?;
+        if let Some(start) = usize::try_from(self.position)
+            .ok()
+            .filter(|&start| start < self.start.len())
+        {
+            let copied = count.min(self.start.len() - start);
+            self.start[start..start + copied].copy_from_slice(&buf[..copied]);
+        }
+        self.position += count as u64;
+        Ok(count)
     }
 }
 
 impl Seek for ArchiveSource<'_> {
     fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
-        self.reader.seek(target)
+        self.position = self.reader.seek(target)?;
+        Ok(self.position)
     }
 }
 
 struct SevenzSession {
     source: SharedSource,
     archive: Archive,
-    /// Where the archive's header starts. Packed streams end before it.
-    header_start: u64,
+    /// Where the archive's header starts, when the start header says. Packed
+    /// streams end before it.
+    header_start: Option<u64>,
     cursor: Option<cursor::BlockCursor>,
 }
 
@@ -134,6 +168,7 @@ impl SevenzSession {
         let mut reader = ArchiveSource::new(&*source, MAX_OPEN_READ_BYTES);
         let archive =
             Archive::read_with_memory_limit(&mut reader, &Password::empty(), HEADER_MEMORY_KIB);
+        let header_start = reader.header_start();
         let archive = reader.finish(archive)?;
         if archive.files.len() as u64 > MAX_HEADERS {
             return Err(ProviderError::LimitExceeded(Limit::Entries));
@@ -145,18 +180,10 @@ impl SevenzSession {
         {
             return Err(ProviderError::LimitExceeded(Limit::Memory));
         }
-        // The start header's next-header offset, which the parser keeps to itself.
-        let mut offset = [0; 8];
-        if source.read_at(12, &mut offset)? != offset.len() {
-            return Err(ProviderError::Truncated);
-        }
-        let header_start = u64::from_le_bytes(offset)
-            .checked_add(member_codec::SIGNATURE_HEADER_BYTES)
-            .ok_or_else(|| ProviderError::Corrupt("header offset is out of range".into()))?;
         Ok(Self {
             source: Arc::new(Mutex::new(source)),
             archive,
-            header_start,
+            header_start: header_start?,
             cursor: None,
         })
     }
@@ -476,6 +503,55 @@ mod tests {
 
     use super::*;
     use sevenz_rust2::Coder;
+
+    /// Counts what the current thread allocates, to catch copies and formatting
+    /// that the results alone would not show.
+    mod alloc_probe {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        struct Counting;
+
+        thread_local! {
+            static SEEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        }
+
+        pub(super) fn reset() {
+            SEEN.with(|seen| seen.set((0, 0)));
+        }
+
+        /// The largest single allocation, and the total, since `reset`.
+        pub(super) fn seen() -> (usize, usize) {
+            SEEN.with(Cell::get)
+        }
+
+        fn note(size: usize) {
+            SEEN.with(|seen| {
+                let (largest, total) = seen.get();
+                seen.set((largest.max(size), total + size));
+            });
+        }
+
+        // SAFETY: every call forwards to the system allocator unchanged.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                note(layout.size());
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                note(new_size);
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+
+        #[global_allocator]
+        static ALLOCATOR: Counting = Counting;
+    }
 
     const SOLID: &[u8] = include_bytes!("../tests/fixtures/solid.cb7");
     const LZMA2: &[u8] = include_bytes!("../tests/fixtures/lzma2-solid-blocks.7z");
@@ -1169,13 +1245,13 @@ mod tests {
         }
     }
 
-    /// The work a fallback read of a small block charges: every coder's
-    /// output, once for the probe and once for the read.
+    /// The work a fallback read charges: every coder's output, over the block
+    /// and, for a target in its final buffer, over the probe's reach as well.
     fn block_work_bytes(session: &SevenzSession, block: usize) -> u64 {
         let folder = &session.archive.blocks[block];
-        2 * (0..folder.coders.len())
-            .map(|index| folder.get_unpack_size_at_index(index))
-            .sum::<u64>()
+        let total = folder.get_unpack_size();
+        let aligned = total - total % (64 << 10);
+        folder.coders.len() as u64 * (total + aligned + (64 << 10))
     }
 
     fn coder_with(archive: &'static [u8], method: &[u8]) -> Coder {
@@ -1256,25 +1332,45 @@ mod tests {
             let (mut session, bytes_read) = session(bytes);
             let open_read_bytes = bytes_read.load(Ordering::Relaxed);
             let work = block_work_bytes(&session, block);
-            for read_budget in [1, 40, 100] {
+            let packed = session.archive.pack_sizes()[block];
+            // A snapshot that cannot fit the budget is refused before any read.
+            for read_budget in [1, packed - 1] {
                 assert_eq!(
                     session.read_block_member(block, 3, SECOND.len(), work, read_budget),
                     Err(ProviderError::LimitExceeded(Limit::ReadBytes))
                 );
-                assert_eq!(
-                    bytes_read.fetch_sub(read_budget, Ordering::Relaxed) - read_budget,
-                    open_read_bytes
-                );
+                assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
             }
-            let before = bytes_read.load(Ordering::Relaxed);
             assert_eq!(
-                session.read_block_member(block, 3, SECOND.len(), work, MAX_MEMBER_READ_BYTES),
+                session.read_block_member(block, 3, SECOND.len(), work, packed),
                 Ok(SECOND.to_vec())
             );
             // The packed stream is fetched once and held for both passes.
+            assert_eq!(bytes_read.load(Ordering::Relaxed) - open_read_bytes, packed);
+        }
+    }
+
+    #[test]
+    fn a_read_that_streams_the_source_stops_at_its_budget() {
+        use test_archive::{Chain, Folder, archive, file};
+
+        // The target ends well before the block's final buffer: no probe.
+        let (bytes, _) = archive(
+            &[file("a", &[0; 100_000]), file("b", &[0; 200_000])],
+            &[Folder::new(Chain::Deflate, 2)],
+        );
+        let source = owned(bytes);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        for read_budget in [1, 40, 100] {
             assert_eq!(
-                bytes_read.load(Ordering::Relaxed) - before,
-                session.archive.pack_sizes()[block]
+                session.read_block_member(0, 0, 100_000, MAX_BLOCK_WORK_BYTES, read_budget),
+                Err(ProviderError::LimitExceeded(Limit::ReadBytes))
+            );
+            assert_eq!(
+                bytes_read.fetch_sub(read_budget, Ordering::Relaxed) - read_budget,
+                open_read_bytes
             );
         }
     }
@@ -1713,7 +1809,7 @@ mod tests {
     ) -> Result<Vec<u8>, ProviderError> {
         let envelope = envelope::Envelope::new(coders, packed.len() as u64, &[size], 0);
         let source = envelope::EnvelopeSource::new(
-            envelope::Packed::Memory(packed.into()),
+            envelope::Packed::Memory(Arc::new(packed.to_vec())),
             packed.len() as u64,
             envelope,
         )
@@ -1883,5 +1979,212 @@ mod tests {
             ));
             assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
         }
+    }
+
+    #[test]
+    fn the_header_offset_is_the_one_the_parser_was_served() {
+        use test_archive::{Chain, Folder, archive, file};
+
+        // After its first read, this source garbles any read of the start header.
+        struct Garbling {
+            inner: CountedSource,
+            served: std::sync::atomic::AtomicBool,
+            late_reads: Arc<AtomicU64>,
+        }
+
+        impl ByteSource for Garbling {
+            fn len(&self) -> Option<u64> {
+                self.inner.len()
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+                let count = self.inner.read_at(offset, buf)?;
+                if self.served.swap(true, Ordering::Relaxed) && offset < 32 {
+                    self.late_reads.fetch_add(1, Ordering::Relaxed);
+                    for (position, byte) in buf[..count].iter_mut().enumerate() {
+                        if (12..32).contains(&(usize::try_from(offset).unwrap() + position)) {
+                            *byte = 0xff;
+                        }
+                    }
+                }
+                Ok(count)
+            }
+        }
+
+        let (bytes, _) = archive(
+            &[file("a", &[0; 100]), file("b", &[0; 100])],
+            &[Folder::new(Chain::Deflate, 2)],
+        );
+        let honest = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) + 32;
+        let late_reads = Arc::new(AtomicU64::new(0));
+        let source = Garbling {
+            inner: owned(bytes),
+            served: std::sync::atomic::AtomicBool::new(false),
+            late_reads: Arc::clone(&late_reads),
+        };
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        assert_eq!(session.header_start, Some(honest));
+        assert_eq!(late_reads.load(Ordering::Relaxed), 0);
+        // The packed stream still passes the span check against that offset.
+        assert_eq!(session.read_member(1, READ_CHUNK).unwrap(), [0; 100]);
+    }
+
+    #[test]
+    fn a_recovered_start_header_decodes_natively_and_refuses_the_fallback() {
+        // Nine empty files and no start header: the parser finds the header by
+        // scanning back from the end for its first byte.
+        let mut header = vec![1, 5, 9, 14, 2, 0xff, 0x80, 15, 2, 0xff, 0x80, 17, 37, 0];
+        for name in b"abcdefghi" {
+            header.extend([*name, 0, 0, 0]);
+        }
+        header.extend([0, 0]);
+        let mut bytes = b"7z\xbc\xaf\x27\x1c\0\x04".to_vec();
+        bytes.extend([0; 24]);
+        bytes.extend(header);
+        let mut session = SevenzSession::open(Box::new(owned(bytes))).unwrap();
+        assert_eq!(session.archive.files.len(), 9);
+        assert_eq!(session.header_start, None);
+        assert_eq!(session.read_member(3, READ_CHUNK), Ok(Vec::new()));
+
+        // Where the header is unknown no packed range can be checked against it.
+        let (mut session, bytes_read) = session_for_fallback();
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        session.header_start = None;
+        assert_eq!(
+            session.read_member(3, READ_CHUNK),
+            Err(ProviderError::Unsupported)
+        );
+        assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+    }
+
+    fn session_for_fallback() -> (SevenzSession, Arc<AtomicU64>) {
+        session(DEFLATE)
+    }
+
+    #[test]
+    fn the_packed_snapshot_is_charged_with_the_decoder_before_it_is_reserved() {
+        use test_archive::{Chain, Folder, archive, file};
+
+        // A 64 MiB dictionary leaves about 32 MiB of the decoder limit.
+        let with_snapshot = |bytes: usize| {
+            let mut folder = Folder::new(Chain::Lzma2Bcj, 2);
+            folder.dictionary = 0x1c;
+            let (archive, _) = archive(
+                &[file("big", &vec![0; bytes]), file("tail", b"tail\0\0\0\0")],
+                &[folder],
+            );
+            let source = owned(archive);
+            let bytes_read = Arc::clone(&source.bytes_read);
+            let mut session = SevenzSession::open(Box::new(source)).unwrap();
+            let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+            // The tail member needs the probe, hence the snapshot.
+            let result = session.read_block_member(0, 1, 8, u64::MAX, MAX_MEMBER_READ_BYTES);
+            let read = bytes_read.load(Ordering::Relaxed) - open_read_bytes;
+            (result, read == session.archive.pack_sizes()[0])
+        };
+        // The dictionary fits alone, as does a small snapshot beside it.
+        assert_eq!(with_snapshot(1 << 20), (Ok(b"tail\0\0\0\0".to_vec()), true));
+        let (result, read) = with_snapshot(33 << 20);
+        assert_eq!(result, Err(ProviderError::LimitExceeded(Limit::Memory)));
+        // Nothing of the packed stream was read.
+        assert!(!read);
+    }
+
+    #[test]
+    fn filters_must_keep_the_size_of_their_compressors_output() {
+        use test_archive::{Chain, Folder, archive, file};
+
+        let mut folder = Folder::new(Chain::Lzma2Bcj, 1);
+        folder.first_coder_size = Some(1);
+        let (bytes, _) = archive(&[file("a", &[0; 100_000])], &[folder]);
+        let source = owned(bytes);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        assert!(matches!(
+            session.read_member(0, 1 << 20),
+            Err(ProviderError::Corrupt(ref message)) if message.contains("filter's size")
+        ));
+        assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+    }
+
+    #[test]
+    fn the_probes_round_up_is_charged_as_work() {
+        use test_archive::{Chain, Folder, archive, file};
+
+        // 30,000 bytes: twice the block would fit, the probe's reach does not.
+        let (bytes, _) = archive(
+            &[file("a", &[0; 30_000])],
+            &[Folder::new(Chain::Deflate, 1)],
+        );
+        let source = owned(bytes);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        let reach = 30_000 + (64 << 10);
+        assert_eq!(
+            session.read_block_member(0, 0, 30_000, reach - 1, MAX_MEMBER_READ_BYTES),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+        assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+        assert_eq!(
+            session.read_block_member(0, 0, 30_000, reach, MAX_MEMBER_READ_BYTES),
+            Ok(vec![0; 30_000])
+        );
+        // Without a probe the block is charged once: the first of two members
+        // ends well before the final buffer.
+        let (bytes, _) = archive(
+            &[file("a", &[0; 100_000]), file("b", &[0; 200_000])],
+            &[Folder::new(Chain::Deflate, 2)],
+        );
+        let mut session = SevenzSession::open(Box::new(owned(bytes))).unwrap();
+        assert_eq!(
+            session.read_block_member(0, 0, 100_000, 299_999, MAX_MEMBER_READ_BYTES),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+        assert_eq!(
+            session.read_block_member(0, 0, 100_000, 300_000, MAX_MEMBER_READ_BYTES),
+            Ok(vec![0; 100_000])
+        );
+    }
+
+    #[test]
+    fn long_coder_properties_are_never_formatted_in_full() {
+        use test_archive::{Chain, Folder, archive, file};
+
+        let mut folder = Folder::new(Chain::Lzma2Bcj, 1);
+        folder.padded_properties = 3 << 20;
+        let (bytes, _) = archive(&[file("a", &[0; 100])], &[folder]);
+        let source = owned(bytes);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        let coder = session.archive.blocks[0].coders[0].clone();
+        assert!(coder.properties().len() > 3 << 20);
+
+        alloc_probe::reset();
+        let admitted = fallback::has_one_stream_each_way(&coder);
+        let (largest, _) = alloc_probe::seen();
+        assert!(admitted);
+        assert!(largest < 4096, "formatted into a {largest} byte allocation");
+        // The whole read refuses the chain without touching the source.
+        assert_eq!(
+            session.read_member(0, READ_CHUNK),
+            Err(ProviderError::Unsupported)
+        );
+        assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+    }
+
+    #[test]
+    fn a_snapshot_is_allocated_once_and_shared() {
+        let bytes = vec![7_u8; 1 << 20];
+        let source: SharedSource = Arc::new(Mutex::new(Box::new(owned(bytes))));
+        let budget = AtomicU64::new(u64::MAX);
+        alloc_probe::reset();
+        let snapshot = envelope::fetch(&source, &budget, 0, 1 << 20).unwrap();
+        let (_, total) = alloc_probe::seen();
+        assert_eq!(snapshot.len(), 1 << 20);
+        // One reservation of the snapshot, plus the fetch's buffer and bookkeeping.
+        assert!(total < (1 << 20) + (256 << 10), "allocated {total} bytes");
     }
 }

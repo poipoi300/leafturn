@@ -17,6 +17,7 @@
 //! buffer it was filling, so the block's last bytes are lost. The worker
 //! verifies every checksum itself.
 
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, atomic::AtomicU64};
 
 use crc32fast::Hasher;
@@ -27,19 +28,22 @@ use sevenz_rust2::{Archive, Block, EncoderMethod};
 use super::cursor::{check_memory, lzma2_dictionary};
 use super::envelope::{Coder, Envelope, EnvelopeSource, Packed, fetch};
 use super::member_codec::{pack_streams, packed_offset, verify_crc};
-use super::{DECODER_MEMORY_KIB, MAX_SOURCE_BYTES, SharedSource, charge_block_work, map_error};
+use super::{DECODER_MEMORY_KIB, MAX_SOURCE_BYTES, SharedSource, map_error};
 use crate::libarchive::{Format, Reader};
 
 // libbz2 keeps one transform table of 900,000 words plus fixed state.
 const BZIP2_MEMORY_KIB: u64 = 4 << 10;
 /// libarchive fills its output buffer in units of this many bytes.
 const BUFFER_BYTES: u64 = 64 << 10;
+/// The longest coder properties any admitted method has.
+const MAX_PROPERTY_BYTES: usize = 8;
 /// The validated archive a block comes from.
 pub(super) struct Source<'a> {
     pub source: &'a SharedSource,
     pub archive: &'a Archive,
-    /// Where the archive's own header starts, which no packed stream may reach.
-    pub header_start: u64,
+    /// Where the archive's own header starts, which no packed stream may reach,
+    /// when the start header said.
+    pub header_start: Option<u64>,
 }
 
 /// Decodes one member through libarchive after the worker's own checks.
@@ -66,7 +70,8 @@ pub(super) fn read_member(
         return Err(ProviderError::PasswordRequired);
     }
     let chain = chain(folder)?;
-    charge_memory(&chain)?;
+    let decoder_kib = decoder_memory_kib(&chain)?;
+    check_memory(decoder_kib, DECODER_MEMORY_KIB).map_err(map_error)?;
     let packs = pack_streams(archive, block);
     if packs.len() != 1 {
         return Err(ProviderError::Unsupported);
@@ -78,19 +83,47 @@ pub(super) fn read_member(
     .map_err(map_error)?;
     let packed_len = archive.pack_sizes()[packs.start];
     // The packed stream must lie wholly between the start header and the
-    // archive's own header, and within what the source holds.
+    // archive's own header, and within what the source holds. Without the
+    // header's offset there is no telling.
+    let header_start = from.header_start.ok_or(ProviderError::Unsupported)?;
     packed_start
         .checked_add(packed_len)
-        .filter(|&end| end <= from.header_start && end <= MAX_SOURCE_BYTES)
+        .filter(|&end| end <= header_start && end <= MAX_SOURCE_BYTES)
         .ok_or_else(|| ProviderError::Corrupt("packed stream lies outside its archive".into()))?;
     let block_members = block_members(archive, block, index, size)?;
 
     // A target that ends in the final partial buffer needs the probe, and so
-    // a second pass over the block.
+    // a second pass over a snapshot of the packed stream.
     let total = folder.get_unpack_size();
     let aligned = total - total % BUFFER_BYTES;
     let probe = block_members.end > aligned;
-    charge_block_work(folder, work_bytes / if probe { 2 } else { 1 })?;
+    // Every coder's output is the block's size, once per pass; the probe
+    // decodes up to the buffer boundary past the block.
+    let decoded = if probe {
+        total.checked_add(aligned + BUFFER_BYTES)
+    } else {
+        Some(total)
+    };
+    decoded
+        .and_then(|bytes| bytes.checked_mul(chain.len() as u64))
+        .filter(|&work| work <= work_bytes)
+        .ok_or(ProviderError::LimitExceeded(Limit::OutputBytes))?;
+    if probe {
+        // The snapshot is memory next to the decoders', and must come out of
+        // the same limit before a byte of it is reserved.
+        if packed_len > read_bytes {
+            return Err(ProviderError::LimitExceeded(Limit::ReadBytes));
+        }
+        let snapshot_kib = packed_len.div_ceil(1024);
+        let kib = u64::from(decoder_kib)
+            .saturating_add(snapshot_kib)
+            .min(u64::from(u32::MAX));
+        check_memory(
+            u32::try_from(kib).expect("clamped to u32"),
+            DECODER_MEMORY_KIB,
+        )
+        .map_err(map_error)?;
+    }
 
     let budget = Arc::new(AtomicU64::new(read_bytes));
     let sizes: Vec<_> = block_members
@@ -127,6 +160,15 @@ pub(super) fn read_member(
 /// The decoders in decode order: one main codec that reads the packed stream,
 /// and at most one filter that reads the main codec's output.
 fn chain(folder: &Block) -> Result<Vec<Coder<'_>>, ProviderError> {
+    // No admitted coder has more than a few bytes of properties, so a long
+    // one is refused before anything formats or copies it.
+    if folder
+        .coders
+        .iter()
+        .any(|coder| coder.properties().len() > MAX_PROPERTY_BYTES)
+    {
+        return Err(ProviderError::Unsupported);
+    }
     // Every coder takes one stream and gives one, so the bind pairs are exactly
     // the links of one chain and the walk below visits each coder once.
     if !folder.coders.iter().all(has_one_stream_each_way) {
@@ -141,20 +183,58 @@ fn chain(folder: &Block) -> Result<Vec<Coder<'_>>, ProviderError> {
     if ordered.len() > 2 || !admits(main, filter) {
         return Err(ProviderError::Unsupported);
     }
-    Ok(ordered
+    let chain: Vec<_> = ordered
         .into_iter()
         .map(|(position, coder)| Coder {
             id: coder.encoder_method_id(),
             properties: coder.properties(),
             unpack_size: folder.get_unpack_size_at_index(position),
         })
-        .collect())
+        .collect();
+    // A filter keeps the length of what it reads.
+    if chain
+        .iter()
+        .any(|coder| coder.unpack_size != chain[0].unpack_size)
+    {
+        return Err(ProviderError::Corrupt(
+            "a filter's size differs from its compressor's".into(),
+        ));
+    }
+    Ok(chain)
 }
 
 /// The coder's stream counts are not public, but they are in its debug text.
+/// Only the start of the text is kept, so a long property list is never
+/// formatted in full.
 pub(super) fn has_one_stream_each_way(coder: &sevenz_rust2::Coder) -> bool {
-    let text = format!("{coder:?}");
-    text.contains("num_in_streams: 1,") && text.contains("num_out_streams: 1,")
+    struct Prefix {
+        bytes: [u8; 256],
+        len: usize,
+    }
+
+    impl fmt::Write for Prefix {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let kept = text.len().min(self.bytes.len() - self.len);
+            self.bytes[self.len..self.len + kept].copy_from_slice(&text.as_bytes()[..kept]);
+            self.len += kept;
+            // Stop formatting once the buffer is full.
+            if kept < text.len() {
+                Err(fmt::Error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let mut prefix = Prefix {
+        bytes: [0; 256],
+        len: 0,
+    };
+    // Running out of room is expected: the stream counts come first.
+    let _ = write!(prefix, "{coder:?}");
+    let text = &prefix.bytes[..prefix.len];
+    let has = |needle: &[u8]| text.windows(needle.len()).any(|window| window == needle);
+    has(b"num_in_streams: 1,") && has(b"num_out_streams: 1,")
 }
 
 /// Whether libarchive decodes this chain where the probe's reasoning holds. A
@@ -193,7 +273,7 @@ fn admits(main: &sevenz_rust2::Coder, filter: Option<&sevenz_rust2::Coder>) -> b
 }
 
 /// Adds up the declared memory of every coder in the chain.
-fn charge_memory(chain: &[Coder]) -> Result<(), ProviderError> {
+fn decoder_memory_kib(chain: &[Coder]) -> Result<u32, ProviderError> {
     let mut total_kib = 0_u64;
     for coder in chain {
         if coder.id == EncoderMethod::ID_BZIP2 {
@@ -203,8 +283,7 @@ fn charge_memory(chain: &[Coder]) -> Result<(), ProviderError> {
             total_kib += u64::from(lzma2_get_memory_usage(dictionary));
         }
     }
-    let total_kib = u32::try_from(total_kib).unwrap_or(u32::MAX);
-    check_memory(total_kib, DECODER_MEMORY_KIB).map_err(map_error)
+    Ok(u32::try_from(total_kib).unwrap_or(u32::MAX))
 }
 
 struct BlockMember {
