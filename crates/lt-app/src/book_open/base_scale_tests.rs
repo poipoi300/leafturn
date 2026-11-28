@@ -212,6 +212,8 @@ fn reloading_while_a_base_scale_drag_is_held_keeps_the_dragged_scale() {
                 })
                 .unwrap();
             assert!(ran, "book.reload ran through the hosted command path");
+            // `dispatch_hosted` defers execution to the next app pass.
+            app.run_until_parked();
         } else {
             app.update(|cx| launch.clone().replace(book.clone(), window, cx).unwrap());
         }
@@ -234,4 +236,172 @@ fn reloading_while_a_base_scale_drag_is_held_keeps_the_dragged_scale() {
             "the reloaded book keeps the held base scale (via_command={via_command})"
         );
     }
+}
+
+#[test]
+fn replacing_before_the_first_frame_keeps_the_recalled_base_scale() {
+    let directory = tempfile::tempdir().unwrap();
+    let library = directory.path().join("library.sqlite3");
+    let book = directory.path().join("sample.cbz");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/kill-test/sample.cbz"),
+        &book,
+    )
+    .unwrap();
+    let args = crate::arguments()
+        .try_get_matches_from([
+            "lt-app".as_ref(),
+            "--library".as_ref(),
+            library.as_os_str(),
+            book.as_os_str(),
+        ])
+        .unwrap();
+    let launch = ReaderLaunch::from_args(&args).unwrap();
+    let books = launch.library().unwrap();
+    let root = book.canonicalize().unwrap();
+
+    // First session: commit base_scale 2.0 into the library.
+    let mut app = TestAppContext::single();
+    let window = app.update(|cx| {
+        launch.bind_open(cx);
+        crate::open_window(book.clone(), launch.clone(), cx).unwrap()
+    });
+    app.update_window(window.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    let mut keys = DragKeymap::new();
+    keys.bind(
+        DragActionId::BaseScaleSlider,
+        "Alt+MiddleButton".parse().unwrap(),
+    );
+    window
+        .update(&mut app, |reader, window, cx| {
+            reader.set_drag_keymap(keys, window, cx)
+        })
+        .unwrap();
+    wait_for(&mut app, window, || books.recall(&root).is_some());
+    let mut visual = VisualTestContext::from_window(window.into(), &app);
+    visual.simulate_mouse_down(point(px(300.0), px(300.0)), MouseButton::Middle, alt());
+    visual.simulate_mouse_move(point(px(400.0), px(300.0)), MouseButton::Middle, alt());
+    visual.simulate_mouse_up(point(px(400.0), px(300.0)), MouseButton::Middle, alt());
+    assert_eq!(books.recall(&root).unwrap().setting.base_scale, 2.0);
+
+    // Second open: simulate the exact window between the loader journaling the
+    // recalled 2.0 (scheduled.rs) and the first frame reaching ReaderView
+    // (whose book_setting is still the default 1.0).
+    let window2 = app.update(|cx| crate::open_window(book.clone(), launch.clone(), cx).unwrap());
+    app.update(|cx| {
+        crate::adjacent::ActiveBooks::seed_reading_from(
+            window.window_id(),
+            window2.window_id(),
+            cx,
+        );
+    });
+    let before_frame = window2
+        .update(&mut app, |reader, _, _| reader.book_setting().base_scale)
+        .unwrap();
+    assert_eq!(
+        before_frame, 1.0,
+        "reader has not yet applied the first frame"
+    );
+    app.update(|cx| launch.clone().replace(book.clone(), window2, cx).unwrap());
+    assert_eq!(
+        books.recall(&root).unwrap().setting.base_scale,
+        2.0,
+        "replacing before the first frame did not overwrite recalled 2.0 with 1.0"
+    );
+    let mut visual2 = VisualTestContext::from_window(window2.into(), &app);
+    wait_for(&mut app, window2, || {
+        visual2
+            .window_title()
+            .is_some_and(|title| title.contains(" — page "))
+    });
+    let opened = window2
+        .update(&mut app, |reader, _, _| reader.book_setting().base_scale)
+        .unwrap();
+    app.update(|cx| cx.shutdown());
+    assert_eq!(opened, 2.0);
+}
+
+#[test]
+fn next_book_at_the_last_book_does_not_commit_a_held_base_scale_drag() {
+    let directory = tempfile::tempdir().unwrap();
+    let library = directory.path().join("library.sqlite3");
+    let book = directory.path().join("sample.cbz");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/kill-test/sample.cbz"),
+        &book,
+    )
+    .unwrap();
+    let args = crate::arguments()
+        .try_get_matches_from([
+            "lt-app".as_ref(),
+            "--library".as_ref(),
+            library.as_os_str(),
+            book.as_os_str(),
+        ])
+        .unwrap();
+    let launch = ReaderLaunch::from_args(&args).unwrap();
+    let books = launch.library().unwrap();
+    let root = book.canonicalize().unwrap();
+    let mut app = TestAppContext::single();
+    let window = app.update(|cx| {
+        launch.bind_open(cx);
+        crate::open_window(book.clone(), launch.clone(), cx).unwrap()
+    });
+    app.update_window(window.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    let mut keys = DragKeymap::new();
+    keys.bind(
+        DragActionId::BaseScaleSlider,
+        "Alt+MiddleButton".parse().unwrap(),
+    );
+    window
+        .update(&mut app, |reader, window, cx| {
+            reader.set_drag_keymap(keys, window, cx)
+        })
+        .unwrap();
+    wait_for(&mut app, window, || books.recall(&root).is_some());
+
+    let mut visual = VisualTestContext::from_window(window.into(), &app);
+    visual.simulate_mouse_down(point(px(300.0), px(300.0)), MouseButton::Middle, alt());
+    visual.simulate_mouse_move(point(px(400.0), px(300.0)), MouseButton::Middle, alt());
+    assert_eq!(
+        window
+            .update(&mut app, |reader, _, _| reader.book_setting().base_scale)
+            .unwrap(),
+        2.0
+    );
+
+    // Invoke NextBook when there is no next book: the reader stays open, so the
+    // held drag stays active and Escape still restores 1.0.
+    let next = lt_command::CommandId::NextBook
+        .spec()
+        .invocation(None)
+        .unwrap();
+    let ran = window
+        .update(&mut app, |reader, window, cx| {
+            reader.dispatch_registered(next, window, cx)
+        })
+        .unwrap();
+    assert!(ran);
+    app.run_until_parked();
+    assert_eq!(
+        window
+            .update(&mut app, |reader, _, _| reader.active_drag_action())
+            .unwrap(),
+        Some(DragActionId::BaseScaleSlider),
+        "no-op NextBook left the active drag alone"
+    );
+    app.simulate_keystrokes(window.into(), "escape");
+    assert_eq!(
+        window
+            .update(&mut app, |reader, _, _| reader.book_setting().base_scale)
+            .unwrap(),
+        1.0,
+        "Escape still restored the base scale"
+    );
+    assert_eq!(books.recall(&root).unwrap().setting.base_scale, 1.0);
+    app.update(|cx| cx.shutdown());
 }

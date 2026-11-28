@@ -100,15 +100,32 @@ impl ActiveBooks {
         }
     }
 
-    /// Flushes `base_scale` to the outgoing book's journal if it differs from
-    /// the last recorded reading.
-    pub fn sync_base_scale(window: WindowId, base_scale: f64, cx: &App) {
+    /// Records an explicitly committed `base_scale` on the outgoing book's
+    /// journal synchronously before the reader is replaced or closed.
+    pub fn set_base_scale(window: WindowId, base_scale: f64, cx: &App) {
         if let Some(journal) = cx
             .try_global::<Self>()
             .and_then(|books| books.0.get(&window))
             .and_then(|shown| shown.journal.as_ref())
         {
-            journal.sync_base_scale(base_scale);
+            journal.set_base_scale(base_scale);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn seed_reading_from(source: WindowId, target: WindowId, cx: &App) {
+        let books = cx.try_global::<Self>();
+        let reading = books
+            .and_then(|books| books.0.get(&source))
+            .and_then(|shown| shown.journal.as_ref())
+            .and_then(crate::remember::BookJournal::last_reading);
+        if let (Some(reading), Some(journal)) = (
+            reading,
+            books
+                .and_then(|books| books.0.get(&target))
+                .and_then(|shown| shown.journal.as_ref()),
+        ) {
+            journal.record(reading);
         }
     }
 

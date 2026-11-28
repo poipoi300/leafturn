@@ -358,8 +358,10 @@ impl ReaderLaunch {
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
         handle.update(cx, |reader, window, cx| {
+            if let Some(base_scale) = reader.commit_active_drag(window, cx) {
+                ActiveBooks::set_base_scale(window.window_handle().window_id(), base_scale, cx);
+            }
             let (book, previous) = reader.release_book(window, cx);
-            ActiveBooks::sync_base_scale(window.window_handle().window_id(), book.base_scale, cx);
             self.settings.current_book = book;
             self.theme = reader.theme_source();
             let theme_file = reader.theme_file().map(Path::to_path_buf);

@@ -730,6 +730,28 @@ impl ReaderView {
         }
     }
 
+    /// Ends any active drag as committed by a command (for example, when the
+    /// window is about to replace its book or close) and returns the committed
+    /// base scale if a base-scale drag was in progress.
+    pub fn commit_active_drag(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<f64> {
+        self.flush_drag_events(window, cx);
+        let is_base_scale = self.drag_actions.session.as_ref().is_some_and(|session| {
+            matches!(
+                session.action,
+                DragActionId::BaseScale | DragActionId::BaseScaleSlider
+            )
+        });
+        if self.input.end_drag(lt_input::DragCancel::Command) {
+            self.flush_drag_events(window, cx);
+            return is_base_scale.then_some(self.transforms.book.base_scale);
+        }
+        None
+    }
+
     /// Tells the host and the loader the base scale a finished drag settled
     /// on. The host hears first, in this update, and so before anything can
     /// reopen the book; the loader's copy follows in its turn, which keeps its
