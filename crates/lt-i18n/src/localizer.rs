@@ -1,7 +1,7 @@
 //! Messages in one interface language.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 use fluent_bundle::{FluentResource, FluentValue};
@@ -47,8 +47,8 @@ fn resource(language: Option<Language>) -> &'static FluentResource {
 }
 
 /// The messages each shared alias shows, by identifier.
-fn shared_references() -> &'static HashMap<&'static str, Vec<&'static str>> {
-    static REFERENCES: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
+fn shared_references() -> &'static BTreeMap<&'static str, Vec<&'static str>> {
+    static REFERENCES: OnceLock<BTreeMap<&'static str, Vec<&'static str>>> = OnceLock::new();
     REFERENCES.get_or_init(|| {
         resource(None)
             .entries()
