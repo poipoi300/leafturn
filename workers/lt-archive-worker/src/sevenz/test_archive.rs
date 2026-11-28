@@ -1,26 +1,64 @@
 //! Builds small 7z archives byte by byte, for layouts 7-Zip does not write:
-//! duplicate names, anti-items and a Deflate block holding every member.
+//! duplicate names, anti-items, symlinks, several blocks, and streams that
+//! outrun the sizes the header declares. Packed data uses stored Deflate
+//! blocks and uncompressed LZMA2 chunks, so no compressor is needed.
 
-pub(super) enum Spec<'a> {
-    File(&'a str, &'a [u8]),
-    Empty(&'a str),
-    Dir(&'a str),
-    Anti(&'a str),
+use std::ops::Range;
+
+pub(super) enum Kind<'a> {
+    /// A member with data. Empty data makes an empty file.
+    File(&'a [u8]),
+    /// A symbolic link with its target as data.
+    Symlink(&'a str),
+    Dir,
+    Anti,
 }
 
-fn number(value: usize) -> Vec<u8> {
-    assert!(
-        value < 0x4000,
-        "the builder writes one- and two-byte numbers"
-    );
-    if value < 0x80 {
-        vec![u8::try_from(value).unwrap()]
-    } else {
-        vec![
-            0x80 | u8::try_from(value >> 8).unwrap(),
-            (value & 0xff).try_into().unwrap(),
-        ]
+pub(super) struct Spec<'a> {
+    pub name: &'a str,
+    pub kind: Kind<'a>,
+}
+
+pub(super) fn file<'a>(name: &'a str, data: &'a [u8]) -> Spec<'a> {
+    Spec {
+        name,
+        kind: Kind::File(data),
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Chain {
+    Deflate,
+    Lzma2Bcj,
+    Lzma2Delta,
+}
+
+/// One compression block, holding the next `files` members that have data.
+pub(super) struct Folder {
+    pub chain: Chain,
+    pub files: usize,
+    /// Zero bytes the stream carries beyond the declared data.
+    pub surplus: usize,
+    /// An invalid block that follows the stream's data and surplus.
+    pub garbage: bool,
+    /// The LZMA2 dictionary property byte.
+    pub dictionary: u8,
+}
+
+impl Folder {
+    pub(super) fn new(chain: Chain, files: usize) -> Self {
+        Self {
+            chain,
+            files,
+            surplus: 0,
+            garbage: false,
+            dictionary: 12,
+        }
+    }
+}
+
+fn number(out: &mut Vec<u8>, value: usize) {
+    super::envelope::number(out, value as u64);
 }
 
 fn bits(flags: impl Iterator<Item = bool>) -> Vec<u8> {
@@ -36,80 +74,167 @@ fn bits(flags: impl Iterator<Item = bool>) -> Vec<u8> {
     out
 }
 
-fn has_stream(spec: &Spec) -> bool {
-    matches!(spec, Spec::File(_, data) if !data.is_empty())
+fn data<'a>(spec: &'a Spec) -> Option<&'a [u8]> {
+    match spec.kind {
+        Kind::File(data) if !data.is_empty() => Some(data),
+        Kind::Symlink(target) => Some(target.as_bytes()),
+        _ => None,
+    }
 }
 
-/// One solid block holding every member's data, coded as a single stored
-/// Deflate block, which the native decoders reject and libarchive reads.
-pub(super) fn deflate_archive(specs: &[Spec]) -> Vec<u8> {
-    let streams: Vec<&[u8]> = specs
-        .iter()
-        .filter_map(|spec| match spec {
-            Spec::File(_, data) if !data.is_empty() => Some(*data),
-            _ => None,
-        })
-        .collect();
-    let unpacked = streams.concat();
-    let length = u16::try_from(unpacked.len()).unwrap();
-    let mut packed = vec![1];
-    packed.extend(length.to_le_bytes());
-    packed.extend((!length).to_le_bytes());
-    packed.extend(&unpacked);
-
-    let mut header = vec![1, 4, 6, 0, 1, 9];
-    header.extend(number(packed.len()));
-    header.extend([0, 7, 11, 1, 0, 1, 3, 4, 1, 8, 12]);
-    header.extend(number(unpacked.len()));
-    header.extend([0, 8, 13]);
-    header.extend(number(streams.len()));
-    if streams.len() > 1 {
-        header.push(9);
-        for stream in &streams[..streams.len() - 1] {
-            header.extend(number(stream.len()));
+fn packed(chain: Chain, unpacked: &[u8], garbage: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let pieces: Vec<_> = unpacked.chunks(0xffff).collect();
+    match chain {
+        Chain::Deflate => {
+            for (position, piece) in pieces.iter().enumerate() {
+                let last = position + 1 == pieces.len() && !garbage;
+                out.push(u8::from(last));
+                let length = u16::try_from(piece.len()).unwrap();
+                out.extend(length.to_le_bytes());
+                out.extend((!length).to_le_bytes());
+                out.extend(*piece);
+            }
+            if garbage {
+                // A reserved block type.
+                out.push(0b110);
+            }
+        }
+        Chain::Lzma2Bcj | Chain::Lzma2Delta => {
+            for (position, piece) in pieces.iter().enumerate() {
+                out.push(if position == 0 { 1 } else { 2 });
+                out.extend((u16::try_from(piece.len()).unwrap() - 1).to_be_bytes());
+                out.extend(*piece);
+            }
+            // An invalid control byte, or the end marker.
+            out.push(if garbage { 3 } else { 0 });
         }
     }
-    header.extend([10, 1]);
-    for stream in &streams {
-        header.extend(crc32fast::hash(stream).to_le_bytes());
+    out
+}
+
+/// Returns the archive and where each folder's packed stream sits in it.
+pub(super) fn archive(specs: &[Spec], folders: &[Folder]) -> (Vec<u8>, Vec<Range<u64>>) {
+    let mut streams = specs.iter().filter_map(data);
+    let mut body = Vec::new();
+    let mut ranges = Vec::new();
+    let mut pack_info = vec![6, 0];
+    number(&mut pack_info, folders.len());
+    pack_info.push(9);
+    let mut unpack_info = vec![7, 11];
+    number(&mut unpack_info, folders.len());
+    unpack_info.push(0);
+    let mut coder_sizes = vec![12];
+    let mut counts = vec![8, 13];
+    let mut sizes = vec![9];
+    let mut crcs = vec![10, 1];
+    for folder in folders {
+        let members: Vec<_> = streams.by_ref().take(folder.files).collect();
+        let declared: usize = members.iter().map(|data| data.len()).sum();
+        let mut unpacked = members.concat();
+        unpacked.resize(declared + folder.surplus, 0);
+        let stream = packed(folder.chain, &unpacked, folder.garbage);
+        let start = 32 + body.len() as u64;
+        ranges.push(start..start + stream.len() as u64);
+        number(&mut pack_info, stream.len());
+        body.extend(stream);
+
+        // Coders in decode order, then the bind pair joining them.
+        match folder.chain {
+            Chain::Deflate => unpack_info.extend([1, 3, 4, 1, 8]),
+            Chain::Lzma2Bcj => {
+                unpack_info.extend([2, 0x21, 0x21, 1, folder.dictionary, 4, 3, 3, 1, 3, 1, 0]);
+            }
+            Chain::Lzma2Delta => {
+                unpack_info.extend([2, 0x21, 0x21, 1, folder.dictionary, 0x21, 3, 1, 3, 1, 0]);
+            }
+        }
+        // Every coder's output has the declared size; the surplus is not declared.
+        for _ in 0..if matches!(folder.chain, Chain::Deflate) {
+            1
+        } else {
+            2
+        } {
+            number(&mut coder_sizes, declared);
+        }
+        number(&mut counts, members.len());
+        for member in &members[..members.len() - 1] {
+            number(&mut sizes, member.len());
+        }
+        for member in &members {
+            crcs.extend(crc32fast::hash(member).to_le_bytes());
+        }
     }
+    pack_info.push(0);
+    coder_sizes.push(0);
+    unpack_info.extend(coder_sizes);
+    let mut header = vec![1, 4];
+    header.extend(pack_info);
+    header.extend(unpack_info);
+    header.extend(counts);
+    if sizes.len() > 1 {
+        header.extend(sizes);
+    }
+    header.extend(crcs);
     header.extend([0, 0, 5]);
-    header.extend(number(specs.len()));
+    number(&mut header, specs.len());
 
-    let empty: Vec<&Spec> = specs.iter().filter(|spec| !has_stream(spec)).collect();
-    let stream_bits = bits(specs.iter().map(|spec| !has_stream(spec)));
-    header.push(14);
-    header.extend(number(stream_bits.len()));
-    header.extend(stream_bits);
-    let file_bits = bits(empty.iter().map(|spec| !matches!(spec, Spec::Dir(_))));
-    header.push(15);
-    header.extend(number(file_bits.len()));
-    header.extend(file_bits);
-    let anti_bits = bits(empty.iter().map(|spec| matches!(spec, Spec::Anti(_))));
-    header.push(16);
-    header.extend(number(anti_bits.len()));
-    header.extend(anti_bits);
-
+    let empty: Vec<&Spec> = specs.iter().filter(|spec| data(spec).is_none()).collect();
+    if !empty.is_empty() {
+        let stream_bits = bits(specs.iter().map(|spec| data(spec).is_none()));
+        header.push(14);
+        number(&mut header, stream_bits.len());
+        header.extend(stream_bits);
+        let file_bits = bits(empty.iter().map(|spec| !matches!(spec.kind, Kind::Dir)));
+        header.push(15);
+        number(&mut header, file_bits.len());
+        header.extend(file_bits);
+        let anti_bits = bits(empty.iter().map(|spec| matches!(spec.kind, Kind::Anti)));
+        header.push(16);
+        number(&mut header, anti_bits.len());
+        header.extend(anti_bits);
+    }
     let mut names = vec![0];
     for spec in specs {
-        let (Spec::File(name, _) | Spec::Empty(name) | Spec::Dir(name) | Spec::Anti(name)) = spec;
-        for unit in name.encode_utf16().chain([0]) {
+        for unit in spec.name.encode_utf16().chain([0]) {
             names.extend(unit.to_le_bytes());
         }
     }
     header.push(17);
-    header.extend(number(names.len()));
+    number(&mut header, names.len());
     header.extend(names);
+    if specs
+        .iter()
+        .any(|spec| matches!(spec.kind, Kind::Symlink(_)))
+    {
+        let mut attributes = vec![1, 0];
+        for spec in specs {
+            let mode: u32 = match spec.kind {
+                Kind::Symlink(_) => 0o120_777,
+                Kind::Dir => 0o040_755,
+                _ => 0o100_644,
+            };
+            let windows = if matches!(spec.kind, Kind::Dir) {
+                0x10
+            } else {
+                0x20
+            };
+            attributes.extend((mode << 16 | 0x8000 | windows).to_le_bytes());
+        }
+        header.push(21);
+        number(&mut header, attributes.len());
+        header.extend(attributes);
+    }
     header.extend([0, 0]);
 
     let mut start = Vec::new();
-    start.extend((packed.len() as u64).to_le_bytes());
+    start.extend((body.len() as u64).to_le_bytes());
     start.extend((header.len() as u64).to_le_bytes());
     start.extend(crc32fast::hash(&header).to_le_bytes());
     let mut bytes = b"7z\xbc\xaf\x27\x1c\0\x04".to_vec();
     bytes.extend(crc32fast::hash(&start).to_le_bytes());
     bytes.extend(start);
-    bytes.extend(packed);
+    bytes.extend(body);
     bytes.extend(header);
-    bytes
+    (bytes, ranges)
 }

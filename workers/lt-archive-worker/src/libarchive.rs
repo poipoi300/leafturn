@@ -126,14 +126,18 @@ unsafe extern "C" fn seek(_: *mut Archive, input: *mut c_void, offset: i64, when
 fn sevenzip_error(message: String) -> ProviderError {
     if message.starts_with("Crypto codec not supported") || message.contains(" is encrypted") {
         ProviderError::PasswordRequired
-    } else if message.starts_with("Truncated 7-Zip") {
+    } else if message.starts_with("Truncated 7") {
         ProviderError::Truncated
-    } else if message.starts_with("No memory for 7-Zip") || message.starts_with("Can't allocate 7")
+    } else if message.starts_with("No memory")
+        || message.starts_with("Can't allocate")
+        || message.starts_with("Couldn't allocate")
     {
         ProviderError::LimitExceeded(Limit::Memory)
     } else if message.starts_with("Unknown codec ID")
         || message.starts_with("Unexpected codec ID")
-        || message == "Unsupported form of BCJ2 streams"
+        || message.starts_with("Unsupported")
+        || message.contains("codec is unsupported")
+        || message.contains("many filters")
     {
         ProviderError::Unsupported
     } else {
@@ -316,6 +320,28 @@ impl Reader {
         }
     }
 
+    /// Reads and discards the next `bytes` of the entry, adding what it read
+    /// to `drained` as it goes so a failure still reports its progress.
+    pub fn drain(&mut self, bytes: u64, drained: &mut u64) -> Result<(), ProviderError> {
+        let mut buffer = vec![0; BLOCK_BYTES];
+        let mut remaining = bytes;
+        while remaining != 0 {
+            let request = buffer
+                .len()
+                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            // SAFETY: the handle is live and the buffer has request writable bytes.
+            let read =
+                unsafe { archive_read_data(self.raw(), buffer.as_mut_ptr().cast(), request) };
+            let count = usize::try_from(read).map_err(|_| self.error())? as u64;
+            if count == 0 {
+                return Err(ProviderError::Truncated);
+            }
+            remaining -= count;
+            *drained += count;
+        }
+        Ok(())
+    }
+
     fn raw(&self) -> *mut Archive {
         self.archive.expect("reader started").as_ptr()
     }
@@ -423,8 +449,22 @@ mod tests {
                 "Can't allocate 7zip data",
                 ProviderError::LimitExceeded(Limit::Memory),
             ),
+            (
+                "Couldn't allocate memory",
+                ProviderError::LimitExceeded(Limit::Memory),
+            ),
             ("Unknown codec ID: 40109", ProviderError::Unsupported),
             ("Unexpected codec ID: 3", ProviderError::Unsupported),
+            (
+                "Unsupported filter 3030103 for 40108",
+                ProviderError::Unsupported,
+            ),
+            ("LZMA codec is unsupported", ProviderError::Unsupported),
+            ("DEFLATE codec is unsupported", ProviderError::Unsupported),
+            (
+                "The folder is encoded with many filters, but currently not supported",
+                ProviderError::Unsupported,
+            ),
             (
                 "Unsupported form of BCJ2 streams",
                 ProviderError::Unsupported,

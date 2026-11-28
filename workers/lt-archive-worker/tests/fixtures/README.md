@@ -70,13 +70,15 @@ Path("copy-solid.7z").write_bytes(b"7z\xbc\xaf\x27\x1c\x00\x04" + crc(start) + s
 
 ### libarchive fallback fixtures
 
-The worker hands Deflate and filter chains such as BCJ or Delta before LZMA2
+The worker hands Deflate and a filter (BCJ, Delta and similar) beside LZMA2
 to libarchive. `deflate.7z`, `bcj-lzma2.7z` and `delta-lzma2-solid.7z` use the
 command above with the options in the table. Each chain's members are
 `chapter/頁2.png` and `page 10.png`; the Delta archive is a single solid block.
 
 `bcj2-lzma2.7z` holds only `page 10.png`, with an LZMA2 main stream behind
-BCJ2. Run this in an empty directory that holds only that image.
+BCJ2, which neither decoder reads: libarchive buffers every BCJ2 side stream in
+full, and the native BCJ2 path accepts only LZMA streams. Run this in an empty
+directory that holds only that image.
 
 ```sh
 7z a -t7z -mmt=1 -mtm=off -mtc=off -mta=off -m0=BCJ2 -m1=LZMA2 -m2=LZMA -m3=LZMA \

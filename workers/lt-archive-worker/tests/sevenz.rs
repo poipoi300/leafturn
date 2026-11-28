@@ -311,6 +311,8 @@ fn reads_deflate_and_filter_chains_through_the_confined_worker() {
         let mut session = worker.open(Box::new(source)).unwrap();
         let page = session.list(2, 2).unwrap();
         assert!(page.entries.iter().all(|entry| entry.access == access));
+        // The worker's UTF-8 locale keeps non-ASCII names intact end to end.
+        assert_eq!(page.entries[0].raw_name, "chapter/頁2.png".as_bytes());
         // Solid archives read forward, backward and repeatedly.
         for (token, expected) in [
             (2, first.as_slice()),
@@ -333,13 +335,15 @@ fn reads_deflate_and_filter_chains_through_the_confined_worker() {
 }
 
 #[test]
-fn reads_bcj2_with_an_lzma2_stream_through_the_confined_worker() {
+fn leaves_bcj2_with_an_lzma2_stream_unsupported() {
+    // libarchive buffers every BCJ2 side stream in full, so only the native
+    // decoder, which bounds each stream, reads BCJ2.
     let mut worker = worker();
     let source = FileSource::open(&fixture("bcj2-lzma2.7z")).unwrap();
     let mut session = worker.open(Box::new(source)).unwrap();
     assert_eq!(
-        session.read_member(0, MEMBER_BYTES).unwrap(),
-        include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png")
+        session.read_member(0, MEMBER_BYTES),
+        Err(ProviderError::Unsupported)
     );
 }
 
