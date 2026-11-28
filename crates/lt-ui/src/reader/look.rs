@@ -21,7 +21,7 @@ use super::ReaderView;
 #[derive(Default)]
 pub(super) struct LookState {
     /// The settings as last applied.
-    settings: LookSettings,
+    pub(super) settings: LookSettings,
     /// Loads the pack off the main thread. Dropping it abandons the load.
     loading: Option<Task<()>>,
     /// Whether the page list opens, as a layout asks, once the book has one.
@@ -29,7 +29,7 @@ pub(super) struct LookState {
     /// The user's shortcut changes, which win over a pack's keymap.
     pub user_shortcuts: Overrides,
     /// The pack's keymap, while the settings opt in to it.
-    pack_shortcuts: Option<Overrides>,
+    pub(super) pack_shortcuts: Option<Overrides>,
     /// Why the pack's keymap is not in use, when it should be.
     pub keymap_note: Option<String>,
 }
@@ -69,8 +69,8 @@ fn register_fonts(fonts: &[FontFile], cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-/// The user's changes in `keymap`: every slot bound otherwise than its
-/// preset binds it.
+/// The user's changes in `keymap`: every slot, drag action and tap-zone grid
+/// bound otherwise than its defaults.
 pub(super) fn user_overrides(keymap: &Keymap) -> Overrides {
     let mut overrides = Overrides::new(keymap.base());
     for slot in keymap.slots() {
@@ -78,29 +78,95 @@ pub(super) fn user_overrides(keymap: &Keymap) -> Overrides {
         if assignments != keymap.default_assignments(slot) {
             overrides.set(slot, assignments.to_vec());
         }
+        let gestures = keymap.gestures_for(slot);
+        if gestures != keymap.default_gestures(slot) {
+            overrides.set_gestures(slot, gestures.to_vec());
+        }
+        let taps = keymap.taps_for(slot);
+        if taps != keymap.default_taps(slot) {
+            overrides.set_taps(slot, taps.to_vec());
+        }
+    }
+    for (action, key) in keymap.drag_keymap().overrides() {
+        overrides.set_drag(action, key);
+    }
+    if *keymap.tap_grid() != lt_input::TapZoneGrid::neeview() {
+        overrides.set_tap_grid(*keymap.tap_grid());
     }
     overrides
 }
 
-/// A pack's keymap with the user's own changes on top. A trigger the user
-/// bound leaves every slot of the pack's, so the user's binding runs whichever
-/// command comes first in the roster.
+/// A pack's keymap with the user's own changes on top. Any trigger, drag key,
+/// mouse gesture or tap zone the user bound leaves every pack entry that held
+/// it, so the user's binding wins regardless of roster or table order.
 pub(super) fn layered(pack: &Overrides, user: &Overrides) -> Overrides {
-    let taken: Vec<_> = user
+    let taken_triggers: Vec<_> = user
         .iter()
         .flat_map(|(_, assignments)| assignments.iter().map(|assignment| assignment.trigger))
         .collect();
+    let taken_gestures: Vec<_> = user
+        .gesture_overrides()
+        .flat_map(|(_, gestures)| gestures.iter().copied())
+        .collect();
+    let taken_taps: Vec<_> = user
+        .tap_overrides()
+        .flat_map(|(_, zones)| zones.iter().copied())
+        .collect();
+    let taken_drags: Vec<_> = user
+        .drag_overrides()
+        .filter_map(|(_, key)| key.is_valid().then_some(key))
+        .collect();
+
     let mut layered = Overrides::new(pack.base);
     for (slot, assignments) in pack.iter() {
         let kept = assignments
             .iter()
-            .filter(|assignment| !taken.contains(&assignment.trigger))
+            .filter(|assignment| !taken_triggers.contains(&assignment.trigger))
             .copied()
             .collect();
         layered.set(slot, kept);
     }
     for (slot, assignments) in user.iter() {
         layered.set(slot, assignments.to_vec());
+    }
+
+    for (action, key) in pack.drag_overrides() {
+        if key.is_valid() && taken_drags.contains(&key) {
+            layered.unbind_drag(action);
+        } else {
+            layered.set_drag(action, key);
+        }
+    }
+    for (action, key) in user.drag_overrides() {
+        layered.set_drag(action, key);
+    }
+
+    for (slot, gestures) in pack.gesture_overrides() {
+        let kept = gestures
+            .iter()
+            .filter(|gesture| !taken_gestures.contains(gesture))
+            .copied()
+            .collect();
+        layered.set_gestures(slot, kept);
+    }
+    for (slot, gestures) in user.gesture_overrides() {
+        layered.set_gestures(slot, gestures.to_vec());
+    }
+
+    for (slot, zones) in pack.tap_overrides() {
+        let kept = zones
+            .iter()
+            .filter(|zone| !taken_taps.contains(zone))
+            .copied()
+            .collect();
+        layered.set_taps(slot, kept);
+    }
+    for (slot, zones) in user.tap_overrides() {
+        layered.set_taps(slot, zones.to_vec());
+    }
+
+    if let Some(grid) = user.tap_grid().or_else(|| pack.tap_grid()) {
+        layered.set_tap_grid(grid);
     }
     layered
 }
@@ -194,9 +260,10 @@ impl ReaderView {
                 }
             }
         });
-        self.apply_shortcuts();
+        self.apply_shortcuts(window, cx);
         // An open palette shows the shortcuts as they are now.
         self.restate_palette(window, cx);
+        self.restate_inspector(cx);
         if let Some(layout) = layout {
             self.apply_layout(layout, window, cx);
         }
@@ -204,7 +271,7 @@ impl ReaderView {
 
     /// Rebuilds the keymap: the user's shortcut changes, on top of the pack's
     /// keymap while the settings opt in to it.
-    pub(super) fn apply_shortcuts(&mut self) {
+    pub(super) fn apply_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pack) = &self.look.pack_shortcuts {
             let overrides = layered(pack, &self.look.user_shortcuts);
             let settings = InputSettings {
@@ -214,13 +281,15 @@ impl ReaderView {
             match self.input.reconfigure(settings, &overrides) {
                 Ok(()) => {
                     self.look.keymap_note = None;
+                    self.flush_drag_events(window, cx);
+                    self.sync_gesture_hud(window, cx);
                     return;
                 }
                 Err(error) => self.look.keymap_note = Some(format!("keymap.toml: {error}")),
             }
         }
         let user = self.look.user_shortcuts.clone();
-        self.use_shortcuts(&user);
+        self.use_shortcuts(&user, window, cx);
     }
 
     /// Shows or hides the panels a layout names, without saving them.

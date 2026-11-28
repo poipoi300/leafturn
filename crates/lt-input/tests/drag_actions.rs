@@ -1102,15 +1102,35 @@ fn rebinding_in_the_middle_of_a_drag_ends_it() {
         [DragPhase::Cancel(DragCancel::Command)]
     );
     assert_eq!(router.active_drag(), None);
-    // A reconfigured keymap leaves the drag keys alone.
-    let mut keys = DragKeymap::new();
-    keys.unbind(DragActionId::Gesture);
-    router.set_drag_keymap(keys.clone());
+    // Reconfiguring with unchanged drag keys keeps an active drag running,
+    // while reconfiguring with changed drag keys cancels it cleanly.
+    let (mut router, _) = start("", Button::Left);
     let settings = InputSettings::default();
-    router
-        .reconfigure(settings, &Overrides::new(settings.preset))
-        .unwrap();
-    assert_eq!(router.drag_keymap(), &keys);
+    let mut shortcut_only = Overrides::new(settings.preset);
+    shortcut_only.unbind(lt_input::editor::first_slot(
+        lt_command::CommandId::RefitView,
+    ));
+    router.reconfigure(settings, &shortcut_only).unwrap();
+    assert!(
+        router.active_drag().is_some(),
+        "an unrelated shortcut edit leaves the active drag running"
+    );
+    assert_eq!(router.take_drag_events(), []);
+
+    let mut drag_override = Overrides::new(settings.preset);
+    drag_override.set_drag(DragActionId::Move, key("MiddleButton"));
+    drag_override.unbind_drag(DragActionId::Gesture);
+    router.reconfigure(settings, &drag_override).unwrap();
+    assert_eq!(
+        phases(&router.take_drag_events()),
+        [DragPhase::Cancel(DragCancel::Command)]
+    );
+    assert_eq!(router.active_drag(), None);
+    assert_eq!(router.drag_keymap(), &drag_override.drag_keymap());
+
+    // Initializing a router from overrides starts with those drag keys too.
+    let fresh = InputRouter::new(settings, &drag_override).unwrap();
+    assert_eq!(fresh.drag_keymap(), &drag_override.drag_keymap());
 }
 
 #[test]
@@ -1205,4 +1225,203 @@ fn touch_taps_are_unaffected_by_a_drag() {
         router.active_drag().is_some(),
         "and the tap leaves the drag"
     );
+}
+
+#[test]
+fn gesture_rebound_to_middle_button_or_chord_updates_hud_clicks_and_dispatches_on_release() {
+    let mut overrides = Overrides::default();
+    overrides.set_drag(DragActionId::Gesture, key("MiddleButton"));
+    overrides.set_gestures(
+        lt_input::editor::first_slot(CommandId::FirstPage),
+        vec!["LC".parse().unwrap()],
+    );
+    let mut router = InputRouter::new(InputSettings::default(), &overrides).unwrap();
+
+    // Right button no longer starts a gesture when Gesture moved to MiddleButton.
+    router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    drag_to(&mut router, Button::Right, at(160.0, 100.0));
+    assert_eq!(router.gesture_hud(scene()), None);
+    assert_eq!(
+        router.release(scene(), Button::Right, Modifiers::default()),
+        Outcome::Unbound
+    );
+
+    // MiddleButton arms, updates the live HUD across strokes, and dispatches on
+    // middle-button release.
+    router.press(scene(), Button::Middle, ORIGIN, Modifiers::default(), 1);
+    assert!(router.gesture_hud(scene()).unwrap().strokes.is_empty());
+    router.pointer_moved(
+        Context::Viewer,
+        at(100.0, 60.0),
+        Modifiers::default(),
+        Some(Button::Middle),
+    );
+    assert!(router.captures_mouse_press());
+    let up_hud = router.gesture_hud(scene()).expect("live HUD on U");
+    assert_eq!(up_hud.letters(), "U");
+    router.pointer_moved(
+        Context::Viewer,
+        at(100.0, 105.0),
+        Modifiers::default(),
+        Some(Button::Middle),
+    );
+    let ud_hud = router.gesture_hud(scene()).expect("live HUD on UD");
+    assert_eq!(ud_hud.letters(), "UD");
+    assert_eq!(ud_hud.exact, Some(CommandId::ReloadBook));
+    let outcome = router.release(scene(), Button::Middle, Modifiers::default());
+    assert!(
+        matches!(outcome, Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::ReloadBook),
+        "{outcome:?}"
+    );
+    assert_eq!(router.gesture_hud(scene()), None);
+
+    // Secondary LeftButton click submits Stroke::Click ("LC") during a
+    // MiddleButton gesture and spends both releases cleanly.
+    router.press(scene(), Button::Middle, ORIGIN, Modifiers::default(), 1);
+    router.pointer_moved(
+        Context::Viewer,
+        at(60.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Middle),
+    );
+    assert_eq!(router.gesture_hud(scene()).unwrap().letters(), "L");
+    let click_outcome = router.press(
+        scene(),
+        Button::Left,
+        at(60.0, 100.0),
+        Modifiers::default(),
+        1,
+    );
+    assert!(
+        matches!(click_outcome, Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::FirstPage),
+        "{click_outcome:?}"
+    );
+    assert_eq!(
+        router.release(scene(), Button::Left, Modifiers::default()),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        router.release(scene(), Button::Middle, Modifiers::default()),
+        Outcome::Unbound
+    );
+
+    // Non-Left secondary button (Right) cancels a MiddleButton gesture cleanly.
+    router.press(scene(), Button::Middle, ORIGIN, Modifiers::default(), 1);
+    router.pointer_moved(
+        Context::Viewer,
+        at(60.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Middle),
+    );
+    assert_eq!(
+        router.press(
+            scene(),
+            Button::Right,
+            at(60.0, 100.0),
+            Modifiers::default(),
+            1,
+        ),
+        Outcome::Cancelled
+    );
+    assert_eq!(
+        router.release(scene(), Button::Right, Modifiers::default()),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        router.release(scene(), Button::Middle, Modifiers::default()),
+        Outcome::Unbound
+    );
+
+    // A modifier+button chord ("Alt+MiddleButton") tracks both modifiers and button.
+    let mut chord_overrides = Overrides::default();
+    chord_overrides.set_drag(DragActionId::Gesture, key("Alt+MiddleButton"));
+    let mut chord_router = InputRouter::new(InputSettings::default(), &chord_overrides).unwrap();
+    chord_router.press(scene(), Button::Middle, ORIGIN, mods("Alt"), 1);
+    chord_router.pointer_moved(
+        Context::Viewer,
+        at(60.0, 100.0),
+        mods("Alt"),
+        Some(Button::Middle),
+    );
+    assert_eq!(chord_router.gesture_hud(scene()).unwrap().letters(), "L");
+    let chord_outcome = chord_router.release(scene(), Button::Middle, mods("Alt"));
+    assert!(
+        matches!(chord_outcome, Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::NextPage),
+        "{chord_outcome:?}"
+    );
+
+    // When `Gesture` itself includes `LeftButton` (e.g. `LeftButton+RightButton`),
+    // `Stroke::Click` cannot fire while `LeftButton` is held, so the HUD must not
+    // advertise `C`, and releasing either button first finishes the drawn gesture.
+    let mut multi_overrides = Overrides::default();
+    multi_overrides.set_drag(DragActionId::WindowMove, DragKey::NONE);
+    multi_overrides.set_drag(DragActionId::Gesture, key("LeftButton+RightButton"));
+    multi_overrides.set_gestures(
+        lt_input::Slot {
+            command: CommandId::FirstPage,
+            variant: 0,
+        },
+        vec!["LC".parse().unwrap(), "LRUC".parse().unwrap()],
+    );
+    let mut multi_router = InputRouter::new(InputSettings::default(), &multi_overrides).unwrap();
+    for (first_release, second_release) in
+        [(Button::Left, Button::Right), (Button::Right, Button::Left)]
+    {
+        multi_router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+        multi_router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+        multi_router.pointer_moved(
+            Context::Viewer,
+            at(60.0, 100.0),
+            Modifiers::default(),
+            Some(Button::Right),
+        );
+        let hud = multi_router.gesture_hud(scene()).unwrap();
+        assert_eq!(hud.letters(), "L");
+        assert!(
+            hud.next
+                .iter()
+                .all(|step| step.stroke != lt_input::Stroke::Click),
+            "HUD must not offer Click when LeftButton is part of the armed gesture key: {:?}",
+            hud.next
+        );
+        let first_out = multi_router.release(scene(), first_release, Modifiers::default());
+        assert!(
+            matches!(first_out, Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::NextPage),
+            "release {first_release:?} first: {first_out:?}"
+        );
+        assert_eq!(
+            multi_router.release(scene(), second_release, Modifiers::default()),
+            Outcome::Unbound,
+            "release {second_release:?} second should not click"
+        );
+    }
+
+    // Longer click-ending gestures (`LRUC`) must also be excluded before grouping
+    // so drawing `LR` does not advertise `U` as leading to an unreachable gesture.
+    multi_router.press(scene(), Button::Left, ORIGIN, Modifiers::default(), 1);
+    multi_router.press(scene(), Button::Right, ORIGIN, Modifiers::default(), 1);
+    multi_router.pointer_moved(
+        Context::Viewer,
+        at(60.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Right),
+    );
+    multi_router.pointer_moved(
+        Context::Viewer,
+        at(100.0, 100.0),
+        Modifiers::default(),
+        Some(Button::Right),
+    );
+    let lr_hud = multi_router.gesture_hud(scene()).unwrap();
+    assert_eq!(lr_hud.letters(), "LR");
+    assert!(
+        lr_hud
+            .next
+            .iter()
+            .all(|step| step.stroke != lt_input::Stroke::Up),
+        "HUD must not advertise Up when its only continuation ends with Click: {:?}",
+        lr_hud.next
+    );
+    let _ = multi_router.release(scene(), Button::Left, Modifiers::default());
+    let _ = multi_router.release(scene(), Button::Right, Modifiers::default());
 }

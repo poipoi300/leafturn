@@ -189,31 +189,33 @@ pub struct InputRouter {
     /// buttons it held. The click stays spent, and a move with modifiers that
     /// match an action starts it from there.
     stalled: Option<crate::Buttons>,
-    /// The modifiers the gesture in progress was armed with, which it keeps
-    /// while they stay held.
-    gesture_modifiers: Modifiers,
+    /// The modifiers and buttons the gesture in progress was armed with.
+    gesture_key: DragKey,
 }
 
 impl InputRouter {
     /// A router for `settings` with the user's `overrides`.
     pub fn new(settings: InputSettings, overrides: &Overrides) -> Result<Self, KeymapError> {
+        let keymap = Keymap::new(settings.preset, overrides)?;
+        let drags = keymap.drag_keymap().clone();
+        let tap_grid = *keymap.tap_grid();
         Ok(Self {
             settings,
-            keymap: Keymap::new(settings.preset, overrides)?,
+            keymap,
             mouse: MouseRecognizer::default(),
             mouse_gesture: None,
-            drags: DragKeymap::new(),
+            drags,
             pressed_at: Point::default(),
             drag: None,
             drag_events: Vec::new(),
-            tap_grid: TapZoneGrid::neeview(),
+            tap_grid,
             vertical: WheelCounter::default(),
             horizontal: WheelCounter::default(),
             pending: None,
             spent: None,
             spent_escape: false,
             stalled: None,
-            gesture_modifiers: Modifiers::default(),
+            gesture_key: DragKey::NONE,
         })
     }
 
@@ -227,10 +229,12 @@ impl InputRouter {
         &self.tap_grid
     }
 
-    /// Replaces the tap-zone grid. Held buttons and the click in progress are
-    /// kept, and [`Self::reconfigure`] leaves the grid as it is.
+    /// Replaces the tap-zone grid directly, keeping held buttons and any click
+    /// in progress. A later [`Self::reconfigure`] applies the grid from its
+    /// overrides.
     pub const fn set_tap_grid(&mut self, grid: TapZoneGrid) {
         self.tap_grid = grid;
+        self.keymap.set_tap_grid(grid);
     }
 
     /// The keys that start the drag actions.
@@ -238,14 +242,22 @@ impl InputRouter {
         &self.drags
     }
 
-    /// Replaces the keys that start the drag actions. A drag in progress
-    /// ends without finishing, since its action may no longer be bound to
-    /// the buttons held. [`Self::reconfigure`] leaves the keys as they are.
+    /// Replaces the keys that start the drag actions directly. A drag in
+    /// progress ends without finishing, since its action may no longer be bound
+    /// to the buttons held. A later [`Self::reconfigure`] applies the drag keys
+    /// from its overrides.
     pub fn set_drag_keymap(&mut self, drags: DragKeymap) {
         self.stalled = None;
         self.abandon_drag(DragCancel::Command);
         self.mouse.cancel_drag();
-        self.drags = drags;
+        if self.mouse_gesture.is_some()
+            && drags.resolve(self.gesture_key) != Some(DragActionId::Gesture)
+        {
+            self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
+        }
+        self.drags = drags.clone();
+        self.keymap.set_drag_keymap(drags);
     }
 
     /// The effective keymap.
@@ -254,15 +266,31 @@ impl InputRouter {
     }
 
     /// Replaces the settings and overrides, keeping the buttons held. A key
-    /// sequence that was waiting ends, since its bindings may have changed.
-    /// The router is unchanged if the keymap cannot be built.
+    /// sequence that was waiting ends, since its bindings may have changed, and
+    /// an active drag ends only when the drag keymap itself changed. The router
+    /// is unchanged if the keymap cannot be built.
     pub fn reconfigure(
         &mut self,
         settings: InputSettings,
         overrides: &Overrides,
     ) -> Result<(), KeymapError> {
-        self.keymap = Keymap::new(settings.preset, overrides)?;
+        let keymap = Keymap::new(settings.preset, overrides)?;
+        let drags = keymap.drag_keymap().clone();
+        let tap_grid = *keymap.tap_grid();
+        self.keymap = keymap;
         self.settings = settings;
+        if self.drags != drags {
+            self.end_drag(DragCancel::Command);
+            if self.mouse_gesture.is_some()
+                && drags.resolve(self.gesture_key) != Some(DragActionId::Gesture)
+            {
+                self.mouse_gesture = None;
+                self.gesture_key = DragKey::NONE;
+                self.mouse.cancel_drag();
+            }
+            self.drags = drags;
+        }
+        self.tap_grid = tap_grid;
         self.pending = None;
         self.spent = None;
         self.spent_escape = false;
@@ -426,6 +454,7 @@ impl InputRouter {
             }
             self.abandon_drag(DragCancel::Context);
             self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
             return Outcome::Captured;
         }
         // Another button ends the drag (or paused drag) it joins, and is spent with it.
@@ -439,12 +468,12 @@ impl InputRouter {
             self.mouse.cancel();
         }
         let drawn = self.mouse_gesture.take();
+        let armed = std::mem::replace(&mut self.gesture_key, DragKey::NONE);
         let was_armed = self.mouse.armed();
         let double = self.mouse.press(button, at, modifiers, click_count);
         self.pressed_at = at;
-        let resolved = self
-            .drags
-            .resolve(DragKey::of(modifiers, self.mouse.held()));
+        let current_key = DragKey::of(modifiers, self.mouse.held());
+        let resolved = self.drags.resolve(current_key);
         // A gesture with no stroke yet gives way to a chord of buttons that
         // starts a drag action, which then measures its distance from here.
         let chord = scene.context == Context::Viewer
@@ -452,7 +481,7 @@ impl InputRouter {
             && resolved.is_some_and(|action| action.starts_drag());
         if scene.context == Context::Viewer && resolved == Some(DragActionId::Gesture) {
             self.mouse_gesture = Some(GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, at));
-            self.gesture_modifiers = modifiers;
+            self.gesture_key = current_key;
         } else if let Some(mut drawn) =
             drawn.filter(|drawn| !chord && (!was_armed || !drawn.is_empty()))
         {
@@ -461,8 +490,12 @@ impl InputRouter {
                 return Outcome::Unbound;
             }
             // Another press ends a drawn gesture. The left button can submit
-            // a click stroke while the viewer still owns the gesture.
-            if scene.context == Context::Viewer && button == Button::Left {
+            // a click stroke while the viewer still owns the gesture and the
+            // left button did not arm the gesture itself.
+            if scene.context == Context::Viewer
+                && button == Button::Left
+                && !armed.buttons.contains(button)
+            {
                 drawn.click();
                 return self.finish_mouse_gesture(scene, drawn);
             }
@@ -512,6 +545,7 @@ impl InputRouter {
             self.finish_drag(scene.context, button, at);
             self.mouse.release_elsewhere(button);
             self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
             return Outcome::Captured;
         }
         if self.finish_drag(scene.context, button, at) || self.finish_stalled(button) {
@@ -614,10 +648,12 @@ impl InputRouter {
     fn released_gesture(&mut self, context: Context, button: Button) -> Option<GestureBuilder> {
         if context != Context::Viewer {
             self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
         }
-        if button != Button::Right {
+        if !self.gesture_key.buttons.contains(button) {
             return None;
         }
+        self.gesture_key = DragKey::NONE;
         self.mouse_gesture.take().filter(|drawn| !drawn.is_empty())
     }
 
@@ -646,16 +682,22 @@ impl InputRouter {
             self.abandon_drag(DragCancel::Lost);
             self.mouse.reset();
             self.mouse_gesture = None;
+            self.gesture_key = DragKey::NONE;
             return;
         }
-        let armed = self.gesture_modifiers;
+        let armed = self.gesture_key;
+        let held = self.mouse.held();
         if let Some(drawn) = self.mouse_gesture.as_mut() {
-            if context != Context::Viewer || pressed != Some(Button::Right) {
+            if context != Context::Viewer
+                || held != armed.buttons
+                || !pressed.is_some_and(|button| armed.buttons.contains(button))
+            {
                 self.cancel_click();
-            } else if modifiers == armed || !drawn.is_empty() {
+            } else if modifiers == armed.modifiers || !drawn.is_empty() {
                 drawn.moved(at);
             } else {
                 self.mouse_gesture = None;
+                self.gesture_key = DragKey::NONE;
             }
         }
         if let Some(active) = self.drag {
@@ -704,10 +746,11 @@ impl InputRouter {
             return;
         };
         let held = self.mouse.held();
+        let current_key = DragKey::of(modifiers, held);
         let resolved = (context == Context::Viewer
             && self.mouse_gesture.is_none()
             && pressed.is_some_and(|button| held.contains(button)))
-        .then(|| self.drags.resolve(DragKey::of(modifiers, held)))
+        .then(|| self.drags.resolve(current_key))
         .flatten();
         if resolved == Some(DragActionId::Gesture) {
             // The buttons and modifiers became the gesture's only now, such as
@@ -716,7 +759,7 @@ impl InputRouter {
             let mut drawn = GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, self.pressed_at);
             drawn.moved(at);
             self.mouse_gesture = Some(drawn);
-            self.gesture_modifiers = modifiers;
+            self.gesture_key = current_key;
             self.mouse.cancel();
             return;
         }
@@ -845,6 +888,7 @@ impl InputRouter {
         self.abandon_drag(DragCancel::Deactivated);
         self.mouse.reset();
         self.mouse_gesture = None;
+        self.gesture_key = DragKey::NONE;
         self.pending = None;
         self.spent = None;
         self.spent_escape = false;
@@ -858,6 +902,7 @@ impl InputRouter {
         self.abandon_drag(DragCancel::Command);
         self.mouse.cancel();
         self.mouse_gesture = None;
+        self.gesture_key = DragKey::NONE;
     }
 
     /// Abandons the mouse gesture or drag in progress when input is no longer
@@ -889,6 +934,7 @@ impl InputRouter {
         self.stalled = None;
         self.mouse.reset();
         self.mouse_gesture = None;
+        self.gesture_key = DragKey::NONE;
     }
 
     /// Stops a drag when the reader replaces the frame it was moving.
@@ -903,7 +949,7 @@ impl InputRouter {
         self.mouse.held()
     }
 
-    /// A right-button drag has passed the click distance and takes the next
+    /// A mouse gesture has passed the click distance and takes the next
     /// press even if the pointer is currently over reader chrome.
     #[must_use]
     pub fn captures_mouse_press(&self) -> bool {
@@ -1015,9 +1061,10 @@ impl InputRouter {
             .ok()
             .and_then(|gesture| self.keymap.gesture(&gesture).copied())
             .map(command);
+        let allow_click = !self.gesture_key.buttons.contains(Button::Left);
         let next = if strokes.len() < crate::gesture::MAX_STROKES {
             self.keymap
-                .gesture_steps(&strokes)
+                .gesture_steps_filtered(&strokes, allow_click)
                 .into_iter()
                 .map(|step| GestureNext {
                     stroke: step.stroke,
@@ -1223,9 +1270,20 @@ impl InputRouter {
             });
         }
         if loupe_wheel.is_none()
-            && let (Input::Trigger(trigger), Some(binding)) = (input, binding)
+            && let Some(binding) = binding
         {
-            shadowed.extend(self.losers(input, trigger, binding.slot));
+            match input {
+                Input::Trigger(trigger) => {
+                    shadowed.extend(self.losers(input, trigger, binding.slot));
+                }
+                Input::Gesture(gesture) => {
+                    shadowed.extend(self.gesture_losers(input, gesture, binding.slot));
+                }
+                Input::Tap(zone) => {
+                    shadowed.extend(self.tap_losers(input, zone, binding.slot));
+                }
+                Input::Sequence(_) => {}
+            }
         }
         self.explanation(scene, input, verdict, 1, shadowed, |scope| {
             scope != Scope::Viewer || binding.is_some()
@@ -1321,6 +1379,28 @@ impl InputRouter {
     fn losers(&self, input: Input, trigger: Trigger, runner: Slot) -> Vec<Shadowed> {
         self.keymap
             .holders(trigger)
+            .filter(|slot| *slot != runner)
+            .map(|slot| Shadowed {
+                bound: self.bound(input, slot),
+                by: ShadowedBy::Binding(runner),
+            })
+            .collect()
+    }
+
+    fn gesture_losers(&self, input: Input, gesture: Gesture, runner: Slot) -> Vec<Shadowed> {
+        self.keymap
+            .gesture_holders(gesture)
+            .filter(|slot| *slot != runner)
+            .map(|slot| Shadowed {
+                bound: self.bound(input, slot),
+                by: ShadowedBy::Binding(runner),
+            })
+            .collect()
+    }
+
+    fn tap_losers(&self, input: Input, zone: TapZone, runner: Slot) -> Vec<Shadowed> {
+        self.keymap
+            .tap_holders(zone)
             .filter(|slot| *slot != runner)
             .map(|slot| Shadowed {
                 bound: self.bound(input, slot),

@@ -76,7 +76,7 @@ pub struct Gesture {
     len: u8,
 }
 
-/// Why text is not a mouse gesture.
+/// Why text is not a mouse gesture, or why a gesture cannot be drawn.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum GestureError {
     /// No stroke at all.
@@ -88,6 +88,16 @@ pub enum GestureError {
     /// More strokes than [`MAX_STROKES`].
     #[error("a mouse gesture holds at most {MAX_STROKES} strokes")]
     TooLong,
+    /// The same directional stroke twice in a row, which pointer motion merges
+    /// into one stroke.
+    #[error("a mouse gesture cannot repeat {0} twice in a row")]
+    RepeatedStroke(char),
+    /// A click stroke without a directional stroke before it.
+    #[error("a mouse gesture cannot start with C; draw a direction first")]
+    LeadingClick,
+    /// A stroke after `C`, which submits the gesture as soon as it is clicked.
+    #[error("a mouse gesture ends on C and cannot continue after it")]
+    StrokeAfterClick,
 }
 
 impl Gesture {
@@ -109,6 +119,34 @@ impl Gesture {
             strokes: array,
             len: u8::try_from(strokes.len()).expect("at most sixteen strokes"),
         })
+    }
+
+    /// Checks that a binding can actually be drawn in the reader: it starts
+    /// with a directional stroke, never repeats the same stroke twice in a
+    /// row, and uses `C` at most once, as the final stroke.
+    ///
+    /// # Errors
+    ///
+    /// Says why the gesture cannot be drawn.
+    pub fn bindable(self) -> Result<Self, GestureError> {
+        let strokes = self.strokes();
+        if strokes.first() == Some(&Stroke::Click) {
+            return Err(GestureError::LeadingClick);
+        }
+        if strokes[..strokes.len().saturating_sub(1)].contains(&Stroke::Click) {
+            return Err(GestureError::StrokeAfterClick);
+        }
+        if let Some(pair) = strokes.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(GestureError::RepeatedStroke(pair[0].letter()));
+        }
+        Ok(self)
+    }
+
+    /// Whether pointer movement and a secondary-button click can draw this
+    /// gesture in the reader.
+    #[must_use]
+    pub fn is_drawable(&self) -> bool {
+        self.bindable().is_ok()
     }
 
     /// The strokes, first drawn first.
@@ -410,10 +448,35 @@ mod tests {
             Err(GestureError::TooLong)
         );
         assert!("U".repeat(MAX_STROKES).parse::<Gesture>().is_ok());
+        for valid in ["U", "D", "L", "R", "UD", "UL", "RL", "UC", "RLC", "UDLRC"] {
+            let parsed = gesture(valid);
+            assert!(parsed.is_drawable(), "{valid}");
+            assert_eq!(parsed.bindable(), Ok(parsed), "{valid}");
+        }
+        for (invalid, expected) in [
+            ("C", GestureError::LeadingClick),
+            ("CU", GestureError::LeadingClick),
+            ("CC", GestureError::LeadingClick),
+            ("UCD", GestureError::StrokeAfterClick),
+            ("UCC", GestureError::StrokeAfterClick),
+            ("RLCU", GestureError::StrokeAfterClick),
+            ("UU", GestureError::RepeatedStroke('U')),
+            ("DD", GestureError::RepeatedStroke('D')),
+            ("LL", GestureError::RepeatedStroke('L')),
+            ("RR", GestureError::RepeatedStroke('R')),
+            ("ULRR", GestureError::RepeatedStroke('R')),
+        ] {
+            let parsed = gesture(invalid);
+            assert!(!parsed.is_drawable(), "{invalid}");
+            assert_eq!(parsed.bindable(), Err(expected), "{invalid}");
+        }
         for error in [
             GestureError::Empty,
             GestureError::Stroke('x'),
             GestureError::TooLong,
+            GestureError::RepeatedStroke('U'),
+            GestureError::LeadingClick,
+            GestureError::StrokeAfterClick,
         ] {
             assert!(!error.to_string().is_empty());
         }

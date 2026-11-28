@@ -330,7 +330,7 @@ fn the_layout_and_keymap_apply_only_while_opted_in_and_save_nothing() {
     edit(&mut app, "Look.ApplyKeymap", SettingValue::Bool(true));
     assert_eq!(q_runs(&window), Some(CommandId::FlipHorizontal));
     // The user's own changes stay on top of the pack's.
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         let mut mine = Overrides::new(Preset::default());
         mine.set(
             Slot {
@@ -340,12 +340,12 @@ fn the_layout_and_keymap_apply_only_while_opted_in_and_save_nothing() {
             vec![q()],
         );
         view.look.user_shortcuts = mine;
-        view.apply_shortcuts();
+        view.apply_shortcuts(window, cx);
     });
     assert_eq!(q_runs(&window), Some(CommandId::RotateRight));
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         view.look.user_shortcuts = Overrides::default();
-        view.apply_shortcuts();
+        view.apply_shortcuts(window, cx);
     });
     assert_eq!(q_runs(&window), Some(CommandId::FlipHorizontal));
     edit(&mut app, "Look.ApplyKeymap", SettingValue::Bool(false));
@@ -387,10 +387,10 @@ fn a_trigger_the_user_bound_leaves_every_pack_slot() {
         let both = layered(&pack, &user);
         assert_eq!(both.get(slot(pack_command)), Some(&[w][..]));
         assert_eq!(both.get(slot(user_command)), Some(&[q()][..]));
-        window.update(|view, _, _| {
+        window.update(|view, window, cx| {
             view.look.pack_shortcuts = Some(pack);
             view.look.user_shortcuts = user;
-            view.apply_shortcuts();
+            view.apply_shortcuts(window, cx);
             assert_eq!(view.look.keymap_note, None);
         });
         assert_eq!(q_runs(&window), Some(user_command));
@@ -478,7 +478,7 @@ fn a_keymap_the_reader_cannot_read_is_reported_and_the_users_stays() {
 
     // A keymap that names a slot its command lacks is refused when it is
     // built, and the user's keymap stays.
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         let mut wrong = Overrides::new(Preset::default());
         wrong.set(
             Slot {
@@ -488,17 +488,17 @@ fn a_keymap_the_reader_cannot_read_is_reported_and_the_users_stays() {
             vec![q()],
         );
         view.look.pack_shortcuts = Some(wrong);
-        view.apply_shortcuts();
+        view.apply_shortcuts(window, cx);
         let note = view.look.keymap_note.as_deref().unwrap();
         assert!(note.starts_with("keymap.toml: "), "{note}");
     });
     assert_ne!(q_runs(&window), Some(CommandId::FlipHorizontal));
     // A keymap that builds clears the note.
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         let mut right = Overrides::new(Preset::default());
         right.set(flip(), vec![q()]);
         view.look.pack_shortcuts = Some(right);
-        view.apply_shortcuts();
+        view.apply_shortcuts(window, cx);
         assert_eq!(view.look.keymap_note, None);
     });
     assert_eq!(q_runs(&window), Some(CommandId::FlipHorizontal));
@@ -541,4 +541,105 @@ fn a_layout_waits_for_the_book_to_have_a_page_list() {
     mine.set(flip(), vec![q()]);
     let keymap = Keymap::new(Preset::default(), &mine).unwrap();
     assert_eq!(user_overrides(&keymap).get(flip()), Some(&[q()][..]));
+}
+
+#[test]
+fn user_drag_gesture_tap_and_grid_overrides_layer_above_look_packs_and_survive_reader_init() {
+    use lt_input::{DragActionId, DragKey, DragKeymap, InputRouter, TapZone, TapZoneGrid};
+
+    let slot = |command| Slot {
+        command,
+        variant: 0,
+    };
+    let middle: DragKey = "MiddleButton".parse().unwrap();
+    let alt_middle: DragKey = "Alt+MiddleButton".parse().unwrap();
+    let pack_grid = TapZoneGrid::new(0.25, 0.5, None, false).unwrap();
+    let user_grid = TapZoneGrid::new(0.4, 0.6, None, true).unwrap();
+
+    let mut pack_overrides = Overrides::new(Preset::default());
+    pack_overrides.set_drag(DragActionId::Angle, middle);
+    pack_overrides.set_drag(DragActionId::Scale, alt_middle);
+    pack_overrides.set_gestures(
+        slot(CommandId::OpenBook),
+        vec!["DU".parse().unwrap(), "DR".parse().unwrap()],
+    );
+    pack_overrides.set_taps(
+        slot(CommandId::OpenBook),
+        vec![TapZone::Center, TapZone::R1],
+    );
+    pack_overrides.set_tap_grid(pack_grid);
+
+    let mut user = Overrides::new(Preset::default());
+    // MarqueeZoom comes after Angle in DragActionId::ALL, so layered must clear
+    // Angle's claimed MiddleButton from the pack.
+    user.set_drag(DragActionId::MarqueeZoom, middle);
+    user.set_gestures(slot(CommandId::FlipVertical), vec!["DU".parse().unwrap()]);
+    user.set_taps(slot(CommandId::FlipVertical), vec![TapZone::Center]);
+    user.set_tap_grid(user_grid);
+
+    let merged = layered(&pack_overrides, &user);
+    let drag_map = merged.drag_keymap();
+    assert_eq!(drag_map.resolve(middle), Some(DragActionId::MarqueeZoom));
+    assert_eq!(drag_map.resolve(alt_middle), Some(DragActionId::Scale));
+    let keymap = Keymap::new(merged.base, &merged).unwrap();
+    assert_eq!(
+        keymap.gesture(&"DU".parse().unwrap()).unwrap().slot.command,
+        CommandId::FlipVertical
+    );
+    assert_eq!(
+        keymap.gesture(&"DR".parse().unwrap()).unwrap().slot.command,
+        CommandId::OpenBook
+    );
+    assert_eq!(
+        keymap.tap(TapZone::Center).unwrap().slot.command,
+        CommandId::FlipVertical
+    );
+    assert_eq!(
+        keymap.tap(TapZone::R1).unwrap().slot.command,
+        CommandId::OpenBook
+    );
+    assert_eq!(keymap.tap_grid(), &user_grid);
+
+    // Without a user tap_grid override, the pack's tap_grid applies.
+    let mut no_user_grid = user.clone();
+    no_user_grid.reset_tap_grid();
+    assert_eq!(
+        layered(&pack_overrides, &no_user_grid).tap_grid(),
+        Some(pack_grid)
+    );
+
+    // ReaderView::with_options snapshots custom DragKeymap and TapZoneGrid from
+    // options.input so apply_shortcuts never loses test-configured routers,
+    // including an explicitly mirrored runtime TapZoneGrid.
+    let mirrored_grid = TapZoneGrid::new(0.3, 0.5, None, false).unwrap().mirrored();
+    assert!(mirrored_grid.is_mirrored());
+    assert_eq!(mirrored_grid.at(0.6, 0.2), TapZone::L1);
+    assert_eq!(mirrored_grid.at(0.8, 0.2), TapZone::R1);
+    let mut router =
+        InputRouter::new(lt_command::InputSettings::default(), &Overrides::default()).unwrap();
+    let custom_drags = DragKeymap::with_overrides([(DragActionId::Scale, middle)]);
+    router.set_drag_keymap(custom_drags.clone());
+    router.set_tap_grid(mirrored_grid);
+    let mut app = TestApp::new();
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Preserved".into(),
+            ReaderOptions {
+                input: router,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), listed(5))),
+            window,
+            cx,
+        )
+    });
+    app.run_until_parked();
+    window.update(|view, window, cx| view.apply_shortcuts(window, cx));
+    window.read(|view, _| {
+        assert_eq!(view.input().drag_keymap(), &custom_drags);
+        assert_eq!(view.input().tap_grid(), &mirrored_grid);
+        assert!(view.input().tap_grid().is_mirrored());
+        assert_eq!(view.input().tap_grid().at(0.6, 0.2), TapZone::L1);
+        assert_eq!(view.input().tap_grid().at(0.8, 0.2), TapZone::R1);
+    });
 }

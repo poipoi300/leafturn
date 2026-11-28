@@ -114,6 +114,34 @@ fn keymap_overrides_round_trip_sparsely_over_presets() {
             assert!(written(&text).is_empty(), "{label}: {text}");
             assert_eq!(decode(&text).unwrap(), Overrides::new(preset));
             assert_eq!(text, untouched, "{label}");
+
+            // Drag actions, gestures, tap zones and the tap-zone grid also
+            // round-trip sparsely across every preset.
+            editor
+                .bind_drag(
+                    lt_input::DragActionId::MarqueeZoom,
+                    "MiddleButton".parse().unwrap(),
+                    Resolution::Refuse,
+                )
+                .unwrap();
+            editor
+                .bind_gesture(rotate, "DU".parse().unwrap(), Resolution::Refuse)
+                .unwrap();
+            editor
+                .bind_tap(first, lt_input::TapZone::Center, Resolution::Refuse)
+                .unwrap();
+            let grid = lt_input::TapZoneGrid::new(0.35, 0.5, None, true).unwrap();
+            editor.set_tap_grid(grid).unwrap();
+
+            let full = encode(editor.overrides()).unwrap();
+            assert!(full.contains("[DragActions]"), "{label}: {full}");
+            assert!(full.contains("[Gestures]"), "{label}: {full}");
+            assert!(full.contains("[TapZones]"), "{label}: {full}");
+            assert!(full.contains("[TapGrid]"), "{label}: {full}");
+            let full_loaded = decode(&full).unwrap();
+            assert_eq!(&full_loaded, editor.overrides(), "{label}");
+            assert!(editor.reset_all().unwrap());
+            assert_eq!(encode(editor.overrides()).unwrap(), untouched, "{label}");
         }
     }
 }

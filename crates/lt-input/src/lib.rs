@@ -47,7 +47,10 @@ pub use drag::{
     ActiveDrag, DragActionError, DragActionId, DragCancel, DragCategory, DragEvent, DragKey,
     DragKeyError, DragKeymap, DragPhase,
 };
-pub use editor::{EditError, Proposal, Resolution, Shortcut, ShortcutEditor};
+pub use editor::{
+    DragBinding, DragProposal, EditError, GestureBinding, Proposal, Resolution, Shortcut,
+    ShortcutEditor, TapBinding,
+};
 pub use focus::{Direction, FocusError, FocusRing, RegionId, RegionSpec};
 pub use gesture::{
     Gesture, GestureBuilder, GestureError, GestureHudState, GestureNext, Stroke, TapZone,
@@ -58,7 +61,8 @@ pub use inspect::{
     ScopeState, Shadowed, ShadowedBy, Verdict,
 };
 pub use keymap::{
-    Assignment, Binding, Conflict, GestureStep, Keymap, KeymapError, Overrides, Slot,
+    Assignment, Binding, Conflict, GestureConflict, GestureStep, Keymap, KeymapError, Overrides,
+    Slot, TapConflict,
 };
 pub use router::{Context, InputRouter, Outcome, Scene};
 pub use sequence::{KeySequence, SequenceError};

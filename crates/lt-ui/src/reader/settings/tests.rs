@@ -1433,6 +1433,81 @@ fn shortcut_editor_rebinds_a_command_and_reports_conflicts() {
 }
 
 #[test]
+fn reset_all_on_shortcuts_page_preserves_hand_edited_drag_gesture_tap_and_grid_overrides() {
+    use lt_command::Preset;
+    use lt_input::{DragActionId, DragKey, Overrides, TapZone, TapZoneGrid, editor::first_slot};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let keymap = dir.path().join("keymap.toml");
+    let rotate = first_slot(CommandId::RotateRight);
+    let first = first_slot(CommandId::FirstPage);
+    let middle: DragKey = "MiddleButton".parse().unwrap();
+    let custom_grid = TapZoneGrid::new(0.35, 0.5, None, true).unwrap();
+
+    let mut initial = Overrides::new(Preset::default());
+    initial.set_drag(DragActionId::Scale, middle);
+    initial.set_gestures(rotate, vec!["UC".parse().unwrap()]);
+    initial.set_taps(first, vec![TapZone::Center]);
+    initial.set_tap_grid(custom_grid);
+    std::fs::write(&keymap, lt_input::keymap_file::encode(&initial).unwrap()).unwrap();
+
+    let mut app = TestApp::new();
+    let (reader, mut window) = open(&mut app, NativeSettings::default(), Some(&path));
+    window.update(|view, window, cx| {
+        let loaded = lt_input::ShortcutEditor::new(&initial).unwrap();
+        view.model.update(cx, |model, cx| {
+            model.use_keymap(loaded, Some(keymap.clone()), cx);
+        });
+        view.select_page(Section::Shortcuts, window, cx);
+    });
+    app.run_until_parked();
+    window.draw();
+
+    // Without `[Shortcuts]` overrides, `has_shortcut_changes` is false even
+    // though `[DragActions]`, `[Gestures]`, `[TapZones]` and `[TapGrid]` exist.
+    window.read(|view, cx| {
+        let shortcuts = view.model.read(cx).shortcuts();
+        assert!(shortcuts.has_changes());
+        assert!(!shortcuts.has_shortcut_changes());
+    });
+
+    // Add a shortcut override, then Reset all on the Shortcuts page.
+    search(&mut window, "view.rotate.right");
+    window.update(|view, window, cx| view.record(rotate, window, cx));
+    window.draw();
+    window.simulate_keystroke("shift-q");
+    window.draw();
+    window.read(|view, cx| {
+        assert!(view.model.read(cx).shortcuts().has_shortcut_changes());
+    });
+
+    window.update(|view, window, cx| view.shortcuts.reset_all.focus(window, cx));
+    activate_focused(&mut window);
+    app.run_until_parked();
+
+    window.read(|view, cx| {
+        let shortcuts = view.model.read(cx).shortcuts();
+        assert!(!shortcuts.has_shortcut_changes());
+        assert!(shortcuts.has_changes());
+        assert_eq!(shortcuts.drag_action(DragActionId::Scale).key, middle);
+        assert_eq!(shortcuts.gestures_for(rotate), ["UC".parse().unwrap()]);
+        assert_eq!(shortcuts.taps_for(first), [TapZone::Center]);
+        assert_eq!(shortcuts.tap_grid(), &custom_grid);
+    });
+    reader.read(|view, _| {
+        assert_eq!(view.input().drag_keymap().key(DragActionId::Scale), middle);
+        assert_eq!(view.input().tap_grid(), &custom_grid);
+    });
+    let saved = written_keymap(&keymap);
+    assert!(!saved.contains("[Shortcuts]"), "{saved}");
+    assert!(saved.contains("[DragActions]"), "{saved}");
+    assert!(saved.contains("[Gestures]"), "{saved}");
+    assert!(saved.contains("[TapZones]"), "{saved}");
+    assert!(saved.contains("[TapGrid]"), "{saved}");
+}
+
+#[test]
 fn shortcuts_page_names_its_controls_and_cancels_cleanly() {
     use lt_input::editor::first_slot;
     let mut app = TestApp::new();

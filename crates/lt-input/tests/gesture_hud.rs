@@ -484,12 +484,20 @@ fn an_edited_grid_moves_the_zones_and_a_mirroring_one_follows_the_book() {
         command(tap(&mut router, RTL, narrow)),
         Some(CommandId::PreviousPage)
     );
-    // Reconfiguring keeps the grid.
+    // Reconfiguring applies the overrides' tap-zone grid, and empty overrides
+    // restore NeeView's grid.
     let settings = *router.settings();
+    let mut with_grid = Overrides::new(settings.preset);
+    let wider = TapZoneGrid::new(0.4, 0.5, None, true).unwrap();
+    with_grid.set_tap_grid(wider);
+    router.reconfigure(settings, &with_grid).unwrap();
+    assert_eq!(router.tap_grid(), &wider);
+    let fresh = InputRouter::new(settings, &with_grid).unwrap();
+    assert_eq!(fresh.tap_grid(), &wider);
     router
         .reconfigure(settings, &Overrides::new(settings.preset))
         .unwrap();
-    assert_eq!(router.tap_grid(), &grid);
+    assert_eq!(router.tap_grid(), &TapZoneGrid::neeview());
 }
 
 #[test]
