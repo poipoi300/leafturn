@@ -1013,6 +1013,9 @@ pub struct ReaderView {
     touch_press: bool,
     /// Where the touch that is now tapping began, as GPUI offered it.
     touch_origin: Option<lt_input::mouse::Point>,
+    /// The reader lost activation while a touch was down, so that touch is no
+    /// hold candidate. A fresh touch start clears it.
+    touch_stale: bool,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1334,6 +1337,7 @@ impl ReaderView {
                 view.escape_spent = false;
                 view.touch_press = false;
                 view.touch_origin = None;
+                view.touch_stale = true;
                 view.sync_gesture_hud(window, cx);
                 view.end_drag(window, cx);
             }
@@ -1442,6 +1446,7 @@ impl ReaderView {
             escape_spent: false,
             touch_press: false,
             touch_origin: None,
+            touch_stale: false,
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
@@ -2737,6 +2742,7 @@ impl Render for ReaderView {
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::scroll_wheel))
             .on_pinch(cx.listener(Self::viewport_pinched))
+            .child(self.touch_hold_target(cx))
             .on_mouse_move(cx.listener(Self::viewport_pointer_moved))
             .role(Role::Image)
             .aria_label(

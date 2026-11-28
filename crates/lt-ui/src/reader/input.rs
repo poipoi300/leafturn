@@ -699,23 +699,19 @@ impl ReaderView {
                 window.on_mouse_event(move |event: &TouchDragEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture && event.phase == TouchPhase::Started {
                         let _ = started.update(cx, |reader, _| {
+                            // A fresh touch is no pre-deactivation touch.
+                            reader.touch_stale = false;
                             reader.touch_origin = Some(point(event.start_position));
                         });
                     }
                 });
-                // A touch long press that starts hold-to-zoom, and the finger's
-                // later phases, wherever it goes: the window sees them even off
-                // the page, as the mouse tracker below does for a held button.
+                // The later phases of a touch hold that started on the page,
+                // wherever the finger goes: the window sees them even off the
+                // page, as the mouse tracker below does for a held button. The
+                // start itself is the page's own, in `touch_hold_target`.
                 let long_pressed = reader.clone();
                 window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
-                    let started = event.phase == TouchPhase::Started;
-                    if phase
-                        == if started {
-                            DispatchPhase::Bubble
-                        } else {
-                            DispatchPhase::Capture
-                        }
-                    {
+                    if phase == DispatchPhase::Capture && event.phase != TouchPhase::Started {
                         let _ = long_pressed.update(cx, |reader, cx| {
                             reader.touch_long_pressed(event, window, cx);
                         });
@@ -763,7 +759,8 @@ impl ReaderView {
         let logical = point(event.position);
         let scale = f64::from(window.scale_factor());
         let device = DevicePoint::new(logical.x * scale, logical.y * scale);
-        if self.loupe.note_pointer(device) {
+        // A finger holds a touch loupe; the mouse does not steer it.
+        if !self.loupe.is_touch_hold() && self.loupe.note_pointer(device) {
             cx.notify();
         }
     }
