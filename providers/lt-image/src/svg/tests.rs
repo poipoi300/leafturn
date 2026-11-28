@@ -1399,6 +1399,64 @@ fn a_property_of_inherit_takes_the_value_usvg_gives_it_in_recursive_fixes() {
     );
 }
 
+/// A comment that gives a document the most credit.
+fn credit() -> String {
+    format!("<!--{}-->", "x".repeat(14 << 20))
+}
+
+#[test]
+fn usvg_collecting_its_paint_servers_is_priced() {
+    // usvg gives every path an `objectBoundingBox` gradient paints its own
+    // copy, then collects them, comparing each with every one before it:
+    // 120,000 fills and strokes of one gradient.
+    let svg = svg_of(&format!(
+        r##"{}<defs><linearGradient id="g"><stop offset="0"/><stop offset="1" stop-color="red"/></linearGradient></defs>{}"##,
+        credit(),
+        r#"<rect width="5" height="5" fill="url(#g)" stroke="url(#g)"/>"#.repeat(60_000)
+    ));
+    assert_eq!(
+        within(5.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn what_a_copy_builds_is_collected_for_every_copy() {
+    // 100 filter functions in a group 1,000 `use` elements copy: usvg
+    // builds and collects 100,000 filters, though the survey priced the
+    // group once.
+    let functions = "invert(1) ".repeat(100);
+    let copied = svg_of(&format!(
+        r##"{}<defs><g id="k"><rect width="1" height="1" filter="{functions}"/></g></defs>{}"##,
+        credit(),
+        r##"<use href="#k"/>"##.repeat(1000)
+    ));
+    // A pattern painting 1,000 rects whose 50 rects are filled and stroked
+    // with a gradient: usvg copies the pattern for each rect, and the
+    // gradient for each path of each copy, 100,000 in all.
+    let painted = svg_of(&format!(
+        r##"{}<defs><linearGradient id="g"><stop offset="0"/><stop offset="1" stop-color="red"/></linearGradient><pattern id="p" width="1" height="1">{}</pattern></defs>{}"##,
+        credit(),
+        r#"<rect width="1" height="1" fill="url(#g)" stroke="url(#g)"/>"#.repeat(50),
+        r#"<rect width="5" height="5" fill="url(#p)"/>"#.repeat(1000)
+    ));
+    for (name, svg) in [("copied", copied), ("painted", painted)] {
+        assert_eq!(
+            within(5.0, svg),
+            Some(Err(ProviderError::LimitExceeded(Limit::Deadline))),
+            "{name}"
+        );
+    }
+    // The copies of a pattern share the filters within it, which usvg
+    // builds once.
+    let shared = svg_of(&format!(
+        r##"{}<defs><pattern id="p" width="1" height="1"><rect width="1" height="1" filter="{functions}"/></pattern></defs>{}"##,
+        credit(),
+        r#"<rect width="5" height="5" fill="url(#p)"/>"#.repeat(1000)
+    ));
+    assert_eq!(within(5.0, shared), Some(Ok(())));
+}
+
 #[test]
 fn an_inherited_list_is_read_once() {
     // 3,000 children inheriting a list of 10,000 links: each child had the

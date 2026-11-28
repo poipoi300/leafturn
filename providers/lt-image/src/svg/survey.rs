@@ -597,18 +597,54 @@ struct Resource {
     /// Nanoseconds converting it takes.
     nanos: u64,
     /// For a list of references, the clip paths, masks or filters it
-    /// builds, each of which usvg collects.
+    /// builds itself.
     built: u64,
+    /// What converting it once builds that usvg collects, within it too.
+    counts: Counts,
 }
 
 /// What one `use` or `feImage` target costs each time usvg copies it: its
-/// bytes, the element tests parsing the copy makes, and the nanoseconds
-/// converting it takes.
+/// bytes, the element tests parsing the copy makes, the nanoseconds
+/// converting it takes, and what that builds that usvg collects.
 #[derive(Clone, Copy)]
 struct Instance {
     bytes: u64,
     work: u64,
     nanos: u64,
+    counts: Counts,
+}
+
+/// Of each kind usvg collects once its tree is built, by [`Collected`]:
+/// how many conversion builds.
+type Counts = [u64; 6];
+
+/// What converting again a resource whose conversion builds `counts`
+/// builds anew, reached by `edge`. usvg converts a paint server once and
+/// copies it for each path it paints, with the paint servers within it,
+/// which it fits to the path, but not the clip paths, masks and filters
+/// within, which the copies share. Anything else it converts again.
+fn again(counts: Counts, edge: Edge) -> Counts {
+    let mut again = counts;
+    if matches!(edge, Edge::Fill | Edge::Stroke | Edge::Template) {
+        for kind in [Collected::ClipPath, Collected::Mask, Collected::Filter] {
+            again[kind as usize] = 0;
+        }
+    }
+    again
+}
+
+/// The kinds usvg collects into a list of each, comparing each with every
+/// one before it: clip paths, masks and filters, then the paint servers,
+/// linear and radial gradients and patterns, a copy of each for every
+/// path an `objectBoundingBox` one paints.
+#[derive(Clone, Copy)]
+enum Collected {
+    ClipPath,
+    Mask,
+    Filter,
+    Linear,
+    Radial,
+    Pattern,
 }
 
 /// What an outline was counted for.
@@ -711,8 +747,9 @@ fn price_within(
     // usvg parses each sheet once.
     survey.spend(counted.scanned.saturating_mul(SCAN_NANOS))?;
     let walk = survey.element(document.root_element(), Inherited::default(), 0)?;
-    // usvg collects the clip paths, masks and filters of its tree into a
-    // list of each, comparing each with every one collected before it.
+    // usvg collects the clip paths, masks, filters and paint servers of its
+    // tree into a list of each kind, comparing each with every one
+    // collected before it.
     for built in survey.built {
         survey.spend(
             built
@@ -863,7 +900,7 @@ struct Survey<'a, 'input> {
     /// What converting a list of references takes, by list and edge.
     lists: HashMap<(Spelled<'a>, Edge), Resource>,
     /// Clip paths, masks and filters conversion builds, in all.
-    built: [u64; 3],
+    built: Counts,
     /// Elements priced so far.
     walked: u64,
     /// The largest outline usvg strokes to measure a shape.
@@ -921,7 +958,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             scoped: HashMap::new(),
             scoped_instances: HashMap::new(),
             lists: HashMap::new(),
-            built: [0; 3],
+            built: [0; 6],
             scoped_lists: HashMap::new(),
             walked: 0,
             stroking: 0,
@@ -980,12 +1017,27 @@ impl<'a, 'input> Survey<'a, 'input> {
             self.spend(u64::from(inherited.dash_text).saturating_mul(DASH_TEXT_NANOS))?;
         }
         let (mut paints, mut painting) = (0u64, 0u64);
+        // What the paints build that usvg collects, the servers included.
+        let mut painted: Counts = [0; 6];
         if PAINTED.contains(&name) || textual {
             for (index, edge) in [(FILL, Edge::Fill), (STROKE, Edge::Stroke)] {
                 if let Some(id) = inherited.refs[index] {
                     let paint = self.reference(id.0, node, edge, depth)?;
                     paints = paints.saturating_add(paint.bytes);
                     painting = painting.saturating_add(paint.nanos);
+                    let server = match self.link(id.0).map(|linked| linked.tag_name().name()) {
+                        Some("linearGradient") => Some(Collected::Linear),
+                        Some("radialGradient") => Some(Collected::Radial),
+                        Some("pattern") => Some(Collected::Pattern),
+                        _ => None,
+                    };
+                    for (count, add) in painted.iter_mut().zip(again(paint.counts, edge)) {
+                        *count = count.saturating_add(add);
+                    }
+                    if let Some(server) = server {
+                        self.count(server, 1);
+                        painted[server as usize] = painted[server as usize].saturating_add(1);
+                    }
                 }
             }
         }
@@ -998,6 +1050,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         let copies = characters.unwrap_or(1).max(1);
         bytes = bytes.saturating_add(paints.saturating_mul(copies));
         self.spend(painting.saturating_mul(copies - 1))?;
+        self.add_counts(painted, copies - 1);
         if textual {
             bytes = bytes
                 .saturating_add(self.text(node, &inherited)?)
@@ -1063,10 +1116,12 @@ impl<'a, 'input> Survey<'a, 'input> {
         let bytes = self.copied_tree(target, depth);
         self.close_frame(outer);
         let bytes = bytes?;
+        // Building the copy converts nothing.
         let copy = Instance {
             bytes,
             work: self.matches - matches,
             nanos: self.nanos - nanos,
+            counts: [0; 6],
         };
         self.expansions.insert(target.id(), copy);
         Ok(bytes)
@@ -1549,24 +1604,27 @@ impl<'a, 'input> Survey<'a, 'input> {
                 .map(|&priced| (priced, true))
         }) {
             self.dropped |= dropped;
-            self.collect(edge, priced.built);
+            self.add_counts(priced.counts, 1);
             self.spend(priced.nanos)?;
             return Ok(priced.bytes);
         }
         let (nanos, outer) = (self.nanos, std::mem::take(&mut self.dropped));
+        let before = self.built;
         let priced = self.read_list(node, list.0, edge, depth);
         let dropped = self.dropped;
         self.dropped |= outer;
+        let priced = priced?;
+        self.collect(edge, priced.built);
         let priced = Resource {
             nanos: self.nanos - nanos,
-            ..priced?
+            counts: self.counted_since(before),
+            ..priced
         };
         if dropped {
             self.scoped_lists.insert((key, around), priced);
         } else {
             self.lists.insert((list, edge), priced);
         }
-        self.collect(edge, priced.built);
         Ok(priced.bytes)
     }
 
@@ -1574,11 +1632,32 @@ impl<'a, 'input> Survey<'a, 'input> {
     /// usvg collects once its tree is built.
     fn collect(&mut self, edge: Edge, built: u64) {
         let kind = match edge {
-            Edge::ClipPath => 0,
-            Edge::Mask => 1,
-            _ => 2,
+            Edge::ClipPath => Collected::ClipPath,
+            Edge::Mask => Collected::Mask,
+            _ => Collected::Filter,
         };
-        self.built[kind] = self.built[kind].saturating_add(built);
+        self.count(kind, built);
+    }
+
+    fn count(&mut self, kind: Collected, built: u64) {
+        let count = &mut self.built[kind as usize];
+        *count = count.saturating_add(built);
+    }
+
+    /// Counts what `counts` holds, `times` over.
+    fn add_counts(&mut self, counts: Counts, times: u64) {
+        for (count, add) in self.built.iter_mut().zip(counts) {
+            *count = count.saturating_add(add.saturating_mul(times));
+        }
+    }
+
+    /// What has been counted since the counts were `before`.
+    fn counted_since(&self, before: Counts) -> Counts {
+        let mut since = self.built;
+        for (count, was) in since.iter_mut().zip(before) {
+            *count = count.saturating_sub(was);
+        }
+        since
     }
 
     /// Reads `list` for [`Self::listed`] as usvg parses it.
@@ -1656,6 +1735,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             bytes = bytes.saturating_add(each.saturating_mul(copies));
             // Converting the marker once is counted already.
             self.spend(marker.nanos.saturating_mul(copies - 1))?;
+            self.add_counts(marker.counts, copies - 1);
             if marker.bytes > 0
                 && let Some(marker) = self.link(id.0)
             {
@@ -1738,12 +1818,14 @@ impl<'a, 'input> Survey<'a, 'input> {
             return Ok(Resource::default());
         }
         if let Some(&resource) = self.resources.get(&node.id()) {
+            self.add_counts(again(resource.counts, edge), 1);
             self.spend(resource.nanos)?;
             return Ok(resource);
         }
         let around = self.frame();
         if let Some(&resource) = self.scoped.get(&(node.id(), edge, around)) {
             self.dropped = true;
+            self.add_counts(again(resource.counts, edge), 1);
             self.spend(resource.nanos)?;
             return Ok(resource);
         }
@@ -1754,12 +1836,13 @@ impl<'a, 'input> Survey<'a, 'input> {
             }
             return Err(cycle());
         }
-        let nanos = self.nanos;
+        let (nanos, before) = (self.nanos, self.built);
         let outer = self.open_frame(node.id(), edge);
         let resource = self.content(node, depth + 1);
         let dropped = self.close_frame(outer);
         let resource = Resource {
             nanos: self.nanos - nanos,
+            counts: self.counted_since(before),
             ..resource?
         };
         if dropped {
@@ -1950,6 +2033,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         }) {
             // Each copy is parsed and converted again.
             self.dropped |= dropped;
+            self.add_counts(instance.counts, 1);
             self.work(instance.work)?;
             self.spend(instance.nanos)?;
             return Ok(instance.bytes);
@@ -1957,7 +2041,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         if self.open.iter().any(|&(open, _)| open == node.id()) {
             return Err(cycle());
         }
-        let (matches, nanos) = (self.matches, self.nanos);
+        let (matches, nanos, before) = (self.matches, self.nanos, self.built);
         let outer = self.open_frame(node.id(), edge);
         let bytes = self.element(node, inherited, depth + 1);
         let dropped = self.close_frame(outer);
@@ -1966,6 +2050,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             bytes,
             work: self.matches - matches,
             nanos: self.nanos - nanos,
+            counts: self.counted_since(before),
         };
         if dropped {
             self.scoped_instances

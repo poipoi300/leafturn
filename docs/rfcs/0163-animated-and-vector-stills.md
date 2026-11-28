@@ -461,10 +461,21 @@ would hold, and refuses the document as soon as the count passes the credit:
   dropped link makes its price depend on where. Each filter function
   builds a filter, at 512 bytes and 1,024 ns each: 30 copies of an
   element with 5,000 `invert()` had held 66.7 MB against 17.2 MB. usvg
-  then collects its tree's clip paths, masks and filters into a list of
-  each, comparing each with every one before it, at 2 ns a pair; the
-  survey counts every one conversion builds, a shared one too: 120,000
-  filter functions took 14.1 s. Short ids are looked up without keeping
+  then collects its tree's clip paths, masks, filters, linear and radial
+  gradients and patterns into a list of each kind, comparing each with
+  every one before it, at 2 ns a pair; the survey counts every one
+  conversion builds, a shared one too: 120,000 filter functions took
+  14.1 s. usvg gives every path an `objectBoundingBox` paint server
+  paints its own copy, and copies the paint servers within a pattern's
+  content for each, but not its clip paths, masks and filters, which the
+  copies share: 40,000 rects filled with one gradient took 1.6 s more
+  than with a color, 0.85 ns a pair. What a priced copy, marker,
+  resource or list builds is counted again wherever its price is reused,
+  as many times as its bytes are: 1,000 copies of a group with 100
+  filter functions, and a pattern of 50 rects filled and stroked with a
+  gradient painting 1,000 rects, ran past 5 s. The other passes after
+  conversion, fitting paint servers to their paths and bounding boxes,
+  are linear. Short ids are looked up without keeping
   an entry for each place they are named; 3,000,000 names of one had held
   279 MB against 128 MiB. An inherited font size, stroke width or spacing
   is copied as written and resolves again at the element, as usvg's
