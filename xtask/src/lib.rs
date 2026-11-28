@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod import;
 pub mod ledger;
 pub mod linux;
+mod luau;
 pub mod oracle;
 pub mod plugin;
 pub mod repro;
@@ -28,6 +29,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- oracle-fixtures [output directory]
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
        cargo run -p xtask -- restext2ftl [--check] [--ref <NeeView checkout>]
+       cargo run -p xtask -- luau-definitions [--check]
        cargo run -p xtask -- plugin validate <dir> [--key <minisign.pub>]...
        cargo run -p xtask -- plugin conformance <dir> <sample>[=<frame sha256>]...
        cargo run -p xtask -- plugin componentize <core.wasm> <component.wasm>
@@ -51,6 +53,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   oracle-decode        check capture fingerprints and decode the visible pages to decoded.json
   restext2ftl          convert NeeView's nine .restext languages into crates/lt-i18n/locales;
                        --check regenerates in memory and fails if the checked-in bundles differ
+  luau-definitions     generate the SDK's Luau editor definitions; --check checks for drift
   plugin validate      check a plugin directory as Leafturn's discovery and review would
   plugin conformance   run the conformance checks on the plugin's sample files
   plugin componentize  wrap a wasm32-unknown-unknown build as an lt:format component
@@ -108,6 +111,19 @@ pub enum TaskError {
     /// The language bundles could not be converted.
     #[error(transparent)]
     I18n(#[from] i18n::ConvertError),
+    /// The config schema cannot describe a field exposed by the script fixtures.
+    #[error("cannot generate nv.Config.{path}: {reason}")]
+    LuauSetting {
+        /// The dotted setting path.
+        path: &'static str,
+        /// Why the setting cannot be represented.
+        reason: &'static str,
+    },
+    /// The checked-in editor definitions differ from the command and config bindings.
+    #[error(
+        "Luau definitions are stale; run `cargo run --locked -p xtask -- luau-definitions`:\n{0}"
+    )]
+    StaleLuau(String),
     /// A plugin task failed.
     #[error(transparent)]
     Plugin(#[from] plugin::PluginCliError),
@@ -330,6 +346,9 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
                 ),
             )
         }
+        ["luau-definitions"] | ["luau-definitions", "--check"] => {
+            luau::run(root, words.len() == 2, out)
+        }
         [] => Err(TaskError::Usage("no task given".to_owned())),
         other => Err(TaskError::Usage(format!(
             "unknown task `{}`",
@@ -373,7 +392,7 @@ mod tests {
         (fixture, root)
     }
 
-    fn task(root: &Path, words: &[&str]) -> Result<String, String> {
+    pub(super) fn task(root: &Path, words: &[&str]) -> Result<String, String> {
         let args: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
         let mut out = Vec::new();
         run(&args, root, &mut out)

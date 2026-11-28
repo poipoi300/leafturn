@@ -11,15 +11,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use lt_command::{Argument, ArgumentKind, Background, ParameterSchema, ToggleMode};
-use lt_core::book_setting::ReadOrder;
+use lt_command::{Argument, ParameterSchema};
 use mlua::chunk::{ChunkMode, Compiler};
 use mlua::{
     Error, Function, IntoLua, Lua, LuaOptions, LuaString, MetaMethod, StdLib, UserData,
     UserDataFields, UserDataMethods, Value, VmState,
 };
 
-use crate::command::{Target, target};
+use crate::command::{ParameterBinding, Target, parameter_binding, parameter_kind, target};
 use crate::host::{CancelToken, Limits};
 use crate::script::{Grant, Script};
 use crate::snapshot::{Book, Config, Operation, Page, Scalar, Setting, Snapshot};
@@ -714,52 +713,26 @@ impl UserData for CommandAccessor {
     }
 }
 
-const READ_ORDERS: [(&str, ReadOrder); 2] = [
-    ("RightToLeft", ReadOrder::RightToLeft),
-    ("LeftToRight", ReadOrder::LeftToRight),
-];
-const TOGGLES: [(&str, ToggleMode); 3] = [
-    ("Toggle", ToggleMode::Toggle),
-    ("On", ToggleMode::On),
-    ("Off", ToggleMode::Off),
-];
-const BACKGROUNDS: [(&str, Background); 4] = [
-    ("Themed", Background::Themed),
-    ("Black", Background::Black),
-    ("White", Background::White),
-    ("Auto", Background::Auto),
-];
-
 /// A scalar Luau value as the command's parameter. Structured parameters
 /// take their defaults until the parameter bindings are generated.
 fn argument_from(schema: ParameterSchema, value: &Value) -> Result<Argument, String> {
-    let kind = match schema {
-        ParameterSchema::None => return Err("the command takes no parameter".to_owned()),
-        ParameterSchema::Optional(default) => default.kind(),
-        ParameterSchema::Required(kind) => kind,
+    let Some(kind) = parameter_kind(schema) else {
+        return Err("the command takes no parameter".to_owned());
     };
-    let argument = match (kind, value) {
-        (ArgumentKind::Reversible, Value::Boolean(value)) => Some(Argument::Reversible(*value)),
-        (ArgumentKind::PageModeLoop, Value::Boolean(value)) => Some(Argument::PageModeLoop(*value)),
-        (ArgumentKind::StretchToggle, Value::Boolean(value)) => {
-            Some(Argument::StretchToggle(*value))
-        }
-        (ArgumentKind::PageNumber, Value::Integer(number)) => usize::try_from(*number)
+    let argument = match (parameter_binding(kind), value) {
+        (ParameterBinding::Boolean(make), Value::Boolean(value)) => Some(make(*value)),
+        (ParameterBinding::PageNumber, Value::Integer(number)) => usize::try_from(*number)
             .ok()
             .filter(|number| *number >= 1)
             .map(Argument::PageNumber),
-        (ArgumentKind::ReadOrder, _) => named(&READ_ORDERS, value).map(Argument::ReadOrder),
-        (ArgumentKind::Toggle, _) => named(&TOGGLES, value).map(Argument::Toggle),
-        (ArgumentKind::Background, _) => named(&BACKGROUNDS, value).map(Argument::Background),
-        (
-            ArgumentKind::ScrollPage
-            | ArgumentKind::StretchCycle
-            | ArgumentKind::Pan
-            | ArgumentKind::Zoom
-            | ArgumentKind::Rotate
-            | ArgumentKind::Focus,
-            _,
-        ) => {
+        (ParameterBinding::Choice { members, .. }, Value::String(text)) => {
+            text.to_str().ok().and_then(|text| {
+                members
+                    .iter()
+                    .find_map(|&(name, argument)| (name == &*text).then_some(argument))
+            })
+        }
+        (ParameterBinding::Structured, _) => {
             return Err(format!(
                 "its {kind:?} parameter cannot be passed yet; call Execute() for the default"
             ));
@@ -767,16 +740,4 @@ fn argument_from(schema: ParameterSchema, value: &Value) -> Result<Argument, Str
         _ => None,
     };
     argument.ok_or_else(|| format!("its {kind:?} parameter does not take {}", describe(value)))
-}
-
-/// The member a Luau string names in `table`.
-fn named<T: Copy>(table: &[(&str, T)], value: &Value) -> Option<T> {
-    let Value::String(text) = value else {
-        return None;
-    };
-    let text = text.to_str().ok()?;
-    table
-        .iter()
-        .find(|(name, _)| *name == &*text)
-        .map(|&(_, member)| member)
 }

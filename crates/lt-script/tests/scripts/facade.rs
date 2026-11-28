@@ -116,6 +116,77 @@ fn without_a_book_the_book_reads_empty() {
 }
 
 #[test]
+fn config_paths_require_values_in_the_snapshot() {
+    let source = format!(
+        "{FAILS}\n\
+         fails(function() return nv.Config.Archive.Media.Volume end, 'nv.Config.Archive is not a setting')"
+    );
+    assert_eq!(
+        probe_in(Snapshot::default(), &source, Vec::new(), Limits::default()),
+        (completed(0), Vec::new())
+    );
+    assert_eq!(
+        run(
+            "",
+            "fails(function() return nv.Config.View.BaseScale end, 'nv.Config.View.BaseScale is not a setting')"
+        ),
+        (completed(0), Vec::new())
+    );
+}
+
+#[test]
+fn runtime_keeps_alias_presets_distinct_from_explicit_parameters() {
+    let (outcome, operations) = run(
+        "-- @grant command",
+        r#"
+        assert(nv.Command.CloseApplication:Execute(nil) == nil)
+        nv.Command.ToggleVisibleThumbnailList:Execute("Off")
+        nv.Command.SetBackgroundCheck:Execute(nil)
+        nv.Command.SetBackgroundCheckDark:Execute("White")
+        nv.Command.ViewScrollRight:Execute()
+        nv.Command.SetPageOrientationVertical:Execute()
+        nv.Command.SetEffectProfile:Execute()
+        fails(function() nv.Command["view.background.set"]:Execute("Check") end, 'does not take "Check"')
+        fails(function() nv.Command["view.pan"]:Execute() end, "Missing(Pan)")
+        fails(function() nv.Command["view.strip.orientation.set"]:Execute("Vertical") end, 'does not take "Vertical"')
+        fails(function() nv.Command.SetEffectProfile:Execute(1) end, "does not take 1")
+        fails(function() nv.Command["NextPage:2"]:Execute() end, "is a clone")
+        fails(function() nv.Command.Script_Startup:Execute() end, "runs another script")
+        "#,
+    );
+    let alias_default = |name| {
+        Operation::Execute(
+            resolve_neeview(name)
+                .unwrap()
+                .invocation(None)
+                .unwrap()
+                .unwrap(),
+        )
+    };
+    let explicit =
+        |id: CommandId, argument| Operation::Execute(id.spec().invocation(Some(argument)).unwrap());
+    assert_eq!(outcome, completed(7));
+    assert_eq!(
+        operations,
+        [
+            alias_default("CloseApplication"),
+            explicit(
+                CommandId::ToggleFilmstrip,
+                Argument::Toggle(ToggleMode::Off)
+            ),
+            alias_default("SetBackgroundCheck"),
+            explicit(
+                CommandId::SetBackground,
+                Argument::Background(Background::White)
+            ),
+            alias_default("ViewScrollRight"),
+            alias_default("SetPageOrientationVertical"),
+            alias_default("SetEffectProfile"),
+        ]
+    );
+}
+
+#[test]
 fn settings_take_their_own_type_and_read_back_what_the_run_wrote() {
     let (outcome, operations) = run(
         "-- @grant config",
