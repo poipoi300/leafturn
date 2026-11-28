@@ -450,6 +450,12 @@ fn metadata_drift_is_reported() {
             "desktop entry MimeType",
         ),
         (
+            "packaging/linux/io.github.poipoi300.Leafturn.desktop",
+            "image/qoi;",
+            "image/qoi",
+            "desktop entry MimeType must end with `;`",
+        ),
+        (
             "packaging/linux/io.github.poipoi300.Leafturn.metainfo.xml",
             "<id>io.github.poipoi300.Leafturn</id>",
             "<id>other</id>",

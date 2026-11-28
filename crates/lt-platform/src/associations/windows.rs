@@ -12,10 +12,75 @@ mod registry;
 #[cfg(windows)]
 pub use registry::CurrentUserRegistry;
 
-const APPLICATION: &str = r"Software\Classes\Applications\lt-app.exe";
+const APPLICATIONS_PREFIX: &str = r"Software\Classes\Applications";
 const CAPABILITIES: &str = r"Software\Leafturn\Capabilities";
 const REGISTERED_APPLICATIONS: &str = r"Software\RegisteredApplications";
 const OPEN_COMMAND: &str = r"shell\open\command";
+
+pub(super) fn validate_registry_key(key: &str) -> io::Result<()> {
+    if key.is_empty()
+        || key.contains('\0')
+        || key.starts_with('\\')
+        || key.ends_with('\\')
+        || key
+            .split('\\')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid registry key",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_registry_name(name: &str) -> io::Result<()> {
+    if name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NUL in registry string",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_windows_executable(executable: &str) -> io::Result<&str> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an absolute Windows executable path",
+        )
+    };
+    if executable.contains('"')
+        || executable.chars().any(char::is_control)
+        || executable.ends_with(['\\', '/'])
+    {
+        return Err(invalid());
+    }
+    let (rest, min_segments) = if let Some(after_unc) = executable.strip_prefix(r"\\") {
+        (after_unc, 3)
+    } else if matches!(
+        executable.as_bytes(),
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+    ) {
+        (&executable[3..], 1)
+    } else {
+        return Err(invalid());
+    };
+    let mut count = 0usize;
+    let mut leaf = "";
+    for segment in rest.split(['\\', '/']) {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.contains(':') {
+            return Err(invalid());
+        }
+        count += 1;
+        leaf = segment;
+    }
+    if count < min_segments {
+        return Err(invalid());
+    }
+    Ok(leaf)
+}
 
 /// A value written to a registry key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +126,8 @@ pub struct MemoryRegistryStore {
 
 impl RegistryStore for MemoryRegistryStore {
     fn read_value(&self, key: &str, name: &str) -> io::Result<Option<RegistryValue>> {
+        validate_registry_key(key)?;
+        validate_registry_name(name)?;
         Ok(self
             .values
             .get(&(key.to_ascii_lowercase(), name.to_ascii_lowercase()))
@@ -68,6 +135,11 @@ impl RegistryStore for MemoryRegistryStore {
     }
 
     fn set_value(&mut self, key: &str, name: &str, value: &RegistryValue) -> io::Result<()> {
+        validate_registry_key(key)?;
+        validate_registry_name(name)?;
+        if let RegistryValue::String(text) = value {
+            validate_registry_name(text)?;
+        }
         self.values.insert(
             (key.to_ascii_lowercase(), name.to_ascii_lowercase()),
             value.clone(),
@@ -76,12 +148,15 @@ impl RegistryStore for MemoryRegistryStore {
     }
 
     fn delete_value(&mut self, key: &str, name: &str) -> io::Result<()> {
+        validate_registry_key(key)?;
+        validate_registry_name(name)?;
         self.values
             .remove(&(key.to_ascii_lowercase(), name.to_ascii_lowercase()));
         Ok(())
     }
 
     fn delete_tree(&mut self, key: &str) -> io::Result<()> {
+        validate_registry_key(key)?;
         let root = key.to_ascii_lowercase();
         let prefix = format!(r"{root}\");
         self.values
@@ -105,19 +180,14 @@ impl WindowsRegistrationPlan {
     pub fn new(executable: &str) -> io::Result<Self> {
         // The shell extracts argv[0] as a pathname. Literal quotes are only
         // escapable in subsequent arguments, and cannot be in a Windows path.
-        let absolute = matches!(executable.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
-            || executable.starts_with(r"\\");
-        if !absolute || executable.contains('"') || executable.ends_with(['\\', '/']) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected an absolute Windows executable path",
-            ));
-        }
+        let leaf = validate_windows_executable(executable)?;
+        let application = format!(r"{APPLICATIONS_PREFIX}\{leaf}");
+        validate_registry_key(&application)?;
         // Percent escapes in the shell template are expanded before launch.
         let executable = quote_windows_argument(&executable.replace('%', "%%"))?;
         let command = format!(r#"{executable} -- "%1""#);
         let mut entries = Vec::new();
-        let mut owned_keys = vec![APPLICATION.to_owned(), CAPABILITIES.to_owned()];
+        let mut owned_keys = vec![application.clone(), CAPABILITIES.to_owned()];
         let mut add = |key: String, name: &str, value: &str| {
             entries.push(RegistryEntry {
                 key,
@@ -125,8 +195,8 @@ impl WindowsRegistrationPlan {
                 value: RegistryValue::String(value.to_owned()),
             });
         };
-        add(APPLICATION.to_owned(), "FriendlyAppName", "Leafturn");
-        add(format!(r"{APPLICATION}\{OPEN_COMMAND}"), "", &command);
+        add(application.clone(), "FriendlyAppName", "Leafturn");
+        add(format!(r"{application}\{OPEN_COMMAND}"), "", &command);
         add(CAPABILITIES.to_owned(), "ApplicationName", "Leafturn");
         add(
             CAPABILITIES.to_owned(),
@@ -134,7 +204,7 @@ impl WindowsRegistrationPlan {
             "Read image folders, comic archives and books",
         );
         let file_associations = format!(r"{CAPABILITIES}\FileAssociations");
-        let supported_types = format!(r"{APPLICATION}\SupportedTypes");
+        let supported_types = format!(r"{application}\SupportedTypes");
         let mut shared_entries = Vec::new();
         for document in catalog() {
             let Some(prog_id) = document.windows_prog_id else {
@@ -235,6 +305,7 @@ mod tests {
     use super::*;
 
     const EXE: &str = r"C:\Program Files\漫画\lt-app.exe";
+    const APPLICATION: &str = r"Software\Classes\Applications\lt-app.exe";
 
     fn string(value: &str) -> RegistryValue {
         RegistryValue::String(value.to_owned())
@@ -371,15 +442,90 @@ mod tests {
             "",
             "lt-app.exe",
             r"C:lt-app.exe",
+            r"C:\",
             r"C:\directory\",
+            r"C:\.",
+            r"C:\..",
+            r"C:\a\.\lt-app.exe",
+            r"C:\a\..\lt-app.exe",
+            r"C:\a\\lt-app.exe",
+            r"C:\a\bad:name.exe",
+            r"\\server",
+            r"\\server\share",
+            r"\\server\share\",
+            r"\\server\share\..",
             r#"C:\a"b\lt-app.exe"#,
         ] {
-            assert!(WindowsRegistrationPlan::new(invalid).is_err());
+            assert!(
+                WindowsRegistrationPlan::new(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
         }
         let unc = WindowsRegistrationPlan::new(r"\\server\Books %1\lt-app.exe").unwrap();
         assert_eq!(
             unc.entries()[1].value,
             string(r#""\\server\Books %%1\lt-app.exe" -- "%1""#)
         );
+        let portable = WindowsRegistrationPlan::new(r"D:\Portable\LeafturnPortable.exe").unwrap();
+        let mut store = MemoryRegistryStore::default();
+        portable.register_open_with(&mut store).unwrap();
+        assert_eq!(
+            store
+                .read_value(
+                    r"Software\Classes\Applications\LeafturnPortable.exe\shell\open\command",
+                    ""
+                )
+                .unwrap(),
+            Some(string(r#""D:\Portable\LeafturnPortable.exe" -- "%1""#))
+        );
+        assert_eq!(
+            store
+                .read_value(
+                    r"Software\Classes\Applications\LeafturnPortable.exe\SupportedTypes",
+                    ".cbz"
+                )
+                .unwrap(),
+            Some(string(""))
+        );
+        assert_eq!(
+            store
+                .read_value(&format!(r"{APPLICATION}\{OPEN_COMMAND}"), "")
+                .unwrap(),
+            None
+        );
+        portable.unregister_open_with(&mut store).unwrap();
+        assert_eq!(store, MemoryRegistryStore::default());
+    }
+
+    #[test]
+    fn memory_registry_store_rejects_malformed_keys_and_nul_strings() {
+        let mut store = MemoryRegistryStore::default();
+        for bad_key in [
+            "",
+            r"\",
+            r"\Software\Leafturn",
+            r"Software\Leafturn\",
+            r"Software\\Leafturn",
+            r"Software\.\Leafturn",
+            r"Software\..\Leafturn",
+            "Software\0Leafturn",
+        ] {
+            assert!(store.read_value(bad_key, "").is_err());
+            assert!(store.set_value(bad_key, "", &RegistryValue::None).is_err());
+            assert!(store.delete_value(bad_key, "").is_err());
+            assert!(store.delete_tree(bad_key).is_err());
+        }
+        assert!(store.read_value(CAPABILITIES, "bad\0name").is_err());
+        assert!(
+            store
+                .set_value(CAPABILITIES, "bad\0name", &RegistryValue::None)
+                .is_err()
+        );
+        assert!(
+            store
+                .set_value(CAPABILITIES, "ok", &string("bad\0value"))
+                .is_err()
+        );
+        assert!(store.delete_value(CAPABILITIES, "bad\0name").is_err());
     }
 }

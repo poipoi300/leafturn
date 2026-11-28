@@ -132,12 +132,7 @@ impl RegistryStore for CurrentUserRegistry {
 }
 
 fn wide_key(key: &str) -> io::Result<Vec<u16>> {
-    if key.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "empty registry key",
-        ));
-    }
+    super::validate_registry_key(key)?;
     wide(key)
 }
 
@@ -213,6 +208,8 @@ mod tests {
         store.delete_value(&key, "Marker").unwrap();
         assert_eq!(store.read_value(&key, "Marker").unwrap(), None);
         assert!(store.delete_tree("").is_err());
+        assert!(store.delete_tree(r"\").is_err());
+        assert!(store.delete_tree(r"Software\..\Leafturn").is_err());
         assert!(store.read_value(&key, "bad\0name").is_err());
 
         store.delete_tree(&root.0).unwrap();

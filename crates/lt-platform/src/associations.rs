@@ -106,7 +106,7 @@ const TYPES: &[DocumentType] = &[
         Archive,
         &["cbz"],
         &["application/vnd.comicbook+zip", "application/x-cbz"],
-        imported("public.cbz-archive", "public.zip-archive"),
+        imported("io.github.poipoi300.leafturn.cbz", "public.zip-archive"),
         Some("Leafturn.Archive.CBZ"),
     ),
     document(
@@ -226,7 +226,7 @@ const TYPES: &[DocumentType] = &[
         Image,
         &["webp"],
         &["image/webp"],
-        imported("org.webmproject.webp", "public.image"),
+        standard("org.webmproject.webp"),
         Some("Leafturn.Image.WEBP"),
     ),
     document(
@@ -244,7 +244,7 @@ const TYPES: &[DocumentType] = &[
         Image,
         &["dds"],
         &["image/vnd.ms-dds"],
-        imported("io.github.poipoi300.leafturn.dds", "public.image"),
+        standard("com.microsoft.dds"),
         Some("Leafturn.Image.DDS"),
     ),
     document(
@@ -323,12 +323,27 @@ mod tests {
         for ty in catalog() {
             assert!(ids.insert(ty.id));
             assert!(utis.insert(ty.macos.identifier));
+            if ty.macos.imported_conformance.is_some() {
+                assert!(
+                    !ty.macos.identifier.starts_with("public."),
+                    "imported UTI `{}` must not use Apple's `public.` namespace",
+                    ty.macos.identifier
+                );
+            }
             if let Some(prog_id) = ty.windows_prog_id {
                 assert!(prog_ids.insert(prog_id));
             }
             assert_eq!(ty.kind == Folder, ty.extensions.is_empty());
             assert_eq!(ty.kind == Folder, ty.windows_prog_id.is_none());
         }
+        assert_eq!(
+            document_type_for_extension("dds").unwrap().macos,
+            standard("com.microsoft.dds")
+        );
+        assert_eq!(
+            document_type_for_extension("webp").unwrap().macos,
+            standard("org.webmproject.webp")
+        );
         let mime_types: Vec<_> = supported_mime_types().collect();
         assert_eq!(
             mime_types.len(),

@@ -538,21 +538,22 @@ fn check_desktop_entry(text: &str, inventory: &Inventory, problems: &mut Vec<Str
             ));
         }
     }
-    let listed: Vec<&str> = keys
-        .get("MimeType")
-        .map(|value| {
-            value
-                .strip_suffix(';')
-                .unwrap_or(value)
-                .split(';')
-                .collect()
-        })
-        .unwrap_or_default();
-    if !linux::desktop_mime_types_match(&listed) {
-        problems.push(format!(
-            "desktop entry MimeType {listed:?} differs from the catalog: {}",
-            linux::desktop_mime_type_line()
-        ));
+    match keys.get("MimeType") {
+        Some(value) if value.ends_with(';') => {
+            let listed: Vec<&str> = value.strip_suffix(';').unwrap().split(';').collect();
+            if !linux::desktop_mime_types_match(&listed) {
+                problems.push(format!(
+                    "desktop entry MimeType {listed:?} differs from the catalog: {}",
+                    linux::desktop_mime_type_line()
+                ));
+            }
+        }
+        other => {
+            problems.push(format!(
+                "desktop entry MimeType must end with `;` and match the catalog: {other:?} (expected {})",
+                linux::desktop_mime_type_line()
+            ));
+        }
     }
 }
 
