@@ -3444,7 +3444,7 @@ mod viewport {
             scale: 1.0,
         });
         let place = |transforms: &mut Transforms| {
-            transforms.place(canvas.center(), 0.0, canvas, [fit, None]);
+            transforms.place(canvas.center(), 0.0, canvas, 1.0, [fit, None]);
         };
         place(&mut transforms);
         assert!(transforms.geometry.is_some());

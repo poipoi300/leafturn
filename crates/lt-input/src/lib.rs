@@ -7,11 +7,13 @@
 //! - [`trigger`]: keys, clicks and wheel turns in NeeView's shortcut grammar.
 //! - [`keymap`]: the preset defaults under sparse user overrides.
 //! - [`keymap_file`]: those overrides as a sparse `keymap.toml` document.
+//! - [`layer`]: a look pack's keymap with the user's changes over it.
 //! - [`editor`]: the shortcut editor's rows, filter and one-trigger changes.
 //! - [`mouse`]: clicks, double clicks and drags recognised from button events.
 //! - [`drag`]: NeeView's drag actions, the keys that start them, and the
 //!   steps of a drag in progress.
 //! - [`wheel`]: wheel rotation counted into notches, with decay and a limit.
+//! - [`pinch`]: a trackpad pinch's deltas counted into one magnification factor.
 //! - [`router`]: one place that turns key, mouse and wheel events into commands.
 //! - [`focus`]: the ring of focus regions that F6 cycles, and the binding
 //!   scopes each region contributes.
@@ -32,7 +34,9 @@ pub mod gesture;
 pub mod inspect;
 pub mod keymap;
 pub mod keymap_file;
+pub mod layer;
 pub mod mouse;
+pub mod pinch;
 pub mod router;
 pub mod sequence;
 pub mod tap_grid;
@@ -45,7 +49,10 @@ pub use drag::{
     ActiveDrag, DragActionError, DragActionId, DragCancel, DragCategory, DragEvent, DragKey,
     DragKeyError, DragKeymap, DragPhase,
 };
-pub use editor::{EditError, Proposal, Resolution, Shortcut, ShortcutEditor};
+pub use editor::{
+    DragBinding, DragProposal, EditError, GestureBinding, Proposal, Resolution, Shortcut,
+    ShortcutEditor, TapBinding,
+};
 pub use focus::{Direction, FocusError, FocusRing, RegionId, RegionSpec};
 pub use gesture::{
     Gesture, GestureBuilder, GestureError, GestureHudState, GestureNext, Stroke, TapZone,
@@ -56,8 +63,10 @@ pub use inspect::{
     ScopeState, Shadowed, ShadowedBy, Verdict,
 };
 pub use keymap::{
-    Assignment, Binding, Conflict, GestureStep, Keymap, KeymapError, Overrides, Slot,
+    Assignment, Binding, Conflict, GestureConflict, GestureStep, Keymap, KeymapError, Overrides,
+    Slot, TapConflict,
 };
+pub use layer::layered;
 pub use router::{Context, InputRouter, Outcome, Scene};
 pub use sequence::{KeySequence, SequenceError};
 pub use tap_grid::{TapArea, TapRect, TapZoneGrid, TapZoneGridError};

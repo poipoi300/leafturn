@@ -53,6 +53,7 @@ mod overlap_cue;
 pub(crate) mod page_list;
 mod page_slider;
 mod palette;
+mod pinch;
 mod placeholder;
 pub mod plugins;
 pub mod probe;
@@ -349,6 +350,9 @@ enum Command {
     /// is, and the book hears of the change, so it remembers the profile
     /// with its page.
     Profile(i32),
+    /// The book is shown at this base scale, which a drag settled on. Like
+    /// the profile, the frame stays and the book hears of the change.
+    BaseScale(f64),
     StripWindow {
         demand: strip::StripDemand,
         active: usize,
@@ -738,6 +742,10 @@ impl<F: PageLoader> FrameLoader<F> {
                 self.options.book.effect_profile_id = id;
                 None
             }
+            Command::BaseScale(base_scale) => {
+                self.options.book.base_scale = base_scale;
+                None
+            }
             Command::Sort(command) => {
                 if !self.sortable {
                     return None;
@@ -983,6 +991,8 @@ pub struct ReaderView {
     drag_pan_remainder: Point,
     /// The drag action that moves, zooms, rotates or flips the page.
     drag_actions: drag_actions::DragActions,
+    /// The trackpad pinch that is zooming the page.
+    pinch: pinch::PinchState,
     /// Text fields in this window. While one has focus, no viewer binding runs.
     text_inputs: Vec<FocusHandle>,
     /// The command palette, closed until `app.palette` opens it.
@@ -1003,6 +1013,12 @@ pub struct ReaderView {
     touch_press: bool,
     /// Where the touch that is now tapping began, as GPUI offered it.
     touch_origin: Option<lt_input::mouse::Point>,
+    /// The reader lost activation while a touch was down, so that touch is no
+    /// hold candidate. A fresh touch start clears it.
+    touch_stale: bool,
+    /// Whether the current raw touch landed on the unoccluded page area at
+    /// `TouchDragEvent::Started` (`None` when no raw touch is tracked).
+    touch_down_on_page: Option<bool>,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1144,7 +1160,7 @@ impl ReaderView {
                             strip_position = Some(revision);
                             continue;
                         }
-                        if let Command::Profile(_) = command {
+                        if let Command::Profile(_) | Command::BaseScale(_) = command {
                             // A setting the reader already shows: no frame
                             // answers it.
                             loader.command(frame, anchor, command);
@@ -1312,6 +1328,7 @@ impl ReaderView {
         cx.observe_window_activation(window, |view: &mut Self, window, cx| {
             if !window.is_window_active() {
                 view.input.reset();
+                view.pinch.reset();
                 view.flush_drag_events(window, cx);
                 view.drag_pan_remainder = Point::default();
                 view.loupe.cancel_hold();
@@ -1323,6 +1340,8 @@ impl ReaderView {
                 view.escape_spent = false;
                 view.touch_press = false;
                 view.touch_origin = None;
+                view.touch_stale = true;
+                view.touch_down_on_page = None;
                 view.sync_gesture_hud(window, cx);
                 view.end_drag(window, cx);
             }
@@ -1421,6 +1440,7 @@ impl ReaderView {
             input: options.input.clone(),
             drag_pan_remainder: Point::default(),
             drag_actions: drag_actions::DragActions::default(),
+            pinch: pinch::PinchState::default(),
             text_inputs: Vec::new(),
             palette: palette::Palette::new(),
             quick_open: quick_open::QuickOpen::new(),
@@ -1430,6 +1450,8 @@ impl ReaderView {
             escape_spent: false,
             touch_press: false,
             touch_origin: None,
+            touch_stale: false,
+            touch_down_on_page: None,
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
@@ -1442,7 +1464,11 @@ impl ReaderView {
             spread_shift_dirty: false,
         };
         // A look pack's keymap goes beneath the user's own changes.
-        view.look.user_shortcuts = look::user_overrides(options.input.keymap());
+        let saved = settings::SettingsModel::global(cx);
+        view.look.user_shortcuts = look::startup_overrides(
+            options.input.keymap(),
+            saved.as_ref().map(|model| model.read(cx).shortcuts()),
+        );
         view.set_look(&options.look, window, cx);
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);
@@ -1464,10 +1490,9 @@ impl ReaderView {
             window,
             |view, model, settings::KeymapEdited, window, cx| {
                 view.look.user_shortcuts = model.read(cx).shortcuts().overrides().clone();
-                view.apply_shortcuts();
+                view.apply_shortcuts(window, cx);
                 // A sequence waiting under the old keymap is forgotten.
                 view.sync_which_key(window, cx);
-                view.sync_gesture_hud(window, cx);
                 // The palette and the inspector state the shortcuts as they are now.
                 view.restate_palette(window, cx);
                 view.restate_inspector(cx);
@@ -1522,7 +1547,7 @@ impl ReaderView {
                         cx.notify();
                     }
                     "Slider" => view.apply_slider_settings(settings.slider, window, cx),
-                    "Loupe" | "Mouse" => view.set_loupe_config(settings.loupe_config(), cx),
+                    "Loupe" | "Mouse" => view.set_loupe_config(settings.loupe_config(), window, cx),
                     _ => {}
                 }
             },
@@ -1545,7 +1570,12 @@ impl ReaderView {
     /// Rebuilds the keymap from the user's shortcut changes, keeping the
     /// other input settings and the buttons held. The changes name the
     /// preset they are from, which becomes the reader's.
-    fn use_shortcuts(&mut self, overrides: &Overrides) {
+    fn use_shortcuts(
+        &mut self,
+        overrides: &Overrides,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let settings = InputSettings {
             preset: overrides.base,
             ..*self.input.settings()
@@ -1553,6 +1583,8 @@ impl ReaderView {
         self.input
             .reconfigure(settings, overrides)
             .expect("the settings model holds shortcuts that build a keymap");
+        self.flush_drag_events(window, cx);
+        self.sync_gesture_hud(window, cx);
     }
 
     /// Opens the settings window, or brings it forward, for `app.settings`.
@@ -1909,7 +1941,14 @@ impl ReaderView {
         self.loading = false;
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
+            // The loader's settings are the ones the book opened with, and
+            // what it recalled. Once it is open the base scale is the
+            // reader's own, which a drag changes.
+            let base_scale = self.transforms.book.base_scale;
             self.transforms.book.clone_from(&loaded.book);
+            if !opening {
+                self.transforms.book.base_scale = base_scale;
+            }
             if opening {
                 self.follow_opened_effect_profile(loaded.book.effect_profile_id);
             }
@@ -2029,6 +2068,7 @@ impl ReaderView {
         let mut title = format!("{} — {}", self.title, self.progress);
         let changed = self.transforms.apply_frame(&loaded, window);
         if changed {
+            self.pinch.cancel();
             self.input.cancel_drag();
             self.flush_drag_events(window, cx);
             self.drag_pan_remainder = Point::default();
@@ -2349,7 +2389,10 @@ impl ReaderView {
     }
 
     /// The keys the keymap does not bind: Shift with a turning key steps one
-    /// page.
+    /// page. Leafturn's schemes bind Shift with an arrow in the keymap, where
+    /// a user can unbind it and the reading-order setting decides its
+    /// direction, so for them only Shift with Page Up and Page Down is left
+    /// here.
     fn step_key(
         &mut self,
         key: &str,
@@ -2359,7 +2402,9 @@ impl ReaderView {
     ) {
         let modifiers = event.keystroke.modifiers;
         let command = match key {
-            "left" | "right" if modifiers.shift => {
+            "left" | "right"
+                if modifiers.shift && self.input.settings().preset.scheme.is_neeview() =>
+            {
                 let direction = if key == "left" {
                     TurnDirection::Left
                 } else {
@@ -2457,6 +2502,7 @@ impl ReaderView {
                     Command::Book(_)
                     | Command::Sort(_)
                     | Command::Profile(_)
+                    | Command::BaseScale(_)
                     | Command::StripWindow { .. }
                     | Command::StripPosition { .. } => probe::InputKind::Other,
                 },
@@ -2582,6 +2628,16 @@ pub struct SpreadShiftChanged(pub bool);
 
 impl gpui_kit::EventEmitter<SpreadShiftChanged> for ReaderView {}
 
+/// Reports the base scale a drag settled on, once it is final: the button came
+/// up, or a command or another action took the drag and kept its work. A drag
+/// that Escape, a lost focus or a second button put back reports nothing.
+/// The host records it before anything else can reopen the book, since the
+/// reader's own loader hears of it only in its turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BaseScaleChanged(pub f64);
+
+impl gpui_kit::EventEmitter<BaseScaleChanged> for ReaderView {}
+
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_maximize(window);
@@ -2690,6 +2746,8 @@ impl Render for ReaderView {
             .size_full()
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::scroll_wheel))
+            .on_pinch(cx.listener(Self::viewport_pinched))
+            .child(self.touch_hold_target(cx))
             .on_mouse_move(cx.listener(Self::viewport_pointer_moved))
             .role(Role::Image)
             .aria_label(
@@ -2795,9 +2853,13 @@ impl Render for ReaderView {
                     self.transforms.glide.cancel();
                     self.transforms.slide.cancel();
                 }
-                let map =
-                    self.transforms
-                        .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
+                let map = self.transforms.place(
+                    centre,
+                    automatic,
+                    canvas,
+                    base_scale,
+                    [Some(left_fit), right_fit],
+                );
                 let main_page = match self.transforms.book.read_order {
                     ReadOrder::RightToLeft => right
                         .zip(right_fit)
@@ -3131,6 +3193,8 @@ mod drag_action_tests;
 mod i18n_tests;
 #[cfg(test)]
 mod input_tests;
+#[cfg(test)]
+mod pinch_tests;
 #[cfg(test)]
 mod prefetch_tests;
 #[cfg(test)]

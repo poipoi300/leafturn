@@ -4,7 +4,7 @@ use gpui_kit::{
     EntityInputHandler as _, KeyBinding, Keystroke, MouseDownEvent, Pixels, Point as GpuiPoint,
     TestApp, TestAppWindow, point, px,
 };
-use lt_input::{Assignment, Overrides};
+use lt_input::{Assignment, Overrides, Slot};
 use lt_settings::native::NativeSettings;
 
 use super::*;
@@ -485,9 +485,8 @@ fn a_users_binding_wins_and_the_default_it_beat_is_listed() {
         }],
     );
     window.update(|view, window, cx| {
-        view.use_shortcuts(&overrides);
+        view.use_shortcuts(&overrides, window, cx);
         view.restate_inspector(cx);
-        let _ = window;
     });
     window.simulate_keystroke("f");
     let rotated = report(&window);
@@ -505,8 +504,8 @@ fn a_users_binding_wins_and_the_default_it_beat_is_listed() {
     );
     assert!(rotated.spoken().contains("Made by your change"));
     // Changing the keymap while open explains the input again.
-    window.update(|view, _, cx| {
-        view.use_shortcuts(&Overrides::new(lt_command::Preset::default()));
+    window.update(|view, window, cx| {
+        view.use_shortcuts(&Overrides::new(lt_command::Preset::default()), window, cx);
         view.restate_inspector(cx);
     });
     assert_eq!(report(&window).command, Some(CommandId::FitToWindow));
@@ -579,6 +578,72 @@ fn a_change_saved_to_keymap_toml_names_the_file_and_its_line() {
     settle(&mut app, &mut window);
     type_input(&mut window, "Shift+Q");
     assert_eq!(report(&window).origin.unwrap(), format!("{prefix}{line}"));
+
+    // User-overridden gestures and tap zones report their own `[Gestures]` and
+    // `[TapZones]` lines in `keymap.toml`, distinct from `[Shortcuts]` lines,
+    // and list any preset binding they took the gesture or tap zone from.
+    std::fs::remove_file(&keymap).unwrap();
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let mut overrides = Overrides::new(lt_command::Preset::default());
+            overrides.set_gestures(rotate, vec!["UD".parse().unwrap()]);
+            let editor = ShortcutEditor::new(&overrides).unwrap();
+            model.use_keymap(editor, Some(keymap.clone()), cx);
+            model
+                .edit_shortcuts(
+                    |editor| {
+                        editor.bind(
+                            rotate,
+                            "Shift+Q".parse().unwrap(),
+                            lt_input::Resolution::Refuse,
+                        )?;
+                        editor.bind_tap(rotate, TapZone::Center, lt_input::Resolution::Refuse)
+                    },
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    settle(&mut app, &mut window);
+    let saved_text = std::fs::read_to_string(&keymap).unwrap();
+
+    type_input(&mut window, "Shift+Q");
+    let shortcut_line: usize = report(&window).origin.unwrap()[prefix.len()..]
+        .parse()
+        .unwrap();
+
+    type_input(&mut window, "Gesture:UD");
+    let gesture_report = report(&window);
+    assert_eq!(gesture_report.command, Some(CommandId::RotateRight));
+    let gesture_line: usize = gesture_report.origin.unwrap()[prefix.len()..]
+        .parse()
+        .unwrap();
+    assert_ne!(gesture_line, shortcut_line);
+    assert!(
+        saved_text
+            .lines()
+            .nth(gesture_line - 1)
+            .unwrap()
+            .contains("view.rotate.right"),
+        "gesture line {gesture_line} of\n{saved_text}"
+    );
+    assert_eq!(gesture_report.shadowed.len(), 1);
+    assert!(gesture_report.shadowed[0].contains("Reload book"));
+
+    type_input(&mut window, "TouchCenter");
+    let tap_report = report(&window);
+    assert_eq!(tap_report.command, Some(CommandId::RotateRight));
+    let tap_line: usize = tap_report.origin.unwrap()[prefix.len()..].parse().unwrap();
+    assert_ne!(tap_line, shortcut_line);
+    assert_ne!(tap_line, gesture_line);
+    assert!(
+        saved_text
+            .lines()
+            .nth(tap_line - 1)
+            .unwrap()
+            .contains("view.rotate.right"),
+        "tap line {tap_line} of\n{saved_text}"
+    );
 }
 
 #[test]
@@ -749,6 +814,91 @@ fn presets_and_verdicts_are_named_in_words() {
         preset_name(preset(InputScheme::TypeC, PageReadOrder::RightToLeft)),
         "Type C, right to left"
     );
+    assert_eq!(
+        preset_name(preset(InputScheme::Modern, PageReadOrder::RightToLeft)),
+        "Modern, right to left"
+    );
+    assert_eq!(
+        preset_name(preset(InputScheme::Vim, PageReadOrder::LeftToRight)),
+        "Vim, left to right"
+    );
+    assert_eq!(
+        preset_name(preset(InputScheme::Mpv, PageReadOrder::RightToLeft)),
+        "mpv, right to left"
+    );
+}
+
+#[test]
+fn leafturns_presets_are_credited_to_leafturn_and_neeviews_to_neeview() {
+    use std::num::NonZeroUsize;
+
+    use crate::reader::tests::listed;
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    use lt_input::ShortcutEditor;
+    use lt_settings::native::NativeSettings;
+
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        SettingsModel::install(NativeSettings::default(), None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Presets".into(),
+            ReaderOptions::default(),
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    window.update(|_, window, _| window.activate_window());
+    let use_preset = |app: &mut TestApp, scheme, order| {
+        let editor = ShortcutEditor::new(&Overrides::new(Preset { scheme, order })).unwrap();
+        app.update(|cx| model.update(cx, |model, cx| model.use_keymap(editor, None, cx)));
+    };
+    for (scheme, order, input, command, origin) in [
+        (
+            InputScheme::Vim,
+            PageReadOrder::LeftToRight,
+            "Shift+G",
+            CommandId::LastPage,
+            "Leafturn's preset (Vim, left to right)",
+        ),
+        (
+            InputScheme::Modern,
+            PageReadOrder::RightToLeft,
+            "Ctrl+WheelUp",
+            CommandId::ZoomIn,
+            "Leafturn's preset (Modern, right to left)",
+        ),
+        (
+            InputScheme::Mpv,
+            PageReadOrder::RightToLeft,
+            "Backspace",
+            CommandId::ResetView,
+            "Leafturn's preset (mpv, right to left)",
+        ),
+        (
+            InputScheme::TypeB,
+            PageReadOrder::LeftToRight,
+            "WheelDown",
+            CommandId::NextPage,
+            "NeeView's preset (Type B, left to right)",
+        ),
+    ] {
+        use_preset(&mut app, scheme, order);
+        settle(&mut app, &mut window);
+        if !is_open(&window) {
+            window.simulate_keystrokes("ctrl-k i");
+            settle(&mut app, &mut window);
+        }
+        type_input(&mut window, input);
+        let inspected = report(&window);
+        assert_eq!(inspected.command, Some(command), "{scheme:?}");
+        assert_eq!(inspected.origin.as_deref(), Some(origin), "{scheme:?}");
+    }
 }
 
 #[test]
@@ -792,4 +942,471 @@ fn the_key_that_opened_the_inspector_is_not_pressed_again_by_its_repeats() {
     window.update(|view, _, _| view.forget_inspector_input());
     window.simulate_keystroke("i");
     assert_eq!(report(&window).input, "i");
+}
+
+#[test]
+fn look_pack_shortcuts_gestures_and_taps_report_the_pack_not_personal_keymap() {
+    use std::num::NonZeroUsize;
+
+    use lt_input::{ShortcutEditor, Slot};
+    use lt_settings::native::{LookSettings, NativeSettings};
+    use lt_theme::OptIn;
+
+    use crate::reader::tests::listed;
+
+    let pack_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        pack_dir.path().join("theme.json"),
+        r##"{"name": "Paper", "themes": [
+            {"name": "Paper dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+    let pack_keymap = pack_dir.path().join("keymap.toml");
+    std::fs::write(
+        &pack_keymap,
+        "schema_version = 1\n\n\
+         [Shortcuts]\n\"view.flip.horizontal\" = [\"Shift+Z\"]\n\n\
+         [Gestures]\n\"view.rotate.right\" = [\"DR\"]\n\n\
+         [TapZones]\n\"view.rotate.right\" = [\"TouchCenter\"]\n",
+    )
+    .unwrap();
+
+    let user_dir = tempfile::tempdir().unwrap();
+    let user_keymap = user_dir.path().join("keymap.toml");
+    let mut user_overrides = Overrides::new(Preset::default());
+    let rotate = Slot {
+        command: CommandId::RotateRight,
+        variant: 0,
+    };
+    user_overrides.set(
+        rotate,
+        vec![lt_input::Assignment {
+            trigger: "Shift+Q".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    std::fs::write(
+        &user_keymap,
+        lt_input::keymap_file::encode(&user_overrides).unwrap(),
+    )
+    .unwrap();
+
+    let look = LookSettings {
+        pack: Some(pack_dir.path().to_path_buf()),
+        opt_in: OptIn {
+            layout: false,
+            keymap: true,
+        },
+        ..LookSettings::default()
+    };
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        let settings = NativeSettings {
+            look: look.clone(),
+            ..NativeSettings::default()
+        };
+        SettingsModel::install(settings, None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Pack".into(),
+            ReaderOptions {
+                look,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&user_overrides).unwrap();
+            model.use_keymap(editor, Some(user_keymap.clone()), cx);
+        });
+    });
+    settle(&mut app, &mut window);
+    window.simulate_keystrokes("ctrl-k i");
+    settle(&mut app, &mut window);
+
+    // Pack bindings in `[Shortcuts]`, `[Gestures]` and `[TapZones]` cite the
+    // look pack's `keymap.toml`, never the user's personal `keymap.toml`, even
+    // when the user overrode the same command's `[Shortcuts]` entry!
+    for (typed, expected_cmd) in [
+        ("Shift+Z", CommandId::FlipHorizontal),
+        ("Gesture:DR", CommandId::RotateRight),
+        ("TouchCenter", CommandId::RotateRight),
+    ] {
+        type_input(&mut window, typed);
+        let inspected = report(&window);
+        assert_eq!(inspected.command, Some(expected_cmd), "{typed}");
+        let origin = inspected.origin.unwrap();
+        assert!(origin.starts_with("look pack Paper ("), "{typed}: {origin}");
+        assert!(
+            origin.contains(&pack_keymap.display().to_string()),
+            "{typed}: {origin}"
+        );
+        assert!(
+            !origin.contains(&user_keymap.display().to_string()),
+            "{typed}: {origin}"
+        );
+        assert!(!origin.contains("your change"), "{typed}: {origin}");
+    }
+
+    // The user's own binding on the same command still cites the personal
+    // `keymap.toml` and its line number.
+    type_input(&mut window, "Shift+Q");
+    let personal = report(&window);
+    assert_eq!(personal.command, Some(CommandId::RotateRight));
+    let origin = personal.origin.unwrap();
+    assert!(
+        origin.starts_with(&format!("your change in {}, line ", user_keymap.display())),
+        "{origin}"
+    );
+}
+
+#[test]
+fn cross_preset_look_pack_preserves_personal_file_provenance() {
+    use std::num::NonZeroUsize;
+
+    use crate::reader::tests::listed;
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    use lt_input::{ShortcutEditor, editor::first_slot, keymap_file};
+    use lt_settings::{
+        keymap::KeymapFile,
+        native::{LookSettings, NativeSettings},
+    };
+    use lt_theme::{Density, OptIn};
+
+    let directory = tempfile::tempdir().unwrap();
+    let pack_root = directory.path().join("paper-ltr");
+    std::fs::create_dir_all(&pack_root).unwrap();
+    std::fs::write(
+        pack_root.join("theme.json"),
+        r##"{"name": "Paper LTR", "themes": [
+            {"name": "Paper LTR dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+
+    // Look Pack uses LTR preset (where `page.next` defaults to `R`) and
+    // overrides `page.next` to `DR` (plus `view.rotate.right` to `DU` so we
+    // also prove the pack's keymap loaded).
+    let ltr = Preset {
+        scheme: InputScheme::TypeA,
+        order: PageReadOrder::LeftToRight,
+    };
+    let mut pack_overrides = Overrides::new(ltr);
+    pack_overrides.set_gestures(first_slot(CommandId::NextPage), vec!["DR".parse().unwrap()]);
+    pack_overrides.set_gestures(
+        first_slot(CommandId::RotateRight),
+        vec!["DU".parse().unwrap()],
+    );
+    let pack_keymap = pack_root.join("keymap.toml");
+    std::fs::write(&pack_keymap, keymap_file::encode(&pack_overrides).unwrap()).unwrap();
+
+    // User's personal keymap uses RTL preset (where `page.next` defaults to `L`)
+    // and explicitly binds `page.next` to `R`. Even though `R` matches the pack's
+    // LTR preset default, the inspector must credit the user's personal file and line.
+    let rtl = Preset {
+        scheme: InputScheme::TypeA,
+        order: PageReadOrder::RightToLeft,
+    };
+    let mut user_overrides = Overrides::new(rtl);
+    user_overrides.set_gestures(first_slot(CommandId::NextPage), vec!["R".parse().unwrap()]);
+    let user_keymap = directory.path().join("keymap.toml");
+    KeymapFile::new(&user_keymap).save(&user_overrides).unwrap();
+
+    let look = LookSettings {
+        density: Density::Comfortable,
+        pack: Some(pack_root),
+        opt_in: OptIn {
+            keymap: true,
+            layout: false,
+        },
+    };
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        let settings = NativeSettings {
+            look: look.clone(),
+            ..NativeSettings::default()
+        };
+        SettingsModel::install(settings, None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Cross-Preset".into(),
+            ReaderOptions {
+                look,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&user_overrides).unwrap();
+            model.use_keymap(editor, Some(user_keymap.clone()), cx);
+        });
+    });
+    settle(&mut app, &mut window);
+    window.update(|view, _, _| {
+        view.transforms.book.read_order = lt_core::book_setting::ReadOrder::LeftToRight;
+    });
+    window.simulate_keystrokes("ctrl-k i");
+    settle(&mut app, &mut window);
+
+    // Confirm the LTR pack's own keymap is active.
+    type_input(&mut window, "Gesture:DU");
+    let pack_inspected = report(&window);
+    assert_eq!(pack_inspected.command, Some(CommandId::RotateRight));
+    assert!(
+        pack_inspected
+            .origin
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("look pack Paper LTR (")),
+        "{:?}",
+        pack_inspected.origin
+    );
+
+    type_input(&mut window, "Gesture:R");
+    let inspected = report(&window);
+    assert_eq!(inspected.command, Some(CommandId::NextPage));
+    let origin = inspected.origin.unwrap();
+    let prefix = format!("your change in {}, line ", user_keymap.display());
+    assert!(origin.starts_with(&prefix), "{origin}");
+    let line: usize = origin[prefix.len()..].parse().unwrap();
+    let saved = std::fs::read_to_string(&user_keymap).unwrap();
+    assert!(
+        saved.lines().nth(line - 1).unwrap().contains("page.next"),
+        "line {line} of\n{saved}"
+    );
+}
+
+#[test]
+fn surviving_look_pack_binding_keeps_pack_provenance_when_trimmed_to_preset() {
+    use std::num::NonZeroUsize;
+
+    use crate::reader::tests::listed;
+    use lt_command::Preset;
+    use lt_input::{ShortcutEditor, editor::first_slot, keymap_file};
+    use lt_settings::{
+        keymap::KeymapFile,
+        native::{LookSettings, NativeSettings},
+    };
+    use lt_theme::{Density, OptIn};
+
+    let directory = tempfile::tempdir().unwrap();
+    let pack_root = directory.path().join("paper-trim");
+    std::fs::create_dir_all(&pack_root).unwrap();
+    std::fs::write(
+        pack_root.join("theme.json"),
+        r##"{"name": "Paper Trim", "themes": [
+            {"name": "Paper Trim dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+
+    // Pack overrides NextPage to `[L, DR]` (default is `[L]`). User claims `DR`
+    // for RotateRight, trimming pack's NextPage down to `[L]`. The surviving `L`
+    // must still cite the Look Pack's `keymap.toml` and line.
+    let preset = Preset::default();
+    let mut pack_overrides = Overrides::new(preset);
+    pack_overrides.set_gestures(
+        first_slot(CommandId::NextPage),
+        vec!["L".parse().unwrap(), "DR".parse().unwrap()],
+    );
+    let pack_keymap = pack_root.join("keymap.toml");
+    std::fs::write(&pack_keymap, keymap_file::encode(&pack_overrides).unwrap()).unwrap();
+
+    let mut user_overrides = Overrides::new(preset);
+    user_overrides.set_gestures(
+        first_slot(CommandId::RotateRight),
+        vec!["DR".parse().unwrap()],
+    );
+    let user_keymap = directory.path().join("keymap.toml");
+    KeymapFile::new(&user_keymap).save(&user_overrides).unwrap();
+
+    let look = LookSettings {
+        density: Density::Comfortable,
+        pack: Some(pack_root),
+        opt_in: OptIn {
+            keymap: true,
+            layout: false,
+        },
+    };
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        let settings = NativeSettings {
+            look: look.clone(),
+            ..NativeSettings::default()
+        };
+        SettingsModel::install(settings, None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Trimmed Pack".into(),
+            ReaderOptions {
+                look,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&user_overrides).unwrap();
+            model.use_keymap(editor, Some(user_keymap.clone()), cx);
+        });
+    });
+    settle(&mut app, &mut window);
+    window.simulate_keystrokes("ctrl-k i");
+    settle(&mut app, &mut window);
+
+    type_input(&mut window, "Gesture:L");
+    let inspected = report(&window);
+    assert_eq!(inspected.command, Some(CommandId::NextPage));
+    let origin = inspected.origin.unwrap();
+    assert!(
+        origin.starts_with("look pack Paper Trim (")
+            && origin.contains(&pack_keymap.display().to_string())
+            && origin.contains(", line "),
+        "{origin}"
+    );
+}
+
+#[test]
+fn a_chosen_scheme_under_a_pack_is_the_presets_and_a_kept_choice_is_the_users() {
+    use std::num::NonZeroUsize;
+
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::{Resolution, ShortcutEditor, editor::first_slot};
+    use lt_settings::native::{LookSettings, NativeSettings};
+    use lt_theme::OptIn;
+
+    use crate::reader::tests::listed;
+
+    let pack_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        pack_dir.path().join("theme.json"),
+        r##"{"name": "Paper", "themes": [
+            {"name": "Paper dark", "mode": "dark",
+             "colors": {"background": "#1B1A18", "foreground": "#ECE6DA"}}
+        ]}"##,
+    )
+    .unwrap();
+    // A Type A pack that gives zooming in a key of its own.
+    let pack_text = "schema_version = 1\n[Shortcuts]\n\"view.zoom.in\" = [\"F9\"]\n";
+    std::fs::write(pack_dir.path().join("keymap.toml"), pack_text).unwrap();
+    let pack = lt_input::keymap_file::decode(pack_text).unwrap();
+
+    // The user adds Ctrl+WheelUp under Type A, then moves to Modern, which
+    // gives it too. The pack shadows the slot, so the choice is kept.
+    let zoom = first_slot(CommandId::ZoomIn);
+    let mut editor = ShortcutEditor::new(&Overrides::new(Preset::default())).unwrap();
+    editor
+        .bind(zoom, "Ctrl+WheelUp".parse().unwrap(), Resolution::Refuse)
+        .unwrap();
+    let modern = Preset {
+        scheme: InputScheme::Modern,
+        order: PageReadOrder::RightToLeft,
+    };
+    assert!(editor.set_preset_preserving(modern, Some(&pack)).unwrap());
+    assert!(editor.shortcut(zoom).modified);
+    let user_dir = tempfile::tempdir().unwrap();
+    let user_keymap = user_dir.path().join("keymap.toml");
+    std::fs::write(
+        &user_keymap,
+        lt_input::keymap_file::encode(editor.overrides()).unwrap(),
+    )
+    .unwrap();
+    let editor = ShortcutEditor::new(
+        &lt_input::keymap_file::decode(&std::fs::read_to_string(&user_keymap).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(editor.shortcut(zoom).modified, "the file keeps the slot");
+
+    let look = LookSettings {
+        pack: Some(pack_dir.path().to_path_buf()),
+        opt_in: OptIn {
+            layout: false,
+            keymap: true,
+        },
+        ..LookSettings::default()
+    };
+    let mut app = TestApp::new();
+    let model = app.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        let settings = NativeSettings {
+            look: look.clone(),
+            ..NativeSettings::default()
+        };
+        SettingsModel::install(settings, None, cx)
+    });
+    let book = listed(5);
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Inspector Scheme".into(),
+            ReaderOptions {
+                look,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    window.update(|_, window, _| window.activate_window());
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model.use_keymap(editor, Some(user_keymap.clone()), cx);
+        });
+    });
+    settle(&mut app, &mut window);
+    window.simulate_keystrokes("ctrl-k i");
+    settle(&mut app, &mut window);
+
+    // Modern's Space is the preset's own, never a line of any file.
+    type_input(&mut window, "Space");
+    let space = report(&window);
+    assert_eq!(space.command, Some(CommandId::NextPage));
+    assert_eq!(
+        space.origin.as_deref(),
+        Some("Leafturn's preset (Modern, right to left)")
+    );
+    // The kept choice is the user's, with the line that lists it.
+    type_input(&mut window, "Ctrl+WheelUp");
+    let kept = report(&window);
+    assert_eq!(kept.command, Some(CommandId::ZoomIn));
+    let origin = kept.origin.unwrap();
+    let prefix = format!("your change in {}, line ", user_keymap.display());
+    assert!(origin.starts_with(&prefix), "{origin}");
+    let line: usize = origin[prefix.len()..].parse().unwrap();
+    let saved = std::fs::read_to_string(&user_keymap).unwrap();
+    assert!(
+        saved
+            .lines()
+            .nth(line - 1)
+            .unwrap()
+            .contains("view.zoom.in"),
+        "line {line} of\n{saved}"
+    );
+    // The user's list for the slot replaced the pack's, F9 included.
+    type_input(&mut window, "F9");
+    assert_eq!(report(&window).command, None);
 }

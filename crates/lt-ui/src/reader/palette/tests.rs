@@ -1005,7 +1005,7 @@ fn an_open_palette_follows_the_keymap_and_the_book() {
         }],
     );
     window.update(|view, window, cx| {
-        view.use_shortcuts(&overrides);
+        view.use_shortcuts(&overrides, window, cx);
         view.restate_palette(window, cx);
     });
     assert_eq!(facing(&window).shortcuts(), "Ctrl+Shift+2");
@@ -1047,7 +1047,7 @@ fn an_open_palette_follows_the_keymap_and_the_book() {
             },
         ],
     );
-    window.update(|view, _, _| view.use_shortcuts(&overrides));
+    window.update(|view, window, cx| view.use_shortcuts(&overrides, window, cx));
     window.simulate_keystroke("ctrl-shift-p");
     window.simulate_keystroke("delete");
     assert!(window.read(|view, _| view.palette_open()));
@@ -1517,7 +1517,7 @@ fn rows_list_the_key_sequences_that_run_a_command_unless_a_trigger_took_their_pr
             argument: None,
         }],
     );
-    window.update(|view, _, _| view.use_shortcuts(&overrides));
+    window.update(|view, window, cx| view.use_shortcuts(&overrides, window, cx));
     let quick = find(&mut window, "quick open");
     assert_eq!(quick.shortcuts(), "Ctrl+g");
     assert!(quick.sequences.is_empty());

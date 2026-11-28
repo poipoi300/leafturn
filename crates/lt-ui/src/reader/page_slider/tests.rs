@@ -1160,7 +1160,7 @@ fn the_wheel_over_the_bar_turns_pages_or_does_what_it_does_over_the_page() {
                 argument: None,
             }],
         );
-        window.update(|view, _, _| view.use_shortcuts(&overrides));
+        window.update(|view, window, cx| view.use_shortcuts(&overrides, window, cx));
     };
     let mut window = open(&mut app, PAGES, BookSetting::default(), false);
     rebind(&mut window);

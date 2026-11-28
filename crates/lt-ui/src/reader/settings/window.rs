@@ -4,6 +4,8 @@
 
 mod shortcuts;
 
+pub use shortcuts::SubTab;
+
 use gpui_kit::{
     Anchor, AnchoredPositionMode, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent,
     Context, CursorStyle, Div, Entity, FocusHandle, Focusable as _, FontWeight, Global, Hsla,
@@ -108,6 +110,9 @@ pub struct SettingsWindow {
     /// Where the open shade menu's parts were laid out, Reset last.
     #[cfg(test)]
     shade_parts: ScrollHandle,
+    /// Where the open recorder's pad and Cancel button were laid out.
+    #[cfg(test)]
+    recorder_parts: ScrollHandle,
     tabs: [FocusHandle; Section::ALL.len()],
     /// One focus handle per catalogued setting, for its control: for a
     /// colour that refines a choice, the button that opens its menu.
@@ -272,6 +277,9 @@ impl SettingsWindow {
             ),
             // A shortcut changed elsewhere, or by this window, redraws it.
             cx.subscribe(&model, |_, _, KeymapEdited, cx| cx.notify()),
+            // A write of the shortcuts finished, well or badly: the footer
+            // says which.
+            cx.observe(&model, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |view, window, cx| {
                 let theme = view.model.read(cx).settings().theme;
                 if view.opener.upgrade().is_none() && theme == ThemeType::System {
@@ -343,6 +351,8 @@ impl SettingsWindow {
             shade_rows: ScrollHandle::new(),
             #[cfg(test)]
             shade_parts: ScrollHandle::new(),
+            #[cfg(test)]
+            recorder_parts: ScrollHandle::new(),
             // Arrows move between pages; Tab enters at the selected one.
             tabs: std::array::from_fn(|_| cx.focus_handle()),
             controls: (0..count).map(|_| focus(cx)).collect(),
@@ -403,7 +413,12 @@ impl SettingsWindow {
         query.trim().clone_into(&mut self.query);
         self.found = catalog::search(&self.query).first().copied();
         let rows = self.visible_shortcuts(cx);
-        let shortcuts = !rows.is_empty();
+        // The page answers on the sub-tab shown while that has a match, else
+        // on the kind that does.
+        let route = self.routed_tab(cx);
+        let page_matches = self.shortcut_counts(cx)[route.index()] > 0;
+        let on_other_sub_tab =
+            self.section == Section::Shortcuts && self.shortcuts.tab != SubTab::Keys;
         // A key with a modifier, a named key or a mouse trigger asks what
         // it does; a bare letter is more likely the start of a word.
         let asks_for_key = match self.query.parse::<Trigger>() {
@@ -414,32 +429,40 @@ impl SettingsWindow {
             Err(_) => false,
         };
         let answers_key = asks_for_key
+            && !on_other_sub_tab
             && rows.first().is_some_and(|row| {
                 self.query
                     .parse::<Trigger>()
                     .is_ok_and(|key| row.triggers.contains(&key))
             });
         if answers_key {
+            if self.section != Section::Shortcuts {
+                self.shortcuts.tab = SubTab::Keys;
+            }
             self.section = Section::Shortcuts;
             self.scroll.scroll_to_item(0);
-        } else if self.query.is_empty() || (self.section == Section::Shortcuts && shortcuts) {
+        } else if self.query.is_empty() || (self.section == Section::Shortcuts && page_matches) {
+            if !self.query.is_empty() && route != self.shortcuts.tab {
+                self.shortcuts.drop_recording();
+                self.shortcuts.tab = route;
+            }
             self.scroll.scroll_to_item(0);
         } else if let Some(found) = self.found {
             self.section = Section::Settings(found.page);
             self.reveal(found.row());
-        } else if shortcuts {
+        } else if page_matches {
+            if route != self.shortcuts.tab {
+                self.shortcuts.drop_recording();
+                self.shortcuts.tab = route;
+            }
             self.section = Section::Shortcuts;
             self.scroll.scroll_to_item(0);
         }
         // A recording whose row is no longer shown ends.
-        if self.section != Section::Shortcuts
-            || self
-                .shortcuts
-                .recording()
-                .is_some_and(|slot| rows.iter().all(|row| row.slot != slot))
-        {
+        if self.section != Section::Shortcuts {
             self.shortcuts.drop_recording();
         }
+        self.drop_hidden_recordings(&rows, cx);
         // A shade menu whose row is no longer shown closes.
         if self.shade.is_some_and(|shade| !self.shows(shade.row())) {
             self.leave_shade(window, cx);
@@ -806,6 +829,15 @@ impl SettingsWindow {
             }
             // Tab goes round an open shade menu, which keeps the keyboard.
             "tab" if tab && in_menu => self.cycle_shade_menu(modifiers.shift, window, cx),
+            // From a sub-tab, Tab goes into the page and Shift+Tab back to its tab.
+            "tab" if tab && self.section == Section::Shortcuts && self.sub_tab_focused(window) => {
+                if modifiers.shift {
+                    self.tabs[self.section.index()].focus(window, cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                self.reveal_focus(window, cx);
+            }
             "tab" if tab => {
                 let selected = &self.tabs[self.section.index()];
                 let in_tabs = self.tabs.iter().any(|tab| tab.is_focused(window));
@@ -836,6 +868,15 @@ impl SettingsWindow {
         let current = self.section.index();
         let last = Section::ALL.len() - 1;
         let next = match event.keystroke.key.as_str() {
+            // Right on the Shortcuts tab enters the kinds of shortcut.
+            "right"
+                if self.section == Section::Shortcuts
+                    && self.tabs[Section::Shortcuts.index()].is_focused(window) =>
+            {
+                self.focus_sub_tab(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             "up" => current.saturating_sub(1),
             "down" => (current + 1).min(last),
             "home" => 0,
@@ -1045,7 +1086,7 @@ impl SettingsWindow {
             return String::new();
         }
         let rows: usize = Page::ALL.iter().map(|page| self.visible(*page).len()).sum();
-        match rows + self.visible_shortcuts(cx).len() {
+        match rows + self.shortcut_match_count(cx) {
             0 => "No matches".into(),
             1 => "1 match".into(),
             count => format!("{count} matches"),
@@ -1082,7 +1123,7 @@ impl SettingsWindow {
         let selected = section == self.section;
         let count = (!self.query.is_empty()).then(|| match section {
             Section::Settings(page) => self.visible(page).len(),
-            Section::Shortcuts => self.visible_shortcuts(cx).len(),
+            Section::Shortcuts => self.shortcut_match_count(cx),
         });
         let focus = &self.tabs[position];
         let rows = palette.rows;
@@ -1881,18 +1922,51 @@ impl SettingsWindow {
             .child(format!("Reset to {name}"))
     }
 
-    fn footer(&self, palette: Palette, cx: &Context<Self>) -> Div {
+    /// The footer's line about where changes go: the file they were saved to,
+    /// or that they were not.
+    pub(super) fn saved_line(&self, cx: &App) -> String {
         let model = self.model.read(cx);
         let file = match self.section {
             Section::Settings(_) => model.file(),
             Section::Shortcuts => model.keymap_file(),
         };
-        let saved = match file {
+        match file {
+            Some(path) if self.save_failure(cx).is_some() => {
+                format!("Not saved to {}", path.display())
+            }
             Some(path) => format!("Saved to {}", path.display()),
             None => {
                 "Changes last until Leafturn closes. Start it with --settings to keep them.".into()
             }
-        };
+        }
+    }
+
+    /// The alert for a write of `keymap.toml` that failed, on the page that
+    /// edits it.
+    pub(super) fn save_failure(&self, cx: &App) -> Option<String> {
+        match self.section {
+            Section::Shortcuts => self.model.read(cx).keymap_save_error().map(|failure| {
+                format!("Could not save the shortcuts: {failure}. Choose again to retry.")
+            }),
+            Section::Settings(_) => None,
+        }
+    }
+
+    /// The footer's alert for a failed write of the shortcuts, if there is one.
+    fn save_alert(&self, palette: Palette, cx: &App) -> Option<Stateful<Div>> {
+        let message = self.save_failure(cx)?;
+        Some(
+            div()
+                .id("settings-save-error")
+                .role(Role::Alert)
+                .aria_label(message.clone())
+                .text_color(palette.ink)
+                .child(message),
+        )
+    }
+
+    fn footer(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let saved = self.saved_line(cx);
         let mut footer = div()
             .flex()
             .flex_col()
@@ -1903,6 +1977,9 @@ impl SettingsWindow {
             .border_color(palette.rule())
             .text_size(px(12.0))
             .text_color(palette.muted());
+        if let Some(alert) = self.save_alert(palette, cx) {
+            footer = footer.child(alert);
+        }
         if let Some(error) = &self.error {
             footer = footer.child(
                 div()

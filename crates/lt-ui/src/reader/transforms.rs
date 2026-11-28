@@ -33,6 +33,9 @@ struct Placed {
     centre: Point,
     scale: f64,
     canvas: Rect,
+    /// The base scale in effect when the frame was laid out, which `unmoved`
+    /// includes.
+    base: f64,
 }
 
 pub(super) struct Transforms {
@@ -201,6 +204,30 @@ impl Transforms {
         });
     }
 
+    /// Lays the placed frame out at base scale `to` without waiting for the
+    /// next render: its bounds scale about the frame's centre, as the page
+    /// does when the stretch is applied, and the content rectangle follows.
+    /// `to` is the effective base scale, 1 while the base scale is off.
+    pub fn rebase(&mut self, to: f64) {
+        let Some(placed) = self.placed.as_mut() else {
+            return;
+        };
+        let rate = to / placed.base;
+        if !rate.is_finite() || rate <= 0.0 {
+            return;
+        }
+        let c = placed.centre;
+        let about = |v: f64, c: f64| c + (v - c) * rate;
+        placed.unmoved = Rect::new(
+            about(placed.unmoved.min.x, c.x),
+            about(placed.unmoved.min.y, c.y),
+            about(placed.unmoved.max.x, c.x),
+            about(placed.unmoved.max.y, c.y),
+        );
+        placed.base = to;
+        self.refresh_geometry();
+    }
+
     /// Places the frame in the canvas: follows the origin while the frame is
     /// anchored, keeps a resized frame in view, records the geometry commands
     /// act on, and returns the map to draw, which lags behind the logical
@@ -210,6 +237,7 @@ impl Transforms {
         centre: Point,
         automatic: f64,
         canvas: Rect,
+        base: f64,
         fits: [Option<FittedPage>; 2],
     ) -> Affine {
         let preferences = self.preferences;
@@ -236,6 +264,7 @@ impl Transforms {
             centre,
             scale: self.manual.scale(),
             canvas,
+            base,
         });
         let context = ViewContext {
             preferences: &preferences,
@@ -316,6 +345,7 @@ impl ReaderView {
     ) -> (BookSetting, ViewTransform) {
         let id = window.window_handle().window_id().as_u64();
         self.loupe.exit();
+        self.pinch.reset();
         self.stop_slideshow_for_close();
         self.clear_overlap_cue();
         self.release_strip_pages(window, cx);
@@ -412,6 +442,7 @@ impl ReaderView {
         preferences: TransformPreferences,
         cx: &mut Context<Self>,
     ) {
+        self.pinch.cancel();
         let transforms = &mut self.transforms;
         let previous = transforms.preferences;
         transforms.manual.change_preferences(previous, preferences);
@@ -431,7 +462,7 @@ impl ReaderView {
     /// The two transform keys that have no roster command, and so no entry in
     /// the keymap: a quarter turn, which NeeView's navigator makes with a
     /// shifted bracket, and the switch between nearest-neighbour and bilinear
-    /// sampling. The keymap has already declined the key. Every roster command
+    /// sampling, which has two keys. The keymap has already declined the key. Every roster command
     /// runs from the keymap alone.
     pub(super) fn transform_key(
         &mut self,
@@ -445,7 +476,14 @@ impl ReaderView {
         let step = match (key, shift) {
             ("{", _) | ("[", true) => -90.0,
             ("}", _) | ("]", true) => 90.0,
-            ("n", false) => {
+            // N, and Shift+S for the schemes that give N to something else. A
+            // bound key belongs to its command, even when that ran nowhere.
+            ("n", false) | ("s", true)
+                if self.input.keymap().lookup(&sampling_key(shift)).is_some() =>
+            {
+                return false;
+            }
+            ("n", false) | ("s", true) => {
                 self.transforms.filter = if self.transforms.filter == Filter::Nearest {
                     Filter::Bilinear
                 } else {
@@ -459,6 +497,7 @@ impl ReaderView {
         let Some((_, frame)) = self.transforms.centres else {
             return false;
         };
+        self.pinch.cancel();
         // The turn ends a drag that is moving the view, keeping its work, so a
         // later update or Escape cannot put the old angle back over it.
         if self.input.end_drag(lt_input::DragCancel::Command) {
@@ -473,4 +512,11 @@ impl ReaderView {
         cx.notify();
         true
     }
+}
+
+/// The sampling switch's key as a trigger: Shift+S, or N.
+fn sampling_key(shift: bool) -> lt_input::Trigger {
+    if shift { "Shift+S" } else { "N" }
+        .parse()
+        .expect("the sampling keys are keys")
 }

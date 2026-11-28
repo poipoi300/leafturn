@@ -29,9 +29,9 @@ pub enum DragActionId {
     Scale,
     /// Zoom by how far the pointer moves sideways.
     ScaleSlider,
-    /// Like `Scale`, for the base scale. Not run yet.
+    /// Like `Scale`, for the book's base scale.
     BaseScale,
-    /// Like `ScaleSlider`, for the base scale. Not run yet.
+    /// Like `ScaleSlider`, for the book's base scale.
     BaseScaleSlider,
     /// Flip left to right when the pointer crosses a threshold sideways.
     FlipHorizontal,
@@ -39,11 +39,11 @@ pub enum DragActionId {
     FlipVertical,
     /// Pan the page with the pointer.
     Move,
-    /// Pan and zoom together. Not run yet.
+    /// Pan faster the larger the page is against the view.
     MoveScale,
     /// Rubber-band a region of the page and zoom to it on release.
     MarqueeZoom,
-    /// Move the window. Not run yet.
+    /// Move the window.
     WindowMove,
     /// The right-button mouse gesture, which the router draws itself.
     Gesture,
@@ -138,21 +138,9 @@ impl DragActionId {
     }
 
     /// Whether the router starts the action as a drag and the reader runs it.
-    /// The gesture is drawn by the router's own recogniser. The window and
-    /// base-scale actions need settings and window plumbing that arrive with
-    /// their own change, and a drag bound to one only spends the click.
+    /// Only the gesture is left out: the router's own recogniser draws it.
     pub const fn starts_drag(self) -> bool {
-        matches!(
-            self,
-            Self::Angle
-                | Self::AngleSlider
-                | Self::Scale
-                | Self::ScaleSlider
-                | Self::FlipHorizontal
-                | Self::FlipVertical
-                | Self::Move
-                | Self::MarqueeZoom
-        )
+        !matches!(self, Self::Gesture)
     }
 }
 
@@ -233,6 +221,45 @@ impl DragKey {
     /// Whether any button is named, which is NeeView's `IsValid`.
     pub const fn is_valid(self) -> bool {
         !self.buttons.is_empty()
+    }
+
+    /// Parses a `keymap.toml` drag-key spelling case-insensitively (`LeftButton`,
+    /// `ctrl+middlebutton`, or empty for [`Self::NONE`]), without discarding
+    /// trailing comma-separated entries.
+    ///
+    /// # Errors
+    ///
+    /// Refuses unknown modifier or button names and non-empty chords that name
+    /// no mouse button.
+    pub fn parse_insensitive(text: &str) -> Result<Self, DragKeyError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Self::NONE);
+        }
+        let mut key = Self::NONE;
+        for raw in text.split('+') {
+            let part = raw.trim();
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => key.modifiers.ctrl = true,
+                "alt" | "option" | "opt" => key.modifiers.alt = true,
+                "shift" => key.modifiers.shift = true,
+                "windows" | "meta" | "cmd" | "command" | "super" | "win" => {
+                    key.modifiers.meta = true;
+                }
+                "leftbutton" | "leftdrag" => key.buttons.insert(Button::Left),
+                "middlebutton" | "middledrag" => key.buttons.insert(Button::Middle),
+                "rightbutton" | "rightdrag" => key.buttons.insert(Button::Right),
+                "xbutton1" | "xbutton1button" | "xbutton1drag" => key.buttons.insert(Button::Back),
+                "xbutton2" | "xbutton2button" | "xbutton2drag" => {
+                    key.buttons.insert(Button::Forward);
+                }
+                _ => return Err(DragKeyError::Unsupported(part.to_owned())),
+            }
+        }
+        if key.buttons.is_empty() {
+            return Err(DragKeyError::NoButton(text.to_owned()));
+        }
+        Ok(key)
     }
 }
 
@@ -566,23 +593,15 @@ mod tests {
                 None
             ]
         );
-        let runs: Vec<_> = DragActionId::ALL
+        let not_dragged: Vec<_> = DragActionId::ALL
             .into_iter()
-            .filter(|id| id.starts_drag())
+            .filter(|id| !id.starts_drag())
             .map(DragActionId::name)
             .collect();
         assert_eq!(
-            runs,
-            [
-                "Angle",
-                "AngleSlider",
-                "Scale",
-                "ScaleSlider",
-                "FlipHorizontal",
-                "FlipVertical",
-                "Move",
-                "MarqueeZoom",
-            ]
+            not_dragged,
+            ["Gesture"],
+            "only the router's own gesture is no drag"
         );
     }
 
@@ -615,6 +634,33 @@ mod tests {
             DragKey::of(Modifiers::CTRL, Buttons::NONE).to_string(),
             "",
             "modifiers alone are unbound"
+        );
+        for (spelling, canonical) in [
+            ("leftbutton", "LeftButton"),
+            ("  ctrl + shift + middlebutton ", "Ctrl+Shift+MiddleButton"),
+            ("windows+alt+rightdrag", "Alt+Windows+RightButton"),
+            ("opt+cmd+xbutton1button", "Alt+Windows+XButton1"),
+            ("super+xbutton2drag", "Windows+XButton2"),
+            ("", ""),
+            ("   ", ""),
+        ] {
+            let parsed = DragKey::parse_insensitive(spelling).unwrap();
+            assert_eq!(parsed.to_string(), canonical, "{spelling}");
+        }
+        for bad in [
+            "Hyper+LeftButton",
+            "LeftButton, RightButton",
+            "Ctrl+",
+            "+LeftButton",
+        ] {
+            assert!(matches!(
+                DragKey::parse_insensitive(bad),
+                Err(DragKeyError::Unsupported(_))
+            ));
+        }
+        assert_eq!(
+            DragKey::parse_insensitive("ctrl+shift"),
+            Err(DragKeyError::NoButton("ctrl+shift".into()))
         );
     }
 

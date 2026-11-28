@@ -26,10 +26,12 @@ use lt_settings::{
     native::{LoadError, LoadOutcome, NativeSettings, SettingsFile},
 };
 use lt_ui::reader::{
-    PathsDropped, ReaderOptions, ReaderView, SpreadShiftChanged, ThemeSource,
+    BaseScaleChanged, PathsDropped, ReaderOptions, ReaderView, SpreadShiftChanged, ThemeSource,
     settings::{SettingEdited, SettingsModel},
 };
 
+#[cfg(test)]
+mod base_scale_tests;
 mod close;
 mod flow;
 mod history;
@@ -356,6 +358,9 @@ impl ReaderLaunch {
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
         handle.update(cx, |reader, window, cx| {
+            if let Some(base_scale) = reader.commit_active_drag(window, cx) {
+                ActiveBooks::set_base_scale(window.window_handle().window_id(), base_scale, cx);
+            }
             let (book, previous) = reader.release_book(window, cx);
             self.settings.current_book = book;
             self.theme = reader.theme_source();
@@ -461,6 +466,16 @@ impl ReaderLaunch {
             })
             .detach();
         }
+        // A base scale a drag settled on is recorded as it is, in this update,
+        // so a book opened next recalls it even if the loader has yet to hear.
+        let reports = journal.clone().map(remember::BookJournal::new);
+        ActiveBooks::set_journal(id, reports.clone(), cx);
+        if let Some(reports) = reports.clone() {
+            cx.subscribe_self(move |_, BaseScaleChanged(base_scale), _| {
+                reports.set_base_scale(*base_scale);
+            })
+            .detach();
+        }
         let title = if path.as_os_str().is_empty() {
             "Leafturn".to_owned()
         } else {
@@ -523,7 +538,7 @@ impl ReaderLaunch {
                                 provider,
                                 initial: Some(opened),
                                 start,
-                                journal,
+                                journal: reports,
                                 position,
                                 thumbnails: this.thumbnails.clone(),
                             },

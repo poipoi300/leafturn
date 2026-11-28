@@ -11,9 +11,10 @@ use crc32fast::Hasher;
 use ppmd_rust::Ppmd7Decoder;
 use sevenz_rust2::{Archive, ArchiveEntry, Block, EncoderMethod, Error};
 
+use super::cursor::check_memory;
 use super::{ArchiveSource, DECODER_MEMORY_KIB, MAX_SOURCE_BYTES, read_member_bytes};
 
-const SIGNATURE_HEADER_BYTES: u64 = 32;
+pub(super) const SIGNATURE_HEADER_BYTES: u64 = 32;
 const BUFFER_BYTES: usize = 8 << 10;
 
 pub(super) enum Codec<'a> {
@@ -147,19 +148,21 @@ pub(super) fn verify_crc(has_crc: bool, expected: u64, actual: u32) -> Result<()
     Ok(())
 }
 
-fn ppmd_decoder<R: Read>(input: R, properties: &[u8]) -> Result<Ppmd7Decoder<R>, Error> {
+pub(super) fn ppmd_properties(properties: &[u8]) -> Result<(u32, u32), Error> {
     let [order, a, b, c, d, ..] = *properties else {
         return Err(Error::Other("PPMd properties too short".into()));
     };
-    let memory = u32::from_le_bytes([a, b, c, d]);
-    let memory_kib = memory.div_ceil(1024) as usize;
-    if memory_kib > DECODER_MEMORY_KIB {
-        return Err(Error::MaxMemLimited {
-            max_kb: DECODER_MEMORY_KIB,
-            actaul_kb: memory_kib,
-        });
-    }
-    Ppmd7Decoder::new(input, u32::from(order), memory).map_err(|error| match error {
+    Ok((u32::from(order), u32::from_le_bytes([a, b, c, d])))
+}
+
+pub(super) fn ppmd_memory_kib(memory: u32) -> u32 {
+    memory.div_ceil(1024)
+}
+
+fn ppmd_decoder<R: Read>(input: R, properties: &[u8]) -> Result<Ppmd7Decoder<R>, Error> {
+    let (order, memory) = ppmd_properties(properties)?;
+    check_memory(ppmd_memory_kib(memory), DECODER_MEMORY_KIB)?;
+    Ppmd7Decoder::new(input, order, memory).map_err(|error| match error {
         ppmd_rust::Error::MemoryAllocation => io::Error::from(io::ErrorKind::OutOfMemory).into(),
         ppmd_rust::Error::IoError(error) => error.into(),
         _ => Error::Other(error.to_string().into()),

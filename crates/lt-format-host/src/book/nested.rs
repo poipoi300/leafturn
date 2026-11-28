@@ -27,7 +27,11 @@ use lt_source::{
 };
 use regex::RegexSet;
 
-use super::{BookError, BookOptions, LIST_BATCH, NAME_BYTES, Page, is_page, zip};
+use super::{
+    BookError, BookOptions, LIST_BATCH, NAME_BYTES, Page, is_page,
+    solid_spool::{self, SolidSpool},
+    zip,
+};
 use crate::{
     registry::{Executor, OpenAttempt, OpenFailure, Registry},
     source::FileSource,
@@ -101,6 +105,7 @@ pub(super) enum NestedPageSource {
         token: u64,
         raw_name: Arc<[u8]>,
         declared_size: Option<u64>,
+        spoolable: bool,
     },
 }
 
@@ -117,9 +122,15 @@ pub(super) struct NestedPage {
 /// Dropping the last [`Arc<NestedBook>`] (from the book and all derived
 /// readers/decodes) drops the owned [`Spool`], deterministically removing every
 /// spooled file and private directory.
+///
+/// `solid` shares that spool and `budget`: spooled solid and forward-only
+/// members are charged to `max_spool_bytes` beside the inner archives, and a
+/// spool hit is charged to `max_expanded_bytes` like the read it replaces, so
+/// the nested limits bound a book exactly as they do without it.
 pub(super) struct NestedBook {
     pub(super) book_root: RootLocator,
     pub(super) spool: Arc<Spool>,
+    pub(super) solid: Arc<SolidSpool>,
     pub(super) budget: Arc<AncestryBudget>,
     pub(super) root_backing: RootBacking,
     pub(super) containers: Vec<Container>,
@@ -265,6 +276,7 @@ pub(super) fn open_folder(
                     selector: PageSelector::File(rel.to_owned()),
                     evidence: PageEvidence::File(stamp),
                 },
+                spoolable: false,
             });
             expander.nested_pages.push(NestedPage {
                 source: NestedPageSource::FolderFile { slot },
@@ -280,6 +292,11 @@ pub(super) fn open_folder(
 
     let nested = Arc::new(NestedBook {
         book_root: snapshot.root().clone(),
+        solid: SolidSpool::nested(
+            Arc::clone(&spool),
+            Arc::clone(&budget),
+            options.solid_spool_bytes,
+        ),
         spool,
         budget,
         root_backing: RootBacking::Folder(snapshot),
@@ -336,6 +353,11 @@ pub(super) fn open_archive_file(
     }
     let nested = Arc::new(NestedBook {
         book_root: root,
+        solid: SolidSpool::nested(
+            Arc::clone(&spool),
+            Arc::clone(&budget),
+            options.solid_spool_bytes,
+        ),
         spool,
         budget,
         root_backing: RootBacking::File(source),
@@ -358,6 +380,7 @@ pub(super) fn open_zip_index(
         mut archives,
         nested: limits,
         spool_root,
+        solid_spool_bytes,
     } = promoted;
     let budget = Arc::new(AncestryBudget::new(limits));
     budget.check_depth(0)?;
@@ -393,6 +416,7 @@ pub(super) fn open_zip_index(
     }
     let nested = Arc::new(NestedBook {
         book_root: root,
+        solid: SolidSpool::nested(Arc::clone(&spool), Arc::clone(&budget), solid_spool_bytes),
         spool,
         budget,
         root_backing: RootBacking::File(source),
@@ -409,6 +433,7 @@ pub(super) struct ListedEntry {
     pub(super) duplicate: u32,
     pub(super) name: String,
     pub(super) size: Option<u64>,
+    pub(super) spoolable: bool,
 }
 
 /// Expands an already-listed outer provider session that contains nested archives.
@@ -468,6 +493,11 @@ pub(super) fn open_provider_listed(
     }
     let nested = Arc::new(NestedBook {
         book_root: root,
+        solid: SolidSpool::nested(
+            Arc::clone(&spool),
+            Arc::clone(&budget),
+            options.solid_spool_bytes,
+        ),
         spool,
         budget,
         root_backing: RootBacking::File(source),
@@ -731,6 +761,7 @@ impl Expander<'_> {
                     member: page_index,
                     name: full_label,
                     locator: OccurrenceLocator { selector, evidence },
+                    spoolable: false,
                 });
                 self.nested_pages.push(NestedPage {
                     source: NestedPageSource::ZipMember {
@@ -814,6 +845,7 @@ impl Expander<'_> {
                     duplicate,
                     name,
                     size: entry.size,
+                    spoolable: solid_spool::spoolable(entry.access),
                 });
             }
             let Some(next) = batch.next else {
@@ -871,6 +903,7 @@ impl Expander<'_> {
             duplicate,
             name,
             size,
+            spoolable,
         } in listed
         {
             let full_label = join_label(label_prefix, &name);
@@ -1001,6 +1034,7 @@ impl Expander<'_> {
                     member: page_index,
                     name: full_label,
                     locator: OccurrenceLocator { selector, evidence },
+                    spoolable: false,
                 });
                 self.nested_pages.push(NestedPage {
                     source: NestedPageSource::ProviderMember {
@@ -1008,6 +1042,7 @@ impl Expander<'_> {
                         token,
                         raw_name,
                         declared_size: size,
+                        spoolable,
                     },
                     decode_root: decode_root.clone(),
                     decode_member: Some(decode_member),

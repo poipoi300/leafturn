@@ -1207,6 +1207,13 @@ impl PanZoom {
         auto.point(geometry.content, geometry.view)
     }
 
+    /// [`Self::auto_zoom_centre`], remembering the answer as [`Self::zoom`]
+    /// does, for a zoom that is not one: the next zoom or auto centre on an
+    /// axis with no room to travel then holds the same point.
+    pub fn hold_auto_zoom_centre(&mut self, geometry: Geometry) -> Point {
+        self.auto.point(geometry.content, geometry.view)
+    }
+
     /// A zoom command. `pointer` is the cursor in view coordinates. Returns
     /// whether the scale changed.
     pub fn zoom(
