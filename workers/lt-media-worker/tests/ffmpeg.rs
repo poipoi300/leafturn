@@ -917,12 +917,181 @@ fn hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames
     let _ = confined_session.close();
     confined_worker.join().unwrap();
     let confined_status = confined_observed.lock().unwrap().clone().unwrap();
-    assert!(
-        matches!(
-            confined_status,
-            HwStatus::SoftwareFallback(HwFallback::DeviceOpenFailed { device: None, .. })
-        ),
-        "{confined_status:?}"
+    assert_eq!(
+        confined_status,
+        HwStatus::SoftwareFallback(HwFallback::DeviceOpenFailed {
+            device: None,
+            detail: match &confined_status {
+                HwStatus::SoftwareFallback(HwFallback::DeviceOpenFailed { detail, .. }) =>
+                    detail.clone(),
+                _ => String::new(),
+            },
+        })
     );
     assert_eq!(confined_pixels.unwrap(), sw_0);
+}
+
+#[test]
+fn vaapi_and_software_preserve_two_pixel_left_crop_and_open_av1_hardware_decoder() {
+    use lt_media_worker::{HwFallback, HwPolicy, HwStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. 128x96 H.264 clip with a 2-pixel SPS left crop (`126x96` visible),
+    // left 2 columns pure red and visible 126 columns pure green.
+    let cropped_h264 = ffmpeg(
+        dir.path(),
+        "crop-left-2.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=128x96:r=30:d=0.5,drawbox=x=0:y=0:w=2:h=96:color=red:t=fill",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-bsf:v",
+            "h264_metadata=crop_left=2",
+        ],
+    );
+    let check_cropped = |policy: HwPolicy| -> (u32, u32, Vec<u8>, HwStatus) {
+        let (session, observed, worker) =
+            start_in_process_with_policy(&cropped_h264, policy, 1920, 1080);
+        let generation = session.seek(0, SeekMode::Exact).unwrap();
+        let mut got = None;
+        present(&session, |lease| {
+            assert_eq!(lease.generation(), generation);
+            let w = lease.width();
+            let h = lease.height();
+            let row_bytes = w as usize * 4;
+            let mut packed = Vec::with_capacity(row_bytes * h as usize);
+            for row in lease.pixels().chunks(lease.stride()).take(h as usize) {
+                packed.extend_from_slice(&row[..row_bytes]);
+            }
+            got = Some((w, h, packed));
+            true
+        });
+        let _ = session.close();
+        worker.join().unwrap();
+        let (w, h, pixels) = got.unwrap();
+        (w, h, pixels, observed.lock().unwrap().clone().unwrap())
+    };
+    let (sw_w, sw_h, sw_pixels, _) = check_cropped(HwPolicy::Software);
+    let (hw_w, hw_h, hw_pixels, hw_status) = check_cropped(HwPolicy::Auto);
+    assert_eq!((sw_w, sw_h), (126, 96));
+    assert_eq!(
+        (hw_w, hw_h),
+        (126, 96),
+        "2-pixel left crop kept on {hw_status:?}"
+    );
+    // Leftmost visible pixel is green (G high, R low), never the cropped red margin.
+    assert!(
+        hw_pixels[1] > 120 && hw_pixels[2] < 80,
+        "{:?}",
+        &hw_pixels[..4]
+    );
+    assert!(mean_abs_diff(&hw_pixels, &sw_pixels) < 3.0);
+
+    // 1b. 10-bit HEVC (`yuv420p10le` -> `P010LE` on VA-API) with a 2-pixel left crop.
+    let encoders = Command::new("ffmpeg")
+        .env_remove("LD_LIBRARY_PATH")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .unwrap();
+    let encoders_text = String::from_utf8_lossy(&encoders.stdout);
+    if encoders_text.contains("libx265") {
+        let cropped_hevc_10 = ffmpeg(
+            dir.path(),
+            "crop-left-2-p010.mkv",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=128x96:r=30:d=0.5,drawbox=x=0:y=0:w=2:h=96:color=red:t=fill",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-bsf:v",
+                "hevc_metadata=crop_left=2",
+            ],
+        );
+        let check_p010 = |policy: HwPolicy| -> (u32, u32, Vec<u8>) {
+            let (session, _, worker) =
+                start_in_process_with_policy(&cropped_hevc_10, policy, 1920, 1080);
+            let generation = session.seek(0, SeekMode::Exact).unwrap();
+            let mut got = None;
+            present(&session, |lease| {
+                assert_eq!(lease.generation(), generation);
+                let (w, h) = (lease.width(), lease.height());
+                let row_bytes = w as usize * 4;
+                let mut packed = Vec::with_capacity(row_bytes * h as usize);
+                for row in lease.pixels().chunks(lease.stride()).take(h as usize) {
+                    packed.extend_from_slice(&row[..row_bytes]);
+                }
+                got = Some((w, h, packed));
+                true
+            });
+            let _ = session.close();
+            worker.join().unwrap();
+            got.unwrap()
+        };
+        let (sw10_w, sw10_h, sw10_pixels) = check_p010(HwPolicy::Software);
+        let (hw10_w, hw10_h, hw10_pixels) = check_p010(HwPolicy::Auto);
+        assert_eq!((sw10_w, sw10_h), (126, 96));
+        assert_eq!((hw10_w, hw10_h), (126, 96));
+        assert!(
+            hw10_pixels[1] > 120 && hw10_pixels[2] < 80,
+            "{:?}",
+            &hw10_pixels[..4]
+        );
+        assert!(mean_abs_diff(&hw10_pixels, &sw10_pixels) < 3.0);
+    }
+
+    // 2. AV1 clip when `libsvtav1` is built into `ffmpeg`: `HwPolicy::Auto` must
+    // iterate past `libdav1d` to FFmpeg's native `av1` VA-API decoder rather
+    // than reporting `UnsupportedCodec` whenever native `av1` is compiled in.
+    let has_svtav1 = encoders_text.contains("libsvtav1");
+    let decoders = Command::new("ffmpeg")
+        .env_remove("LD_LIBRARY_PATH")
+        .args(["-hide_banner", "-decoders"])
+        .output()
+        .unwrap();
+    let has_native_av1 = String::from_utf8_lossy(&decoders.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some("av1"));
+    if has_svtav1 && has_native_av1 {
+        let av1_clip = ffmpeg(
+            dir.path(),
+            "av1.mkv",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=1",
+                "-vf",
+                &pattern::lavfi_filters(640, 360, 30),
+                "-c:v",
+                "libsvtav1",
+                "-preset",
+                "12",
+                "-g",
+                "30",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        );
+        let (sw_idx, sw_av1, _) = capture_frame_at(&av1_clip, HwPolicy::Software, 0);
+        let (hw_idx, hw_av1, av1_status) = capture_frame_at(&av1_clip, HwPolicy::Auto, 0);
+        assert!(
+            !matches!(
+                av1_status,
+                HwStatus::SoftwareFallback(HwFallback::UnsupportedCodec { .. })
+            ),
+            "AV1 must not fail with UnsupportedCodec when native av1 decoder exists: {av1_status:?}"
+        );
+        assert_eq!(hw_idx, sw_idx);
+        assert!(mean_abs_diff(&hw_av1, &sw_av1) < 3.0);
+    }
 }
