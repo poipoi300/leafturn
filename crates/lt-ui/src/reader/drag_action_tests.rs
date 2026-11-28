@@ -522,6 +522,53 @@ fn angle_slider_turns_with_sideways_movement_and_sensitivity() {
 }
 
 #[test]
+fn angle_drag_rounds_to_the_angle_frequency() {
+    let mut app = TestApp::new();
+    app.update(|cx| cx.set_reduce_motion(true));
+    let mut options = options(DragKeymap::new());
+    options.transforms.angle_frequency = 45.0;
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Drag".into(),
+            options,
+            || Ok((PAGES.try_into().unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    settle(&mut app, &mut window);
+    let centre = view_centre(&mut window);
+    // Start 80 px to the right of centre (past the radial dead zone).
+    let start = by(centre, 80.0, 0.0);
+    down(&mut window, start, MouseButton::Left, shift());
+    // Sweep ~30 degrees clockwise -> snaps to 45 degrees.
+    drag(
+        &mut window,
+        by(
+            centre,
+            80.0 * 30.0_f32.to_radians().cos(),
+            80.0 * 30.0_f32.to_radians().sin(),
+        ),
+        MouseButton::Left,
+        shift(),
+    );
+    assert_eq!(manual(&window).angle(), 45.0, "30 degrees rounds up to 45");
+    // Sweep ~15 degrees clockwise -> snaps back to 0 degrees.
+    drag(
+        &mut window,
+        by(
+            centre,
+            80.0 * 15.0_f32.to_radians().cos(),
+            80.0 * 15.0_f32.to_radians().sin(),
+        ),
+        MouseButton::Left,
+        shift(),
+    );
+    assert_eq!(manual(&window).angle(), 0.0, "15 degrees rounds down to 0");
+    up(&mut window, start, MouseButton::Left);
+}
+
+#[test]
 fn angle_rounds_to_the_angle_frequency() {
     let mut keys = DragKeymap::new();
     keys.bind(DragActionId::AngleSlider, key("Ctrl+Alt+LeftButton"));
@@ -2292,6 +2339,11 @@ fn the_window_does_not_move_while_fullscreen_or_maximized_or_from_the_toolbar() 
     assert_eq!(moves.get(), 0, "fullscreen");
     window.update(|_, window, _| window.toggle_fullscreen());
     assert_eq!(moves.get(), 0);
+    // The toolbar is no page: the chord pressed there moves nothing.
+    let bar = window.read(|view, _| point(px(300.0), px(view.appearance.metrics().toolbar * 0.5)));
+    both_buttons(&mut window, bar);
+    assert_eq!(moves.get(), 0, "from the toolbar");
+    assert_spent(&mut app, &mut window);
     both_buttons(&mut window, centre());
     assert_eq!(moves.get(), 1, "a normal window");
 }

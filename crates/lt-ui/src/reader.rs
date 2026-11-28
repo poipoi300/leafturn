@@ -1013,6 +1013,12 @@ pub struct ReaderView {
     touch_press: bool,
     /// Where the touch that is now tapping began, as GPUI offered it.
     touch_origin: Option<lt_input::mouse::Point>,
+    /// The reader lost activation while a touch was down, so that touch is no
+    /// hold candidate. A fresh touch start clears it.
+    touch_stale: bool,
+    /// Whether the current raw touch landed on the unoccluded page area at
+    /// `TouchDragEvent::Started` (`None` when no raw touch is tracked).
+    touch_down_on_page: Option<bool>,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1334,6 +1340,8 @@ impl ReaderView {
                 view.escape_spent = false;
                 view.touch_press = false;
                 view.touch_origin = None;
+                view.touch_stale = true;
+                view.touch_down_on_page = None;
                 view.sync_gesture_hud(window, cx);
                 view.end_drag(window, cx);
             }
@@ -1442,6 +1450,8 @@ impl ReaderView {
             escape_spent: false,
             touch_press: false,
             touch_origin: None,
+            touch_stale: false,
+            touch_down_on_page: None,
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
@@ -1537,7 +1547,7 @@ impl ReaderView {
                         cx.notify();
                     }
                     "Slider" => view.apply_slider_settings(settings.slider, window, cx),
-                    "Loupe" | "Mouse" => view.set_loupe_config(settings.loupe_config(), cx),
+                    "Loupe" | "Mouse" => view.set_loupe_config(settings.loupe_config(), window, cx),
                     _ => {}
                 }
             },
@@ -2737,6 +2747,7 @@ impl Render for ReaderView {
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::scroll_wheel))
             .on_pinch(cx.listener(Self::viewport_pinched))
+            .child(self.touch_hold_target(cx))
             .on_mouse_move(cx.listener(Self::viewport_pointer_moved))
             .role(Role::Image)
             .aria_label(

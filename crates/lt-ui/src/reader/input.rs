@@ -6,9 +6,9 @@
 //! the same dispatchers a palette or script would use.
 
 use gpui_kit::{
-    App, Context, DispatchPhase, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, ScrollDelta, ScrollEvent,
-    TouchDragEvent, TouchPhase, Window, canvas,
+    App, Context, DispatchPhase, IntoElement, KeyDownEvent, LongPressEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, ScrollDelta,
+    ScrollEvent, TouchDragEvent, TouchPhase, Window, canvas,
 };
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
 use lt_core::{geom::Point as DevicePoint, reading::Turn, spread::TurnUnit, stretch::StretchCycle};
@@ -549,7 +549,7 @@ impl ReaderView {
             self.drag_pan_remainder = DevicePoint::default();
         }
         self.loupe.cancel_hold();
-        let was_hold = self.loupe.is_hold();
+        let was_hold = self.loupe.is_mouse_hold();
         let scene = self.scene(window, cx);
         let outcome = self.input.release_at(
             scene,
@@ -643,7 +643,7 @@ impl ReaderView {
                 cx.stop_propagation();
             }
         }
-        if self.loupe.is_hold() && !self.input.held().contains(Button::Left) {
+        if self.loupe.is_mouse_hold() && !self.input.held().contains(Button::Left) {
             self.exit_loupe(window, cx);
         }
     }
@@ -665,6 +665,7 @@ impl ReaderView {
                 let _ = reader.update(cx, |reader, _| {
                     reader.touch_press = false;
                     reader.touch_origin = None;
+                    reader.touch_down_on_page = None;
                 });
             });
         }
@@ -697,10 +698,42 @@ impl ReaderView {
                 // left unclaimed, so the touch stays a tap candidate.
                 let started = reader.clone();
                 window.on_mouse_event(move |event: &TouchDragEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Capture && event.phase == TouchPhase::Started {
-                        let _ = started.update(cx, |reader, _| {
-                            reader.touch_origin = Some(point(event.start_position));
+                    if phase == DispatchPhase::Capture {
+                        let _ = started.update(cx, |reader, _| match event.phase {
+                            TouchPhase::Started => {
+                                // A fresh touch is no pre-deactivation touch, and
+                                // must hit the unoccluded page hitbox during
+                                // Bubble to become hold-eligible.
+                                reader.touch_stale = false;
+                                reader.touch_origin = Some(point(event.start_position));
+                                reader.touch_down_on_page = Some(false);
+                            }
+                            TouchPhase::Ended | TouchPhase::Cancelled => {
+                                reader.touch_down_on_page = None;
+                            }
+                            TouchPhase::Moved => {}
                         });
+                    }
+                });
+                // The later phases of a touch hold that started on the page,
+                // wherever the finger goes: the window sees them even off the
+                // page, as the mouse tracker below does for a held button. The
+                // start itself is the page's own, in `touch_hold_target`.
+                let long_pressed = reader.clone();
+                window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        if event.phase == TouchPhase::Started {
+                            let finish = long_pressed.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = finish.update(cx, |reader, _| {
+                                    reader.touch_down_on_page = None;
+                                });
+                            });
+                        } else {
+                            let _ = long_pressed.update(cx, |reader, cx| {
+                                reader.touch_long_pressed(event, window, cx);
+                            });
+                        }
                     }
                 });
                 let scrolled = reader.clone();
@@ -745,7 +778,8 @@ impl ReaderView {
         let logical = point(event.position);
         let scale = f64::from(window.scale_factor());
         let device = DevicePoint::new(logical.x * scale, logical.y * scale);
-        if self.loupe.note_pointer(device) {
+        // A finger holds a touch loupe; the mouse does not steer it.
+        if !self.loupe.is_touch_hold() && self.loupe.note_pointer(device) {
             cx.notify();
         }
     }
@@ -768,7 +802,7 @@ impl ReaderView {
         self.sync_gesture_hud(window, cx);
         if pressed.is_none() {
             self.loupe.cancel_hold();
-            if self.loupe.is_hold() {
+            if self.loupe.is_mouse_hold() {
                 self.exit_loupe(window, cx);
             }
         } else {
