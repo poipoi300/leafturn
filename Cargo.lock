@@ -5651,6 +5651,7 @@ dependencies = [
  "lt-input",
  "lt-json",
  "lt-provider-zip",
+ "lt-script",
  "lt-source",
  "lt-theme",
  "serde",

@@ -25445,8 +25445,8 @@ source = "NeeView/Script/ScriptCommandSource.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Legacy script files are report-only (RFC 0009). Profile import reads `Scripts/*.nvjs` from a directory or backup ZIP, parses headers for legacy binding metadata, and lists the script files as unsupported. The directory or backup stays unchanged. Separately, `lt_script::nvjs_report::Report` takes a path and decoded source text. It preserves the path and reports the trigger, line-level Luau replacements or gaps, required grants and a trigger-specific porting guide. Native scripting parity is tracked by the event, command and API rows."
-tests = ["test:lt-settings::script_headers_supply_default_bindings", "test:lt-settings::full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immutable", "test:lt-script::a_page_change_script_needs_a_decision_for_its_file_check", "test:lt-script::startup_is_reported_as_a_command_not_the_startup_event"]
+expected = "Legacy script files are report-only (RFC 0009). Profile import reads `Scripts/*.nvjs` from a directory or backup ZIP, parses headers for legacy binding metadata, and lists the script files as unsupported. The dry-run report, CLI and wizard show the trigger, line-level Luau replacements or gaps, and required grants. The directory or backup stays unchanged. Native scripting parity is tracked by the event, command and API rows."
+tests = ["test:lt-settings::script_headers_supply_default_bindings", "test:lt-settings::full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immutable", "test:lt-settings::legacy_script_guidance_matches_for_directory_and_backup", "test:lt-app::cli_legacy_script_guidance_is_read_only_in_text_and_json", "test:lt-ui::legacy_script_guidance_is_visible_with_omission_details_on_review", "test:lt-script::a_page_change_script_needs_a_decision_for_its_file_check", "test:lt-script::startup_is_reported_as_a_command_not_the_startup_event"]
 
 [rows.defaults]
 read_by_46_3 = true

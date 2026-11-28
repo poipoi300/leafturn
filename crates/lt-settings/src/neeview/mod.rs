@@ -18,6 +18,7 @@ pub mod paths;
 pub mod props;
 pub mod report;
 pub mod schema;
+mod script_guidance;
 pub mod settings;
 pub mod source;
 pub mod time;
@@ -35,6 +36,7 @@ use library::Stage;
 use paths::{Found, PathMap, Probe};
 use report::{DeclineCategory, FileSummary, Report, Why};
 use schema::Schema;
+use script_guidance::{LISTED_SCRIPTS, ScriptGuidance};
 use settings::StagedSettings;
 use source::{BOOKMARK, FOLDERS, HISTORY, PAGEMARK, Profile, QUICK_ACCESS, USER_SETTING};
 
@@ -315,8 +317,8 @@ impl Reader<'_> {
             .to_owned();
         if self.files.len() < report::LISTED_UNMAPPED {
             self.files.push(FileSummary {
-                name: report::clip(name),
-                format: report::clip(&format),
+                name: report::display_text(name),
+                format: report::display_text(&format),
                 hand_edited: dialect == Dialect::Relaxed,
             });
         } else {
@@ -358,14 +360,19 @@ pub fn dry_run(
     };
     let mut stage = Stage::new(map);
 
+    let mut legacy_scripts = Vec::new();
+    let mut legacy_scripts_not_listed = 0;
     let scripts: BTreeMap<String, commands::ScriptHeader> = profile
         .folder("Scripts")
         .filter_map(|(name, bytes)| {
             let stem = name.strip_suffix(SCRIPT_EXTENSION)?;
-            Some((
-                stem.to_owned(),
-                commands::parse_script_header(&commands::decode_script(bytes)),
-            ))
+            let source = commands::decode_script(bytes);
+            if legacy_scripts.len() < LISTED_SCRIPTS {
+                legacy_scripts.push(ScriptGuidance::new(format!("Scripts/{name}"), &source));
+            } else {
+                legacy_scripts_not_listed += 1;
+            }
+            Some((stem.to_owned(), commands::parse_script_header(&source)))
         })
         .collect();
     let headers_only = |report: &mut Report| {
@@ -512,6 +519,8 @@ pub fn dry_run(
         mut report,
         ..
     } = stage;
+    report.legacy_scripts = legacy_scripts;
+    report.legacy_scripts_not_listed = legacy_scripts_not_listed;
     for artifact in profile.skipped_artifacts() {
         let (category, reason) = if source::is_declined_artifact(artifact) {
             (

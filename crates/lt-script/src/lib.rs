@@ -4,19 +4,28 @@
 //! May use lt-core, lt-command, scripting runtimes and broker interfaces.
 
 mod command;
+#[cfg(feature = "runtime")]
 mod host;
+mod metadata;
 pub mod nvjs_report;
+#[cfg(feature = "runtime")]
 mod runtime;
+#[cfg(feature = "runtime")]
 mod script;
+#[cfg(feature = "runtime")]
 mod snapshot;
 
+#[cfg(feature = "runtime")]
 pub use command::{
     CommandBinding, CommandParameter, ExecuteParameter, ParameterField, ParameterFieldType,
     StructuredParameter, command_bindings,
 };
+#[cfg(feature = "runtime")]
 pub use host::{Call, CancelToken, Coordinator, Limits, Outcome, ReviewError, Run, ScriptHost};
+pub use metadata::{Grant, MAX_SOURCE_BYTES, Trigger};
+#[cfg(feature = "runtime")]
 pub use runtime::{NEEVIEW_COMPAT, ScriptError};
-pub use script::{
-    Approval, Grant, Header, LoadError, MAX_SOURCE_BYTES, Refusal, Script, Trigger, UndeclaredGrant,
-};
+#[cfg(feature = "runtime")]
+pub use script::{Approval, Header, LoadError, Refusal, Script, UndeclaredGrant};
+#[cfg(feature = "runtime")]
 pub use snapshot::{Batch, Book, Config, Operation, Page, Scalar, Setting, Snapshot, ViewPage};

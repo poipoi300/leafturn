@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use lt_command::Invocation;
 
-use crate::script::Trigger;
+use crate::Trigger;
 
 /// A value a script reads or writes through the facade.
 #[derive(Clone, Debug, PartialEq)]

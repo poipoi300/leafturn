@@ -32,7 +32,7 @@ migration only.
 | §4.1 `lt-script` | QuickJS host, `nv` compatibility facade, permissions | Luau host, `nv` facade, review gate and grants, command batches, `.nvjs` report |
 | §6.6 script row | `.nvjs` / Leafturn JS on a QuickJS worker, off until enabled | `.luau` on the script worker, one VM per run, off until reviewed |
 | §8.6 | QuickJS worker, `nv` facade, `SampleScripts/` as the suite, `leafturn.d.ts` | This RFC |
-| §9 import | Reads `Scripts/*.nvjs` | Lists unsupported script files and leaves them in the source. The standalone analyzer provides porting guidance. |
+| §9 import | Reads `Scripts/*.nvjs` | Lists unsupported script files, previews porting guidance, and leaves the files in the source. |
 | §13 Phase 3 | "QuickJS `nv`" | "Luau `nv`"; the `SampleScripts/` dispositions are the report and the Luau fixtures |
 
 ## The runtime
@@ -278,13 +278,14 @@ runtime applies the library and global restrictions listed above.
 
 The NeeView profile importer reads `Scripts/*.nvjs` from a directory or
 backup ZIP and parses headers for staged legacy binding metadata. Its dry
-run lists the script files as unsupported. Applying the import leaves them
-in the source directory or backup, unchanged.
+run lists the script files as unsupported and shows line-level porting guidance
+in the CLI text and JSON reports and the wizard's Review step. Applying the
+import leaves the scripts in the source directory or backup, unchanged.
 
-The line-level porting report is currently available through the standalone
-Rust API `lt_script::nvjs_report::Report`, which takes a path and decoded
-source text. It keeps the path as supplied and analyzes the text without
-executing or translating it. Each report includes the following details.
+The importer shares its decoded text with `lt_script::nvjs_report::Report`.
+`lt-settings` uses `lt-script` with its default `runtime` feature disabled.
+The analysis takes the profile path and decoded source text. Each listed
+script includes the following details.
 
 - the trigger: the event the file name reserves, or its `Script_<stem>`
   command. `Startup.nvjs` is NeeView's example for its `--script` option,
@@ -295,6 +296,18 @@ executing or translating it. Each report includes the following details.
   replacement yet;
 - the grants a port declares, whether every line has a replacement, and the
   porting guide for its trigger.
+
+The import report normalizes member names and represents computed indices
+with an ellipsis. Comments, argument values and script bodies stay in the
+source. The report escapes display controls and clips long labels.
+
+To bound analysis, the importer lists the first 32 recognized scripts in
+profile path order and analyzes those whose decoded text fits in 1 MiB.
+The report keeps up to 128 findings per script. It derives grants and
+replacement coverage from all findings of each analyzed file. The wizard
+shows up to 24 scripts and 24 findings per script. Each preview reports
+omitted scripts and findings, and identifies listed files that exceeded the
+analysis limit.
 
 A tokenizer finds the members, so text in strings, comments and template
 literals is not read as a use. Where JavaScript's grammar needs a parser it
@@ -347,8 +360,8 @@ event, command and API rows. It records legacy script files as a superseded
 input format with migration evidence.
 
 - `file.Scripts/*.nvjs` is P3. The profile import fixture covers the
-  unsupported-file entry and source preservation for directory and backup
-  inputs. The standalone report fixtures cover the page-change handler's
+  unsupported-file entry, porting guidance and source preservation for
+  directory and backup inputs. The standalone report fixtures cover the page-change handler's
   file-check gap and the distinction between `Script_Startup` and
   `OnStartup`. The row records the tested migration behavior and leaves
   `input_accepted` false because profile import declines script installation.

@@ -96,6 +96,200 @@ fn current_plan(map: &PathMap) -> ImportPlan {
     .unwrap()
 }
 
+#[test]
+fn legacy_script_guidance_matches_for_directory_and_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(source.join("Scripts")).unwrap();
+    let script =
+        "// @shortcutkey Ctrl+1\r\nnv.ShowMessage('PRIVATE_BODY')\r\nSystem.IO.File.Exists(path)";
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend(script.encode_utf16().flat_map(u16::to_le_bytes));
+    utf16.push(0xff);
+    let mut utf32 = vec![0, 0, 0xfe, 0xff];
+    utf32.extend(
+        "nv.Command.NextPage.Execute()\rnv.Book.ViewPages[0].Path"
+            .chars()
+            .flat_map(|ch| u32::from(ch).to_be_bytes()),
+    );
+    fs::write(source.join("Scripts/OnBookLoaded.nvjs"), &utf16).unwrap();
+    fs::write(source.join("Scripts/Startup.nvjs"), &utf32).unwrap();
+    fs::write(
+        source.join("Scripts/Volume.nvjs"),
+        b"\xef\xbb\xbf// \xff\nnv /* PRIVATE_COMMENT */ .Args[lookup('PRIVATE_INDEX')]",
+    )
+    .unwrap();
+    fs::write(
+        source.join("UserSetting.json"),
+        r#"{ "Format": "NeeView/46.3.0", "Config": { "Theme": { "ThemeType": "Light" } } }"#,
+    )
+    .unwrap();
+    let before = backup_entries(&source);
+    let backup = temp.path().join("backup.nvzip");
+    let archive = backup_zip(&before).into_inner();
+    fs::write(&backup, &archive).unwrap();
+
+    let plan = |path| dry_run(&Profile::open(path).unwrap(), schema(), &no_map(), None).unwrap();
+    let directory_plan = plan(source.as_path());
+    assert_eq!(directory_plan, plan(backup.as_path()));
+    assert_eq!(directory_plan.keymap.scripts.len(), 3);
+    assert!(directory_plan.keymap.commands.contains_key("Script_Volume"));
+    assert_eq!(directory_plan.settings.values["Theme.ThemeType"], "Light");
+    for name in ["OnBookLoaded", "Startup", "Volume"] {
+        assert!(directory_plan.report.declined.iter().any(|row| {
+            row.file == format!("Scripts/{name}.nvjs")
+                && row.category == DeclineCategory::UnsupportedFeature
+        }));
+    }
+    let guidance = serde_json::to_value(&directory_plan.report).unwrap();
+    let scripts = guidance["legacy_scripts"]
+        .as_array()
+        .expect("script guidance");
+    assert_eq!(scripts.len(), 3);
+    assert_eq!(scripts[0]["path"], "Scripts/OnBookLoaded.nvjs");
+    assert_eq!(
+        scripts[0]["trigger"],
+        json!({"kind": "event", "name": "OnBookLoaded"})
+    );
+    assert_eq!(scripts[0]["grants"], json!(["message"]));
+    assert_eq!(scripts[0]["findings"][0]["line"], 2);
+    assert_eq!(scripts[0]["findings"][0]["member"], "nv.ShowMessage");
+    assert_eq!(scripts[0]["findings"][0]["replacement"], "nv.ShowMessage");
+    assert_eq!(scripts[0]["findings"][0]["grant"], "message");
+    assert_eq!(scripts[0]["findings"][1]["line"], 3);
+    assert!(scripts[0]["findings"][1]["replacement"].is_null());
+    assert!(
+        scripts[0]["findings"][1]["note"]
+            .as_str()
+            .unwrap()
+            .contains("file-exists")
+    );
+    assert_eq!(
+        scripts[1]["trigger"],
+        json!({"kind": "command", "name": "Script_Startup"})
+    );
+    assert_eq!(
+        scripts[1]["findings"][0]["replacement"],
+        "nv.Command.NextPage:Execute()"
+    );
+    assert_eq!(scripts[1]["findings"][1]["line"], 2);
+    assert_eq!(scripts[2]["findings"][0]["member"], "nv.Args[…]");
+    assert_eq!(scripts[2]["findings"][0]["replacement"], "nv.Args[… + 1]");
+    assert!(!guidance.to_string().contains("PRIVATE_"));
+    assert!(!directory_plan.report.to_string().contains("PRIVATE_"));
+    assert_eq!(backup_entries(&source), before);
+    assert_eq!(fs::read(&backup).unwrap(), archive);
+}
+
+#[test]
+fn invalid_legacy_script_stems_need_a_rename_in_the_import_report() {
+    let files = BTreeMap::from([
+        ("Scripts/Volume:2.nvjs".to_owned(), Vec::new()),
+        ("Scripts/Volume:0.nvjs".to_owned(), Vec::new()),
+        ("Scripts/...nvjs".to_owned(), Vec::new()),
+        ("Scripts/Volume control.nvjs".to_owned(), Vec::new()),
+    ]);
+    let plan = dry_run(&Profile::from_files(files), schema(), &no_map(), None).unwrap();
+    let json = serde_json::to_value(&plan.report).unwrap();
+    let scripts = json["legacy_scripts"].as_array().unwrap();
+    let [empty, valid, zero, clone] = scripts.as_slice() else {
+        panic!("expected four scripts");
+    };
+    for invalid in [empty, zero, clone] {
+        assert_eq!(invalid["trigger"], json!({"kind": "invalid_name"}));
+        assert_eq!(invalid["portable"], false);
+        assert!(invalid["guide"].as_str().unwrap().contains("Rename"));
+    }
+    assert_eq!(
+        valid["trigger"],
+        json!({"kind": "command", "name": "Script_Volume control"})
+    );
+    assert_eq!(valid["portable"], true);
+    let text = plan.report.to_string();
+    assert!(text.contains("Scripts/Volume:2.nvjs: rename needed"));
+    assert!(!text.contains("run by the Script_Volume:2 command"));
+}
+
+#[test]
+fn legacy_script_guidance_discloses_limits_and_escapes_display_text() {
+    let mut files = BTreeMap::new();
+    let repeated = "nv.Book.Path;\n".repeat(200);
+    files.insert(
+        "Scripts/00\x1b\n\u{202e}.nvjs".to_owned(),
+        format!(
+            "// @shortcutkey Ctrl+1\nnv.{};\n{repeated}nv.ShowToast('x')\nnv.MoveFile(a,b)",
+            "é".repeat(300)
+        )
+        .into_bytes(),
+    );
+    let at_limit = format!(
+        "nv.Book.Path{}",
+        " ".repeat((1 << 20) - "nv.Book.Path".len())
+    );
+    files.insert("Scripts/01.nvjs".to_owned(), at_limit.as_bytes().to_vec());
+    files.insert(
+        "Scripts/02.nvjs".to_owned(),
+        format!("{at_limit} ").into_bytes(),
+    );
+    files.insert("Scripts/03.nvjs".to_owned(), vec![0xff; (1 << 20) / 2]);
+    for index in 4..100 {
+        files.insert(format!("Scripts/{index:02}.nvjs"), Vec::new());
+    }
+    let plan = dry_run(&Profile::from_files(files), schema(), &no_map(), None).unwrap();
+    let serialized = serde_json::to_value(&plan.report).unwrap();
+    let scripts = serialized["legacy_scripts"].as_array().unwrap();
+    let count = serialized["legacy_scripts_not_listed"].as_u64().unwrap();
+    assert_eq!(scripts.len(), 32);
+    assert_eq!(count, 68);
+    assert_eq!(plan.keymap.scripts.len(), 100);
+    let conflict = plan
+        .report
+        .conflicts
+        .iter()
+        .find(|row| row.at == "shortcut Ctrl+1")
+        .unwrap();
+    assert!(conflict.detail.contains(r"Script_00\u{1b}\n\u{202e}"));
+    let first = &scripts[0];
+    assert_eq!(first["path"], r"Scripts/00\u{1b}\n\u{202e}.nvjs");
+    assert_eq!(first["trigger"], json!({"kind": "invalid_name"}));
+    assert!(
+        first["findings"][0]["member"]
+            .as_str()
+            .unwrap()
+            .ends_with('…')
+    );
+    let findings = first["findings"].as_array().unwrap();
+    let omitted = first["findings_not_listed"].as_u64().unwrap();
+    assert_eq!(findings.len(), 128);
+    assert_eq!(omitted, 75);
+    assert_eq!(first["grants"], json!(["message"]));
+    assert_eq!(first["portable"], false);
+    assert_eq!(scripts[1]["findings"][0]["member"], "nv.Book.Path");
+    assert!(scripts[1]["analysis_omitted"].is_null());
+    assert!(scripts[2]["findings"].as_array().unwrap().is_empty());
+    assert!(
+        scripts[2]["analysis_omitted"]
+            .as_str()
+            .unwrap()
+            .contains("too large")
+    );
+    assert!(scripts[2]["portable"].is_null());
+    assert!(
+        scripts[3]["analysis_omitted"]
+            .as_str()
+            .unwrap()
+            .contains("1572864 bytes")
+    );
+    let text = plan.report.to_string();
+    for unsafe_character in ['\x1b', '\u{202e}'] {
+        assert!(!text.contains(unsafe_character));
+    }
+    assert!(text.contains("75 findings not listed"));
+    assert!(text.contains("68 scripts not listed"));
+    assert!(text.contains("Analysis omitted"));
+}
+
 // Name kept to match the ledger reference; search histories are now staged too.
 #[test]
 fn current_profile_stages_every_file_with_nothing_lost_but_the_search_history() {
