@@ -319,9 +319,9 @@ static NEXT_SPOOL_ID: AtomicU64 = AtomicU64::new(1);
 struct OpenDir {
     path: PathBuf,
     handle: Arc<Dir>,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     parent: Dir,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     name: String,
 }
 
@@ -575,9 +575,9 @@ impl Spool {
                     *guard = Some(OpenDir {
                         path: path.clone(),
                         handle: Arc::clone(&handle),
-                        #[cfg(unix)]
+                        #[cfg(target_os = "linux")]
                         parent: base,
-                        #[cfg(unix)]
+                        #[cfg(target_os = "linux")]
                         name,
                     });
                     return Ok((path, handle));
@@ -711,25 +711,27 @@ impl Drop for Spool {
         for name in &files {
             let _ = open.handle.remove_file(name);
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let OpenDir {
             handle,
             parent,
             name,
             ..
         } = open;
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         let OpenDir { handle, .. } = open;
         // Prefer handle-based removal (follows renames on Unix, closes the
-        // handle first on Windows). When a Unix parent root is non-listable
-        // (e.g. mode 0300), fall back to removing via the retained parent
-        // handle only when the parent is exclusively owner-writable (same UID
-        // and no group/other write bits), our directory inode stays pinned
-        // open, and the entry still matches this directory's (dev, ino).
+        // handle first on Windows). On Linux only (where `O_PATH` allows
+        // non-listable roots such as mode 0300, unlike macOS where Apple ACLs
+        // also bypass `st_mode`), fall back to removing via the retained
+        // parent handle only when the parent is exclusively owner-writable
+        // (same UID, no group/other write bits, and no ACL xattrs), our
+        // directory inode stays pinned open, and the entry still matches this
+        // directory's (dev, ino).
         if let Some(dir) = Arc::into_inner(handle) {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             let pin = dir.try_clone().ok();
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             let dir_id = {
                 use cap_std::fs::MetadataExt as _;
                 pin.as_ref()
@@ -737,7 +739,7 @@ impl Drop for Spool {
                     .map(|meta| (meta.dev(), meta.ino(), meta.uid()))
             };
             if let Err(err) = dir.remove_open_dir() {
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 if err.kind() == io::ErrorKind::PermissionDenied
                     && let Some((dev, ino, uid)) = dir_id
                 {
@@ -745,7 +747,8 @@ impl Drop for Spool {
                     let parent_exclusive = parent
                         .dir_metadata()
                         .ok()
-                        .is_some_and(|meta| meta.uid() == uid && meta.mode() & 0o022 == 0);
+                        .is_some_and(|meta| meta.uid() == uid && meta.mode() & 0o022 == 0)
+                        && parent_has_no_acl(&parent);
                     if parent_exclusive
                         && parent
                             .symlink_metadata(&name)
@@ -755,13 +758,36 @@ impl Drop for Spool {
                         let _ = parent.remove_dir(&name);
                     }
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(target_os = "linux"))]
                 let _ = err;
             }
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             drop(pin);
         }
     }
+}
+
+/// Checks via `/proc/self/fd` (which works on Linux `O_PATH` directory handles)
+/// that the parent directory carries no ACL extended attribute that could grant
+/// another user write permission despite `mode & 0o022 == 0`. Fails closed on
+/// any error other than `ENODATA` / `EOPNOTSUPP`.
+#[cfg(target_os = "linux")]
+fn parent_has_no_acl(parent: &Dir) -> bool {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+
+    let fd_path = format!("/proc/self/fd/{}", parent.as_fd().as_raw_fd());
+    [
+        "system.posix_acl_access",
+        "system.nfs4_acl",
+        "system.richacl",
+    ]
+    .into_iter()
+    .all(|attr| {
+        matches!(
+            rustix::fs::getxattr_query(&fd_path, attr),
+            Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP)
+        )
+    })
 }
 
 /// A read-only spooled inner archive backed by an opaque file in a [`Spool`].
@@ -1224,7 +1250,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn dropping_a_spool_under_a_non_listable_root_cleans_up_and_spares_replacements() {
         use std::os::unix::fs::PermissionsExt as _;
