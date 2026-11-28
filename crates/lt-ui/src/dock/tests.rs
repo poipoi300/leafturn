@@ -13,7 +13,8 @@ use gpui_kit::{
 };
 use lt_layout::{
     BarId, DockSide, DockTree, Edge, LayoutStore, MonitorId, Origin, PanelId, PanelKind, Preset,
-    RevealMode, WindowId, WindowState, drag, window::Reader, workspace::MAIN_WINDOW,
+    RevealMode, WindowId, WindowState, drag, persist::ACTIVE_FILE, window::Reader,
+    workspace::MAIN_WINDOW,
 };
 
 use super::{DockHost, bridge::reader_from_state};
@@ -49,6 +50,13 @@ fn main_window() -> WindowId {
 
 fn host_in(cx: &mut TestAppContext, dir: &Path) -> Entity<DockHost> {
     host_counting(cx, dir).0
+}
+
+fn classic_host_in(cx: &mut TestAppContext, dir: &Path) -> Entity<DockHost> {
+    LayoutStore::new(dir.join("layouts"))
+        .set_active(Preset::NeeViewClassic)
+        .unwrap();
+    host_in(cx, dir)
 }
 
 /// A host, and how many clicks and wheel turns reached its page view.
@@ -170,12 +178,12 @@ fn the_workspace_opens_with_every_panel_and_kit_matches_the_model(cx: &mut TestA
     let host = host_in(cx, dir.path());
     cx.read(|cx| {
         let host = host.read(cx);
-        assert_eq!(host.preset(), Preset::NeeViewClassic);
+        assert_eq!(host.preset(), Preset::Reader);
         assert_eq!(host.window_state(), WindowState::Normal);
         assert!(matches!(host.origin(), Origin::Preset));
         assert_eq!(host.notice(), None);
         assert_eq!(host.window_ids(), [main_window()]);
-        assert!(!host.auto_hide_mode());
+        assert!(host.auto_hide_mode());
         for kind in PanelKind::ALL {
             let panel = host.panel(&kind.id()).unwrap().read(cx);
             assert_eq!((panel.kind(), panel.id()), (kind, &kind.id()));
@@ -186,7 +194,7 @@ fn the_workspace_opens_with_every_panel_and_kit_matches_the_model(cx: &mut TestA
     });
     assert_consistent(cx, &host);
     let model = reader(cx, &host);
-    assert!(model.docks[&DockSide::Left].open);
+    assert!(!model.docks.contains_key(&DockSide::Left));
     assert!(!model.docks[&DockSide::Right].open);
     // Nothing changed, so nothing was written.
     update(cx, &host, |host, cx| host.flush(cx));
@@ -204,7 +212,7 @@ fn every_preset_opens_and_a_switch_saves_the_layout_it_leaves(cx: &mut TestAppCo
     assert!(cx.read(|cx| host.read(cx).layout().is_shown(&navigator)));
     assert_consistent(cx, &host);
 
-    for preset in [Preset::Reader, Preset::Browser, Preset::Organiser] {
+    for preset in [Preset::NeeViewClassic, Preset::Browser, Preset::Organiser] {
         update(cx, &host, |host, cx| host.switch_workspace(preset, cx));
         assert_eq!(cx.read(|cx| host.read(cx).preset()), preset);
         assert_eq!(
@@ -219,13 +227,9 @@ fn every_preset_opens_and_a_switch_saves_the_layout_it_leaves(cx: &mut TestAppCo
         assert_consistent(cx, &host);
     }
     // The layout left behind was saved, and coming back restores it.
-    assert!(
-        store
-            .path(Preset::NeeViewClassic, WindowState::Normal)
-            .exists()
-    );
+    assert!(store.path(Preset::Reader, WindowState::Normal).exists());
     update(cx, &host, |host, cx| {
-        host.switch_workspace(Preset::NeeViewClassic, cx)
+        host.switch_workspace(Preset::Reader, cx)
     });
     cx.read(|cx| {
         let host = host.read(cx);
@@ -233,27 +237,23 @@ fn every_preset_opens_and_a_switch_saves_the_layout_it_leaves(cx: &mut TestAppCo
         assert!(host.layout().is_shown(&navigator));
     });
     assert_consistent(cx, &host);
-    assert_eq!(store.active().value, Preset::NeeViewClassic);
+    assert_eq!(store.active().value, Preset::Reader);
     // Switching to the workspace in use changes nothing.
     update(cx, &host, |host, cx| {
-        host.switch_workspace(Preset::NeeViewClassic, cx)
+        host.switch_workspace(Preset::Reader, cx)
     });
 
     // A reset forgets the saved layouts and starts from the preset.
     update(cx, &host, |host, cx| host.reset_workspace(cx));
     assert!(!cx.read(|cx| host.read(cx).layout().is_shown(&navigator)));
-    assert!(
-        !store
-            .path(Preset::NeeViewClassic, WindowState::Normal)
-            .exists()
-    );
+    assert!(!store.path(Preset::Reader, WindowState::Normal).exists());
     assert!(cx.read(|cx| matches!(host.read(cx).origin(), Origin::Preset)));
 }
 
 #[gpui_kit::test]
 fn each_window_state_has_its_own_layout_and_auto_hide_mode(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let modes = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&modes);
     update(cx, &host, |host, cx| {
@@ -305,14 +305,14 @@ fn each_window_state_has_its_own_layout_and_auto_hide_mode(cx: &mut TestAppConte
 fn a_corrupt_layout_is_kept_as_bak_and_the_preset_opens(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let store = LayoutStore::new(dir.path().join("layouts"));
-    let path = store.path(Preset::NeeViewClassic, WindowState::Normal);
+    let path = store.path(Preset::Reader, WindowState::Normal);
     fs::create_dir_all(store.dir()).unwrap();
     fs::write(&path, "schema = 1\nwindows = \"broken\"\n").unwrap();
-    fs::write(store.dir().join("workspace.toml"), "nonsense").unwrap();
+    fs::write(store.dir().join(ACTIVE_FILE), "nonsense").unwrap();
     let host = host_in(cx, dir.path());
     cx.read(|cx| {
         let host = host.read(cx);
-        assert_eq!(host.preset(), Preset::NeeViewClassic);
+        assert_eq!(host.preset(), Preset::Reader);
         assert!(matches!(host.origin(), Origin::Recovered { .. }));
         let notice = host.notice().unwrap();
         assert!(notice.contains(".bak"), "{notice}");
@@ -322,14 +322,14 @@ fn a_corrupt_layout_is_kept_as_bak_and_the_preset_opens(cx: &mut TestAppContext)
         fs::read_to_string(LayoutStore::backup_path(&path)).unwrap(),
         "schema = 1\nwindows = \"broken\"\n"
     );
-    assert!(LayoutStore::backup_path(&store.dir().join("workspace.toml")).exists());
+    assert!(LayoutStore::backup_path(&store.dir().join(ACTIVE_FILE)).exists());
     assert_consistent(cx, &host);
 }
 
 #[gpui_kit::test]
 fn panels_and_the_page_view_float_and_dock_back(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let bookshelf = PanelKind::Bookshelf.id();
     update(cx, &host, |host, cx| {
         host.detach_panel(&bookshelf, None, cx)
@@ -392,7 +392,7 @@ fn panels_and_the_page_view_float_and_dock_back(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_tab_dragged_out_of_the_window_tears_off_where_the_pointer_is(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let page_list = PanelKind::PageList.id();
     let (root, kit) = cx.read(|cx| {
         let host = host.read(cx);
@@ -446,7 +446,7 @@ fn a_tab_dragged_out_of_the_window_tears_off_where_the_pointer_is(cx: &mut TestA
 #[gpui_kit::test]
 fn an_auto_hide_edge_reveals_its_panel_and_a_focused_filter_holds_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     update(cx, &host, |host, cx| {
         host.switch_workspace(Preset::Reader, cx)
     });
@@ -570,7 +570,7 @@ fn an_auto_hide_edge_reveals_its_panel_and_a_focused_filter_holds_it(cx: &mut Te
 #[gpui_kit::test]
 fn f6_cycles_through_the_page_the_docks_and_floating_panels(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let history = PanelKind::History.id();
     update(cx, &host, |host, cx| host.detach_panel(&history, None, cx));
     let float = WindowId::new("float-1").unwrap();
@@ -671,7 +671,7 @@ fn bounds_of(
 #[gpui_kit::test]
 fn the_bars_switch_workspaces_and_toggle_panels(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let main = handle(cx, &host, &main_window());
     let bookshelf = PanelKind::Bookshelf.id();
     // A launcher hides the panel it shows, and shows it again.
@@ -707,7 +707,7 @@ fn the_bars_switch_workspaces_and_toggle_panels(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_bar_dragged_to_another_edge_moves_there(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let main = handle(cx, &host, &main_window());
     let grip = bounds_of(cx, main, "bar-grip-menu").center();
     let size = cx
@@ -731,7 +731,7 @@ fn a_bar_dragged_to_another_edge_moves_there(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_kit_tab_dragged_out_of_the_window_tears_off(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let main = handle(cx, &host, &main_window());
     let area = cx.read(|cx| {
         host.read(cx)
@@ -765,7 +765,7 @@ fn a_kit_tab_dragged_out_of_the_window_tears_off(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_toolbar_floats_and_docks_a_panel(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let bookshelf = PanelKind::Bookshelf.id();
     let weak = host.downgrade();
     let floating = |cx: &TestAppContext| {
@@ -797,7 +797,7 @@ fn unreadable_files_unknown_panels_and_failed_saves_are_reported(cx: &mut TestAp
         let host = host.read(cx);
         assert!(matches!(host.origin(), Origin::Unreadable { .. }));
         assert!(host.notice().unwrap().contains("Could not read"));
-        assert_eq!(host.preset(), Preset::NeeViewClassic);
+        assert_eq!(host.preset(), Preset::Reader);
     });
     update(cx, &host, |host, cx| {
         host.toggle_panel(&PanelId::new("telescope").unwrap(), cx)
@@ -867,7 +867,7 @@ fn f6_leaves_a_hosted_reader_at_its_ends_and_enters_it_at_the_matching_end(
     cx: &mut TestAppContext,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let reader = host_reader(cx, &host);
     let main = handle(cx, &host, &main_window());
     let shelf = reader_tree_active(cx, &host, DockSide::Left);
@@ -1102,7 +1102,7 @@ fn a_key_press_keeps_a_revealed_edge_up(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn windows_remember_their_monitor_and_a_resize_is_saved(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let history = PanelKind::History.id();
     let dropped = lt_layout::Rect::new(
         lt_layout::Point::new(100.0, 120.0),
@@ -1150,7 +1150,7 @@ fn windows_remember_their_monitor_and_a_resize_is_saved(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn closing_windows_saves_the_layout_and_the_last_reader_takes_its_floats(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     let history = PanelKind::History.id();
     let float = WindowId::new("float-1").unwrap();
     // Closing a floating window docks its panel back.
@@ -1189,8 +1189,8 @@ fn a_reset_is_not_undone_by_the_next_save(cx: &mut TestAppContext) {
     let navigator = PanelKind::Navigator.id();
     update(cx, &host, |host, cx| host.toggle_panel(&navigator, cx));
     update(cx, &host, |host, cx| host.flush(cx));
-    let path = LayoutStore::new(dir.path().join("layouts"))
-        .path(Preset::NeeViewClassic, WindowState::Normal);
+    let path =
+        LayoutStore::new(dir.path().join("layouts")).path(Preset::Reader, WindowState::Normal);
     assert!(path.exists());
     update(cx, &host, |host, cx| host.reset_workspace(cx));
     cx.executor().advance_clock(super::windows::SAVE_DELAY * 4);
@@ -1203,7 +1203,7 @@ fn a_reset_is_not_undone_by_the_next_save(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn unusable_bounds_missing_panels_and_unmovable_files_are_reported(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let host = host_in(cx, dir.path());
+    let host = classic_host_in(cx, dir.path());
     // A tab torn off to nowhere stays docked.
     let history = PanelKind::History.id();
     let nowhere = lt_layout::Rect::new(

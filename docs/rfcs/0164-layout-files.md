@@ -34,7 +34,9 @@ schema = 1
 workspace = "browser"
 ```
 
-Without it the workspace is *NeeView Classic*.
+Without it the workspace defaults to *Reader*. The first import of a NeeView
+profile writes `workspace = "neeview-classic"` when `layouts/workspace.toml`
+is absent. An existing workspace file is preserved.
 
 ## A layout file
 

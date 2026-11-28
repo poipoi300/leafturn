@@ -15,6 +15,7 @@ lt-command = { version = "0.1.0", path = "../lt-command" }
 lt-core = { version = "0.1.0", path = "../lt-core" }
 lt-i18n = { version = "0.1.0", path = "../lt-i18n" }
 lt-input = { version = "0.1.0", path = "../lt-input" }
+lt-layout = { version = "0.1.0", path = "../lt-layout" }
 lt-provider-zip.workspace = true
 lt-script = { version = "0.1.0", path = "../lt-script", default-features = false }
 lt-source.workspace = true
