@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use lt_format_api::ProviderError;
@@ -8,6 +9,123 @@ use lt_format_api::stream::{
 use lt_source::ByteSource;
 
 use crate::output::Output;
+
+/// How video decoding may use hardware acceleration.
+///
+/// [`HwPolicy::Software`] is the default so existing callers and confined
+/// workers behave deterministically without probing GPU device nodes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HwPolicy {
+    /// Decode on the CPU.
+    #[default]
+    Software,
+    /// Prefer platform hardware decoding (VA-API on Linux), falling back to
+    /// CPU software decoding when unavailable or unsupported.
+    Auto,
+    /// Decode through VA-API, optionally opening a specific DRM render node
+    /// such as `"/dev/dri/renderD128"`, and fall back to CPU software decoding
+    /// when unavailable or unsupported.
+    Vaapi {
+        /// Optional DRM render-node path passed to `av_hwdevice_ctx_create`.
+        device: Option<String>,
+    },
+}
+
+/// Why a hardware [`HwPolicy`] fell back to CPU software decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HwFallback {
+    /// Hardware video decoding is not implemented on this target OS.
+    UnsupportedPlatform,
+    /// The stream's codec has no VA-API hardware decoder configuration.
+    UnsupportedCodec {
+        /// Codec short name reported by FFmpeg.
+        codec: String,
+    },
+    /// The configured device path is empty or contains an interior NUL byte.
+    InvalidDevicePath,
+    /// Opening the VA-API hardware device context failed.
+    DeviceOpenFailed {
+        /// Configured render-node path, if one was given.
+        device: Option<String>,
+        /// Error detail reported by FFmpeg.
+        detail: String,
+    },
+    /// Opening the decoder with a hardware device context failed.
+    DecoderOpenFailed {
+        /// Error detail reported by FFmpeg.
+        detail: String,
+    },
+    /// Decoder format negotiation did not select `AV_PIX_FMT_VAAPI`.
+    FormatRejected,
+    /// Hardware decoding failed before producing a picture.
+    DecodeFailed {
+        /// Error detail reported by FFmpeg.
+        detail: String,
+    },
+    /// Downloading a `AV_PIX_FMT_VAAPI` surface to system memory failed.
+    TransferFailed {
+        /// Error detail reported by FFmpeg.
+        detail: String,
+    },
+}
+
+impl fmt::Display for HwFallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedPlatform => f.write_str("hardware decode unsupported on this OS"),
+            Self::UnsupportedCodec { codec } => {
+                write!(f, "codec {codec} has no VA-API hardware decoder")
+            }
+            Self::InvalidDevicePath => f.write_str("invalid VA-API device path"),
+            Self::DeviceOpenFailed {
+                device: Some(device),
+                detail,
+            } => write!(f, "VA-API device {device} unavailable: {detail}"),
+            Self::DeviceOpenFailed {
+                device: None,
+                detail,
+            } => write!(f, "default VA-API device unavailable: {detail}"),
+            Self::DecoderOpenFailed { detail } => {
+                write!(f, "VA-API decoder open failed: {detail}")
+            }
+            Self::FormatRejected => f.write_str("decoder did not negotiate AV_PIX_FMT_VAAPI"),
+            Self::DecodeFailed { detail } => write!(f, "VA-API decode failed: {detail}"),
+            Self::TransferFailed { detail } => {
+                write!(f, "VA-API frame transfer failed: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HwFallback {}
+
+/// Active video decode path reported by a backend session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HwStatus {
+    /// CPU software decoding was requested by [`HwPolicy::Software`].
+    Software,
+    /// VA-API hardware decoding with system-memory frame download is active.
+    Vaapi,
+    /// A hardware policy fell back to CPU software decoding.
+    SoftwareFallback(HwFallback),
+}
+
+impl HwStatus {
+    /// Whether frames are being decoded on VA-API hardware.
+    #[must_use]
+    pub const fn is_hardware(&self) -> bool {
+        matches!(self, Self::Vaapi)
+    }
+
+    /// The fallback reason when hardware decoding fell back to software.
+    #[must_use]
+    pub const fn fallback(&self) -> Option<&HwFallback> {
+        match self {
+            Self::SoftwareFallback(reason) => Some(reason),
+            Self::Software | Self::Vaapi => None,
+        }
+    }
+}
 
 /// A media library behind the stream protocol.
 ///
@@ -112,16 +230,29 @@ pub trait Backend: Send {
     ) -> Result<(), ProviderError>;
 }
 
-/// Builds the backend for `kind`.
+/// Builds the backend for `kind` with the default [`HwPolicy::Software`].
 ///
 /// # Errors
 ///
 /// [`ProviderError::DependencyMissing`] when this build lacks the backend.
 pub fn backend_for(kind: BackendKind) -> Result<Box<dyn Backend>, ProviderError> {
+    backend_for_hw(kind, HwPolicy::default())
+}
+
+/// Builds the backend for `kind` configured with `hw`.
+///
+/// Backends without a `HwPolicy` seam ignore `hw`.
+///
+/// # Errors
+///
+/// [`ProviderError::DependencyMissing`] when this build lacks the backend.
+pub fn backend_for_hw(kind: BackendKind, hw: HwPolicy) -> Result<Box<dyn Backend>, ProviderError> {
+    #[cfg(not(feature = "ffmpeg"))]
+    let _ = &hw;
     match kind {
         BackendKind::Synthetic => Ok(Box::new(crate::synthetic::Synthetic::default())),
         #[cfg(feature = "ffmpeg")]
-        BackendKind::Ffmpeg => Ok(Box::new(crate::ffmpeg::Ffmpeg::default())),
+        BackendKind::Ffmpeg => Ok(Box::new(crate::ffmpeg::Ffmpeg::new(hw))),
         #[cfg(feature = "gstreamer")]
         BackendKind::Gstreamer => Ok(Box::new(crate::gstreamer::Gstreamer::default())),
         #[cfg(feature = "mpv")]
@@ -289,12 +420,55 @@ mod tests {
     #[test]
     fn missing_backends_are_named() {
         assert!(backend_for(BackendKind::Synthetic).is_ok());
+        assert!(backend_for_hw(BackendKind::Synthetic, HwPolicy::Auto).is_ok());
         #[cfg(not(feature = "mpv"))]
         {
             let missing = backend_for(BackendKind::Mpv).err().unwrap();
             assert!(
                 matches!(missing, ProviderError::DependencyMissing(text) if text.contains("Mpv"))
             );
+        }
+    }
+
+    #[test]
+    fn hardware_status_and_fallback_reasons_describe_themselves() {
+        assert_eq!(HwPolicy::default(), HwPolicy::Software);
+        assert!(!HwStatus::Software.is_hardware());
+        assert_eq!(HwStatus::Software.fallback(), None);
+        assert!(HwStatus::Vaapi.is_hardware());
+        assert_eq!(HwStatus::Vaapi.fallback(), None);
+
+        let reasons = [
+            HwFallback::UnsupportedPlatform,
+            HwFallback::UnsupportedCodec {
+                codec: "ffv1".into(),
+            },
+            HwFallback::InvalidDevicePath,
+            HwFallback::DeviceOpenFailed {
+                device: Some("/dev/dri/renderD999".into()),
+                detail: "no such file".into(),
+            },
+            HwFallback::DeviceOpenFailed {
+                device: None,
+                detail: "permission denied".into(),
+            },
+            HwFallback::DecoderOpenFailed {
+                detail: "invalid".into(),
+            },
+            HwFallback::FormatRejected,
+            HwFallback::DecodeFailed {
+                detail: "bad slice".into(),
+            },
+            HwFallback::TransferFailed {
+                detail: "io error".into(),
+            },
+        ];
+        for reason in reasons {
+            let text = reason.to_string();
+            assert!(!text.is_empty());
+            let status = HwStatus::SoftwareFallback(reason.clone());
+            assert!(!status.is_hardware());
+            assert_eq!(status.fallback(), Some(&reason));
         }
     }
 }
