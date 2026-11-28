@@ -12,7 +12,7 @@ use lt_input::{
     editor::drag_title,
 };
 
-use super::{LEAD, Palette, RING, SettingsWindow, button, conflict_card, indicator, reveal};
+use super::{LEAD, Palette, RING, SettingsWindow, button, conflict_card, indicator, plain_button};
 use crate::reader::input::{button as mouse_button, modifiers};
 
 /// The page's focusable controls and the drag key being recorded.
@@ -141,7 +141,9 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        reveal::focus(&self.shortcuts.drags.record[position(first)], window, cx);
+        self.shortcuts
+            .reveal
+            .focus(&self.shortcuts.drags.record[position(first)], window, cx);
         self.scroll.scroll_to_item(LEAD);
         cx.notify();
     }
@@ -161,7 +163,9 @@ impl SettingsWindow {
         });
         self.shortcuts.notice = None;
         self.error = None;
-        reveal::focus(&self.shortcuts.drags.pad, window, cx);
+        self.shortcuts
+            .reveal
+            .focus(&self.shortcuts.drags.pad, window, cx);
         if let Some(rank) = self
             .visible_drags(cx)
             .iter()
@@ -281,7 +285,9 @@ impl SettingsWindow {
                 if let Some(recording) = &mut self.shortcuts.drags.recording {
                     recording.conflict = Some((key, holders));
                 }
-                reveal::focus(&self.shortcuts.drags.reassign, window, cx);
+                self.shortcuts
+                    .reveal
+                    .focus(&self.shortcuts.drags.reassign, window, cx);
                 cx.notify();
             }
             DragProposal::Unchanged => {
@@ -393,7 +399,9 @@ impl SettingsWindow {
             self.go_to_found_drag(window, cx);
             return;
         }
-        reveal::focus(&self.shortcuts.drags.record[position(action)], window, cx);
+        self.shortcuts
+            .reveal
+            .focus(&self.shortcuts.drags.record[position(action)], window, cx);
         cx.notify();
     }
 
@@ -405,7 +413,7 @@ impl SettingsWindow {
     ) -> Stateful<Div> {
         let rows = self.visible_drags(cx);
         let reset_all = self.model.read(cx).shortcuts().has_drag_changes().then(|| {
-            button(
+            plain_button(
                 ("drag-reset-all", 0),
                 &self.shortcuts.drags.reset_all,
                 "Reset all",
@@ -500,6 +508,7 @@ impl SettingsWindow {
             };
             heading = heading.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("drag-reset", at),
                     &self.shortcuts.drags.reset[at],
                     "Reset",
@@ -534,6 +543,7 @@ impl SettingsWindow {
         );
         bindings = bindings.child(
             button(
+                &self.shortcuts.reveal,
                 ("drag-record", at),
                 &self.shortcuts.drags.record[at],
                 "Record drag key",
@@ -547,6 +557,7 @@ impl SettingsWindow {
         if row.key.is_valid() {
             bindings = bindings.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("drag-clear", at),
                     &self.shortcuts.drags.clear[at],
                     "Clear",
@@ -633,7 +644,7 @@ impl SettingsWindow {
                 palette.boundary()
             })
             .child(SharedString::from(held))
-            .child(reveal::probe(focus));
+            .child(self.shortcuts.reveal.probe(focus, px(RING)));
         for pressed in [
             MouseButton::Left,
             MouseButton::Right,
@@ -652,6 +663,7 @@ impl SettingsWindow {
         div().child(
             row.child(pad).child(
                 button(
+                    &self.shortcuts.reveal,
                     ("drag-cancel", 0),
                     &self.shortcuts.drags.cancel,
                     "Cancel",
@@ -679,6 +691,7 @@ impl SettingsWindow {
             .map(|holder| format!("{} ({})", drag_title(*holder), holder.name()))
             .collect();
         conflict_card(
+            &self.shortcuts.reveal,
             "drag-conflict",
             format!("{key} already starts {}.", names.join(" and ")),
             &format!("Use {key} for {title}"),

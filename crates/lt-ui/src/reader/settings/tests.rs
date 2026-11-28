@@ -4484,48 +4484,155 @@ fn another_button_pressed_while_a_stroke_is_drawn_is_heard_off_the_pad() {
     assert_eq!(current(&window).gestures_for(rotate), [gesture("UC")]);
 }
 
+/// One turn of the platform's frame loop: a draw, then what that draw asked
+/// the next frame to do, then the draw that follows if it moved anything.
+/// Returns how many follow-ups the draw asked for.
+fn frame(window: &mut TestAppWindow<SettingsWindow>) -> usize {
+    window.draw();
+    let asked = window.update(|_, window, cx| window.simulate_next_frame(cx));
+    if asked > 0 {
+        window.draw();
+    }
+    asked
+}
+
+#[test]
+fn a_press_of_another_button_before_any_stroke_cancels_the_draw_too() {
+    use lt_input::editor::first_slot;
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    show(&mut window, SubTab::Gestures);
+    search(&mut window, "view.rotate.right");
+    let rotate = first_slot(CommandId::RotateRight);
+    window.update(|view, window, cx| view.record_gesture(rotate, window, cx));
+    window.draw();
+    let down = |button, position| gpui_kit::MouseDownEvent {
+        button,
+        position,
+        modifiers: plain(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    let moved = |position| gpui_kit::MouseMoveEvent {
+        position,
+        pressed_button: Some(MouseButton::Right),
+        modifiers: plain(),
+    };
+    let bounds = window.read(|view, _| view.recorder_parts.bounds_for_item(0).unwrap());
+    let start = point(bounds.center().x, bounds.bottom() - px(5.0));
+    let below = point(start.x, bounds.bottom() + px(60.0));
+
+    // Right goes down, Middle goes down before the pointer has moved, then
+    // the pointer draws and Right comes up: nothing binds.
+    window.simulate_event(down(MouseButton::Right, start));
+    window.simulate_event(down(MouseButton::Middle, start));
+    window.read(|view, _| {
+        assert_eq!(view.shortcuts.gestures.recording(), Some(rotate));
+        assert_eq!(view.shortcuts.gestures.strokes().unwrap(), []);
+    });
+    window.simulate_event(moved(below));
+    window.read(|view, _| assert_eq!(view.shortcuts.gestures.strokes().unwrap(), []));
+    window.simulate_mouse_up(below, MouseButton::Right);
+    window.simulate_mouse_up(below, MouseButton::Middle);
+    assert_eq!(
+        current(&window).gestures_for(rotate),
+        [] as [lt_input::Gesture; 0]
+    );
+    window.read(|view, _| assert_eq!(view.shortcuts.gestures.recording(), Some(rotate)));
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("The stroke was cancelled.")
+    );
+
+    // The pad's description names the left mouse button for the click.
+    assert!(super::shortcuts::PAD_DESCRIPTION.contains("left mouse button"));
+    assert!(!super::shortcuts::PAD_DESCRIPTION.contains("another button"));
+}
+
 #[test]
 fn the_focused_control_is_brought_into_view_at_the_smallest_window() {
     use lt_input::DragActionId;
     let mut app = TestApp::new();
     let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
     smallest(&mut window);
-    let settle = |window: &mut TestAppWindow<SettingsWindow>| {
-        for _ in 0..4 {
-            window.draw();
-        }
+    // The whole border box of the control, ring included, is in the panel.
+    let in_view = |window: &TestAppWindow<SettingsWindow>,
+                   pick: fn(&SettingsWindow) -> gpui_kit::FocusHandle| {
+        window.read(|view, _| {
+            let control = view
+                .shortcuts
+                .reveal
+                .bounds_of(&pick(view))
+                .expect("laid out");
+            let panel = view.scroll.bounds();
+            control.top() >= panel.top() && control.bottom() <= panel.bottom()
+        })
     };
     let visible = |window: &TestAppWindow<SettingsWindow>,
                    pick: fn(&SettingsWindow) -> gpui_kit::FocusHandle| {
-        window.read(|view, _| {
-            let control = super::shortcuts::reveal::bounds_of(&pick(view)).expect("laid out");
-            let panel = view.scroll.bounds();
-            assert!(
-                control.top() >= panel.top() - px(1.0)
-                    && control.bottom() <= panel.bottom() + px(1.0),
-                "{control:?} is not in {panel:?}"
-            );
-        });
+        assert!(in_view(window, pick), "the control is not in the panel");
     };
 
     // Tabbing through the grid reaches Center bottom, below the panel's edge.
     show(&mut window, SubTab::Taps);
-    settle(&mut window);
+    frame(&mut window);
     window.update(|view, window, cx| view.shortcuts.taps.grid.column.focus(window, cx));
+    let mut follow_ups = 0;
     for _ in 0..30 {
         if window.update(|view, window, _| view.shortcuts.taps.grid.bottom.is_focused(window)) {
             break;
         }
         window.simulate_keystroke("tab");
-        settle(&mut window);
+        // Each tab is followed by frames as the platform runs them: the
+        // panel moves when the draw asked for it, not by redrawing blindly.
+        for _ in 0..3 {
+            follow_ups += frame(&mut window);
+        }
     }
     window.update(|view, window, _| assert!(view.shortcuts.taps.grid.bottom.is_focused(window)));
+    assert!(follow_ups > 0, "no frame was asked for");
     window.read(|view, _| assert!(view.scroll.offset().y < px(0.0)));
     visible(&window, |view| view.shortcuts.taps.grid.bottom.clone());
 
+    // A request made with the panel at the top: the row scrolls to its top at
+    // once, which leaves the control below the panel's edge, and the control
+    // is brought in by the follow-up frame the draw asked for, no sooner.
+    window.update(|view, _, _| view.scroll.set_offset(point(px(0.0), px(0.0))));
+    window.draw();
+    window.update(|view, window, cx| view.reveal_focus(window, cx));
+    window.draw();
+    assert!(!in_view(&window, |view| view
+        .shortcuts
+        .taps
+        .grid
+        .bottom
+        .clone()));
+    window.read(|view, _| assert!(view.shortcuts.reveal.pending()));
+    let asked = window.update(|_, window, cx| window.simulate_next_frame(cx));
+    assert!(asked >= 1, "the draw asked for a follow-up");
+    window.draw();
+    window.draw();
+    visible(&window, |view| view.shortcuts.taps.grid.bottom.clone());
+    window.read(|view, _| assert!(!view.shortcuts.reveal.pending()));
+
+    // A request for a control the keyboard has left is dropped, not obeyed.
+    window.update(|view, _, _| view.scroll.set_offset(point(px(0.0), px(0.0))));
+    window.draw();
+    window.update(|view, window, cx| {
+        view.reveal_focus(window, cx);
+        view.shortcuts.taps.grid.column.focus(window, cx);
+    });
+    window.draw();
+    let before = window.read(|view, _| view.scroll.offset());
+    window.update(|_, window, cx| window.simulate_next_frame(cx));
+    window.read(|view, _| {
+        assert_eq!(view.scroll.offset(), before);
+        assert!(!view.shortcuts.reveal.pending());
+    });
+
     // A conflict opened on the last row puts Reassign in view.
     show(&mut window, SubTab::Drags);
-    settle(&mut window);
+    frame(&mut window);
     window.update(|view, window, cx| {
         view.record_drag(DragActionId::Gesture, window, cx);
         view.drag_pad_pressed(
@@ -4541,10 +4648,82 @@ fn the_focused_control_is_brought_into_view_at_the_smallest_window() {
         view.drag_pad_released(&mouse_up(MouseButton::Left, 5.0, 5.0), window, cx);
         view.drag_pad_released(&mouse_up(MouseButton::Right, 5.0, 5.0), window, cx);
     });
-    settle(&mut window);
+    for _ in 0..3 {
+        frame(&mut window);
+    }
     window.read(|view, _| assert!(view.drag_conflict().is_some()));
     window.update(|view, window, _| assert!(view.shortcuts.drags.reassign.is_focused(window)));
     visible(&window, |view| view.shortcuts.drags.reassign.clone());
+    // The control's own border box, ring and all: a button is 28 px tall.
+    window.read(|view, _| {
+        let button = view
+            .shortcuts
+            .reveal
+            .bounds_of(&view.shortcuts.drags.reassign)
+            .unwrap();
+        assert_eq!(button.size.height, px(28.0));
+    });
+}
+
+#[test]
+fn two_settings_windows_keep_their_own_reveal_requests() {
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut first) = shortcuts_window(&mut app);
+    let (_second_reader, mut second) = open(&mut app, NativeSettings::default(), None);
+    smallest(&mut first);
+    show(&mut first, SubTab::Taps);
+    frame(&mut first);
+    first.update(|view, window, cx| {
+        view.shortcuts
+            .reveal
+            .focus(&view.shortcuts.taps.grid.bottom, window, cx);
+    });
+    second.update(|view, window, cx| {
+        view.shortcuts
+            .reveal
+            .focus(&view.shortcuts.taps.grid.column, window, cx);
+    });
+    first.read(|view, _| assert!(view.shortcuts.reveal.pending()));
+    // Drawing the first window moves its panel for its own request.
+    for _ in 0..4 {
+        frame(&mut first);
+    }
+    first.read(|view, _| assert!(view.scroll.offset().y < px(0.0)));
+}
+
+#[test]
+fn focusing_reset_all_leaves_the_panel_where_it_is() {
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    smallest(&mut window);
+    let rotate = lt_input::editor::first_slot(CommandId::RotateRight);
+    edit_shortcuts(&mut app, |editor| {
+        editor.bind(rotate, trigger("Shift+Q"), lt_input::Resolution::Refuse)
+    });
+    show(&mut window, SubTab::Keys);
+    frame(&mut window);
+    window.update(|view, _, _| view.scroll.set_offset(point(px(0.0), px(-200.0))));
+    frame(&mut window);
+    let scrolled = window.read(|view, _| view.scroll.offset());
+    assert!(scrolled.y < px(0.0));
+    // Shift+Tab onto the heading's button, as the keyboard does.
+    window.update(|view, window, cx| {
+        view.shortcuts.reset_all.focus(window, cx);
+        view.reveal_focus(window, cx);
+    });
+    for _ in 0..4 {
+        frame(&mut window);
+    }
+    window.read(|view, _| {
+        assert_eq!(view.scroll.offset(), scrolled);
+        // It is outside the panel: nothing in the panel reports it.
+        assert!(
+            view.shortcuts
+                .reveal
+                .bounds_of(&view.shortcuts.reset_all)
+                .is_none()
+        );
+    });
 }
 
 #[test]
@@ -4575,6 +4754,21 @@ fn enter_goes_where_the_counts_say_the_search_is_answered() {
 }
 
 #[test]
+fn the_status_line_has_room_for_exactly_the_two_lines_it_shows() {
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    window.update(|view, _, _| {
+        let mut status = view.status_line();
+        let style = status.style();
+        let line = style.text.line_height.expect("the line height is its own");
+        let cap = style.max_size.height.expect("the height is capped");
+        // The cap is two of those lines, whatever the text inherits.
+        assert_eq!(line, px(18.0).into());
+        assert_eq!(cap, px(36.0).into());
+    });
+}
+
+#[test]
 fn a_long_notice_leaves_the_rows_room_at_the_smallest_window() {
     let mut app = TestApp::new();
     let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
@@ -4599,12 +4793,6 @@ fn a_long_notice_leaves_the_rows_room_at_the_smallest_window() {
     window.draw();
     window.draw();
     let after = room(&window);
-    window.read(|view, _| {
-        eprintln!(
-            "DBG before={before} after={after} panel={:?}",
-            view.scroll.bounds()
-        )
-    });
     assert!(after >= 80.0, "the rows have {after} px left");
     assert!(before - after <= 40.0, "{before} px shrank to {after} px");
     // The whole notice is still what the status says.

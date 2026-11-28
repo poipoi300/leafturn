@@ -16,8 +16,8 @@ use lt_input::{EditError, Proposal, Resolution, Slot, TapBinding, TapZone};
 use grid::GridControls;
 
 use super::{
-    LEAD, Palette, RING, SettingsWindow, button, conflict_card, indicator, removable_chip, reveal,
-    spelled_with,
+    LEAD, Palette, RING, SettingsWindow, button, conflict_card, indicator, plain_button,
+    removable_chip, reveal, spelled_with,
 };
 
 /// The page's focusable controls and the zone being chosen.
@@ -166,7 +166,7 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        reveal::focus(
+        self.shortcuts.reveal.focus(
             &self.shortcuts.taps.add[self.shortcuts.position(first)],
             window,
             cx,
@@ -187,7 +187,9 @@ impl SettingsWindow {
         });
         self.shortcuts.notice = None;
         self.error = None;
-        reveal::focus(&self.shortcuts.taps.zones[0], window, cx);
+        self.shortcuts
+            .reveal
+            .focus(&self.shortcuts.taps.zones[0], window, cx);
         if let Some(rank) = self
             .visible_taps(cx)
             .iter()
@@ -252,7 +254,9 @@ impl SettingsWindow {
                 if let Some(recording) = &mut self.shortcuts.taps.recording {
                     recording.conflict = Some((zone, holders));
                 }
-                reveal::focus(&self.shortcuts.taps.reassign, window, cx);
+                self.shortcuts
+                    .reveal
+                    .focus(&self.shortcuts.taps.reassign, window, cx);
                 cx.notify();
             }
             Proposal::Unchanged => {
@@ -354,7 +358,7 @@ impl SettingsWindow {
             self.go_to_found_tap(window, cx);
             return;
         }
-        reveal::focus(
+        self.shortcuts.reveal.focus(
             &self.shortcuts.taps.add[self.shortcuts.position(slot)],
             window,
             cx,
@@ -381,7 +385,7 @@ impl SettingsWindow {
             }
         }
         let reset_all = self.model.read(cx).shortcuts().has_tap_changes().then(|| {
-            button(
+            plain_button(
                 ("tap-reset-all", 0),
                 &self.shortcuts.taps.reset_all,
                 "Reset all",
@@ -466,6 +470,7 @@ impl SettingsWindow {
             };
             heading = heading.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("tap-reset", at),
                     &self.shortcuts.taps.reset[at],
                     "Reset",
@@ -490,6 +495,7 @@ impl SettingsWindow {
             let focus = &self.shortcuts.taps.remove[&(slot, zone)];
             bindings = bindings.child(
                 removable_chip(
+                    &self.shortcuts.reveal,
                     ("tap-remove", at * 64 + offset),
                     focus,
                     zone.to_string(),
@@ -505,6 +511,7 @@ impl SettingsWindow {
         if row.bindable {
             bindings = bindings.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("tap-add", at),
                     &self.shortcuts.taps.add[at],
                     "Add tap zone",
@@ -571,6 +578,7 @@ impl SettingsWindow {
         for (position, zone) in TapZone::ALL.into_iter().enumerate() {
             chooser = chooser.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("tap-zone", position),
                     &self.shortcuts.taps.zones[position],
                     zone_label(zone),
@@ -585,6 +593,7 @@ impl SettingsWindow {
         div().child(
             chooser.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("tap-cancel", 0),
                     &self.shortcuts.taps.cancel,
                     "Cancel",
@@ -612,6 +621,7 @@ impl SettingsWindow {
             .map(|holder| format!("{} ({})", self.tap_title(*holder, cx), holder.command))
             .collect();
         conflict_card(
+            &self.shortcuts.reveal,
             "tap-conflict",
             format!("{zone} already runs {}.", names.join(" and ")),
             &format!("Use {zone} for {title}"),

@@ -10,7 +10,7 @@ use gpui_kit::{
 use lt_core::book_setting::ReadOrder;
 use lt_input::{EditError, TapRect, TapZone, TapZoneGrid, TapZoneGridError};
 
-use super::{Palette, RING, SettingsWindow, button, reveal, zone_label};
+use super::{Palette, RING, SettingsWindow, button, reveal::Reveal, zone_label};
 
 /// How far a stepper moves a split or an edge.
 const STEP: f64 = 0.05;
@@ -297,6 +297,7 @@ pub(in super::super::super) fn preview_fills(palette: Palette) -> PreviewFills {
 
 /// A labelled on-off switch, with a ring while it has keyboard focus.
 fn switch(
+    reveal: &Reveal,
     id: &'static str,
     focus: &FocusHandle,
     label: &'static str,
@@ -353,7 +354,7 @@ fn switch(
                 .text_color(palette.muted())
                 .child(if on { "On" } else { "Off" }),
         )
-        .child(reveal::probe(focus))
+        .child(reveal.probe(focus, px(0.0)))
 }
 
 impl SettingsWindow {
@@ -440,7 +441,9 @@ impl SettingsWindow {
             self.shortcuts.notice = Some("The tap-zone grid is NeeView's again.".into());
             // The button leaves with the custom grid; the keyboard stays in
             // the card, on its first stepper.
-            reveal::focus(&self.shortcuts.taps.grid.column, window, cx);
+            self.shortcuts
+                .reveal
+                .focus(&self.shortcuts.taps.grid.column, window, cx);
         }
         cx.notify();
     }
@@ -509,6 +512,7 @@ impl SettingsWindow {
         if grid != TapZoneGrid::neeview() {
             heading = heading.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("tap-grid-reset", 0),
                     &controls.reset,
                     "Reset grid",
@@ -655,7 +659,7 @@ impl SettingsWindow {
                         view.set_tap_preview(rtl, cx);
                     }))
                     .child(label)
-                    .child(reveal::probe(focus))
+                    .child(self.shortcuts.reveal.probe(focus, px(RING)))
             };
         div()
             .flex()
@@ -757,7 +761,7 @@ impl SettingsWindow {
                             .child(percent(value)),
                     )
                     .child(step("+", 1, format!("Increase {}", edge.label())))
-                    .child(reveal::probe(focus)),
+                    .child(self.shortcuts.reveal.probe(focus, px(RING))),
             )
     }
 
@@ -769,6 +773,7 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         switch(
+            &self.shortcuts.reveal,
             "tap-grid-mirror",
             &self.shortcuts.taps.grid.mirror,
             "Mirror for right-to-left books",
@@ -790,6 +795,7 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         switch(
+            &self.shortcuts.reveal,
             "tap-grid-center",
             &self.shortcuts.taps.grid.center,
             "Center zone",

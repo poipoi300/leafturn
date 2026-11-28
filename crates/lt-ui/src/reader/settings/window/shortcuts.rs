@@ -8,9 +8,11 @@
 
 mod drags;
 mod gestures;
-pub(super) mod reveal;
+pub(in super::super) mod reveal;
 mod taps;
 
+#[cfg(test)]
+pub(super) use gestures::PAD_DESCRIPTION;
 #[cfg(test)]
 pub(super) use taps::grid::{
     Edge, ZONE_ALTERNATE_FILL, ZONE_FILL, preview_caption, preview_description, preview_fills,
@@ -32,14 +34,16 @@ use lt_input::{
     trigger::{MouseAction, MouseTrigger, Wheel},
 };
 
+use self::reveal::Reveal;
 use super::{Palette, RING, Section, SettingsWindow, indicator};
 use crate::reader::{
     input::{button as mouse_button, modifiers, point, tilt_units, wheel_units},
     theme::alpha,
 };
 
-/// How tall the status line may grow: two lines.
-const STATUS_HEIGHT: f32 = 36.0;
+/// The status line's line height, which it sets itself rather than inherit,
+/// so that the room for two lines is the height of two lines.
+const STATUS_LINE_HEIGHT: f32 = 18.0;
 
 /// How many children of the panel come before the first row: the page's
 /// summary. Rows scroll to `LEAD + rank`.
@@ -107,6 +111,8 @@ pub(super) struct State {
     recording: Option<Recording>,
     /// What the last change did, for the status line.
     pub(super) notice: Option<String>,
+    /// Where this window's controls are, to bring the focused one into view.
+    pub(super) reveal: Reveal,
 }
 
 /// A binding being recorded for one slot.
@@ -146,6 +152,7 @@ impl State {
             cancel: stop(),
             recording: None,
             notice: None,
+            reveal: Reveal::default(),
         }
     }
 
@@ -220,7 +227,7 @@ impl SettingsWindow {
         // Whatever has the keyboard is brought into view once it is laid out;
         // the rows scroll to their top meanwhile.
         if let Some(focused) = window.focused(cx) {
-            reveal::request(&focused);
+            self.shortcuts.reveal.request(&focused);
         }
         match self.shortcuts.tab {
             SubTab::Keys => self.reveal_key_focus(window, cx),
@@ -458,7 +465,7 @@ impl SettingsWindow {
         if let Some(reset_all) = reset_all {
             heading = heading.child(reset_all);
         }
-        reveal::follow(&self.scroll);
+        self.shortcuts.reveal.follow(&self.scroll);
         let header = div().flex().flex_col().gap_1().px_4().pt_3().child(
             div()
                 .flex()
@@ -507,7 +514,8 @@ impl SettingsWindow {
             .id("shortcuts-status")
             .role(Role::Status)
             .aria_label(notice.clone())
-            .max_h(px(STATUS_HEIGHT))
+            .line_height(px(STATUS_LINE_HEIGHT))
+            .max_h(px(STATUS_LINE_HEIGHT * 2.0))
             .overflow_y_scroll()
             .child(notice)
     }
@@ -589,7 +597,7 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        reveal::focus(
+        self.shortcuts.reveal.focus(
             &self.shortcuts.add[self.shortcuts.position(first)],
             window,
             cx,
@@ -608,7 +616,7 @@ impl SettingsWindow {
         });
         self.shortcuts.notice = None;
         self.error = None;
-        reveal::focus(&self.shortcuts.pad, window, cx);
+        self.shortcuts.reveal.focus(&self.shortcuts.pad, window, cx);
         if let Some(rank) = self
             .visible_shortcuts(cx)
             .iter()
@@ -837,7 +845,9 @@ impl SettingsWindow {
                 if let Some(recording) = &mut self.shortcuts.recording {
                     recording.conflict = Some((trigger, holders));
                 }
-                reveal::focus(&self.shortcuts.reassign, window, cx);
+                self.shortcuts
+                    .reveal
+                    .focus(&self.shortcuts.reassign, window, cx);
                 cx.notify();
             }
             Proposal::Unchanged => {
@@ -989,7 +999,7 @@ impl SettingsWindow {
             self.go_to_found_shortcut(window, cx);
             return;
         }
-        reveal::focus(
+        self.shortcuts.reveal.focus(
             &self.shortcuts.add[self.shortcuts.position(slot)],
             window,
             cx,
@@ -1019,7 +1029,7 @@ impl SettingsWindow {
             .shortcuts()
             .has_shortcut_changes()
             .then(|| {
-                button(
+                plain_button(
                     ("shortcuts-reset-all", 0),
                     &self.shortcuts.reset_all,
                     "Reset all",
@@ -1102,6 +1112,7 @@ impl SettingsWindow {
             };
             heading = heading.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("shortcut-reset", position),
                     &self.shortcuts.reset[position],
                     "Reset",
@@ -1126,6 +1137,7 @@ impl SettingsWindow {
             let focus = &self.shortcuts.remove[&(slot, trigger)];
             bindings = bindings.child(
                 binding_chip(
+                    &self.shortcuts.reveal,
                     ("shortcut-remove", position * 64 + offset),
                     focus,
                     trigger,
@@ -1146,6 +1158,7 @@ impl SettingsWindow {
         } else {
             bindings = bindings.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("shortcut-add", position),
                     &self.shortcuts.add[position],
                     "Add shortcut",
@@ -1218,7 +1231,7 @@ impl SettingsWindow {
             })
             .on_scroll(cx.listener(Self::pad_wheel))
             .child("Press a key, click or turn the wheel here… Esc cancels.")
-            .child(reveal::probe(focus));
+            .child(self.shortcuts.reveal.probe(focus, px(RING)));
         for pressed in [
             MouseButton::Left,
             MouseButton::Right,
@@ -1233,6 +1246,7 @@ impl SettingsWindow {
         }
         div().flex().items_center().gap_2().child(pad).child(
             button(
+                &self.shortcuts.reveal,
                 ("shortcut-cancel", 0),
                 &self.shortcuts.cancel,
                 "Cancel",
@@ -1278,6 +1292,7 @@ impl SettingsWindow {
                     .gap_2()
                     .child(
                         button(
+                            &self.shortcuts.reveal,
                             ("shortcut-reassign", 0),
                             &self.shortcuts.reassign,
                             &format!("Use {trigger} for {title}"),
@@ -1295,6 +1310,7 @@ impl SettingsWindow {
                     )
                     .child(
                         button(
+                            &self.shortcuts.reveal,
                             ("shortcut-keep", 0),
                             &self.shortcuts.cancel,
                             "Cancel",
@@ -1311,8 +1327,22 @@ impl SettingsWindow {
     }
 }
 
-/// A text button with a boundary, and a ring while it has keyboard focus.
+/// A text button with a boundary, and a ring while it has keyboard focus,
+/// that scrolls into view with the keyboard: it is in the panel that scrolls.
 fn button(
+    reveal: &Reveal,
+    id: (&'static str, usize),
+    focus: &FocusHandle,
+    label: &str,
+    name: &str,
+    palette: Palette,
+) -> Stateful<Div> {
+    plain_button(id, focus, label, name, palette).child(reveal.probe(focus, px(RING)))
+}
+
+/// The same button for the heading, which does not scroll: the panel does not
+/// move to show it.
+fn plain_button(
     id: (&'static str, usize),
     focus: &FocusHandle,
     label: &str,
@@ -1337,11 +1367,11 @@ fn button(
         .hover(move |style| style.border_color(ink))
         .focus_visible(move |style| style.border_color(ink))
         .child(SharedString::from(label.to_owned()))
-        .child(reveal::probe(focus))
 }
 
 /// One trigger of a row, which removes itself when activated.
 fn binding_chip(
+    reveal: &Reveal,
     id: (&'static str, usize),
     focus: &FocusHandle,
     trigger: Trigger,
@@ -1350,6 +1380,7 @@ fn binding_chip(
     palette: Palette,
 ) -> Stateful<Div> {
     removable_chip(
+        reveal,
         id,
         focus,
         trigger.to_string(),
@@ -1361,6 +1392,7 @@ fn binding_chip(
 
 /// A binding of a row, with a ×, which removes itself when activated.
 fn removable_chip(
+    reveal: &Reveal,
     id: (&'static str, usize),
     focus: &FocusHandle,
     label: String,
@@ -1394,13 +1426,14 @@ fn removable_chip(
                 .child(label)
                 .child(div().text_color(palette.muted()).child("×")),
         )
-        .child(reveal::probe(focus))
+        .child(reveal.probe(focus, px(RING)))
 }
 
 /// A recorded input that other rows hold, with the choice to take it from
 /// them or to keep things as they are.
 #[allow(clippy::too_many_arguments)]
 fn conflict_card(
+    reveal: &Reveal,
     id: &'static str,
     message: String,
     use_label: &str,
@@ -1430,14 +1463,15 @@ fn conflict_card(
                 .flex_wrap()
                 .gap_2()
                 .child(
-                    button((id, 1), reassign, use_label, use_name, palette).on_click(cx.listener(
-                        move |view, _: &ClickEvent, window, cx| {
+                    button(reveal, (id, 1), reassign, use_label, use_name, palette).on_click(
+                        cx.listener(move |view, _: &ClickEvent, window, cx| {
                             on_reassign(view, window, cx);
-                        },
-                    )),
+                        }),
+                    ),
                 )
                 .child(
                     button(
+                        reveal,
                         (id, 2),
                         cancel,
                         "Cancel",

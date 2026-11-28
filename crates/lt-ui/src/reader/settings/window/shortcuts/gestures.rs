@@ -16,10 +16,16 @@ use lt_input::{
 };
 
 use super::{
-    LEAD, Palette, RING, SettingsWindow, button, conflict_card, indicator, removable_chip, reveal,
-    spelled_with,
+    LEAD, Palette, RING, SettingsWindow, button, conflict_card, indicator, plain_button,
+    removable_chip, spelled_with,
 };
 use crate::reader::input::{button as mouse_button, point};
+
+/// What assistive technology reads of the pad: how to draw, and which button
+/// clicks.
+pub(in super::super) const PAD_DESCRIPTION: &str = "Press a mouse button here and move to draw \
+    strokes, and press the left mouse button to click. Or type U, D, L, R and C, Backspace to \
+    take one away, Enter to confirm. Escape cancels.";
 
 /// The page's focusable controls and the gesture being recorded.
 pub(in super::super) struct State {
@@ -169,7 +175,7 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        reveal::focus(
+        self.shortcuts.reveal.focus(
             &self.shortcuts.gestures.add[self.shortcuts.position(first)],
             window,
             cx,
@@ -188,7 +194,9 @@ impl SettingsWindow {
         });
         self.shortcuts.notice = None;
         self.error = None;
-        reveal::focus(&self.shortcuts.gestures.pad, window, cx);
+        self.shortcuts
+            .reveal
+            .focus(&self.shortcuts.gestures.pad, window, cx);
         if let Some(rank) = self
             .visible_gestures(cx)
             .iter()
@@ -329,8 +337,9 @@ impl SettingsWindow {
     /// Another button pressed while a stroke is drawn, wherever the pointer
     /// is, as the reader hears it. The left button, when it is not the one
     /// drawing, clicks: it ends the gesture with `C`. Any other button
-    /// cancels the stroke, which leaves the pad open and empty. A press
-    /// before any direction is ignored. Returns whether it was used.
+    /// cancels the stroke, which leaves the pad open and empty, even before
+    /// a direction is drawn. The left button before any direction is refused.
+    /// Returns whether it was used.
     pub(in super::super) fn gesture_secondary_pressed(
         &mut self,
         event: &MouseDownEvent,
@@ -351,16 +360,16 @@ impl SettingsWindow {
         }
         cx.stop_propagation();
         let drawn = builder.strokes().len();
-        if drawn == 0 {
-            if pressed == Button::Left {
-                self.error = Some("Draw a direction before clicking.".to_owned());
-                cx.notify();
-            }
-        } else if pressed != Button::Left {
+        if pressed != Button::Left {
+            // Whether or not a direction is drawn: the stroke is let go of,
+            // and the button still held draws nothing more.
             recording.drawing = None;
             recording.strokes.clear();
             self.error = None;
             self.shortcuts.notice = Some("The stroke was cancelled.".to_owned());
+            cx.notify();
+        } else if drawn == 0 {
+            self.error = Some("Draw a direction before clicking.".to_owned());
             cx.notify();
         } else if drawn >= MAX_STROKES {
             self.error = Some(format!(
@@ -461,7 +470,9 @@ impl SettingsWindow {
                 if let Some(recording) = &mut self.shortcuts.gestures.recording {
                     recording.conflict = Some((gesture, holders));
                 }
-                reveal::focus(&self.shortcuts.gestures.reassign, window, cx);
+                self.shortcuts
+                    .reveal
+                    .focus(&self.shortcuts.gestures.reassign, window, cx);
                 cx.notify();
             }
             Proposal::Unchanged => {
@@ -566,7 +577,7 @@ impl SettingsWindow {
             self.go_to_found_gesture(window, cx);
             return;
         }
-        reveal::focus(
+        self.shortcuts.reveal.focus(
             &self.shortcuts.gestures.add[self.shortcuts.position(slot)],
             window,
             cx,
@@ -596,7 +607,7 @@ impl SettingsWindow {
             .shortcuts()
             .has_gesture_changes()
             .then(|| {
-                button(
+                plain_button(
                     ("gesture-reset-all", 0),
                     &self.shortcuts.gestures.reset_all,
                     "Reset all",
@@ -682,6 +693,7 @@ impl SettingsWindow {
             };
             heading = heading.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("gesture-reset", at),
                     &self.shortcuts.gestures.reset[at],
                     "Reset",
@@ -701,6 +713,7 @@ impl SettingsWindow {
             let focus = &self.shortcuts.gestures.remove[&(slot, gesture)];
             bindings = bindings.child(
                 removable_chip(
+                    &self.shortcuts.reveal,
                     ("gesture-remove", at * 64 + offset),
                     focus,
                     format!("{gesture} {}", gesture.symbols()),
@@ -716,6 +729,7 @@ impl SettingsWindow {
         if row.bindable {
             bindings = bindings.child(
                 button(
+                    &self.shortcuts.reveal,
                     ("gesture-add", at),
                     &self.shortcuts.gestures.add[at],
                     "Add gesture",
@@ -797,12 +811,7 @@ impl SettingsWindow {
             .track_focus(focus)
             .role(Role::Group)
             .aria_label(format!("Recording a mouse gesture for {title}"))
-            .aria_description(
-                "Press a mouse button here and move to draw strokes, and press another \
-                 button to click. Or type U, D, L, R and C, Backspace to take one away, \
-                 Enter to confirm. Escape cancels."
-                    .to_owned(),
-            )
+            .aria_description(PAD_DESCRIPTION.to_owned())
             .flex_1()
             .min_w_0()
             .h(px(64.0))
@@ -817,7 +826,7 @@ impl SettingsWindow {
                 palette.boundary()
             })
             .child(SharedString::from(drawn))
-            .child(reveal::probe(focus));
+            .child(self.shortcuts.reveal.probe(focus, px(RING)));
         for pressed in [
             MouseButton::Left,
             MouseButton::Right,
@@ -868,6 +877,7 @@ impl SettingsWindow {
             row.child(pad)
                 .child(
                     button(
+                        &self.shortcuts.reveal,
                         ("gesture-cancel", 0),
                         &self.shortcuts.gestures.cancel,
                         "Cancel",
@@ -898,6 +908,7 @@ impl SettingsWindow {
             .map(|holder| format!("{} ({})", self.gesture_title(*holder, cx), holder.command))
             .collect();
         conflict_card(
+            &self.shortcuts.reveal,
             "gesture-conflict",
             format!("Gesture:{gesture} already runs {}.", names.join(" and ")),
             &format!("Use {gesture} for {title}"),

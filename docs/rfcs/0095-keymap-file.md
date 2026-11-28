@@ -252,9 +252,10 @@ followed across the whole window, so a stroke may leave the pad, and so are
 the other buttons pressed while it is drawn. The left mouse button, when it is
 not the one drawing, ends the gesture with `C` at once, as it does in the
 reader, so nothing can follow the `C`; a click before any direction, or past
-sixteen strokes, is refused. Any other button cancels the stroke and leaves
-the pad open and empty, with no stray `C`. The gesture is recorded when the drawing button is
-released or the click ends it. Or type `U`, `D`, `L`, `R` and `C`, Backspace
+sixteen strokes, is refused. Any other button cancels the stroke, even
+before a direction is drawn, and leaves the pad open and empty, with no stray `C`; the
+drawing button still held then draws nothing more. The gesture is recorded when the drawing
+button is released or the click ends it. Or type `U`, `D`, `L`, `R` and `C`, Backspace
 to take one away and Enter to confirm, so the keyboard alone can bind a
 gesture. A gesture the reader cannot draw (`UU`, `C`, `UCD`) is refused with
 the reason and the pad stays open. Conflicts, Reset and Reset all work as for
