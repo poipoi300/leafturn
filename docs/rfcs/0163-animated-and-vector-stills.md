@@ -350,7 +350,9 @@ reference, and follows the namespaces in scope. It keeps parameter
 entities with the general ones, as roxmltree does, the first declaration of
 a name standing, and skips any other declaration of the subset to its first
 `>`, quoted or not. An entity whose markup does not close what it opens, or
-a reference nested past roxmltree's ten levels, is refused as `corrupt`:
+a reference nested past roxmltree's ten levels, is refused as `corrupt`;
+an entity's text read once keeps how deep its references reach, so that
+naming it again deeper is refused the same way:
 roxmltree would leave an unclosed element's namespaces in scope for the
 rest of the document. Copying the parent's namespaces into an element's
 own list searches the list so far for each, so for `s` in scope the copy
@@ -374,7 +376,8 @@ would hold, and refuses the document as soon as the count passes the credit:
   clip path, mask or filter is converted again for each element it serves.
   Text may copy a paint for each glyph.
 - **Styles.** The survey cascades presentation attributes, the document's CSS
-  in usvg's order and `style` attributes, and inherits fill, stroke, markers,
+  in usvg's order and `style` attributes, expanding `marker` and `font` only
+  in styles, as usvg does, and inherits fill, stroke, markers,
   stroke width, joins and caps, dash lists, font size and family, spacing
   and writing mode, through `use` too. It counts the style sheet as
   simplecss builds it, before simplecss parses it, and every declaration
@@ -449,7 +452,24 @@ would hold, and refuses the document as soon as the count passes the credit:
   elements link back to it, kept the survey busy past 30 s, re-pricing the
   filter for every name; 2,000 copies, each its own context, of an element
   naming an empty filter 20,000 times did too, and usvg took 3.4 s for
-  200 of them. Both are refused in under 40 ms.
+  200 of them. Both are refused in under 40 ms. A price kept for reuse
+  under open references is kept by the edge it was reached by too, as usvg
+  breaks a link back by the property it follows. A clip path or mask is
+  read as usvg reads it, one link and nothing after it, and a filter list
+  as `svgtypes` parses it, `url (#f)` included, none of it at a value it
+  cannot parse. A list is read once, whatever elements hold it, unless a
+  dropped link makes its price depend on where. Each filter function
+  builds a filter, at 512 bytes and 1,024 ns each: 30 copies of an
+  element with 5,000 `invert()` had held 66.7 MB against 17.2 MB. usvg
+  then collects its tree's clip paths, masks and filters into a list of
+  each, comparing each with every one before it, at 2 ns a pair; the
+  survey counts every one conversion builds, a shared one too: 120,000
+  filter functions took 14.1 s. Short ids are looked up without keeping
+  an entry for each place they are named; 3,000,000 names of one had held
+  279 MB against 128 MiB. An inherited font size, stroke width or spacing
+  is copied as written and resolves again at the element, as usvg's
+  copy does: `font-size="inherit"` under `200%` is four times its
+  grandparent's.
 - **Recursive resources.** Once its tree is built, usvg breaks fills and
   strokes into patterns, and clip paths, masks and filters into their own
   kind, that lead back. For each, it walks every element of the tree for
@@ -500,9 +520,12 @@ would hold, and refuses the document as soon as the count passes the credit:
     filter, marker, template, `textPath` and `feImage` links take the last
     element with the id that usvg parses in place: a copy a `use` makes
     drops its ids. The spans of copied text (`tspan`, `a`, `tref` and
-    `textPath`) keep theirs, and linking them is priced, but no link takes
-    a span, so one could only shadow an element and spare usvg its work. A
-    `use` or `tref` takes the first element of the XML.
+    `textPath`) keep theirs, where the `use` in place that copies them
+    lies, and the last of an id in usvg's tree order stands: an `feImage`
+    linking to such a span had held 50.6 MB against 18.1 MB. A `use` or
+    `tref` takes the first element of the XML. The ids `feImage` elements
+    are compared with are read in the namespaces usvg copies, and a walk
+    in a copy is kept apart from one in place.
     Counting copies had let a copy shadow the element usvg links: a
     template loop the survey missed hung usvg, a 400-rect pattern used
     1,200 times held 155.5 MB against a 17.3 MB credit, and a `textPath`
@@ -588,7 +611,10 @@ conversion makes, as bytes are: a `use`, a marker at each vertex, a pattern
 for each glyph it paints.
 
 The survey's own font reading counts too. Every face is read once for the
-document's characters, at 16 µs a face and 64 ns a character. A text
+distinct characters of the text usvg may draw, at 16 µs a face and 64 ns a
+character, gathered in a set of every character: a list of the whole
+document's had held 210 MB for 30 MB of `desc`. Without faces nothing is
+gathered. A text
 element's glyphs are looked up once, however many spans it has. The survey
 looks the names of each distinct `font-family` value up once, in an index
 of the faces' family names, instead of scanning every face for each. It

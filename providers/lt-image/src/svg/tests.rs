@@ -1400,6 +1400,51 @@ fn a_property_of_inherit_takes_the_value_usvg_gives_it_in_recursive_fixes() {
 }
 
 #[test]
+fn an_inherited_list_is_read_once() {
+    // 3,000 children inheriting a list of 10,000 links: each child had the
+    // list read again, 10.6 s for a clip path. usvg reads one link of a
+    // clip path or mask, and this list holds none it can parse.
+    for property in ["clip-path", "mask", "filter"] {
+        let svg = svg_of(&format!(
+            r##"<defs><clipPath id="x"/></defs><g {property}="{}">{}</g>"##,
+            "url(#x) ".repeat(10_000),
+            format!(r#"<g {property}="inherit"/>"#).repeat(3000)
+        ));
+        let start = std::time::Instant::now();
+        let opened = within(1.0, svg);
+        assert!(opened.is_some(), "{property}: {:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn shorthand_attributes_are_no_property_usvg_reads() {
+    // usvg expands `marker` and `font` only in styles, so as attributes
+    // they leave `marker-mid` and `font-family` beside them standing: 67.4
+    // MB held with markers at 2,000 vertices, and family lists of 10,000
+    // names in 400 spans.
+    let marker = svg_of(&format!(
+        r##"<defs><marker id="m">{}</marker></defs><path marker="none" marker-mid="url(#m)" d="M0 0{}"/>"##,
+        r#"<rect width="1" height="1"/>"#.repeat(100),
+        " L1 1".repeat(2000)
+    ));
+    let families = (0..10_000)
+        .map(|index| format!("f{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let font = svg_of(&format!(
+        r#"<text font="12px a" font-family="{families}">{}</text>"#,
+        "<tspan>a</tspan>".repeat(400)
+    ));
+    for (name, svg) in [("marker", marker), ("font", font)] {
+        assert_eq!(
+            within(5.0, svg),
+            Some(Err(ProviderError::LimitExceeded(Limit::Memory))),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn an_inherit_keeps_the_importance_of_what_it_copies() {
     // usvg copies an `!important` value into an `inherit`, which the
     // element's own `style` then leaves in place: 1,200 rects filled with a
@@ -1481,7 +1526,10 @@ fn a_reference_list_is_read_once_for_each_element_and_charged_for_each_copy() {
             .map(|at| format!(r##"<use href="#r" stroke-width="{at}"/>"##))
             .collect::<String>()
     ));
-    for (name, svg) in [("looped", looped), ("copied", copied)] {
+    // The same list naming the filter as `url (#f)`, which usvg reads as
+    // a link too.
+    let spaced = copied.replace("url(#f)", "url (#f)");
+    for (name, svg) in [("looped", looped), ("copied", copied), ("spaced", spaced)] {
         assert_eq!(
             within(1.0, svg),
             Some(Err(ProviderError::LimitExceeded(Limit::Deadline))),
@@ -1498,6 +1546,17 @@ fn every_fe_image_reads_the_filter_list_of_what_it_names() {
         r##"<defs><g id="r" filter="{}"/></defs><filter id="f">{}</filter>"##,
         "blur(1px) ".repeat(200_000),
         r##"<feImage href="#r"/>"##.repeat(400),
+    ));
+    assert_eq!(
+        within(2.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+    // Linking to a span of text a `use` copies, which keeps its id in
+    // usvg's tree: 300 took 10.5 s.
+    let svg = svg_of(&format!(
+        r##"<metadata><text id="t"><tspan id="r" filter="{}">a</tspan></text></metadata><use href="#t"/><filter id="f">{}</filter>"##,
+        "url(#n) ".repeat(200_000),
+        r##"<feImage href="#r"/>"##.repeat(300),
     ));
     assert_eq!(
         within(2.0, svg),

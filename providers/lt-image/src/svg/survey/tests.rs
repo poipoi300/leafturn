@@ -800,10 +800,11 @@ fn clip_paths_masks_filters_and_images_cost_their_content_per_use() {
         Ok(elements(1 + 1 + 2))
     );
     assert_eq!(with(r#"<g mask="url(#m)"/>"#), Ok(elements(1 + 1)));
-    // Two primitives and the rect the image renders.
+    // Two primitives, the rect the image renders, and the filter the
+    // function builds.
     assert_eq!(
         with(r#"<g filter="url(#f) blur(2px)"/>"#),
-        Ok(elements(1 + 2 + 1))
+        Ok(elements(1 + 2 + 1) + FILTER_FUNCTION_BYTES)
     );
 }
 
@@ -857,6 +858,11 @@ fn reference_cycles_are_refused_unless_usvg_breaks_them() {
     let both = r#"<pattern id="a"><rect fill="url(#b)"/></pattern><pattern id="b"><rect fill="url(#a)"/></pattern>
         <rect fill="url(#a)"/><rect fill="url(#b)"/>"#;
     assert_eq!(price_of(both), Ok(elements(5 + (1 + 2) + (1 + 2))));
+    // Nor under the same frame by another edge: usvg breaks c's fill back
+    // from a, but c's stroke into a, filled back with c, recurses forever.
+    let mixed = r#"<pattern id="c"><rect fill="url(#a)"/><rect stroke="url(#a)"/></pattern><pattern id="a"><rect fill="url(#c)"/></pattern>
+        <rect fill="url(#c)"/>"#;
+    assert!(matches!(price_of(mixed), Err(ProviderError::Corrupt(_))));
 }
 
 /// Runs `test` with room for the survey's deepest recursion in a debug build.
@@ -2186,4 +2192,27 @@ fn what_inherit_resolves_to_in_place_is_found_once_for_each_ancestor() {
             .unwrap()
     });
     assert!(took.as_secs_f64() < 2.0, "{took:?}");
+}
+
+#[test]
+fn an_inherit_copies_a_relative_length_to_resolve_again() {
+    // usvg copies `200%` into the child as written, and resolves it there
+    // against the parent's size, twice the parent's own.
+    for (parent, factor) in [
+        ("200%", 4.0),
+        ("2em", 4.0),
+        ("20", 20.0 / DEFAULT_FONT_SIZE),
+    ] {
+        let text = document(&format!(
+            r#"<g font-size="{parent}"><g id="c" font-size="inherit"/></g>"#
+        ));
+        let document = parsed(&text);
+        let mut survey = surveying(&document);
+        let child = document
+            .descendants()
+            .find(|node| node.attribute("id") == Some("c"))
+            .unwrap();
+        let font = f32::from_bits(survey.context(child).unwrap().font);
+        assert_eq!(font, DEFAULT_FONT_SIZE * factor, "{parent}");
+    }
 }

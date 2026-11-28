@@ -49,6 +49,9 @@ struct Cost {
     bytes: u64,
     copies: u64,
     references: u64,
+    /// How many references deep its own reach, one for a reference to an
+    /// entity whose text holds none.
+    levels: usize,
 }
 
 impl Cost {
@@ -73,6 +76,7 @@ impl Cost {
         );
         self.copies = self.copies.saturating_add(other.copies);
         self.references = self.references.saturating_add(other.references);
+        self.levels = self.levels.max(other.levels);
     }
 }
 
@@ -126,6 +130,10 @@ impl<'t> Entities<'t> {
     /// roxmltree refuses.
     fn cost(&mut self, name: &'t [u8], depth: usize) -> Result<Cost, ProviderError> {
         match self.costs.get(name) {
+            // Its references nest as deep wherever it is named.
+            Some(Some(cost)) if depth + 1 + cost.levels > ENTITY_DEPTH => {
+                return Err(corrupt("entity references nest too deep"));
+            }
             Some(Some(cost)) => return Ok(*cost),
             Some(None) => return Ok(Cost::default()),
             None => {}
@@ -184,6 +192,7 @@ fn scan<'t>(
                 let referenced = entities.cost(name, depth.unwrap_or(0))?;
                 cost.references = cost.references.saturating_add(1);
                 cost.add_at(referenced, scope);
+                cost.levels = cost.levels.max(referenced.levels + 1);
                 rest = &after[name.len() + 1..];
             }
             continue;
@@ -218,6 +227,7 @@ fn scan<'t>(
                     .references
                     .saturating_add(1)
                     .saturating_add(referenced.references);
+                cost.levels = cost.levels.max(referenced.levels + 1);
             }
             cost.pairs = cost.pairs.saturating_add(
                 tag.attributes

@@ -106,10 +106,10 @@ fn at(text: &str) -> At {
     (text.as_ptr() as usize, text.len())
 }
 
-/// Where an element lies: within text, its links followed, what `inherit`
-/// resolves to there, and its parent's id in usvg's tree, which a copy
-/// has none of.
-type Key = (NodeId, bool, bool, Option<(At, bool)>, At);
+/// Where an element lies: within text, its links followed, within a copy,
+/// what `inherit` resolves to there, and its parent's id in usvg's tree,
+/// which a copy has none of.
+type Key = (NodeId, bool, bool, bool, Option<(At, bool)>, At);
 
 /// One walk's state: what each element with an id holds, by where it lies,
 /// the targets of `use` elements being copied, what each element holds in
@@ -232,6 +232,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             node.id(),
             textual,
             follow,
+            copy,
             inherit.map(|(text, important)| (at(text), important)),
             at(parent),
         );
@@ -243,7 +244,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         let id = if copy {
             ""
         } else {
-            node.attribute("id").unwrap_or_default()
+            tree::attribute(node, "id").unwrap_or_default()
         };
         // What `inherit` resolves to within it.
         let inherit = if inherited(walk.property) {
@@ -296,7 +297,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             within.pass = within.pass.saturating_add(pass);
             within.found = within.found.saturating_add(found);
         }
-        if node.attribute("id").is_some() {
+        if tree::attribute(node, "id").is_some() {
             walk.known.insert(key, within);
         }
         // Counting time as it goes keeps a document that passes the limit
@@ -348,7 +349,7 @@ impl<'a, 'input> Survey<'a, 'input> {
                 copy: false,
                 parent: linked
                     .parent_element()
-                    .and_then(|parent| parent.attribute("id"))
+                    .and_then(|parent| tree::attribute(parent, "id"))
                     .unwrap_or_default(),
             };
             let named = self.within(walk, linked, place, around, depth + 1)?;

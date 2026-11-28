@@ -54,7 +54,10 @@ use lt_format_api::{Limit, ProviderError};
 use resvg::usvg::fontdb::{Database, ID};
 use resvg::usvg::roxmltree::{Document, Node, NodeId};
 use simplecss::{AttributeOperator, DeclarationTokenizer, Element, PseudoClass, StyleSheet};
-use svgtypes::{FontShorthand, Length, LengthListParser, LengthUnit, Transform as Matrix, ViewBox};
+use svgtypes::{
+    FilterValue, FilterValueListParser, FontShorthand, FuncIRI, Length, LengthListParser,
+    LengthUnit, Transform as Matrix, ViewBox,
+};
 use ttf_parser::GlyphId;
 
 use super::css;
@@ -155,6 +158,21 @@ const TEXT_NODE_BYTES: u64 = 128;
 /// its links, which it does for every copy of the span: 6,000 copies of a
 /// 2 MB id took 22.2 s in a debug build, 1.8 ns a byte.
 const LINK_NANOS: u64 = 4;
+/// What usvg holds for each filter function it builds an element: the
+/// filter with its generated id, its one primitive with its result name,
+/// and a component transfer's tables. 30 copies of an element with 1,000
+/// `invert()` held 13.0 MB, 432 bytes each.
+const FILTER_FUNCTION_BYTES: u64 = 512;
+/// Nanoseconds usvg takes to build each filter function, beside collecting
+/// it.
+const FILTER_FUNCTION_NANOS: u64 = 1024;
+/// Nanoseconds usvg takes to compare two clip paths, masks or filters as
+/// it collects them: 120,000 filter functions took 14.1 s in a debug
+/// build, 2 ns a pair.
+const COLLECT_PAIR_NANOS: u64 = 2;
+/// The shortest id [`Survey::link`] keeps by its slice: as many entries
+/// as the document holds of these at most, an eighth of its bytes in all.
+const LINKED_ID: usize = 256;
 /// Nanoseconds usvg takes for each name in an element's filter list, to
 /// look it up and convert the filter it names: 200 copies of an element
 /// naming an empty filter 20,000 times took 3.4 s in a debug build, 850 ns
@@ -265,6 +283,11 @@ type Declared<'a> = [Option<Value<'a>>; 19];
 /// the nearest ancestor that holds one, by their place in
 /// [`Inherited::local`].
 const LOCAL: [usize; 4] = [CLIP_PATH, MASK, FILTER, BASELINE_SHIFT];
+
+/// Inherited lengths usvg resolves where an element holds them, against
+/// its own font size or its parent's, so that a copy an `inherit` makes of
+/// a relative one resolves again, by their place in [`Inherited::raw`].
+const RAW: [usize; 4] = [FONT_SIZE, STROKE_WIDTH, LETTER_SPACING, WORD_SPACING];
 
 /// Whether usvg resolves `inherit` for a property from the nearest ancestor
 /// that holds it: every one but those [`LOCAL`] and `transform`, which
@@ -383,6 +406,9 @@ struct Inherited<'a> {
     /// Its parent's own values of the properties [`LOCAL`], with whether
     /// each is `!important`, which an `inherit` copies.
     local: [Option<(Spelled<'a>, bool)>; 4],
+    /// The values of the lengths [`RAW`] as its nearest ancestor holding
+    /// each wrote it, which an `inherit` copies to resolve again.
+    raw: [Option<Spelled<'a>>; 4],
     /// Whether its stroke paints.
     stroked: bool,
     /// The bits of its stroke width and font size in user units, so the
@@ -437,6 +463,7 @@ impl Default for Inherited<'_> {
             present: 0,
             important: 0,
             local: [None; 4],
+            raw: [None; 4],
             stroked: false,
             width: 1f32.to_bits(),
             font: DEFAULT_FONT_SIZE.to_bits(),
@@ -569,6 +596,9 @@ struct Resource {
     context: u64,
     /// Nanoseconds converting it takes.
     nanos: u64,
+    /// For a list of references, the clip paths, masks or filters it
+    /// builds, each of which usvg collects.
+    built: u64,
 }
 
 /// What one `use` or `feImage` target costs each time usvg copies it: its
@@ -663,17 +693,14 @@ fn price_within(
     for text in styles {
         sheet.parse_more(text);
     }
+    let mut glyphs = Glyphs::new(Arc::clone(fonts));
     // Every character the document's text may draw, looked up in the
     // fonts at once when any is needed.
-    let mut characters: Vec<char> = document
-        .descendants()
-        .filter(Node::is_text)
-        .filter_map(|node| node.text())
-        .flat_map(str::chars)
-        .collect();
-    characters.sort_unstable();
-    characters.dedup();
-    let mut glyphs = Glyphs::new(Arc::clone(fonts));
+    let characters = if glyphs.faces() == 0 {
+        Vec::new()
+    } else {
+        drawn_characters(document, &tree)
+    };
     if glyphs.reading(characters.len()) > MAX_NANOS {
         return Err(ProviderError::LimitExceeded(Limit::Deadline));
     }
@@ -684,6 +711,16 @@ fn price_within(
     // usvg parses each sheet once.
     survey.spend(counted.scanned.saturating_mul(SCAN_NANOS))?;
     let walk = survey.element(document.root_element(), Inherited::default(), 0)?;
+    // usvg collects the clip paths, masks and filters of its tree into a
+    // list of each, comparing each with every one collected before it.
+    for built in survey.built {
+        survey.spend(
+            built
+                .saturating_mul(built)
+                .saturating_div(2)
+                .saturating_mul(COLLECT_PAIR_NANOS),
+        )?;
+    }
     let text = if survey.shaped { SHAPING_BYTES } else { 0 }.saturating_add(survey.glyph_cache);
     let bytes = fixed
         .saturating_add(walk)
@@ -818,12 +855,15 @@ struct Survey<'a, 'input> {
     /// Those prices of resources, of `use` and `feImage` targets, and of
     /// reference lists, by what each is kept by and the innermost frame
     /// open around it.
-    scoped: HashMap<(NodeId, u64), Resource>,
-    scoped_instances: HashMap<(NodeId, Inherited<'a>, u64), Instance>,
+    /// The edge a reference arrives by is part of the key: usvg breaks a
+    /// link back by the property it follows.
+    scoped: HashMap<(NodeId, Edge, u64), Resource>,
+    scoped_instances: HashMap<(NodeId, Edge, Inherited<'a>, u64), Instance>,
     scoped_lists: HashMap<(ListKey<'a>, u64), Resource>,
-    /// What an element converts for a list of references, by element,
-    /// list and edge.
-    lists: HashMap<ListKey<'a>, Resource>,
+    /// What converting a list of references takes, by list and edge.
+    lists: HashMap<(Spelled<'a>, Edge), Resource>,
+    /// Clip paths, masks and filters conversion builds, in all.
+    built: [u64; 3],
     /// Elements priced so far.
     walked: u64,
     /// The largest outline usvg strokes to measure a shape.
@@ -881,6 +921,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             scoped: HashMap::new(),
             scoped_instances: HashMap::new(),
             lists: HashMap::new(),
+            built: [0; 3],
             scoped_lists: HashMap::new(),
             walked: 0,
             stroking: 0,
@@ -1485,11 +1526,13 @@ impl<'a, 'input> Survey<'a, 'input> {
         Ok(bytes)
     }
 
-    /// What `node` converts for the references in `list` it follows by
-    /// `edge`, each again, and for a filter list the time usvg takes to
-    /// look each name up and convert what it names. The list is read once
-    /// for each element and what is open around it, however many copies
-    /// of the element convert it.
+    /// What `node` converts for the value `list` of the property it
+    /// follows by `edge`, each time: a clip path's or mask's one link, or
+    /// every filter a filter list names or builds, with the time usvg takes
+    /// to look each name up and to build each filter function. A list is
+    /// read once, whatever elements hold it, however many copies convert
+    /// it, unless a link usvg drops makes its price depend on the element
+    /// and what is open around it.
     fn listed(
         &mut self,
         node: Node<'a, 'input>,
@@ -1499,13 +1542,14 @@ impl<'a, 'input> Survey<'a, 'input> {
     ) -> Result<u64, ProviderError> {
         let key = (node.id(), list, edge);
         let around = self.frame();
-        let known = self.lists.get(&key).map(|&priced| (priced, false));
+        let known = self.lists.get(&(list, edge)).map(|&priced| (priced, false));
         if let Some((priced, dropped)) = known.or_else(|| {
             self.scoped_lists
                 .get(&(key, around))
                 .map(|&priced| (priced, true))
         }) {
             self.dropped |= dropped;
+            self.collect(edge, priced.built);
             self.spend(priced.nanos)?;
             return Ok(priced.bytes);
         }
@@ -1520,12 +1564,24 @@ impl<'a, 'input> Survey<'a, 'input> {
         if dropped {
             self.scoped_lists.insert((key, around), priced);
         } else {
-            self.lists.insert(key, priced);
+            self.lists.insert((list, edge), priced);
         }
+        self.collect(edge, priced.built);
         Ok(priced.bytes)
     }
 
-    /// Reads `list` for [`Self::listed`], converting each reference again.
+    /// Counts `built` more clip paths, masks or filters, by `edge`, which
+    /// usvg collects once its tree is built.
+    fn collect(&mut self, edge: Edge, built: u64) {
+        let kind = match edge {
+            Edge::ClipPath => 0,
+            Edge::Mask => 1,
+            _ => 2,
+        };
+        self.built[kind] = self.built[kind].saturating_add(built);
+    }
+
+    /// Reads `list` for [`Self::listed`] as usvg parses it.
     fn read_list(
         &mut self,
         node: Node<'a, 'input>,
@@ -1534,15 +1590,45 @@ impl<'a, 'input> Survey<'a, 'input> {
         depth: usize,
     ) -> Result<Resource, ProviderError> {
         let mut bytes = 0u64;
-        for id in urls(list) {
-            if edge == Edge::Filter {
-                self.spend(FILTER_REF_NANOS)?;
+        if edge != Edge::Filter {
+            // One link, and nothing after it.
+            let mut built = 0;
+            if let Ok(link) = FuncIRI::from_str(list) {
+                bytes = self.reference(link.0, node, edge, depth)?.bytes;
+                built = 1;
             }
-            let resource = self.reference(id, node, edge, depth)?;
-            bytes = bytes.saturating_add(resource.bytes);
+            return Ok(Resource {
+                bytes,
+                built,
+                ..Resource::default()
+            });
+        }
+        // usvg drops the whole list at a value it cannot parse.
+        if !FilterValueListParser::from(list).all(|value| value.is_ok()) {
+            return Ok(Resource::default());
+        }
+        let mut built = 0u64;
+        for value in FilterValueListParser::from(list).flatten() {
+            if let FilterValue::Url(id) = value {
+                // Only a link to a filter builds one.
+                if self
+                    .link(id)
+                    .is_some_and(|linked| linked.has_tag_name("filter"))
+                {
+                    built += 1;
+                }
+                self.spend(FILTER_REF_NANOS)?;
+                let resource = self.reference(id, node, edge, depth)?;
+                bytes = bytes.saturating_add(resource.bytes);
+            } else {
+                built += 1;
+                self.spend(FILTER_FUNCTION_NANOS)?;
+                bytes = bytes.saturating_add(FILTER_FUNCTION_BYTES);
+            }
         }
         Ok(Resource {
             bytes,
+            built,
             ..Resource::default()
         })
     }
@@ -1656,7 +1742,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             return Ok(resource);
         }
         let around = self.frame();
-        if let Some(&resource) = self.scoped.get(&(node.id(), around)) {
+        if let Some(&resource) = self.scoped.get(&(node.id(), edge, around)) {
             self.dropped = true;
             self.spend(resource.nanos)?;
             return Ok(resource);
@@ -1677,7 +1763,7 @@ impl<'a, 'input> Survey<'a, 'input> {
             ..resource?
         };
         if dropped {
-            self.scoped.insert((node.id(), around), resource);
+            self.scoped.insert((node.id(), edge, around), resource);
         } else {
             self.resources.insert(node.id(), resource);
         }
@@ -1801,7 +1887,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         Ok(Resource {
             bytes,
             context,
-            nanos: 0,
+            ..Resource::default()
         })
     }
 
@@ -1859,7 +1945,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         let known = self.instances.get(&key).map(|&instance| (instance, false));
         if let Some((instance, dropped)) = known.or_else(|| {
             self.scoped_instances
-                .get(&(node.id(), inherited, around))
+                .get(&(node.id(), edge, inherited, around))
                 .map(|&instance| (instance, true))
         }) {
             // Each copy is parsed and converted again.
@@ -1883,7 +1969,7 @@ impl<'a, 'input> Survey<'a, 'input> {
         };
         if dropped {
             self.scoped_instances
-                .insert((node.id(), inherited, around), instance);
+                .insert((node.id(), edge, inherited, around), instance);
         } else {
             self.instances.insert(key, instance);
         }
@@ -2041,25 +2127,40 @@ impl<'a, 'input> Survey<'a, 'input> {
                         }
                     }
                 }
-                // A local property copies the parent's own value; an
-                // inherited one keeps what the parent hands down.
+                // A local property copies the parent's own value. An
+                // inherited one keeps what the parent hands down, but a
+                // length usvg copies as written and resolves again here.
                 Outcome::Ancestor => {
-                    *slot_value =
-                        local
-                            .and_then(|slot| parent.local[slot])
-                            .map(|(text, important)| Value {
-                                text: text.0,
-                                important,
-                            });
+                    let raw = RAW.iter().position(|&each| each == index);
+                    *slot_value = match (local, raw) {
+                        (Some(slot), _) => parent.local[slot].map(|(text, important)| Value {
+                            text: text.0,
+                            important,
+                        }),
+                        (None, Some(slot)) => parent.raw[slot].map(|text| Value {
+                            text: text.0,
+                            important: parent.important & bit != 0,
+                        }),
+                        (None, None) => None,
+                    };
                 }
                 Outcome::Fallback if inheritable(index) => {
                     handed.present |= bit;
                     handed.important &= !bit;
+                    // The default it puts in is absolute.
+                    if let Some(slot) = RAW.iter().position(|&each| each == index) {
+                        handed.raw[slot] = None;
+                    }
                 }
                 Outcome::Fallback | Outcome::Absent => {}
             }
             if let Some(slot) = local {
                 handed.local[slot] = slot_value.map(|value| (Spelled(value.text), value.important));
+            }
+            if let Some(slot) = RAW.iter().position(|&each| each == index)
+                && let Some(value) = slot_value
+            {
+                handed.raw[slot] = Some(Spelled(value.text));
             }
         }
         let mut inherited = inherit(handed, &own, self.percent);
@@ -2075,6 +2176,11 @@ impl<'a, 'input> Survey<'a, 'input> {
         for slot in &mut inherited.local {
             if let Some((text, important)) = *slot {
                 *slot = Some((self.spelling(text.0), important));
+            }
+        }
+        for slot in &mut inherited.raw {
+            if let Some(text) = *slot {
+                *slot = Some(self.spelling(text.0));
             }
         }
         if let Some(value) = own[STROKE_DASHARRAY] {
@@ -2145,8 +2251,13 @@ impl<'a, 'input> Survey<'a, 'input> {
     }
 
     /// The element a paint, clip, mask, filter, marker, template,
-    /// `textPath` or `feImage` link to `id` takes, looked up once per slice.
+    /// `textPath` or `feImage` link to `id` takes. A long id is looked up
+    /// once per slice, so that copies do not hash it again; a short one
+    /// every time, so that its every occurrence keeps no entry.
     fn link(&mut self, id: &'a str) -> Option<Node<'a, 'input>> {
+        if id.len() < LINKED_ID {
+            return self.tree.links.get(id).copied();
+        }
         if let Some(&node) = self.linked.get(&Spelled(id)) {
             return node;
         }
@@ -2205,8 +2316,8 @@ fn copied(name: &str, value: &str) -> u64 {
 }
 
 /// Records one declaration of a cascaded property, an attribute's when
-/// `attribute`; `marker` sets all three markers and `font` the font's size
-/// and family.
+/// `attribute`; in a style, `marker` sets all three markers and `font` the
+/// font's size and family.
 fn declare<'a>(
     declarations: &mut Vec<Declaration<'a>>,
     name: &str,
@@ -2221,13 +2332,15 @@ fn declare<'a>(
             attribute,
         });
     };
+    // usvg expands the shorthands only in style sheets and `style`; as
+    // attributes they are no property it reads.
     match name {
-        "marker" => {
+        "marker" if !attribute => {
             for index in [MARKER_START, MARKER_MID, MARKER_END] {
                 set(index, text);
             }
         }
-        "font" => {
+        "font" if !attribute => {
             if let Ok(font) = FontShorthand::from_str(text) {
                 set(FONT_SIZE, font.font_size);
                 set(FONT_FAMILY, font.font_family);
@@ -2507,6 +2620,44 @@ fn urls(text: &str) -> impl Iterator<Item = &str> {
         let inner = rest.split(')').next()?.trim().trim_matches(['\'', '"']);
         inner.strip_prefix('#').filter(|id| !id.is_empty())
     })
+}
+
+/// The distinct characters, in order, of the text usvg may draw: within
+/// the `text` elements and spans it keeps, and what each `tref` it keeps
+/// copies. A set of every character holds them, whatever the text's size.
+fn drawn_characters(document: &Document, tree: &Tree) -> Vec<char> {
+    const CHARACTERS: usize = 0x11_0000;
+    let mut seen = vec![0u64; CHARACTERS / 64];
+    let mut mark = |text: &str| {
+        for character in text.chars() {
+            let at = character as usize;
+            seen[at / 64] |= 1 << (at % 64);
+        }
+    };
+    let mut copied = HashSet::new();
+    for node in document.descendants() {
+        if let Some(text) = node.text()
+            && node.is_text()
+            && node.parent_element().is_some_and(|parent| {
+                tree.kept.contains(&parent.id())
+                    && (parent.has_tag_name("text") || TEXTUAL.contains(&parent.tag_name().name()))
+            })
+        {
+            mark(text);
+        }
+        if tree.trefs.contains(&node.id())
+            && let Some(&(target, _)) = tree::xml_href(node).and_then(|id| tree.ids.get(id))
+            && copied.insert(target.id())
+        {
+            for text in target.descendants().filter_map(|node| node.text()) {
+                mark(text);
+            }
+        }
+    }
+    (0..CHARACTERS)
+        .filter(|&at| seen[at / 64] & (1 << (at % 64)) != 0)
+        .filter_map(|at| char::from_u32(u32::try_from(at).ok()?))
+        .collect()
 }
 
 /// An image's `data:` URL, which usvg decodes.

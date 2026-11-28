@@ -184,6 +184,25 @@ fn references_nest_as_deep_as_roxmltree_resolves_them() {
     assert_eq!(preflight(chain(9).as_bytes()), Ok(0));
     assert!(corrupt(&chain(10)));
     assert!(corrupt(&chain(100_000)));
+    // An entity's text read once nests as deep wherever it is named: m0
+    // reaches five deep, and named six deep it passes ten.
+    let warmed = |first: &str| {
+        let mut declared: String = (0..5)
+            .map(|at| format!("<!ENTITY m{at} '&m{};'>", at + 1))
+            .collect();
+        declared += "<!ENTITY m5 'x'>";
+        declared += &(0..5)
+            .map(|at| format!("<!ENTITY e{at} '&e{};'>", at + 1))
+            .collect::<String>();
+        declared += "<!ENTITY e5 '&m0;'>";
+        format!("<!DOCTYPE svg [{declared}]><svg>{first}&e0;</svg>")
+    };
+    assert!(corrupt(&warmed("")));
+    assert!(corrupt(&warmed("&m0;")));
+    assert_eq!(
+        preflight(warmed("&m0;").replace("&e0;", "").as_bytes()),
+        Ok(0)
+    );
 }
 
 #[test]
