@@ -8,12 +8,13 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use lt_format_api::{ByteSource, ReadError};
+use lt_format_api::{ByteSource, Limit, ProviderError, ReadError};
 
-use super::SharedSource;
+use super::{MAX_SOURCE_BYTES, SharedSource};
 
 const SIGNATURE: &[u8] = b"7z\xbc\xaf\x27\x1c\0\x04";
 const START_HEADER_BYTES: u64 = 32;
+const FETCH_BYTES: usize = 64 << 10;
 
 /// One coder of the block in decode order.
 pub(super) struct Coder<'a> {
@@ -22,13 +23,8 @@ pub(super) struct Coder<'a> {
     pub unpack_size: u64,
 }
 
-/// One stream-bearing member of the block.
-pub(super) struct Member {
-    pub size: u64,
-    pub crc: Option<u32>,
-}
-
-/// A plain header and start header for one block.
+/// A plain header and start header for one block. Member checksums are not
+/// declared: the worker verifies them itself.
 pub(super) struct Envelope {
     start: [u8; 32],
     header: Vec<u8>,
@@ -38,7 +34,7 @@ impl Envelope {
     /// `coders` run in decode order: the first reads the packed stream and each
     /// later one reads its predecessor. `extra` adds a final, unnamed member
     /// that the stream is not expected to fill.
-    pub(super) fn new(coders: &[Coder], packed_len: u64, members: &[Member], extra: u64) -> Self {
+    pub(super) fn new(coders: &[Coder], packed_len: u64, members: &[u64], extra: u64) -> Self {
         let mut header = vec![1, 4, 6];
         number(&mut header, 0);
         number(&mut header, 1);
@@ -74,25 +70,8 @@ impl Envelope {
         number(&mut header, streams as u64);
         if streams > 1 {
             header.push(9);
-            for member in members.iter().take(streams - 1) {
-                number(&mut header, member.size);
-            }
-        }
-        if members.iter().any(|member| member.crc.is_some()) {
-            header.push(10);
-            let defined: Vec<_> = members
-                .iter()
-                .map(|member| member.crc.is_some())
-                .chain((extra != 0).then_some(false))
-                .collect();
-            if defined.iter().all(|&defined| defined) {
-                header.push(1);
-            } else {
-                header.push(0);
-                header.extend(bit_vector(&defined));
-            }
-            for crc in members.iter().filter_map(|member| member.crc) {
-                header.extend(crc.to_le_bytes());
+            for size in members.iter().take(streams - 1) {
+                number(&mut header, *size);
             }
         }
         header.extend([0, 0, 5]);
@@ -122,6 +101,11 @@ impl Envelope {
         Self { start, header }
     }
 
+    /// The header's length, which follows the packed range.
+    pub(super) fn header_len(&self) -> u64 {
+        self.header.len() as u64
+    }
+
     /// The name of the final member that `extra` adds.
     pub(super) const EXTRA: &'static str = "extra";
 
@@ -148,39 +132,92 @@ pub(super) fn number(out: &mut Vec<u8>, value: u64) {
     out.extend(&value.to_le_bytes()[..extra]);
 }
 
-fn bit_vector(flags: &[bool]) -> Vec<u8> {
-    let mut out = vec![0; flags.len().div_ceil(8)];
-    for (position, _) in flags.iter().enumerate().filter(|(_, flag)| **flag) {
-        out[position / 8] |= 0x80 >> (position % 8);
-    }
-    out
+/// Where an envelope's packed bytes come from.
+pub(super) enum Packed {
+    /// The real source, read as libarchive asks and charged to the budget.
+    Live {
+        source: SharedSource,
+        budget: Arc<AtomicU64>,
+        start: u64,
+    },
+    /// Bytes read once already, so that every pass decodes the same stream.
+    Memory(Arc<[u8]>),
 }
 
-/// The envelope's bytes: its start header, the block's packed range of the
-/// real source, then its header. Reads of the real source share one budget.
+/// Reads real source bytes under a budget, which a short budget clamps and an
+/// empty one refuses.
+fn read_budgeted(
+    source: &SharedSource,
+    budget: &AtomicU64,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, ReadError> {
+    let remaining = budget.load(Ordering::Relaxed);
+    let count = buf
+        .len()
+        .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+    if count == 0 && !buf.is_empty() {
+        return Err(ReadError::BudgetExhausted);
+    }
+    let read = source
+        .lock()
+        .expect("archive source lock poisoned")
+        .read_at(offset, &mut buf[..count])?;
+    budget.store(remaining - read as u64, Ordering::Relaxed);
+    Ok(read)
+}
+
+/// Reads a packed range into memory, in bounded steps that each give the
+/// source a chance to cancel.
+pub(super) fn fetch(
+    source: &SharedSource,
+    budget: &AtomicU64,
+    start: u64,
+    len: u64,
+) -> Result<Arc<[u8]>, ProviderError> {
+    let len = usize::try_from(len).map_err(|_| ProviderError::LimitExceeded(Limit::Memory))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| ProviderError::LimitExceeded(Limit::Memory))?;
+    let mut chunk = vec![0; FETCH_BYTES];
+    while bytes.len() < len {
+        let count = chunk.len().min(len - bytes.len());
+        let offset = start + bytes.len() as u64;
+        let read = read_budgeted(source, budget, offset, &mut chunk[..count])?;
+        if read == 0 {
+            return Err(ProviderError::Truncated);
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(bytes.into())
+}
+
+/// The envelope's bytes: its start header, the block's packed range, then its
+/// header.
 pub(super) struct EnvelopeSource {
-    source: SharedSource,
-    budget: Arc<AtomicU64>,
-    packed_start: u64,
+    packed: Packed,
     packed_len: u64,
     envelope: Envelope,
 }
 
 impl EnvelopeSource {
+    /// Fails when the envelope would be longer than a source may be.
     pub(super) fn new(
-        source: SharedSource,
-        budget: Arc<AtomicU64>,
-        packed_start: u64,
+        packed: Packed,
         packed_len: u64,
         envelope: Envelope,
-    ) -> Self {
-        Self {
-            source,
-            budget,
-            packed_start,
+    ) -> Result<Self, ProviderError> {
+        START_HEADER_BYTES
+            .checked_add(packed_len)
+            .and_then(|end| end.checked_add(envelope.header_len()))
+            .filter(|&len| len <= MAX_SOURCE_BYTES)
+            .ok_or(ProviderError::LimitExceeded(Limit::ReadBytes))?;
+        Ok(Self {
+            packed,
             packed_len,
             envelope,
-        }
+        })
     }
 
     fn packed_end(&self) -> u64 {
@@ -206,25 +243,19 @@ impl ByteSource for EnvelopeSource {
         if offset >= self.packed_end() {
             return copy(&self.envelope.header, offset - self.packed_end(), buf);
         }
-        let remaining = self.budget.load(Ordering::Relaxed);
-        let count = buf
+        let within = offset - START_HEADER_BYTES;
+        let len = buf
             .len()
-            .min(usize::try_from(self.packed_end() - offset).unwrap_or(usize::MAX))
-            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        if count == 0 && !buf.is_empty() {
-            return Err(ReadError::BudgetExhausted);
+            .min(usize::try_from(self.packed_len - within).unwrap_or(usize::MAX));
+        let buf = &mut buf[..len];
+        match &self.packed {
+            Packed::Memory(bytes) => copy(bytes, within, buf),
+            Packed::Live {
+                source,
+                budget,
+                start,
+            } => read_budgeted(source, budget, start + within, buf),
         }
-        let read = self
-            .source
-            .lock()
-            .expect("archive source lock poisoned")
-            .read_at(
-                self.packed_start + (offset - START_HEADER_BYTES),
-                &mut buf[..count],
-            )?;
-        self.budget
-            .store(remaining - read as u64, Ordering::Relaxed);
-        Ok(read)
     }
 }
 
@@ -255,15 +286,16 @@ mod tests {
             properties: &[],
             unpack_size: 3,
         }];
-        let members = [Member {
-            size: 3,
-            crc: Some(7),
-        }];
-        let envelope = Envelope::new(&coders, 3, &members, 0);
+        let envelope = Envelope::new(&coders, 3, &[3], 0);
         // The packed stream sits at offset 5 of the real source.
         let source: SharedSource = Arc::new(Mutex::new(Box::new(Bytes(b"01234abc56".to_vec()))));
         let budget = Arc::new(AtomicU64::new(budget));
-        let source = EnvelopeSource::new(source, Arc::clone(&budget), 5, 3, envelope);
+        let packed = Packed::Live {
+            source,
+            budget: Arc::clone(&budget),
+            start: 5,
+        };
+        let source = EnvelopeSource::new(packed, 3, envelope).unwrap();
         (source, budget)
     }
 
@@ -332,34 +364,56 @@ mod tests {
     }
 
     #[test]
-    fn checksums_are_listed_only_for_members_that_have_them() {
+    fn an_envelope_longer_than_a_source_may_be_is_refused() {
         let coders = [Coder {
             id: &[0],
             properties: &[],
             unpack_size: 3,
         }];
-        let members = |first, second| {
-            [
-                Member {
-                    size: 1,
-                    crc: first,
-                },
-                Member {
-                    size: 2,
-                    crc: second,
-                },
-            ]
-        };
-        let digests = |members: &[Member], extra| {
-            let header = Envelope::new(&coders, 3, members, extra).header;
-            let start = header
-                .windows(2)
-                .position(|pair| pair == [10, 1] || pair == [10, 0]);
-            (start.map(|start| header[start + 1]), header.len())
-        };
-        assert_eq!(digests(&members(None, None), 0).0, None);
-        assert_eq!(digests(&members(Some(1), Some(2)), 0).0, Some(1));
-        assert_eq!(digests(&members(Some(1), Some(2)), 5).0, Some(0));
-        assert_eq!(digests(&members(Some(1), None), 0).0, Some(0));
+        let source: SharedSource = Arc::new(Mutex::new(Box::new(Bytes(Vec::new()))));
+        for packed_len in [MAX_SOURCE_BYTES, u64::MAX] {
+            let envelope = Envelope::new(&coders, packed_len, &[3], 0);
+            assert!(matches!(
+                EnvelopeSource::new(
+                    Packed::Live {
+                        source: SharedSource::clone(&source),
+                        budget: Arc::new(AtomicU64::new(0)),
+                        start: 0,
+                    },
+                    packed_len,
+                    envelope
+                ),
+                Err(ProviderError::LimitExceeded(Limit::ReadBytes))
+            ));
+        }
+    }
+
+    #[test]
+    fn fetched_bytes_are_served_from_memory_and_spend_the_budget_once() {
+        let source: SharedSource = Arc::new(Mutex::new(Box::new(Bytes(b"01234abc56".to_vec()))));
+        let budget = AtomicU64::new(10);
+        let packed = fetch(&source, &budget, 5, 3).unwrap();
+        assert_eq!(&*packed, b"abc");
+        assert_eq!(budget.load(Ordering::Relaxed), 7);
+        for (start, len, expected) in [
+            (5, 6, ProviderError::Truncated),
+            (0, 8, ProviderError::LimitExceeded(Limit::ReadBytes)),
+        ] {
+            let budget = AtomicU64::new(if start == 0 { 4 } else { 10 });
+            assert_eq!(fetch(&source, &budget, start, len).err(), Some(expected));
+        }
+        let coders = [Coder {
+            id: &[0],
+            properties: &[],
+            unpack_size: 3,
+        }];
+        let envelope = Envelope::new(&coders, 3, &[3], 0);
+        let memory = EnvelopeSource::new(Packed::Memory(packed), 3, envelope).unwrap();
+        let mut buf = [0; 8];
+        // Only the packed range is served from the bytes held.
+        assert_eq!(memory.read_at(32, &mut buf), Ok(3));
+        assert_eq!(&buf[..3], b"abc");
+        assert_eq!(memory.read_at(33, &mut buf[..1]), Ok(1));
+        assert_eq!(buf[0], b'b');
     }
 }

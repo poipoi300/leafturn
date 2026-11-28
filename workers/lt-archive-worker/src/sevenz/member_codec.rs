@@ -14,7 +14,7 @@ use sevenz_rust2::{Archive, ArchiveEntry, Block, EncoderMethod, Error};
 use super::cursor::check_memory;
 use super::{ArchiveSource, DECODER_MEMORY_KIB, MAX_SOURCE_BYTES, read_member_bytes};
 
-const SIGNATURE_HEADER_BYTES: u64 = 32;
+pub(super) const SIGNATURE_HEADER_BYTES: u64 = 32;
 const BUFFER_BYTES: usize = 8 << 10;
 
 pub(super) enum Codec<'a> {

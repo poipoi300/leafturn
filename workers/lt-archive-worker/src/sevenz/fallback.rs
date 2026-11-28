@@ -1,50 +1,61 @@
 //! Reader-only libarchive fallback for member blocks whose method or filter
-//! chain the native decoders reject: Deflate, and BCJ, Delta or another filter
-//! beside LZMA2. libarchive never sees the live archive. It reads a synthesized
-//! single-block 7z whose header comes from the index validated at open, over
-//! the block's validated packed range, so later changes to the file's own
-//! header, other blocks and symlink entries cannot reach it.
+//! chain the native decoders reject: Deflate, and a branch or Delta filter in
+//! front of LZMA2. libarchive never sees the live archive. It reads a
+//! synthesized single-block 7z whose header comes from the index validated at
+//! open, over the block's validated packed range, so later changes to the
+//! file's own header, other blocks and symlink entries cannot reach it.
 //!
 //! libarchive decodes in 64 KiB buffers on demand, except once its output
 //! reaches the folder size with a partly filled buffer: then it keeps decoding
-//! and discarding whatever input remains. A stream that overproduces can
-//! therefore spin there. Reads that stay clear of the block's final partial
-//! buffer never reach that point. Reads that need it first run a probe whose
-//! folder size ends on a buffer boundary, which proves the stream ends within
-//! one buffer of the declared size.
+//! and discarding whatever input remains, so a stream that overproduces could
+//! spin in one call. Reads that end before the block's final partial buffer
+//! never reach that point. Reads that need it first run a probe whose folder
+//! size ends on a buffer boundary past the block, which proves the stream ends
+//! within one buffer of the declared size, over packed bytes held in memory so
+//! that both passes decode the same stream. Padding the one real pass instead
+//! does not work: a stream that ends before its folder does fails with the
+//! buffer it was filling, so the block's last bytes are lost. The worker
+//! verifies every checksum itself.
 
 use std::sync::{Arc, atomic::AtomicU64};
 
+use crc32fast::Hasher;
 use lt_format_api::{EntryKind, Limit, ProviderError};
-use lzma_rust2::{lzma_get_memory_usage_by_props, lzma2_get_memory_usage};
-use sevenz_rust2::{Archive, Block, EncoderMethod, Error};
+use lzma_rust2::lzma2_get_memory_usage;
+use sevenz_rust2::{Archive, Block, EncoderMethod};
 
-use super::cursor::{check_memory, lzma_properties, lzma2_dictionary};
-use super::envelope::{Coder, Envelope, EnvelopeSource, Member};
-use super::member_codec::{pack_streams, packed_offset, ppmd_memory_kib, ppmd_properties};
-use super::{DECODER_MEMORY_KIB, SharedSource, charge_block_work, map_error};
+use super::cursor::{check_memory, lzma2_dictionary};
+use super::envelope::{Coder, Envelope, EnvelopeSource, Packed, fetch};
+use super::member_codec::{pack_streams, packed_offset, verify_crc};
+use super::{DECODER_MEMORY_KIB, MAX_SOURCE_BYTES, SharedSource, charge_block_work, map_error};
 use crate::libarchive::{Format, Reader};
 
 // libbz2 keeps one transform table of 900,000 words plus fixed state.
 const BZIP2_MEMORY_KIB: u64 = 4 << 10;
 /// libarchive fills its output buffer in units of this many bytes.
 const BUFFER_BYTES: u64 = 64 << 10;
+/// The validated archive a block comes from.
+pub(super) struct Source<'a> {
+    pub source: &'a SharedSource,
+    pub archive: &'a Archive,
+    /// Where the archive's own header starts, which no packed stream may reach.
+    pub header_start: u64,
+}
 
 /// Decodes one member through libarchive after the worker's own checks.
 ///
-/// `work_bytes` bounds the unpacked bytes of the whole block, including the
-/// members libarchive has to decode to reach this one, and `read_bytes` bounds
-/// every byte it fetches from the source across all passes. The headers are
-/// synthesized and cost nothing.
+/// `work_bytes` bounds the unpacked bytes of the whole block, counted once for
+/// each pass over it, and `read_bytes` bounds every byte it fetches from the
+/// source.
 pub(super) fn read_member(
-    source: &SharedSource,
-    archive: &Archive,
+    from: Source,
     block: usize,
     index: usize,
     size: usize,
     work_bytes: u64,
     read_bytes: u64,
 ) -> Result<Vec<u8>, ProviderError> {
+    let archive = from.archive;
     let folder = &archive.blocks[block];
     // Never hand encrypted data to libarchive.
     if folder
@@ -54,10 +65,8 @@ pub(super) fn read_member(
     {
         return Err(ProviderError::PasswordRequired);
     }
-    charge_block_work(folder, work_bytes)?;
     let chain = chain(folder)?;
     charge_memory(&chain)?;
-
     let packs = pack_streams(archive, block);
     if packs.len() != 1 {
         return Err(ProviderError::Unsupported);
@@ -67,66 +76,69 @@ pub(super) fn read_member(
         &archive.stream_map.pack_stream_offsets()[packs.clone()],
     )
     .map_err(map_error)?;
+    let packed_len = archive.pack_sizes()[packs.start];
+    // The packed stream must lie wholly between the start header and the
+    // archive's own header, and within what the source holds.
+    packed_start
+        .checked_add(packed_len)
+        .filter(|&end| end <= from.header_start && end <= MAX_SOURCE_BYTES)
+        .ok_or_else(|| ProviderError::Corrupt("packed stream lies outside its archive".into()))?;
     let block_members = block_members(archive, block, index, size)?;
-    let view = View {
-        source: SharedSource::clone(source),
-        budget: Arc::new(AtomicU64::new(read_bytes)),
-        packed_start,
-        packed_len: archive.pack_sizes()[packs.start],
-        chain: &chain,
-        members: &block_members.members,
-    };
 
+    // A target that ends in the final partial buffer needs the probe, and so
+    // a second pass over the block.
     let total = folder.get_unpack_size();
     let aligned = total - total % BUFFER_BYTES;
-    if block_members.end > aligned {
-        view.probe(aligned)?;
+    let probe = block_members.end > aligned;
+    charge_block_work(folder, work_bytes / if probe { 2 } else { 1 })?;
+
+    let budget = Arc::new(AtomicU64::new(read_bytes));
+    let sizes: Vec<_> = block_members
+        .members
+        .iter()
+        .map(|member| member.size)
+        .collect();
+    let open = |extra: u64, packed: Packed| -> Result<Reader, ProviderError> {
+        let envelope = Envelope::new(&chain, packed_len, &sizes, extra);
+        let source = EnvelopeSource::new(packed, packed_len, envelope)?;
+        let mut reader = Reader::new(Box::new(source), Format::SevenZip);
+        reader.restart()?;
+        Ok(reader)
+    };
+    let live = || Packed::Live {
+        source: SharedSource::clone(from.source),
+        budget: Arc::clone(&budget),
+        start: packed_start,
+    };
+    if !probe {
+        return read(&mut open(0, live())?, folder, &block_members);
     }
-    // libarchive checks the member against the index's checksum, which the
-    // envelope carries, as it reads the member's last byte.
-    view.read(block_members.target)
+    let bytes = fetch(from.source, &budget, packed_start, packed_len)?;
+    let extra = aligned + BUFFER_BYTES - total;
+    probe_stream(
+        &mut open(extra, Packed::Memory(Arc::clone(&bytes)))?,
+        &sizes,
+        extra,
+        aligned,
+    )?;
+    read(&mut open(0, Packed::Memory(bytes))?, folder, &block_members)
 }
 
-/// The decoders in decode order. libarchive takes one main codec, then at most
-/// one filter, from the shapes below.
+/// The decoders in decode order: one main codec that reads the packed stream,
+/// and at most one filter that reads the main codec's output.
 fn chain(folder: &Block) -> Result<Vec<Coder<'_>>, ProviderError> {
+    // Every coder takes one stream and gives one, so the bind pairs are exactly
+    // the links of one chain and the walk below visits each coder once.
+    if !folder.coders.iter().all(has_one_stream_each_way) {
+        return Err(ProviderError::Unsupported);
+    }
     let ordered: Vec<_> = folder.ordered_coder_iter().collect();
-    // The walk must visit every coder, or the bind pairs are not one chain.
     if ordered.len() != folder.coders.len() {
         return Err(ProviderError::Unsupported);
     }
-    let [main, rest @ ..] = ordered.as_slice() else {
-        return Err(ProviderError::Unsupported);
-    };
-    let main_id = main.1.encoder_method_id();
-    let admitted = match rest {
-        [] => true,
-        [(_, filter)] => {
-            let filter = filter.encoder_method_id();
-            let common = [
-                EncoderMethod::ID_BCJ_ARM,
-                EncoderMethod::ID_BCJ_ARM64,
-                EncoderMethod::ID_BCJ_PPC,
-                EncoderMethod::ID_BCJ_SPARC,
-                EncoderMethod::ID_BCJ_X86,
-            ];
-            match main_id {
-                EncoderMethod::ID_COPY
-                | EncoderMethod::ID_BZIP2
-                | EncoderMethod::ID_DEFLATE
-                | EncoderMethod::ID_PPMD => common.contains(&filter),
-                EncoderMethod::ID_LZMA | EncoderMethod::ID_LZMA2 => {
-                    common.contains(&filter)
-                        || filter == EncoderMethod::ID_DELTA
-                        || filter == EncoderMethod::ID_BCJ_IA64
-                        || filter == EncoderMethod::ID_BCJ_ARM_THUMB
-                }
-                _ => false,
-            }
-        }
-        _ => false,
-    };
-    if !admitted {
+    let main = ordered[0].1;
+    let filter = ordered.get(1).map(|(_, coder)| *coder);
+    if ordered.len() > 2 || !admits(main, filter) {
         return Err(ProviderError::Unsupported);
     }
     Ok(ordered
@@ -139,47 +151,69 @@ fn chain(folder: &Block) -> Result<Vec<Coder<'_>>, ProviderError> {
         .collect())
 }
 
-/// Adds up the declared memory of every coder in the chain. libarchive builds
-/// all of them at once, so a filter does not hide the dictionary behind it.
+/// The coder's stream counts are not public, but they are in its debug text.
+pub(super) fn has_one_stream_each_way(coder: &sevenz_rust2::Coder) -> bool {
+    let text = format!("{coder:?}");
+    text.contains("num_in_streams: 1,") && text.contains("num_out_streams: 1,")
+}
+
+/// Whether libarchive decodes this chain where the probe's reasoning holds. A
+/// filter that libarchive runs itself, rather than inside liblzma, can end an
+/// output buffer short, so Deflate and BZip2 take none.
+fn admits(main: &sevenz_rust2::Coder, filter: Option<&sevenz_rust2::Coder>) -> bool {
+    let main = main.encoder_method_id();
+    let Some(filter) = filter else {
+        return [
+            EncoderMethod::ID_DEFLATE,
+            EncoderMethod::ID_BZIP2,
+            EncoderMethod::ID_LZMA2,
+        ]
+        .contains(&main);
+    };
+    if main != EncoderMethod::ID_LZMA2 {
+        return false;
+    }
+    let id = filter.encoder_method_id();
+    let branch = [
+        EncoderMethod::ID_BCJ_X86,
+        EncoderMethod::ID_BCJ_ARM,
+        EncoderMethod::ID_BCJ_ARM64,
+        EncoderMethod::ID_BCJ_PPC,
+        EncoderMethod::ID_BCJ_SPARC,
+        EncoderMethod::ID_BCJ_ARM_THUMB,
+        EncoderMethod::ID_BCJ_IA64,
+    ];
+    // libarchive ignores a branch filter's start offset and reads a Delta
+    // distance from exactly one byte, so any other properties are rejected.
+    if branch.contains(&id) {
+        filter.properties().is_empty()
+    } else {
+        id == EncoderMethod::ID_DELTA && filter.properties().len() == 1
+    }
+}
+
+/// Adds up the declared memory of every coder in the chain.
 fn charge_memory(chain: &[Coder]) -> Result<(), ProviderError> {
     let mut total_kib = 0_u64;
     for coder in chain {
-        total_kib += match coder.id {
-            EncoderMethod::ID_COPY
-            | EncoderMethod::ID_DELTA
-            | EncoderMethod::ID_BCJ_X86
-            | EncoderMethod::ID_BCJ_PPC
-            | EncoderMethod::ID_BCJ_IA64
-            | EncoderMethod::ID_BCJ_ARM
-            | EncoderMethod::ID_BCJ_ARM_THUMB
-            | EncoderMethod::ID_BCJ_ARM64
-            | EncoderMethod::ID_BCJ_SPARC
-            | EncoderMethod::ID_DEFLATE => 0,
-            EncoderMethod::ID_BZIP2 => BZIP2_MEMORY_KIB,
-            EncoderMethod::ID_LZMA => {
-                let (props, dictionary) = lzma_properties(coder.properties).map_err(map_error)?;
-                let kib = lzma_get_memory_usage_by_props(dictionary, props)
-                    .map_err(Error::from)
-                    .map_err(map_error)?;
-                u64::from(kib)
-            }
-            EncoderMethod::ID_LZMA2 => {
-                let dictionary = lzma2_dictionary(coder.properties).map_err(map_error)?;
-                u64::from(lzma2_get_memory_usage(dictionary))
-            }
-            EncoderMethod::ID_PPMD => {
-                let (_, memory) = ppmd_properties(coder.properties).map_err(map_error)?;
-                u64::from(ppmd_memory_kib(memory))
-            }
-            _ => return Err(ProviderError::Unsupported),
-        };
+        if coder.id == EncoderMethod::ID_BZIP2 {
+            total_kib += BZIP2_MEMORY_KIB;
+        } else if coder.id == EncoderMethod::ID_LZMA2 {
+            let dictionary = lzma2_dictionary(coder.properties).map_err(map_error)?;
+            total_kib += u64::from(lzma2_get_memory_usage(dictionary));
+        }
     }
     let total_kib = u32::try_from(total_kib).unwrap_or(u32::MAX);
     check_memory(total_kib, DECODER_MEMORY_KIB).map_err(map_error)
 }
 
+struct BlockMember {
+    size: u64,
+    crc: Option<u32>,
+}
+
 struct BlockMembers {
-    members: Vec<Member>,
+    members: Vec<BlockMember>,
     /// The position of the requested member among the block's streams.
     target: usize,
     /// Where the requested member ends in the block's output.
@@ -195,7 +229,7 @@ fn block_members(
 ) -> Result<BlockMembers, ProviderError> {
     let map = &archive.stream_map;
     let mut members = Vec::new();
-    let (mut target, mut end, mut offset) = (None, 0_u64, 0_u64);
+    let (mut target, mut end, mut total) = (None, 0_u64, 0_u64);
     for (position, file) in archive
         .files
         .iter()
@@ -211,20 +245,20 @@ fn block_members(
             .then(|| u32::try_from(file.crc))
             .transpose()
             .map_err(|_| ProviderError::Corrupt("member checksum is out of range".into()))?;
-        offset = offset
+        total = total
             .checked_add(file.size())
             .ok_or_else(|| ProviderError::Corrupt("member sizes overflow".into()))?;
         if position == index {
             target = Some(members.len());
-            end = offset;
+            end = total;
         }
-        members.push(Member {
+        members.push(BlockMember {
             size: file.size(),
             crc,
         });
     }
     let target = target.ok_or_else(|| ProviderError::Corrupt("block omits its member".into()))?;
-    if offset != archive.blocks[block].get_unpack_size() {
+    if total != archive.blocks[block].get_unpack_size() {
         return Err(ProviderError::Corrupt(
             "member sizes do not fill their compression block".into(),
         ));
@@ -241,112 +275,100 @@ fn block_members(
     })
 }
 
-struct View<'a> {
-    source: SharedSource,
-    budget: Arc<AtomicU64>,
-    packed_start: u64,
-    packed_len: u64,
-    chain: &'a [Coder<'a>],
-    members: &'a [Member],
+/// Opens the member at `ordinal` and checks libarchive's view of it.
+fn open(reader: &mut Reader, ordinal: usize, size: u64, extra: bool) -> Result<(), ProviderError> {
+    let header = reader
+        .next()?
+        .ok_or_else(|| ProviderError::Corrupt("libarchive omitted a member".into()))?;
+    let name = if extra {
+        Envelope::EXTRA.into()
+    } else {
+        Envelope::name(ordinal)
+    };
+    if header.kind != Some(EntryKind::File)
+        || header.size != Some(size)
+        || header.name != name.as_bytes()
+    {
+        return Err(ProviderError::Corrupt(
+            "libarchive and the archive index disagree about a member".into(),
+        ));
+    }
+    Ok(())
 }
 
-impl View<'_> {
-    fn reader(&self, extra: u64) -> Result<Reader, ProviderError> {
-        let envelope = Envelope::new(self.chain, self.packed_len, self.members, extra);
-        let source = EnvelopeSource::new(
-            SharedSource::clone(&self.source),
-            Arc::clone(&self.budget),
-            self.packed_start,
-            self.packed_len,
-            envelope,
-        );
-        let mut reader = Reader::new(Box::new(source), Format::SevenZip);
-        reader.restart()?;
-        Ok(reader)
+/// Reads the members up to and including the target in one pass, checking each
+/// member's checksum, and the block's when the target ends it.
+fn read(
+    reader: &mut Reader,
+    folder: &Block,
+    block: &BlockMembers,
+) -> Result<Vec<u8>, ProviderError> {
+    let mut folder_crc = Hasher::new();
+    let mut output = Vec::new();
+    let mut position = 0;
+    for (ordinal, member) in block.members[..=block.target].iter().enumerate() {
+        open(reader, ordinal, member.size, false)?;
+        let mut crc = Hasher::new();
+        let keep = ordinal == block.target;
+        if keep {
+            let size = usize::try_from(member.size)
+                .ok()
+                .filter(|&size| u32::try_from(size).is_ok())
+                .ok_or(ProviderError::LimitExceeded(Limit::OutputBytes))?;
+            output
+                .try_reserve_exact(size)
+                .map_err(|_| ProviderError::LimitExceeded(Limit::Memory))?;
+        }
+        reader.read_exact_with(member.size, &mut position, BUFFER_BYTES, |chunk| {
+            crc.update(chunk);
+            folder_crc.update(chunk);
+            if keep {
+                output.extend_from_slice(chunk);
+            }
+        })?;
+        if let Some(expected) = member.crc {
+            verify_crc(true, u64::from(expected), crc.finalize()).map_err(map_error)?;
+        }
     }
+    if block.target + 1 == block.members.len() {
+        verify_crc(folder.has_crc, folder.crc, folder_crc.finalize()).map_err(map_error)?;
+    }
+    Ok(output)
+}
 
-    /// Opens the member at `ordinal` and checks libarchive's view of it.
-    fn open(&self, reader: &mut Reader, ordinal: usize, size: u64) -> Result<(), ProviderError> {
-        let header = reader
-            .next()?
-            .ok_or_else(|| ProviderError::Corrupt("libarchive omitted a member".into()))?;
-        let name = if ordinal < self.members.len() {
-            Envelope::name(ordinal)
-        } else {
-            Envelope::EXTRA.into()
-        };
-        if header.kind != Some(EntryKind::File)
-            || header.size != Some(size)
-            || header.name != name.as_bytes()
-        {
-            return Err(ProviderError::Corrupt(
-                "libarchive and the archive index disagree about a member".into(),
-            ));
+/// Decodes the whole block under a folder size that ends on a buffer boundary
+/// past it, with `extra` bytes more than the block. An honest stream ends
+/// inside the final buffer, which libarchive reports as damage after exactly
+/// `aligned` bytes. A stream with more than a buffer of surplus fills it instead.
+fn probe_stream(
+    reader: &mut Reader,
+    sizes: &[u64],
+    extra: u64,
+    aligned: u64,
+) -> Result<(), ProviderError> {
+    let mut position = 0;
+    let result = (|| {
+        for (ordinal, size) in sizes.iter().copied().chain([extra]).enumerate() {
+            open(reader, ordinal, size, ordinal == sizes.len())?;
+            reader.read_exact_with(size, &mut position, BUFFER_BYTES, |_| ())?;
         }
         Ok(())
-    }
-
-    /// Reads the members before `target`, then `target` itself, in order.
-    fn read(&self, target: usize) -> Result<Vec<u8>, ProviderError> {
-        let mut reader = self.reader(0)?;
-        let mut drained = 0;
-        for (ordinal, member) in self.members[..target].iter().enumerate() {
-            self.open(&mut reader, ordinal, member.size)?;
-            reader.drain(member.size, &mut drained)?;
-        }
-        let size = self.members[target].size;
-        self.open(&mut reader, target, size)?;
-        let limit =
-            u32::try_from(size).map_err(|_| ProviderError::LimitExceeded(Limit::OutputBytes))?;
-        let bytes = reader.member(limit)?;
-        if bytes.len() as u64 != size {
-            return Err(ProviderError::Corrupt(
-                "member is shorter than its declared size".into(),
-            ));
-        }
-        Ok(bytes)
-    }
-
-    /// Decodes the whole block under a folder size that ends on a buffer
-    /// boundary beyond its real end. An honest stream ends inside the final
-    /// buffer, which libarchive reports as damage after `aligned` bytes. A
-    /// stream with more than a buffer of surplus fills it instead.
-    fn probe(&self, aligned: u64) -> Result<(), ProviderError> {
-        let total: u64 = self.members.iter().map(|member| member.size).sum();
-        let extra = aligned + BUFFER_BYTES - total;
-        let mut reader = self.reader(extra)?;
-        let mut drained = 0;
-        let result = (|| {
-            for (ordinal, size) in self
-                .members
-                .iter()
-                .map(|member| member.size)
-                .chain([extra])
-                .enumerate()
-            {
-                self.open(&mut reader, ordinal, size)?;
-                reader.drain(size, &mut drained)?;
-            }
-            Ok(())
-        })();
-        probe_outcome(result, drained, aligned)
-    }
+    })();
+    probe_outcome(result, position, aligned)
 }
 
-/// An honest stream ends inside the final buffer, so libarchive fails after
-/// exactly `aligned` bytes; a stream that fills the buffer overproduces.
 fn probe_outcome(
     result: Result<(), ProviderError>,
-    drained: u64,
+    position: u64,
     aligned: u64,
 ) -> Result<(), ProviderError> {
     match result {
         Ok(()) => Err(ProviderError::Corrupt(
-            "compressed stream is longer than its declared size".into(),
+            "decoded block exceeds declared size".into(),
         )),
-        Err(ProviderError::Truncated) if drained == aligned => Ok(()),
+        Err(ProviderError::Truncated) if position == aligned => Ok(()),
         Err(ProviderError::Corrupt(message))
-            if drained == aligned && message == "Damaged 7-Zip archive" =>
+            if position == aligned && message == "Damaged 7-Zip archive" =>
         {
             Ok(())
         }
@@ -356,102 +378,34 @@ fn probe_outcome(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
 
-    fn with_view(check: impl FnOnce(&View)) {
-        let id: &[u8] = EncoderMethod::ID_DEFLATE;
-        let chain = [Coder {
-            id,
-            properties: &[],
-            unpack_size: 7,
-        }];
-        let members = [Member { size: 3, crc: None }, Member { size: 4, crc: None }];
-        // One stored Deflate block holding both members.
-        let packed = [&[1, 7, 0, 0xf8, 0xff][..], b"AAABBBB"].concat();
-        struct Bytes(Vec<u8>);
-        impl lt_format_api::ByteSource for Bytes {
-            fn len(&self) -> Option<u64> {
-                Some(self.0.len() as u64)
-            }
-            fn read_at(
-                &self,
-                offset: u64,
-                buf: &mut [u8],
-            ) -> Result<usize, lt_format_api::ReadError> {
-                let start = usize::try_from(offset).unwrap().min(self.0.len());
-                let count = buf.len().min(self.0.len() - start);
-                buf[..count].copy_from_slice(&self.0[start..start + count]);
-                Ok(count)
-            }
-        }
-        let packed_len = packed.len() as u64;
-        check(&View {
-            source: Arc::new(Mutex::new(Box::new(Bytes(packed)))),
-            budget: Arc::new(AtomicU64::new(1 << 20)),
-            packed_start: 0,
-            packed_len,
-            chain: &chain,
-            members: &members,
-        });
-    }
-
     #[test]
-    fn a_member_must_match_libarchives_header() {
-        with_view(|view| {
-            let mut reader = view.reader(0).unwrap();
-            // The first header is member 0, three bytes long.
-            for (ordinal, size) in [(0, 4), (1, 3)] {
-                let mut reader = view.reader(0).unwrap();
-                assert!(matches!(
-                    view.open(&mut reader, ordinal, size),
-                    Err(ProviderError::Corrupt(ref message)) if message.contains("disagree")
-                ));
-            }
-            view.open(&mut reader, 0, 3).unwrap();
-            let mut drained = 0;
-            // The entry holds three bytes, not five.
-            assert_eq!(reader.drain(5, &mut drained), Err(ProviderError::Truncated));
-            assert_eq!(drained, 3);
-            view.open(&mut reader, 1, 4).unwrap();
-            assert_eq!(reader.member(4).unwrap(), b"BBBB");
-        });
-    }
-
-    #[test]
-    fn the_probe_accepts_only_a_stream_that_ends_where_the_buffer_starts() {
+    fn the_probe_accepts_only_a_stream_that_ends_where_the_final_buffer_starts() {
         let damaged = || ProviderError::Corrupt("Damaged 7-Zip archive".into());
         assert_eq!(probe_outcome(Err(damaged()), 65536, 65536), Ok(()));
         assert_eq!(
             probe_outcome(Err(ProviderError::Truncated), 65536, 65536),
             Ok(())
         );
-        for (result, drained) in [
+        for (result, position) in [
             (Err(damaged()), 100),
             (Err(ProviderError::Truncated), 100),
             (Err(ProviderError::Cancelled), 65536),
-            (Err(ProviderError::Corrupt("7-Zip bad CRC".into())), 65536),
+            (
+                Err(ProviderError::Corrupt("File decompression failed".into())),
+                65536,
+            ),
         ] {
             assert_eq!(
-                probe_outcome(result.clone(), drained, 65536),
+                probe_outcome(result.clone(), position, 65536),
                 result,
-                "{drained}"
+                "{position}"
             );
         }
         assert!(matches!(
             probe_outcome(Ok(()), 70000, 65536),
-            Err(ProviderError::Corrupt(ref message)) if message.contains("longer")
+            Err(ProviderError::Corrupt(ref message)) if message.contains("exceeds declared size")
         ));
-    }
-
-    #[test]
-    fn reads_return_each_member_after_draining_its_predecessors() {
-        with_view(|view| {
-            assert_eq!(view.read(1).unwrap(), b"BBBB");
-            assert_eq!(view.read(0).unwrap(), b"AAA");
-            // The probe accepts a stream that ends inside the final buffer.
-            view.probe(0).unwrap();
-        });
     }
 }

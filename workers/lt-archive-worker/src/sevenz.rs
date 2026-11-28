@@ -118,6 +118,8 @@ impl Seek for ArchiveSource<'_> {
 struct SevenzSession {
     source: SharedSource,
     archive: Archive,
+    /// Where the archive's header starts. Packed streams end before it.
+    header_start: u64,
     cursor: Option<cursor::BlockCursor>,
 }
 
@@ -143,9 +145,18 @@ impl SevenzSession {
         {
             return Err(ProviderError::LimitExceeded(Limit::Memory));
         }
+        // The start header's next-header offset, which the parser keeps to itself.
+        let mut offset = [0; 8];
+        if source.read_at(12, &mut offset)? != offset.len() {
+            return Err(ProviderError::Truncated);
+        }
+        let header_start = u64::from_le_bytes(offset)
+            .checked_add(member_codec::SIGNATURE_HEADER_BYTES)
+            .ok_or_else(|| ProviderError::Corrupt("header offset is out of range".into()))?;
         Ok(Self {
             source: Arc::new(Mutex::new(source)),
             archive,
+            header_start,
             cursor: None,
         })
     }
@@ -300,8 +311,11 @@ impl SevenzSession {
             Err(ProviderError::Unsupported) => {
                 drop(source);
                 return fallback::read_member(
-                    &self.source,
-                    &self.archive,
+                    fallback::Source {
+                        source: &self.source,
+                        archive: &self.archive,
+                        header_start: self.header_start,
+                    },
                     block,
                     index,
                     size,
@@ -1140,7 +1154,6 @@ mod tests {
     const BCJ2_LZMA2: &[u8] = include_bytes!("../tests/fixtures/bcj2-lzma2.7z");
     const BCJ_LARGE: &[u8] = include_bytes!("../tests/fixtures/bcj-lzma2-large-dictionary.7z");
     const ENCRYPTED: &[u8] = include_bytes!("../tests/fixtures/encrypted-data.7z");
-    const PPMD_LARGE: &[u8] = include_bytes!("../tests/fixtures/ppmd-large-model.7z");
 
     fn session(bytes: &'static [u8]) -> (SevenzSession, Arc<AtomicU64>) {
         let source = CountedSource::new(bytes);
@@ -1156,11 +1169,13 @@ mod tests {
         }
     }
 
+    /// The work a fallback read of a small block charges: every coder's
+    /// output, once for the probe and once for the read.
     fn block_work_bytes(session: &SevenzSession, block: usize) -> u64 {
         let folder = &session.archive.blocks[block];
-        (0..folder.coders.len())
+        2 * (0..folder.coders.len())
             .map(|index| folder.get_unpack_size_at_index(index))
-            .sum()
+            .sum::<u64>()
     }
 
     fn coder_with(archive: &'static [u8], method: &[u8]) -> Coder {
@@ -1256,9 +1271,11 @@ mod tests {
                 session.read_block_member(block, 3, SECOND.len(), work, MAX_MEMBER_READ_BYTES),
                 Ok(SECOND.to_vec())
             );
-            // The probe and the read each fetch the packed stream once.
-            let packed = session.archive.pack_sizes()[block];
-            assert!((packed..=2 * packed).contains(&(bytes_read.load(Ordering::Relaxed) - before)));
+            // The packed stream is fetched once and held for both passes.
+            assert_eq!(
+                bytes_read.load(Ordering::Relaxed) - before,
+                session.archive.pack_sizes()[block]
+            );
         }
     }
 
@@ -1315,18 +1332,12 @@ mod tests {
         );
         assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
 
-        // The same coders swapped in for the main coder of other blocks.
+        // The same coder swapped in for the main coder of another block.
         let lzma2 = coder_with(BCJ_LARGE, EncoderMethod::ID_LZMA2);
-        let ppmd = coder_with(PPMD_LARGE, EncoderMethod::ID_PPMD);
-        for (bytes, token, block, main, coder) in [
-            (DELTA_LZMA2, 2, 0, 0, &lzma2),
-            (BCJ_LZMA2, 2, 0, 0, &lzma2),
-            (BCJ_LZMA2, 2, 0, 0, &ppmd),
-            (DEFLATE, 3, 1, 0, &ppmd),
-        ] {
+        for (bytes, token, block) in [(DELTA_LZMA2, 2, 0), (BCJ_LZMA2, 2, 0)] {
             let (mut session, bytes_read) = session(bytes);
             let open_read_bytes = bytes_read.load(Ordering::Relaxed);
-            session.archive.blocks[block].coders[main] = coder.clone();
+            session.archive.blocks[block].coders[0] = lzma2.clone();
             assert_eq!(
                 session.read_member(token, READ_CHUNK),
                 Err(ProviderError::LimitExceeded(Limit::Memory))
@@ -1338,6 +1349,7 @@ mod tests {
     #[test]
     fn chains_libarchive_may_not_bound_never_reach_it() {
         let deflate = coder_with(DEFLATE, EncoderMethod::ID_DEFLATE);
+        let delta = coder_with(DELTA_LZMA2, EncoderMethod::ID_DELTA);
         let ppmd = coder_with(
             include_bytes!("../tests/fixtures/ppmd.7z"),
             EncoderMethod::ID_PPMD,
@@ -1367,6 +1379,24 @@ mod tests {
                 BCJ_LZMA2,
                 1,
                 Box::new(|coders: &mut Vec<Coder>| coders.swap(0, 1)),
+            ),
+            (
+                "a branch filter behind Deflate",
+                BCJ_LZMA2,
+                1,
+                Box::new(|coders: &mut Vec<Coder>| coders[0] = deflate.clone()),
+            ),
+            (
+                "a lone filter",
+                DEFLATE,
+                1,
+                Box::new(|coders: &mut Vec<Coder>| coders[0] = delta.clone()),
+            ),
+            (
+                "two compressors",
+                DELTA_LZMA2,
+                0,
+                Box::new(|coders: &mut Vec<Coder>| coders[1] = deflate.clone()),
             ),
             (
                 "a coder outside the chain",
@@ -1498,11 +1528,11 @@ mod tests {
             session.read_block_member(0, 4, 3, work, MAX_MEMBER_READ_BYTES),
             Err(ProviderError::Corrupt(ref message)) if message.contains("disagrees")
         ));
-        // libarchive checks each member against the index's checksum.
+        // Each member is checked against the index's checksum.
         session.archive.files[4].crc ^= 1;
         assert!(matches!(
             session.read_block_member(0, 4, 4, work, MAX_MEMBER_READ_BYTES),
-            Err(ProviderError::Corrupt(ref message)) if message.contains("bad CRC")
+            Err(ProviderError::Corrupt(ref message)) if message.contains("Checksum")
         ));
         session.archive.files[4].has_crc = false;
         assert_eq!(
@@ -1629,7 +1659,7 @@ mod tests {
                 matches!(
                     session.read_member(0, READ_CHUNK),
                     Err(ProviderError::Corrupt(ref message))
-                        if message.contains("longer than its declared size")
+                        if message.contains("exceeds declared size")
                 ),
                 "{:?}",
                 session.read_member(0, READ_CHUNK)
@@ -1655,7 +1685,7 @@ mod tests {
             assert!(matches!(
                 session.read_member(1, 1 << 20),
                 Err(ProviderError::Corrupt(ref message))
-                    if message.contains("longer than its declared size")
+                    if message.contains("exceeds declared size")
             ));
         }
     }
@@ -1681,16 +1711,13 @@ mod tests {
         packed: &[u8],
         size: u64,
     ) -> Result<Vec<u8>, ProviderError> {
-        let source: SharedSource = Arc::new(Mutex::new(Box::new(owned(packed.to_vec()))));
-        let members = [envelope::Member { size, crc: None }];
-        let envelope = envelope::Envelope::new(coders, packed.len() as u64, &members, 0);
+        let envelope = envelope::Envelope::new(coders, packed.len() as u64, &[size], 0);
         let source = envelope::EnvelopeSource::new(
-            source,
-            Arc::new(AtomicU64::new(1 << 20)),
-            0,
+            envelope::Packed::Memory(packed.into()),
             packed.len() as u64,
             envelope,
-        );
+        )
+        .unwrap();
         let mut reader =
             crate::libarchive::Reader::new(Box::new(source), crate::libarchive::Format::SevenZip);
         reader.restart()?;
@@ -1732,10 +1759,129 @@ mod tests {
                     "Lzma library error: Invalid options".into(),
                 )),
             ),
+            (
+                vec![id(deflate, &[]), id(&[4, 2, 2], &[])],
+                &stored[..],
+                Err(ProviderError::Unsupported),
+            ),
             (vec![id(deflate, &[])], &stored[..], Ok(b"abcd".to_vec())),
             (vec![id(&[0x21], &[12])], &lzma2[..], Ok(b"abcd".to_vec())),
         ] {
             assert_eq!(read_envelope(&coders, packed, 4), expected);
+        }
+    }
+
+    const ARM64: &[u8] = include_bytes!("../tests/fixtures/arm64-lzma2.7z");
+    const ARM64_OFFSET: &[u8] = include_bytes!("../tests/fixtures/arm64-offset-lzma2.7z");
+
+    #[test]
+    fn branch_filters_with_a_start_offset_are_not_decoded() {
+        // libarchive ignores the offset, so it would return the wrong bytes.
+        let (mut plain, _) = session(ARM64);
+        assert_eq!(plain.read_member(0, READ_CHUNK).unwrap(), b"leafturn");
+        let (mut offset, bytes_read) = session(ARM64_OFFSET);
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        assert_eq!(
+            offset.read_member(0, READ_CHUNK),
+            Err(ProviderError::Unsupported)
+        );
+        assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+    }
+
+    #[test]
+    fn only_coders_with_one_stream_each_way_form_a_chain() {
+        assert!(fallback::has_one_stream_each_way(&coder_with(
+            DEFLATE,
+            EncoderMethod::ID_DEFLATE
+        )));
+        let bcj2 = coder_with(
+            include_bytes!("../tests/fixtures/bcj2-lzma.7z"),
+            EncoderMethod::ID_BCJ2,
+        );
+        assert!(!fallback::has_one_stream_each_way(&bcj2));
+    }
+
+    #[test]
+    fn unaligned_solid_members_are_each_read_in_full() {
+        use test_archive::{Chain, Folder, archive, file};
+
+        // Members that do not end on a buffer boundary, one of them a buffer long.
+        let (first, second, third) = (vec![0; 1], vec![0; 65_536], vec![0; 3]);
+        for chain in [Chain::Deflate, Chain::Lzma2Bcj, Chain::Lzma2Delta] {
+            let (bytes, _) = archive(
+                &[file("a", &first), file("b", &second), file("c", &third)],
+                &[Folder::new(chain, 3)],
+            );
+            let mut session = SevenzSession::open(Box::new(owned(bytes))).unwrap();
+            for (token, expected) in [
+                (0, &first),
+                (1, &second),
+                (2, &third),
+                (1, &second),
+                (0, &first),
+            ] {
+                assert_eq!(&session.read_member(token, 1 << 20).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn checksums_are_verified_by_the_worker_even_for_empty_members_and_whole_blocks() {
+        use test_archive::{Chain, Folder, Kind, Spec, archive, file};
+
+        let specs = [
+            file("a", b"AAA"),
+            Spec {
+                name: "z",
+                kind: Kind::Zero,
+            },
+            file("b", b"BBBB"),
+        ];
+        let (bytes, _) = archive(&specs, &[Folder::new(Chain::Deflate, 3)]);
+        let mut session = SevenzSession::open(Box::new(owned(bytes))).unwrap();
+        assert_eq!(session.archive.files[1].size(), 0);
+        assert!(session.archive.files[1].has_stream());
+        let bad = |result: Result<Vec<u8>, ProviderError>| matches!(result, Err(ProviderError::Corrupt(ref message)) if message.contains("Checksum"));
+
+        // An empty member's checksum is that of no bytes.
+        session.archive.files[1].has_crc = true;
+        session.archive.files[1].crc = 0;
+        assert_eq!(session.read_member(1, READ_CHUNK), Ok(Vec::new()));
+        session.archive.files[1].crc = 1;
+        assert!(bad(session.read_member(1, READ_CHUNK)));
+        session.archive.files[1].has_crc = false;
+
+        // A block checksum alone covers the block once its last member is read.
+        for file in &mut session.archive.files {
+            file.has_crc = false;
+        }
+        let block = &mut session.archive.blocks[0];
+        block.has_crc = true;
+        block.crc = u64::from(crc32fast::hash(b"AAABBBB"));
+        assert_eq!(session.read_member(2, READ_CHUNK).unwrap(), b"BBBB");
+        session.archive.blocks[0].crc ^= 1;
+        assert!(bad(session.read_member(2, READ_CHUNK)));
+        // Earlier members never reach the end of the block.
+        assert_eq!(session.read_member(0, READ_CHUNK).unwrap(), b"AAA");
+    }
+
+    #[test]
+    fn a_packed_range_outside_its_archive_is_refused_before_libarchive_reads() {
+        use test_archive::{Chain, Folder, archive, file};
+
+        for claimed in [1 << 20, u64::MAX / 4] {
+            let mut folder = Folder::new(Chain::Deflate, 1);
+            folder.claimed_extra = claimed;
+            let (bytes, _) = archive(&[file("a", b"AAA")], &[folder]);
+            let source = owned(bytes);
+            let bytes_read = Arc::clone(&source.bytes_read);
+            let mut session = SevenzSession::open(Box::new(source)).unwrap();
+            let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+            assert!(matches!(
+                session.read_member(0, READ_CHUNK),
+                Err(ProviderError::Corrupt(ref message)) if message.contains("outside its archive")
+            ));
+            assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
         }
     }
 }

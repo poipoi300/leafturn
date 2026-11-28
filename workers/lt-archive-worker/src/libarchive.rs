@@ -137,7 +137,7 @@ fn sevenzip_error(message: String) -> ProviderError {
         || message.starts_with("Unexpected codec ID")
         || message.starts_with("Unsupported")
         || message.contains("codec is unsupported")
-        || message.contains("many filters")
+        || message.contains("not supported")
     {
         ProviderError::Unsupported
     } else {
@@ -320,24 +320,39 @@ impl Reader {
         }
     }
 
-    /// Reads and discards the next `bytes` of the entry, adding what it read
-    /// to `drained` as it goes so a failure still reports its progress.
-    pub fn drain(&mut self, bytes: u64, drained: &mut u64) -> Result<(), ProviderError> {
+    /// Reads exactly the next `bytes` of the entry, handing each chunk to
+    /// `sink`. No chunk crosses a multiple of `boundary` counted from
+    /// `position`, which advances as bytes arrive, so a failure after some
+    /// data never discards bytes that were already copied: the caller knows
+    /// exactly where the stream stopped. An entry that ends early is truncated.
+    pub fn read_exact_with(
+        &mut self,
+        bytes: u64,
+        position: &mut u64,
+        boundary: u64,
+        mut sink: impl FnMut(&[u8]),
+    ) -> Result<(), ProviderError> {
         let mut buffer = vec![0; BLOCK_BYTES];
         let mut remaining = bytes;
         while remaining != 0 {
-            let request = buffer
-                .len()
-                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            let request = remaining
+                .min(boundary - *position % boundary)
+                .min(buffer.len() as u64);
             // SAFETY: the handle is live and the buffer has request writable bytes.
-            let read =
-                unsafe { archive_read_data(self.raw(), buffer.as_mut_ptr().cast(), request) };
-            let count = usize::try_from(read).map_err(|_| self.error())? as u64;
+            let read = unsafe {
+                archive_read_data(
+                    self.raw(),
+                    buffer.as_mut_ptr().cast(),
+                    usize::try_from(request).expect("a chunk fits the buffer"),
+                )
+            };
+            let count = usize::try_from(read).map_err(|_| self.error())?;
             if count == 0 {
                 return Err(ProviderError::Truncated);
             }
-            remaining -= count;
-            *drained += count;
+            sink(&buffer[..count]);
+            remaining -= count as u64;
+            *position += count as u64;
         }
         Ok(())
     }
@@ -463,6 +478,10 @@ mod tests {
             ("DEFLATE codec is unsupported", ProviderError::Unsupported),
             (
                 "The folder is encoded with many filters, but currently not supported",
+                ProviderError::Unsupported,
+            ),
+            (
+                "The file content is compressed twice with chained compressors (Deflate and BZip2), which is not supported",
                 ProviderError::Unsupported,
             ),
             (

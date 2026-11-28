@@ -71,7 +71,7 @@ Path("copy-solid.7z").write_bytes(b"7z\xbc\xaf\x27\x1c\x00\x04" + crc(start) + s
 ### libarchive fallback fixtures
 
 The worker hands Deflate and a filter (BCJ, Delta and similar) beside LZMA2
-to libarchive. `deflate.7z`, `bcj-lzma2.7z` and `delta-lzma2-solid.7z` use the
+to libarchive. Deflate and BZip2 take no filter there. `deflate.7z`, `bcj-lzma2.7z` and `delta-lzma2-solid.7z` use the
 command above with the options in the table. Each chain's members are
 `chapter/頁2.png` and `page 10.png`; the Delta archive is a single solid block.
 
@@ -83,6 +83,17 @@ directory that holds only that image.
 ```sh
 7z a -t7z -mmt=1 -mtm=off -mtc=off -mta=off -m0=BCJ2 -m1=LZMA2 -m2=LZMA -m3=LZMA \
   -mb0:1 -mb0s1:2 -mb0s2:3 -ms=off bcj2-lzma2.7z 'page 10.png'
+```
+
+`arm64-lzma2.7z` and `arm64-offset-lzma2.7z` each hold `page.bin`, the eight
+bytes `leafturn`, behind an ARM64 branch filter and LZMA2. The second sets a
+start offset, which libarchive ignores, so the worker does not decode it. Run
+this in an empty directory that holds only `page.bin`, once without the offset
+and once as shown.
+
+```sh
+7z a -t7z -mmt=1 -mtm=off -mtc=off -mta=off -mhc=off -ms=off -m0=ARM64:4096 -m1=LZMA2 arm64-offset-lzma2.7z page.bin
+7z a -t7z -mmt=1 -mtm=off -mtc=off -mta=off -mhc=off -ms=off -m0=ARM64 -m1=LZMA2 arm64-lzma2.7z page.bin
 ```
 
 `bcj-lzma2-large-dictionary.7z` advertises a 128 MiB LZMA2 dictionary in both

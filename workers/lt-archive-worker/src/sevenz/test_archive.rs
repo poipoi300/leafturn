@@ -10,6 +10,8 @@ pub(super) enum Kind<'a> {
     File(&'a [u8]),
     /// A symbolic link with its target as data.
     Symlink(&'a str),
+    /// A member whose stream is present and empty.
+    Zero,
     Dir,
     Anti,
 }
@@ -43,6 +45,8 @@ pub(super) struct Folder {
     pub garbage: bool,
     /// The LZMA2 dictionary property byte.
     pub dictionary: u8,
+    /// Bytes the header claims for the packed stream beyond what it holds.
+    pub claimed_extra: u64,
 }
 
 impl Folder {
@@ -53,6 +57,7 @@ impl Folder {
             surplus: 0,
             garbage: false,
             dictionary: 12,
+            claimed_extra: 0,
         }
     }
 }
@@ -78,6 +83,7 @@ fn data<'a>(spec: &'a Spec) -> Option<&'a [u8]> {
     match spec.kind {
         Kind::File(data) if !data.is_empty() => Some(data),
         Kind::Symlink(target) => Some(target.as_bytes()),
+        Kind::Zero => Some(&[]),
         _ => None,
     }
 }
@@ -136,7 +142,7 @@ pub(super) fn archive(specs: &[Spec], folders: &[Folder]) -> (Vec<u8>, Vec<Range
         let stream = packed(folder.chain, &unpacked, folder.garbage);
         let start = 32 + body.len() as u64;
         ranges.push(start..start + stream.len() as u64);
-        number(&mut pack_info, stream.len());
+        super::envelope::number(&mut pack_info, stream.len() as u64 + folder.claimed_extra);
         body.extend(stream);
 
         // Coders in decode order, then the bind pair joining them.
