@@ -41,7 +41,7 @@ migration only.
   every run a fresh engine, created on the thread that runs it. The crate
   does not enable `send` or `luau-jit`: a VM never crosses threads, and
   every loop goes through the interpreter's interrupt.
-- **Source only.** The host compiles the reviewed text for every run
+- **Source only.** The runtime compiles the reviewed text for every run
   (`ChunkMode::Text`). Bytecode never comes from a file. A source is at most
   1 MiB, and one that does not compile cannot be loaded or reviewed.
 - **Libraries.** Base, `string`, `table`, `math`, `utf8` and `bit32`. Of the
@@ -66,7 +66,7 @@ migration only.
 | Limit | Default | Enforced by | Ends the run as |
 | --- | --- | --- | --- |
 | Heap | 16 MiB for the whole VM; zero leaves none | mlua's allocator cap (`Lua::set_memory_limit`) | `OutOfMemory` |
-| Wall time | 100 ms, compile included | the interrupt reads a monotonic clock at every safepoint: each call and each loop back-edge | `TimedOut` |
+| Wall time | 100 ms, compile included | the supervised headless host enforces a monotonic deadline for the child and its I/O. The runtime interrupt also checks time at each call and loop back-edge | `TimedOut` |
 | Cancellation | a `CancelToken` any thread may raise | the same interrupt, and again before the commit | `Cancelled` |
 | One batch | 256 operations and 64 KiB of text | the host, as each effect is queued | `BatchLimit` |
 | One dispatch | 64 runs | the host, as it starts each run that one call and the commits after it trigger | later triggers are `Skipped` |
@@ -86,18 +86,45 @@ an unbounded script string. A setting or command name longer than 128 bytes
 names nothing and is refused before it is copied, and an error quotes at
 most 64 bytes of the value it rejects.
 
-The interrupt runs between instructions. Compilation and a single native
-call run without a safepoint, and nothing in the VM bounds how long they
-take: `string.find(s, t, 1, true)` on strings of a few megabytes, well
-inside the heap cap, runs for tens of seconds, and neither the time limit
-nor a `CancelToken` stops it. `ScriptHost::dispatch` runs scripts on the
-caller's thread, so it must not run on the UI thread. A hard deadline over
-native calls, compilation and stalled host calls belongs to the supervisor
-that runs the script worker, which must kill an unresponsive worker before
-third-party scripts are enabled. Qualify the packaged worker's hard timeouts
-and memory recovery on all six target combinations before claiming them;
-mlua's own CI runs Luau only on Linux x86-64, Windows x86-64 and Apple
-silicon.
+The interrupt runs between instructions. Compilation and individual native
+calls can run without a safepoint. `Script::new` and `ScriptHost::dispatch`
+provide the in-process headless API. The caller must keep them off the UI
+thread. The blocking supervised headless API keeps compilation and execution
+in a disposable process.
+
+### Headless worker protocol
+
+With the `lt-script/worker` feature on Unix, the coordinator supplies an
+absolute path to a trusted local `lt-script-worker` executable.
+`ScriptWorker::load` checks syntax in a child and returns source that can be
+reviewed. `ScriptHost::dispatch_supervised` checks the review before taking a
+snapshot, then launches one child for each runnable callback with private
+standard input and output pipes and a cleared environment. Coverage builds
+forward the profiler output setting. The worker processes one request and
+exits.
+
+The internal protocol sends one UTF-8 JSON document per pipe, terminated by
+EOF, with a `version` of 1 and a typed `body`. Requests are capped at 8 MiB,
+including source, metadata, snapshot and arguments. A syntax check carries
+the stem and normalized text. A run carries that text and its SHA-256, the
+approved grants, the book and typed settings snapshot, arguments and limits.
+The child checks the digest and grant subset before compiling the text. It
+returns a typed failure or the ordered operations. Responses are capped at
+512 KiB, with diagnostics clipped to 4 KiB of UTF-8 text.
+
+The parent uses one deadline over startup, request transfer, execution,
+response transfer and validation. It requires a complete response and
+successful child exit, then rechecks the effect types, config membership,
+command arguments, grants and batch limits before any commit. The original
+trigger stays with the parent. Cancellation or deadline expiry discards the
+result and kills and reaps a running child. Nonblocking pipes keep a stalled
+peer from holding up deadline checks.
+
+The headless worker relies on the Luau sandbox and a trusted executable.
+OS confinement and process-wide memory limits, a Windows supervisor, reader
+integration and packaged qualification are pending. Qualify hard timeouts
+and memory recovery on all six target combinations before enabling scripts
+in the reader.
 
 ## One run
 

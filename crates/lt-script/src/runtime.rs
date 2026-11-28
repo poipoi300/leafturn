@@ -121,6 +121,7 @@ end
 
 /// Why a run failed. A failed run publishes nothing.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(feature = "worker", derive(serde::Serialize, serde::Deserialize))]
 pub enum ScriptError {
     /// Luau raised an error the script did not handle.
     #[error("{0}")]
@@ -137,11 +138,48 @@ pub enum ScriptError {
     /// The run proposed more operations or text than one batch holds.
     #[error("the script proposed more than one batch holds")]
     BatchLimit,
+    /// The local worker could not return a valid result.
+    #[cfg(all(unix, feature = "worker"))]
+    #[cfg_attr(feature = "worker", serde(skip))]
+    #[error("script worker: {0}")]
+    Worker(String),
+}
+
+pub(crate) enum RunConfig {
+    Local(Arc<Config>),
+    #[cfg(feature = "worker")]
+    Worker(BTreeMap<String, crate::snapshot::OwnedSetting>),
+}
+
+impl RunConfig {
+    fn read(&self, path: &str) -> Option<Scalar> {
+        match self {
+            Self::Local(config) => config.get(path).map(Setting::value),
+            #[cfg(feature = "worker")]
+            Self::Worker(config) => config.get(path).map(crate::snapshot::OwnedSetting::value),
+        }
+    }
+
+    fn setting_type(&self, path: &str) -> Option<SettingType<'_>> {
+        match self {
+            Self::Local(config) => config.get(path).map(SettingType::from),
+            #[cfg(feature = "worker")]
+            Self::Worker(config) => config.get(path).map(SettingType::from),
+        }
+    }
+
+    fn is_section(&self, path: &str) -> bool {
+        match self {
+            Self::Local(config) => config.is_section(path),
+            #[cfg(feature = "worker")]
+            Self::Worker(config) => crate::snapshot::is_section(config, path),
+        }
+    }
 }
 
 /// Everything the facade reads and writes during one run.
 struct RunState {
-    config: Arc<Config>,
+    config: RunConfig,
     grants: BTreeSet<Grant>,
     limits: Limits,
     overlay: BTreeMap<String, Scalar>,
@@ -172,15 +210,7 @@ impl RunState {
 
     /// Queues one effect, or ends the run when the batch is full.
     fn record(&mut self, operation: Operation) -> mlua::Result<()> {
-        let text = match &operation {
-            Operation::SetConfig {
-                value: Scalar::Text(text),
-                ..
-            }
-            | Operation::Message(text)
-            | Operation::Toast(text) => text.len(),
-            Operation::SetConfig { .. } | Operation::Execute(_) => 0,
-        };
+        let text = operation.text_bytes();
         if self.operations.len() >= self.limits.operations || text > self.limits.text - self.text {
             return Err(self.trip(ScriptError::BatchLimit));
         }
@@ -194,12 +224,12 @@ impl RunState {
         self.overlay
             .get(path)
             .cloned()
-            .or_else(|| self.config.get(path).map(Setting::value))
+            .or_else(|| self.config.read(path))
     }
 
     fn write(&mut self, path: String, value: &Value) -> mlua::Result<()> {
         self.require(Grant::Config, &format!("Changing nv.Config.{path}"))?;
-        let Some(setting) = self.config.get(&path) else {
+        let Some(setting) = self.config.setting_type(&path) else {
             let what = if self.config.is_section(&path) {
                 "a section, not a setting"
             } else {
@@ -207,10 +237,10 @@ impl RunState {
             };
             return Err(Error::runtime(format!("nv.Config.{path} is {what}")));
         };
-        let scalar = accept(setting, value).ok_or_else(|| {
+        let scalar = setting.accept(value).ok_or_else(|| {
             Error::runtime(format!(
                 "nv.Config.{path} takes {}, not {}",
-                expected(setting),
+                setting.expected(),
                 describe(value)
             ))
         })?;
@@ -243,13 +273,33 @@ pub(crate) fn run(
     limits: &Limits,
     cancel: &CancelToken,
 ) -> Result<Vec<Operation>, ScriptError> {
+    run_with_config(
+        script,
+        grants,
+        snapshot.book,
+        RunConfig::Local(snapshot.config),
+        args,
+        limits,
+        cancel,
+    )
+}
+
+pub(crate) fn run_with_config(
+    script: &Script,
+    grants: &BTreeSet<Grant>,
+    book: Option<Book>,
+    config: RunConfig,
+    args: &[Scalar],
+    limits: &Limits,
+    cancel: &CancelToken,
+) -> Result<Vec<Operation>, ScriptError> {
     // mlua reads a zero heap limit as no limit.
     if limits.memory == 0 {
         return Err(ScriptError::OutOfMemory);
     }
     let deadline = Instant::now().checked_add(limits.time);
     let state = Rc::new(RefCell::new(RunState {
-        config: snapshot.config,
+        config,
         grants: grants.clone(),
         limits: *limits,
         overlay: BTreeMap::new(),
@@ -257,9 +307,13 @@ pub(crate) fn run(
         text: 0,
         abort: None,
     }));
-    let lua = sandbox(&state, snapshot.book, args)
-        .and_then(|lua| lua.set_memory_limit(limits.memory).map(|_| lua))
-        .map_err(|error| ScriptError::Runtime(error.to_string()))?;
+    let lua = sandbox(&state, book, args, limits.memory).map_err(|error| {
+        if exhausted(&error) {
+            ScriptError::OutOfMemory
+        } else {
+            ScriptError::Runtime(error.to_string())
+        }
+    })?;
     let (watch, cancel) = (Rc::clone(&state), cancel.clone());
     lua.set_interrupt(move |_| {
         let abort = if cancel.is_cancelled() {
@@ -289,11 +343,22 @@ pub(crate) fn run(
 }
 
 /// A VM with only the kept globals and `nv`, its globals read-only.
-fn sandbox(state: &Shared, book: Option<Book>, args: &[Scalar]) -> mlua::Result<Lua> {
+fn sandbox(
+    state: &Shared,
+    book: Option<Book>,
+    args: &[Scalar],
+    memory: usize,
+) -> mlua::Result<Lua> {
     let lua = Lua::new_with(
         StdLib::BIT | StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::UTF8,
         LuaOptions::new(),
     )?;
+    if lua.used_memory() > memory {
+        return Err(Error::MemoryError(
+            "initial VM exceeds heap limit".to_owned(),
+        ));
+    }
+    lua.set_memory_limit(memory)?;
     let globals = lua.globals();
     let mut removed = Vec::new();
     for pair in globals.pairs::<mlua::LuaString, Value>() {
@@ -374,29 +439,91 @@ fn scalar_value(lua: &Lua, scalar: &Scalar) -> mlua::Result<Value> {
     })
 }
 
-/// A Luau value as the setting stores it, if the setting takes it.
-fn accept(setting: &Setting, value: &Value) -> Option<Scalar> {
-    Some(match (setting, value) {
-        (Setting::Bool(_), Value::Boolean(value)) => Scalar::Bool(*value),
-        (Setting::Number(_), Value::Integer(value)) => Scalar::Number(*value as f64),
-        (Setting::Number(_), Value::Number(value)) if value.is_finite() => Scalar::Number(*value),
-        (Setting::Integer(_), Value::Integer(value)) => Scalar::Integer(*value),
-        (Setting::Text(_), Value::String(text)) => Scalar::Text(text.to_str().ok()?.to_owned()),
-        (Setting::Enum { members, .. }, Value::String(text)) => {
-            let text = text.to_str().ok()?;
-            Scalar::Text((*members.iter().find(|member| **member == &*text)?).to_owned())
-        }
-        _ => return None,
-    })
+pub(crate) enum SettingType<'a> {
+    Bool,
+    Number,
+    Integer,
+    Text,
+    Enum(&'a [&'static str]),
+    #[cfg(feature = "worker")]
+    WorkerEnum(&'a [String]),
 }
 
-fn expected(setting: &Setting) -> String {
-    match setting {
-        Setting::Bool(_) => "a boolean".to_owned(),
-        Setting::Number(_) => "a finite number".to_owned(),
-        Setting::Integer(_) => "a whole number".to_owned(),
-        Setting::Text(_) => "UTF-8 text".to_owned(),
-        Setting::Enum { members, .. } => format!("one of {}", members.join(", ")),
+impl<'a> From<&'a Setting> for SettingType<'a> {
+    fn from(setting: &'a Setting) -> Self {
+        match setting {
+            Setting::Bool(_) => Self::Bool,
+            Setting::Number(_) => Self::Number,
+            Setting::Integer(_) => Self::Integer,
+            Setting::Text(_) => Self::Text,
+            Setting::Enum { members, .. } => Self::Enum(members),
+        }
+    }
+}
+
+#[cfg(feature = "worker")]
+impl<'a> From<&'a crate::snapshot::OwnedSetting> for SettingType<'a> {
+    fn from(setting: &'a crate::snapshot::OwnedSetting) -> Self {
+        use crate::snapshot::OwnedSetting;
+        match setting {
+            OwnedSetting::Bool(_) => Self::Bool,
+            OwnedSetting::Number(_) => Self::Number,
+            OwnedSetting::Integer(_) => Self::Integer,
+            OwnedSetting::Text(_) => Self::Text,
+            OwnedSetting::Enum { members, .. } => Self::WorkerEnum(members),
+        }
+    }
+}
+
+impl SettingType<'_> {
+    /// A Luau value as the setting stores it, if the setting takes it.
+    fn accept(&self, value: &Value) -> Option<Scalar> {
+        Some(match (self, value) {
+            (Self::Bool, Value::Boolean(value)) => Scalar::Bool(*value),
+            (Self::Number, Value::Integer(value)) => Scalar::Number(*value as f64),
+            (Self::Number, Value::Number(value)) if value.is_finite() => Scalar::Number(*value),
+            (Self::Integer, Value::Integer(value)) => Scalar::Integer(*value),
+            (_, Value::String(text)) => {
+                let text = text.to_str().ok()?;
+                if !self.accepts_text(&text) {
+                    return None;
+                }
+                Scalar::Text(text.to_owned())
+            }
+            _ => return None,
+        })
+    }
+
+    fn accepts_text(&self, text: &str) -> bool {
+        match self {
+            Self::Text => true,
+            Self::Enum(members) => members.contains(&text),
+            #[cfg(feature = "worker")]
+            Self::WorkerEnum(members) => members.iter().any(|member| member == text),
+            _ => false,
+        }
+    }
+
+    #[cfg(all(unix, feature = "worker"))]
+    pub(crate) fn accepts_scalar(&self, value: &Scalar) -> bool {
+        match (self, value) {
+            (Self::Bool, Scalar::Bool(_)) | (Self::Integer, Scalar::Integer(_)) => true,
+            (Self::Number, Scalar::Number(value)) => value.is_finite(),
+            (_, Scalar::Text(text)) => self.accepts_text(text),
+            _ => false,
+        }
+    }
+
+    fn expected(&self) -> String {
+        match self {
+            Self::Bool => "a boolean".into(),
+            Self::Number => "a finite number".into(),
+            Self::Integer => "a whole number".into(),
+            Self::Text => "UTF-8 text".into(),
+            Self::Enum(members) => format!("one of {}", members.join(", ")),
+            #[cfg(feature = "worker")]
+            Self::WorkerEnum(members) => format!("one of {}", members.join(", ")),
+        }
     }
 }
 

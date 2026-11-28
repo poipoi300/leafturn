@@ -10,6 +10,8 @@ mod binding;
 #[cfg(feature = "runtime")]
 mod structured;
 
+#[cfg(all(unix, feature = "worker"))]
+pub(crate) use binding::valid_script_argument;
 #[cfg(feature = "runtime")]
 pub use binding::{
     CommandBinding, CommandParameter, ExecuteParameter, ParameterField, ParameterFieldType,

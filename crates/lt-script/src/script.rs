@@ -59,11 +59,19 @@ impl Script {
     /// Luau does not parse, is not part of the text. The source must
     /// compile; it is compiled again, from this text, for every run.
     pub fn new(stem: impl Into<String>, source: impl Into<String>) -> Result<Self, LoadError> {
-        let stem = stem.into();
-        let mut source = source.into();
+        let script = Self::prepare(stem.into(), source.into())?;
+        script.check_syntax().map_err(LoadError::Syntax)?;
+        Ok(script)
+    }
+
+    pub(crate) fn prepare(stem: String, mut source: String) -> Result<Self, LoadError> {
         if source.starts_with('\u{feff}') {
             source.drain(..'\u{feff}'.len_utf8());
         }
+        Self::from_text(stem, source)
+    }
+
+    pub(crate) fn from_text(stem: String, source: String) -> Result<Self, LoadError> {
         let Ok(event) = script_event(&stem) else {
             return Err(LoadError::InvalidStem(stem));
         };
@@ -78,9 +86,6 @@ impl Script {
             )));
         }
         let header = parse_header(&source)?;
-        crate::runtime::compiler()
-            .compile(&source)
-            .map_err(|error| LoadError::Syntax(error.to_string()))?;
         let digest = Sha256::digest(source.as_bytes()).into();
         Ok(Self {
             stem,
@@ -89,6 +94,18 @@ impl Script {
             header,
             digest,
         })
+    }
+
+    pub(crate) fn check_syntax(&self) -> Result<(), String> {
+        crate::runtime::compiler()
+            .compile(&self.source)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) const fn digest(&self) -> [u8; 32] {
+        self.digest
     }
 
     /// The file stem, which names the script's command.

@@ -14,6 +14,12 @@ mod runtime;
 mod script;
 #[cfg(feature = "runtime")]
 mod snapshot;
+#[cfg(feature = "worker")]
+#[doc(hidden)]
+pub mod worker;
+
+#[cfg(all(unix, feature = "worker"))]
+pub use worker::{ScriptWorker, WorkerLoadError};
 
 #[cfg(feature = "runtime")]
 pub use command::{

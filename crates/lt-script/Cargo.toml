@@ -8,6 +8,7 @@ publish.workspace = true
 [features]
 default = ["runtime"]
 runtime = ["dep:mlua", "dep:sha2", "dep:thiserror"]
+worker = ["runtime", "dep:rustix", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 lt-command = { version = "0.1.0", path = "../lt-command" }
@@ -16,11 +17,24 @@ lt-core.workspace = true
 # interrupt, and no `send`, so a VM stays on the thread that runs its script.
 mlua = { version = "0.12.3", features = ["luau"], optional = true }
 sha2 = { version = "0.11.1", optional = true }
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
 thiserror = { version = "2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["event", "fs", "process"], optional = true }
+
+[[bin]]
+name = "lt-script-worker"
+required-features = ["worker"]
 
 [[test]]
 name = "scripts"
 required-features = ["runtime"]
+
+[[test]]
+name = "supervised"
+required-features = ["worker"]
 
 [lints]
 workspace = true
