@@ -2391,30 +2391,39 @@ fn a_paint_is_read_as_svgtypes_parses_one() {
 }
 
 #[test]
-fn a_paint_a_use_converts_first_is_collected_once_a_shape_holds_it() {
-    let filters = |body: &str| {
+fn what_a_use_converts_for_its_own_paint_is_counted_whole() {
+    let surveyed = |body: &str| {
         let text = document(&format!(
-            r##"<defs><pattern id="p"><rect filter="invert(1)"/></pattern><g id="e"/></defs>{body}"##
+            r##"<defs><pattern id="q"><rect filter="invert(1)"/></pattern><pattern id="p"><rect fill="url(#q)"/></pattern><g id="e"/></defs>{body}"##
         ));
         let document = parsed(&text);
         let mut survey = surveying(&document);
-        survey
+        let bytes = survey
             .element(document.root_element(), Inherited::default(), 0)
             .unwrap();
-        survey.built[Collected::Filter as usize]
+        (bytes, survey.built[Collected::Filter as usize])
     };
-    assert_eq!(filters(r##"<use href="#e" fill="url(#p)"/>"##), 0);
-    assert_eq!(filters(r##"<rect fill="url(#p)"/>"##), 1);
+    let filters = |body: &str| surveyed(body).1;
+    // What it builds is counted once, however it comes to be held.
+    assert_eq!(filters(r##"<use href="#e" fill="url(#p)"/>"##), 1);
+    assert_eq!(filters(r##"<rect fill="url(#q)"/>"##), 1);
     assert_eq!(
-        filters(r##"<use href="#e" fill="url(#p)"/><rect fill="url(#p)"/>"##),
+        filters(r##"<use href="#e" fill="url(#p)"/><rect fill="url(#q)"/>"##),
         1
     );
+    // usvg may convert it again for each `use`, so each holds it whole.
+    let once = surveyed(r##"<use href="#e" fill="url(#p)"/>"##).0;
+    let twice = surveyed(r##"<use href="#e" fill="url(#p)"/><use href="#e" fill="url(#p)"/>"##).0;
+    let painted = surveyed(r##"<use href="#e" fill="url(#p)"/><use href="#e"/>"##).0;
+    let plain = surveyed(r##"<use href="#e"/>"##).0;
+    assert!(once > plain);
+    assert_eq!(twice - painted, once - plain);
 }
 
 #[test]
 fn overflow_inherits_from_the_parent_and_is_read_as_written() {
     let text = document(
-        r#"<g overflow="visible"><svg id="a" overflow="inherit"/></g><g overflow="hidden"><svg id="b" overflow="inherit"/></g><g><svg id="c" overflow="inherit"/></g><svg id="d" overflow=" visible"/><svg id="e"/>"#,
+        r#"<style>.i { overflow: hidden !important }</style><g overflow="visible"><svg id="a" overflow="inherit"/></g><g overflow="hidden"><svg id="b" overflow="inherit"/></g><g><svg id="c" overflow="inherit"/></g><svg id="d" overflow=" visible"/><svg id="e"/><g class="i"><svg id="f" style="overflow: inherit; overflow: visible"/></g>"#,
     );
     let document = parsed(&text);
     let mut survey = surveying(&document);
@@ -2423,13 +2432,15 @@ fn overflow_inherits_from_the_parent_and_is_read_as_written() {
             .descendants()
             .find(|node| node.attribute("id") == Some(id))
             .unwrap();
-        survey.overflow(node).unwrap()
+        survey.context(node).unwrap().local[OVERFLOW_SLOT].map(|(value, _)| value.0)
     };
     assert_eq!(overflow("a"), Some("visible"));
     assert_eq!(overflow("b"), Some("hidden"));
     assert_eq!(overflow("c"), Some("visible"));
     assert_eq!(overflow("d"), Some(" visible"));
     assert_eq!(overflow("e"), None);
+    // An `!important` value copied stands over a later declaration.
+    assert_eq!(overflow("f"), Some("hidden"));
 }
 
 #[test]
@@ -2451,4 +2462,92 @@ fn data_urls_and_sliced_aspects_are_read_as_usvg_reads_them() {
     assert!(!sliced("b"));
     assert!(data_url(node("c")).is_none());
     assert!(!sliced("c"));
+}
+
+#[test]
+fn a_use_converts_its_own_mask_and_filter_with_its_own_paints() {
+    // The extra a `use` filled with a pattern of two rects takes when its
+    // mask, or what its filter's image names, paints with `context-fill`.
+    let extra = |own: &str| {
+        let priced = |paint: &str| {
+            price_of(&format!(
+                r##"<defs><pattern id="p"><rect/><rect/></pattern><mask id="m"><rect fill="{paint}"/></mask><rect id="k" fill="{paint}"/><filter id="f"><feImage href="#k"/></filter><g id="e"/></defs><use href="#e" fill="url(#p)" {own}/>"##
+            ))
+            .unwrap()
+        };
+        priced("context-fill") - priced("none")
+    };
+    assert_eq!(extra(r##"mask="url(#m)""##), elements(2));
+    assert!(extra(r##"filter="url(#f)""##) >= elements(2));
+}
+
+#[test]
+fn a_use_size_reaches_every_svg_within() {
+    let text = r##"<svg xmlns="http://www.w3.org/2000/svg"><svg id="b" viewBox="0 0 12 12"><svg id="c" viewBox="0 0 12 12"/></svg></svg>"##;
+    let document = parsed(text);
+    let find = |id: &str| {
+        document
+            .descendants()
+            .find(|node| node.attribute("id") == Some(id))
+            .unwrap()
+    };
+    let sized = Inherited {
+        sizing: Sizing {
+            given: true,
+            size: [24f32.to_bits(); 2],
+        },
+        ..Inherited::default()
+    };
+    let outer = placed(sized, find("b"), &attributes(find("b")), 16_384.0);
+    assert_eq!(Bound::of(&outer), bound(false, 2.0, 48.0));
+    let inner = placed(outer, find("c"), &attributes(find("c")), 16_384.0);
+    assert_eq!(Bound::of(&inner), bound(false, 4.0, 48.0 + 2.0 * 48.0));
+}
+
+#[test]
+fn a_filter_template_builds_anew_for_every_filter_converting_it() {
+    let clips = |body: &str| {
+        let text = document(&format!(
+            r##"<defs><clipPath id="c" clipPathUnits="objectBoundingBox"><rect/></clipPath><filter id="t"><feImage href="#x"/></filter><filter id="a" href="#t"/><filter id="b" href="#t"/><g id="x" clip-path="url(#c)"><rect/></g></defs>{body}"##
+        ));
+        let document = parsed(&text);
+        let mut survey = surveying(&document);
+        survey
+            .element(document.root_element(), Inherited::default(), 0)
+            .unwrap();
+        survey.built[Collected::ClipPath as usize]
+    };
+    let one = clips(r##"<rect filter="url(#a)"/>"##);
+    assert_eq!(
+        clips(r##"<rect filter="url(#a)"/><rect filter="url(#b)"/>"##),
+        one + 1
+    );
+}
+
+#[test]
+fn only_inherit_as_written_takes_the_parent_paint() {
+    let painted = |fill: &str| {
+        price_of(&format!(
+            r##"<defs><pattern id="p"><rect/><rect/></pattern></defs><g fill="url(#p)"><rect fill="{fill}"/></g>"##
+        ))
+    };
+    assert_eq!(painted(" inherit "), painted("none"));
+    assert!(painted("inherit").unwrap() > painted("none").unwrap());
+}
+
+#[test]
+fn a_merge_reads_only_the_children_usvg_keeps() {
+    let merged = |children: &str| {
+        let text = document(&format!(
+            r##"<filter id="f"><feFlood result="r"/><feMerge>{children}</feMerge></filter>"##
+        ));
+        let document = parsed(&text);
+        let filter = document
+            .descendants()
+            .find(|node| node.has_tag_name("filter"))
+            .unwrap();
+        surveying(&document).primitive_payloads(filter).unwrap()
+    };
+    assert_eq!(merged("<style/><style/><style/>"), merged(""));
+    assert!(merged("<feMergeNode/>") > merged(""));
 }

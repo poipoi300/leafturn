@@ -1987,3 +1987,134 @@ fn namespace_lists_are_held_while_usvg_converts() {
         Err(ProviderError::LimitExceeded(Limit::Memory))
     ));
 }
+
+/// `svg_of` with `body` after a comment that gives the document the most
+/// credit.
+fn padded(body: &str) -> String {
+    svg_of(&format!("<!--{}-->{body}", "x".repeat(14 << 20)))
+}
+
+/// `body` within `depth` nested groups.
+fn deep(depth: usize, body: &str) -> String {
+    format!("{}{body}{}", "<g>".repeat(depth), "</g>".repeat(depth))
+}
+
+/// Asserts `svg` is refused as taking too long, quickly.
+fn refused_in_time(svg: String) {
+    assert_eq!(
+        within(5.0, svg),
+        Some(Err(ProviderError::LimitExceeded(Limit::Deadline)))
+    );
+}
+
+#[test]
+fn a_list_is_priced_for_the_size_a_use_gives() {
+    // A mask converted first at no size kept its price for 100 copies of
+    // an `svg` a `use` sizes, where each of its 1,000 nested viewports is
+    // clipped: 10.9 s.
+    refused_in_time(padded(&format!(
+        r##"<defs><mask id="m">{}</mask><svg id="s"><rect width="1" height="1" mask="url(#m)"/></svg></defs><rect width="1" height="1" mask="url(#m)"/>{}"##,
+        r#"<svg viewBox="0 0 1 1"/>"#.repeat(1000),
+        r##"<use href="#s" width="1" height="1"/>"##.repeat(100)
+    )));
+}
+
+#[test]
+fn stops_with_equal_offsets_are_removed_one_by_one_at_every_conversion() {
+    // A gradient that comes out a color is never cached, and usvg removes
+    // the middle of three equal offsets one by one, moving every stop
+    // after: 80,000 stops for 100 `use` elements took 21.2 s, and 8,000
+    // for 3,000 took 7.5 s.
+    refused_in_time(padded(&format!(
+        r##"<defs><radialGradient id="g" r="0">{}</radialGradient><g id="e"/></defs>{}"##,
+        r#"<stop offset="0"/>"#.repeat(80_000),
+        r##"<use href="#e" fill="url(#g)"/>"##.repeat(100)
+    )));
+    refused_in_time(svg_of(&format!(
+        r##"<defs><radialGradient id="g" r="0">{}</radialGradient><g id="e"/></defs>{}"##,
+        "<stop/>".repeat(8_000),
+        r##"<use href="#e" fill="url(#g)"/>"##.repeat(3_000)
+    )));
+}
+
+#[test]
+fn lengths_in_em_are_resolved_through_every_ancestor() {
+    // usvg finds the font size of every length in `em` through every
+    // ancestor: 2,000 rects 900 groups deep under a dash list of 100 took
+    // 6.7 s, and 150 texts there placed by 2,000 positions each 9.3 s.
+    refused_in_time(svg_of(&deep(
+        900,
+        &format!(
+            r#"<g stroke="red" stroke-dasharray="{}">{}</g>"#,
+            "1em ".repeat(100),
+            r#"<rect width="1" height="1"/>"#.repeat(2000)
+        ),
+    )));
+    refused_in_time(svg_of(&deep(
+        900,
+        &format!(r#"<text x="{}">aaaaaaaaaa</text>"#, "1em ".repeat(2000)).repeat(150),
+    )));
+}
+
+#[test]
+fn baseline_shifts_are_resolved_through_every_ancestor_for_each_text_node() {
+    // For each text node, usvg resolves the font size of every shift in
+    // `em` or a percentage around it within the text through every
+    // ancestor: 2,000 one-glyph chunks under 400 shifted spans, 500 groups
+    // deep, took 21.2 s, and in pixels 1.0 s.
+    let text = |shift: &str| {
+        svg_of(&deep(
+            500,
+            &format!(
+                "<text>{}{}{}</text>",
+                format!(r#"<tspan baseline-shift="{shift}">"#).repeat(400),
+                r#"<tspan x="0">a</tspan>"#.repeat(2000),
+                "</tspan>".repeat(400)
+            ),
+        ))
+    };
+    refused_in_time(text("1em"));
+    assert!(matches!(within(5.0, text("1")), Some(Ok(()))));
+}
+
+#[test]
+fn inherit_is_looked_up_through_every_ancestor_of_every_copy() {
+    // usvg looks an `inherit` up through every ancestor as it builds each
+    // copy: 300 copies, 900 groups deep, of 100 rects inheriting 20
+    // properties each took 13.3 s, the first of them at the top or not.
+    for first in ["", r##"<use href="#t"/>"##] {
+        refused_in_time(padded(&format!(
+            r##"<defs>{}</defs>{first}{}"##,
+            deep(
+                900,
+                &format!(
+                    r#"<g id="t">{}</g>"#,
+                    format!(r#"<rect width="1" height="1" {}/>"#, INHERITS).repeat(100)
+                )
+            ),
+            deep(900, &r##"<use href="#t"/>"##.repeat(300))
+        )));
+    }
+}
+
+#[test]
+fn every_element_looks_up_what_it_inherits_through_every_ancestor() {
+    // 50,000 rects 900 groups deep took 9.4 s.
+    refused_in_time(padded(&deep(
+        900,
+        &r#"<rect width="1" height="1"/>"#.repeat(50_000),
+    )));
+}
+
+/// Twenty presentation attributes declared `inherit`.
+const INHERITS: &str = r#"fill="inherit" stroke="inherit" stroke-width="inherit" opacity="inherit" visibility="inherit" font-size="inherit" font-family="inherit" stroke-linecap="inherit" stroke-linejoin="inherit" stroke-miterlimit="inherit" fill-opacity="inherit" stroke-opacity="inherit" fill-rule="inherit" clip-rule="inherit" color="inherit" display="inherit" letter-spacing="inherit" word-spacing="inherit" text-anchor="inherit" writing-mode="inherit""#;
+
+#[test]
+fn a_pattern_cycle_through_an_inherited_paint_in_a_copy_is_broken() {
+    // The copied rect inherits its fill from the group around the `use`,
+    // within the pattern, which usvg's pass reads there and breaks.
+    let svg = svg_of(
+        r##"<defs><g fill="red"><rect id="r" fill="inherit"/></g><pattern id="p"><g fill="url(#p)"><use href="#r"/></g></pattern></defs><rect fill="url(#p)"/>"##,
+    );
+    assert_eq!(within(3.0, svg), Some(Ok(())));
+}

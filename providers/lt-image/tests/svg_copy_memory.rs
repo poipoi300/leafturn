@@ -702,3 +702,102 @@ fn text_paints_are_copied_for_every_span_and_decoration() {
         SvgFonts::System,
     );
 }
+
+/// `count` rects of one unit, each with `attributes`.
+fn rects(count: usize, attributes: &str) -> String {
+    format!(r#"<rect width="1" height="1" {attributes}/>"#).repeat(count)
+}
+
+/// A `use` converts its own fill with the state around it, so a pattern
+/// it names, within a marker, paints `context-fill` with the marked
+/// shape's pattern, which usvg caches with it: 1,200 rects copying one of
+/// 400 through a `use` of an empty group held 155.7 MB against a credit of
+/// 17.3 MB.
+#[test]
+fn a_use_converts_its_own_paint_for_the_paints_around_it() {
+    refused_within_credit(
+        "marker",
+        svg_of(&format!(
+            r##"<defs><pattern id="outer" width="1" height="1">{}</pattern><pattern id="inner" width="1" height="1">{}</pattern><g id="empty"/><marker id="m"><use href="#empty" fill="url(#inner)"/></marker></defs><path fill="url(#outer)" marker-mid="url(#m)" d="M0 0 L1 1 L2 0"/>"##,
+            rects(400, ""),
+            rects(1200, r#"fill="context-fill""#)
+        )),
+    );
+}
+
+/// usvg caches only a paint server it converts, so a pattern that comes
+/// out empty is converted again for every `use` that names it, leaving
+/// another copy of each bounding-box filter within in its cache: 300
+/// `use` elements of a pattern whose masked group holds a filter of 400
+/// primitives held 46.2 MB against a credit of 16.9 MB.
+#[test]
+fn a_paint_server_usvg_does_not_cache_is_converted_for_every_use() {
+    refused_within_credit(
+        "uncached",
+        svg_of(&format!(
+            r##"<defs><filter id="big">{}</filter><mask id="m"/><pattern id="p" width="1" height="1"><g mask="url(#m)"><rect width="1" height="1" filter="url(#big)"/></g></pattern><g id="e"/></defs>{}"##,
+            "<feFlood/>".repeat(400),
+            r##"<use href="#e" fill="url(#p)"/>"##.repeat(300)
+        )),
+    );
+}
+
+/// usvg caches a pattern with the paint `context-fill` took the first time
+/// it converted it, within a `use`, and copies that with it wherever it is
+/// used again: 50 rects outside painting with a pattern of 100 rects that
+/// a `use` filled with another of 100 held 167.0 MB against a credit of
+/// 16.9 MB.
+#[test]
+fn a_cached_paint_server_keeps_the_context_paint_it_was_converted_with() {
+    refused_within_credit(
+        "captured",
+        svg_of(&format!(
+            r##"<defs><pattern id="p1" patternUnits="userSpaceOnUse" width="1" height="1">{}</pattern><pattern id="p2" width="1" height="1">{}</pattern><g id="g"><rect width="1" height="1" fill="url(#p2)"/></g></defs><use href="#g" fill="url(#p1)"/>{}"##,
+            rects(100, ""),
+            rects(100, r#"fill="context-fill""#),
+            rects(50, r##"fill="url(#p2)""##)
+        )),
+    );
+}
+
+/// usvg resolves `overflow: inherit` from the parent in its tree, a copy's
+/// `use` included, keeping an `!important` value it copies over a later
+/// declaration: 94 copies of 1,000 sized `svg` elements hidden through
+/// their `use` held 139.2 MB against 128 MiB in 9.4 s, and markers on
+/// 50,000 paths hidden by a rule over `defs` 151.4 MB.
+#[test]
+fn overflow_inherits_through_copies_and_important_values() {
+    let pad = credit();
+    refused_within_credit(
+        "copies",
+        svg_of(&format!(
+            r##"{pad}<defs><g overflow="visible"><g id="t" overflow="inherit">{}</g></g></defs>{}"##,
+            r#"<svg overflow="inherit" width="1" height="1"/>"#.repeat(1000),
+            r##"<use href="#t" overflow="hidden"/>"##.repeat(94)
+        )),
+    );
+    refused_within_credit(
+        "important",
+        svg_of(&format!(
+            r##"{pad}<style>defs {{ overflow: hidden !important }} marker {{ overflow: inherit; overflow: visible }}</style><defs><marker id="m"><rect width="1" height="1"/></marker></defs>{}"##,
+            r##"<path d="M0 0 L1 1" marker-end="url(#m)"/>"##.repeat(50_000)
+        )),
+    );
+}
+
+/// Every state usvg clones for what it converts holds a copy of the dash
+/// list of the stroke `context-stroke` stands for: 100 nested `svg`
+/// elements, each stroking nothing, copied by a `use` with a list of
+/// 100,000 values held 41.1 MB against a credit of 18.4 MB.
+#[test]
+fn every_nested_state_holds_the_context_stroke_dash_list() {
+    refused_within_credit(
+        "nested",
+        svg_of(&format!(
+            r##"<defs><svg id="s0" stroke="none">{}{}</svg></defs><use stroke="black" stroke-dasharray="{}" href="#s0"/>"##,
+            "<svg>".repeat(100),
+            "</svg>".repeat(100),
+            "1 ".repeat(100_000)
+        )),
+    );
+}

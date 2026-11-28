@@ -387,14 +387,29 @@ would hold, and refuses the document as soon as the count passes the credit:
   516.6 MiB; and three patterns looping through `use` fills overflowed
   usvg's stack on 250 bytes. usvg keeps the paint a `use` converts for
   itself in its cache, whether or not what it copies paints with it: a
-  pattern given to a `use` of an empty group had held 201.5 MiB, counted
-  once however many `use` elements convert it. A mask, a pattern and what
-  an `feImage` names convert with the state of what converts them, so
-  `context-fill` within them paints with the paint of the `use` or marked
-  shape around, and a nested `svg` within them stays sized by the `use`
-  above: through a mask, a filter's image and a pattern within a marker,
-  1,200 rects had each held 148.5 MiB. A marker within a marker passes the
-  marked shape's paint on: 39.3 MB against 17.0 MB.
+  pattern given to a `use` of an empty group had held 201.5 MiB. It
+  caches only a paint server that converts, so one that comes out empty
+  is converted again for every `use`, leaving another copy of every
+  bounding-box filter within in its cache: 300 `use` elements of such a
+  pattern had held 46.2 MB against 16.9 MB. The survey prices what a
+  `use` converts for its own fill and stroke whole each time, with the
+  paints around the `use` standing for `context-fill` within, and counts
+  what that builds as usvg collects it. A `use` converts its own clip
+  path, mask and filter with its own fill and stroke standing for the
+  context's. A mask, a pattern and what an `feImage` names convert with
+  the state of what converts them, so `context-fill` within them paints
+  with the paint of the `use` or marked shape around, and a nested `svg`
+  within them stays sized by the `use` above: through a mask, a filter's
+  image and a pattern within a marker, 1,200 rects had each held
+  148.5 MiB. A marker within a marker passes the marked shape's paint on:
+  39.3 MB against 17.0 MB. usvg caches a paint server, and a mask or
+  filter in user space, with the paints `context-fill` took the first
+  time it converted it, and copies them wherever it uses it again, with
+  any caller or none: 50 rects painting with a pattern that a `use`
+  first filled with another had held 167.0 MB against 16.9 MB, and
+  through a `use` within a marker 155.7 MB against 17.3 MB. Each shape
+  painting with its caller's paint is priced with the heaviest paint
+  any such shape has taken so far, if heavier than its own.
   A gradient or pattern copies its content for each shape it paints, and a
   clip path, mask or filter is converted again for each element it serves.
   Text copies a span's paints into its chunk and its laid-out span, into
@@ -428,7 +443,11 @@ would hold, and refuses the document as soon as the count passes the credit:
   in 4.1 s; they are now refused in 5 ms. A `use` resolves its stroke too,
   parsing the list and holding it while it converts its copy, so nested
   copies hold one each: 80 under a list of 50,000 values had held 21.4 MB
-  against 17.6 MB.
+  against 17.6 MB. Every state usvg clones for what it converts within,
+  at a nested `svg`, a resource or what an `feImage` names, holds a copy
+  of the list of the stroke `context-stroke` stands for, a marked
+  shape's or a `use`'s: 100 nested `svg` elements in a `use` of a list of
+  100,000 values had held 41.1 MB against 18.4 MB.
 - **Geometry.** An arc becomes cubic curves through kurbo, more of them the
   larger its radii. The survey counts them with kurbo's own formula before
   anything converts them, and refuses an arc of more than 1,024 curves: a
@@ -510,7 +529,9 @@ would hold, and refuses the document as soon as the count passes the credit:
   them. A filter a `url()` names stays in usvg's cache to the end, in
   user space or not, whether its list parses or not: 2,000 lists naming
   a filter of 100 primitives in bounding-box units before a bad value had
-  held 78.5 MB against 17.6 MB.
+  held 78.5 MB against 17.6 MB. What the filters such a list names build
+  within is counted as collected all the same, since what is converted
+  once is not counted again where it is reused.
   Before, 30 copies of 100,000 `invert()` and a bad value had held
   44.3 MB against 24.8 MB, and 80 nested lists, each converting the next
   through an `feImage`, 407.4 MiB against 16.4 MiB. Each filter
@@ -521,10 +542,16 @@ would hold, and refuses the document as soon as the count passes the credit:
   result taking a copy of the previous result: 200 rects with a table of
   250,000 values had held 201.2 MiB, and 250 with a 500 KB result name
   239.7 MiB. Only the 17 primitives usvg knows convert, an `feMerge`
-  reads the `in` of every child it keeps, not only its `feMergeNode`
-  elements, and each input name is compared with every earlier result
-  of its length byte by byte, at 8 bytes a nanosecond: a merge of 400
-  groups had held 201.6 MB against 20.8 MB. usvg then collects its tree's clip
+  reads the `in` of every child its parse keeps, not only its
+  `feMergeNode` elements, and each input name is compared with every
+  earlier result of its length byte by byte, at 8 bytes a nanosecond: a
+  merge of 400 groups had held 201.6 MB against 20.8 MB. A primitive
+  without a `result` is named `result` and its number, counted from 1.
+  A gradient's stops are converted at every conversion, and one that
+  comes out a color is never cached: usvg removes the middle of every
+  three stops with equal offsets one at a time, moving every stop after
+  it, at 4 moves a nanosecond. 80,000 such stops for 100 `use` elements
+  had taken 21.2 s. usvg then collects its tree's clip
   paths, masks, filters, linear and radial gradients and patterns into a
   list of each kind, comparing each one its tree holds with those
   collected before it, at 2 ns a pair; the survey counts every one
@@ -546,10 +573,16 @@ would hold, and refuses the document as soon as the count passes the credit:
   overflow, once for each shape and visited at each vertex, and an image,
   or an `feImage` of one, whose aspect slices it, each time its filter
   converts. `overflow` is read as cascaded, a rule or `style` over the
-  attribute, `inherit` taking the parent's value or `visible`, and
-  compared as written: rules hiding the overflow of viewports and markers
-  visible by attribute had held 142.0 MiB, and 40,000 sliced filter
-  images 141.4 MiB. An aspect is read as `svgtypes` reads it, and a data
+  attribute, `inherit` taking the parent's value in usvg's tree, a
+  copy's `use` included, with its importance, or `visible`, and compared
+  as written: rules hiding the overflow of viewports and markers visible
+  by attribute had held 142.0 MiB, 40,000 sliced filter images
+  141.4 MiB, 94 copies of 1,000 viewports hidden through their `use`
+  139.2 MiB in 9.4 s, and markers hidden by an `!important` rule over
+  `defs` 151.4 MB against 128 MiB. A `use` gives the size it gives an
+  `svg` to every `svg` within, and every price a size changes is kept
+  by size: a mask priced first at no size had stood for 100 sized
+  copies of 1,000 clipped viewports, 10.9 s. An aspect is read as `svgtypes` reads it, and a data
   URL as `data-url` reads its scheme, past leading spaces and control
   characters and with tabs and line breaks skipped.
   Uncounted, 37,000 rects clipped by a clip path clipped in turn took
@@ -609,15 +642,34 @@ would hold, and refuses the document as soon as the count passes the credit:
   runs into a loop elsewhere spins forever. The survey refuses every
   template loop as `corrupt`. A filter with no primitives of its own
   converts its template's, with its template's units, at every
-  conversion: 200 rects of a filter whose template's table holds 250,000
-  values had held 211.3 MB against 20.9 MB.
+  conversion, with everything they build: 200 rects of a filter whose
+  template's table holds 250,000 values had held 211.3 MB against
+  20.9 MB.
+- **Walks through every ancestor.** usvg looks up what an element
+  inherits through every ancestor in its tree each time it converts it,
+  at 256 ns a level (230 measured), twice that for a span of text (300
+  measured); the font size of every length in
+  `em` or `ex`, in an attribute, a dash list, a text position list or a
+  `baseline-shift` around each text node, at 128 ns a level (47 measured
+  for a dash list); and as it builds its tree, the value of every
+  `inherit`, at 32 ns a level (18 measured). The survey counts each at
+  the element's level in usvg's tree, a copy's under its `use`, a
+  resource's where the XML holds it, and counts a copy priced shallower
+  again for each level deeper it is reused. Before, 50,000 rects 900
+  groups deep took 9.4 s; 2,000 rects there under a dash list of 100 in
+  `em` 6.7 s; 2,000 one-glyph chunks under 400 spans shifted by `1em`
+  21.2 s; and 300 copies of 100 rects inheriting 20 properties 13.3 s. A
+  fill or stroke takes only `inherit` exactly from its parent; any other
+  spelling of it paints nothing.
 - **Where usvg copies.** A sweep of usvg 0.46's parser found these sites,
   each priced as above: templates are followed only for gradients,
   patterns and filters; fills and strokes are resolved for shapes, for a
   `use`'s own paint, for text spans and for their decorations; and every
   conversion usvg caches (paints by id with the first caller's state, and
   every clip path, mask and filter, with generated ids in bounding-box
-  units) stays to the end.
+  units) stays to the end. A sweep of its ancestor walks and quadratic
+  loops found those priced under the walks above and the stop removal;
+  the others read a fixed number of ancestors or run once a document.
 - **What usvg keeps.** The survey reads the XML as usvg's tree keeps it:
   - It keeps elements usvg knows, in no namespace or the SVG one, within
     parents usvg reads. Within text, only spans count, and a `use` gets
@@ -992,9 +1044,14 @@ rendered in 0.07 s and was priced at 15 s.
   quickly: 100 chunks along 100,000 smooth curves took 0.74 s at a scale of
   10^6 and are refused.
 - usvg parses inherited values again for every element: a paint's
-  `url(#id)` (2,000 paths inheriting a 1 MB id took 0.8 s), lengths, and the
-  font size of every ancestor for each length in `em`. The survey counts
-  none of that time, which grows as elements times the value's length.
+  `url(#id)` (2,000 paths inheriting a 1 MB id took 0.8 s) and lengths.
+  The survey counts none of that time, which grows as elements times the
+  value's length.
+- Each shape painting with its caller's paint is priced with the
+  heaviest such paint taken anywhere so far, and what a `use` converts
+  for its own paint is priced whole each time and counted as collected:
+  documents mixing heavy context paint with many such shapes or `use`
+  elements may be refused although usvg holds less.
 - The survey prices usvg and resvg from outside. The hard bound is to run
   SVG in a worker process with an address-space limit, as the archive and
   media workers do. That is a follow-up.
