@@ -10,6 +10,8 @@ pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 /// An effect a script may have beyond reading its snapshot. A script
 /// declares each one in its header, and its review allows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "worker", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "worker", serde(rename_all = "lowercase"))]
 pub enum Grant {
     /// Change settings through `nv.Config`.
     Config,

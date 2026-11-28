@@ -142,3 +142,34 @@ pub(crate) const fn parameter_binding(kind: ArgumentKind) -> ParameterBinding {
         }
     }
 }
+
+/// Checks a returned argument against the effective values the facade can
+/// produce, after the command registry has checked its parameter kind.
+#[cfg(all(unix, feature = "worker"))]
+pub(crate) fn valid_script_argument(
+    spec: &lt_command::CommandSpec,
+    argument: Option<Argument>,
+) -> bool {
+    let Some(argument) = argument else {
+        return true;
+    };
+    if spec.parameters == ParameterSchema::Optional(argument)
+        || spec
+            .legacy
+            .iter()
+            .any(|binding| binding.argument == Some(argument))
+    {
+        return true;
+    }
+    match parameter_binding(argument.kind()) {
+        ParameterBinding::Boolean(_) => true,
+        ParameterBinding::PageNumber => {
+            matches!(argument, Argument::PageNumber(number) if number >= 1 && i64::try_from(number).is_ok())
+        }
+        ParameterBinding::Choice { members, .. } => {
+            members.iter().any(|&(_, member)| member == argument)
+        }
+        ParameterBinding::Structured(_) => super::structured::valid_argument(argument),
+        ParameterBinding::Unsupported => false,
+    }
+}

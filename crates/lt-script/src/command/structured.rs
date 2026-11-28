@@ -137,28 +137,28 @@ const SCROLL_FRACTION: Field<f64> = Field {
     kind: ParameterFieldType::Number {
         requirement: "a number from 0.1 to 1",
     },
-    parse: |value| number(value).filter(|number| (0.1..=1.0).contains(number)),
+    parse: |value| number(value).filter(|&number| scroll_fraction(number)),
 };
 
 const FRACTION: Field<f64> = Field {
     kind: ParameterFieldType::Number {
         requirement: "a number from 0 to 1",
     },
-    parse: |value| number(value).filter(|number| (0.0..=1.0).contains(number)),
+    parse: |value| number(value).filter(|&number| fraction(number)),
 };
 
 const END_MARGIN: Field<f64> = Field {
     kind: ParameterFieldType::Number {
         requirement: "a finite nonnegative number",
     },
-    parse: |value| number(value).filter(|number| number.is_finite() && *number >= 0.0),
+    parse: |value| number(value).filter(|&number| end_margin(number)),
 };
 
 const STOP_SECONDS: Field<f64> = Field {
     kind: ParameterFieldType::Number {
         requirement: "a finite nonnegative duration in seconds",
     },
-    parse: |value| number(value).filter(|&number| Duration::try_from_secs_f64(number).is_ok()),
+    parse: |value| number(value).filter(|&number| stop_seconds(number)),
 };
 
 const DEGREES: Field<i32> = Field {
@@ -167,7 +167,7 @@ const DEGREES: Field<i32> = Field {
     },
     parse: |value| {
         let degrees = number(value)?;
-        if !(0.0..=180.0).contains(&degrees) || degrees.fract() != 0.0 {
+        if !degrees_valid(degrees) || degrees.fract() != 0.0 {
             return None;
         }
         #[allow(clippy::cast_possible_truncation)]
@@ -175,6 +175,43 @@ const DEGREES: Field<i32> = Field {
         Some(degrees)
     },
 };
+
+fn scroll_fraction(number: f64) -> bool {
+    (0.1..=1.0).contains(&number)
+}
+
+fn fraction(number: f64) -> bool {
+    (0.0..=1.0).contains(&number)
+}
+
+fn end_margin(number: f64) -> bool {
+    number.is_finite() && number >= 0.0
+}
+
+fn stop_seconds(number: f64) -> bool {
+    Duration::try_from_secs_f64(number).is_ok()
+}
+
+fn degrees_valid(degrees: f64) -> bool {
+    (0.0..=180.0).contains(&degrees)
+}
+
+#[cfg(all(unix, feature = "worker"))]
+pub(super) fn valid_argument(argument: Argument) -> bool {
+    match argument {
+        Argument::ScrollPage(parameters) => {
+            scroll_fraction(parameters.fraction)
+                && end_margin(parameters.end_margin)
+                && stop_seconds(parameters.stop_seconds)
+        }
+        Argument::Pan { fraction: step, .. } | Argument::Zoom { fraction: step, .. } => {
+            fraction(step)
+        }
+        Argument::Rotate { degrees, .. } => degrees_valid(f64::from(degrees)),
+        Argument::StretchCycle(_) | Argument::Focus { .. } => true,
+        _ => false,
+    }
+}
 
 fn number(value: &Value) -> Option<f64> {
     match value {

@@ -34,5 +34,9 @@ wit-component = "0.263.0"
 conformance = { path = "../providers/conformance", version = "0.1.0" }
 tempfile = "3"
 
+# Run the opt-in script supervisor tests in workspace checks on Unix.
+[target.'cfg(unix)'.dev-dependencies]
+lt-script = { version = "0.1.0", path = "../crates/lt-script", features = ["worker"] }
+
 [lints]
 workspace = true

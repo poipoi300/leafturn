@@ -98,7 +98,9 @@ def test_security_policy_documents_pvr_sla_boundaries_and_non_scope():
         "per-script grants",
         "heap cap",
         "cooperative deadlines and cancellation",
-        "hard deadlines are pending",
+        "opt-in Unix headless worker",
+        "parent-enforced deadlines",
+        "worker qualification are pending",
         "instance.lock",
         "lt-format-host",
     ):

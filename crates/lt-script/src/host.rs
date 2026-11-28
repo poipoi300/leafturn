@@ -12,12 +12,15 @@ use crate::{Grant, Trigger};
 
 /// Resource limits for one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "worker", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "worker", serde(deny_unknown_fields))]
 pub struct Limits {
     /// Bytes the run's Luau heap may hold, the host's own tables included.
     /// Zero leaves no heap: the run ends as out of memory before it starts.
     pub memory: usize,
-    /// Wall time from compiling the chunk to its end. A limit too far out
-    /// for the monotonic clock to represent never ends a run.
+    /// Wall-time budget, including compilation. Supervision includes worker
+    /// startup and transport. An unrepresentable duration is unlimited for
+    /// in-process dispatch and rejected by supervised dispatch.
     pub time: Duration,
     /// Operations one batch may hold.
     pub operations: usize,
@@ -43,7 +46,8 @@ impl Default for Limits {
 }
 
 /// Stops runs in progress. Clones share one signal, which any thread may
-/// raise; a run checks it at every Luau safepoint and before it commits.
+/// raise. In-process runs check it at Luau safepoints. Supervised runs
+/// check it in the parent. Both check it before committing.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 
@@ -141,6 +145,22 @@ struct Entry {
     approval: Option<Approval>,
 }
 
+enum Executor<'a> {
+    InProcess(&'a CancelToken),
+    #[cfg(all(unix, feature = "worker"))]
+    Worker(&'a crate::ScriptWorker, &'a CancelToken),
+}
+
+impl Executor<'_> {
+    fn cancel(&self) -> &CancelToken {
+        match self {
+            Self::InProcess(cancel) => cancel,
+            #[cfg(all(unix, feature = "worker"))]
+            Self::Worker(_, cancel) => cancel,
+        }
+    }
+}
+
 impl Entry {
     fn gate(&self) -> Result<&BTreeSet<Grant>, Refusal> {
         self.approval
@@ -210,6 +230,29 @@ impl ScriptHost {
         coordinator: &mut impl Coordinator,
         cancel: &CancelToken,
     ) -> Vec<Run> {
+        self.dispatch_with(call, coordinator, Executor::InProcess(cancel))
+    }
+
+    /// Runs approved source in a fresh supervised worker for each callback.
+    /// The caller owns the snapshot and the only commit point. This blocking
+    /// headless API includes worker startup and transport in each run's deadline.
+    #[cfg(all(unix, feature = "worker"))]
+    pub fn dispatch_supervised(
+        &self,
+        call: Call,
+        coordinator: &mut impl Coordinator,
+        cancel: &CancelToken,
+        worker: &crate::ScriptWorker,
+    ) -> Vec<Run> {
+        self.dispatch_with(call, coordinator, Executor::Worker(worker, cancel))
+    }
+
+    fn dispatch_with(
+        &self,
+        call: Call,
+        coordinator: &mut impl Coordinator,
+        executor: Executor<'_>,
+    ) -> Vec<Run> {
         let mut runs = Vec::new();
         let mut budget = self.limits.runs;
         let mut queue = VecDeque::from([(call, Vec::new())]);
@@ -218,7 +261,7 @@ impl ScriptHost {
                 continue;
             };
             let (outcome, raised) =
-                self.attempt(entry, &call, &chain, coordinator, cancel, &mut budget);
+                self.attempt(entry, &call, &chain, coordinator, &executor, &mut budget);
             if !raised.is_empty() {
                 let mut next = chain.clone();
                 next.push(call.trigger.clone());
@@ -239,7 +282,7 @@ impl ScriptHost {
         call: &Call,
         chain: &[Trigger],
         coordinator: &mut impl Coordinator,
-        cancel: &CancelToken,
+        executor: &Executor<'_>,
         budget: &mut usize,
     ) -> (Outcome, Vec<Call>) {
         // A script is one handler, whether its event or its own command
@@ -256,18 +299,30 @@ impl ScriptHost {
             return (Outcome::Skipped, Vec::new());
         };
         *budget = left;
+        let cancel = executor.cancel();
         if cancel.is_cancelled() {
             return (Outcome::Failed(ScriptError::Cancelled), Vec::new());
         }
         let snapshot = coordinator.snapshot();
-        let result = runtime::run(
-            &entry.script,
-            grants,
-            snapshot,
-            &call.args,
-            &self.limits,
-            cancel,
-        );
+        let result = match executor {
+            Executor::InProcess(_) => runtime::run(
+                &entry.script,
+                grants,
+                snapshot,
+                &call.args,
+                &self.limits,
+                cancel,
+            ),
+            #[cfg(all(unix, feature = "worker"))]
+            Executor::Worker(worker, _) => worker.run(
+                &entry.script,
+                grants,
+                &snapshot,
+                &call.args,
+                self.limits,
+                cancel,
+            ),
+        };
         // A cancellation that lands after the last safepoint still keeps the
         // batch from the coordinator.
         let operations = match result {
