@@ -83,6 +83,9 @@ pub enum KeymapError {
         /// Why it cannot be used.
         reason: String,
     },
+    /// The changes cannot be written to `keymap.toml`.
+    #[error("the changes cannot be saved: {0}")]
+    Unsavable(String),
     /// The override names a slot the command does not have.
     #[error("{0} has no upstream name number {1}")]
     UnknownSlot(CommandId, u8),
@@ -333,12 +336,30 @@ impl Overrides {
             && self.tap_grid.is_none()
     }
 
-    /// Moves the overrides onto another preset without changing what they
-    /// bind: the entries stay, and the base is the new preset. A caller that
-    /// wants the old preset's defaults to survive a preset change would first
-    /// [`Self::pruned`] against the new preset and then set what differs.
+    /// Moves the overrides onto another preset without changing which
+    /// triggers they bind: the entries stay, and the base is the new preset. A
+    /// caller that wants the old preset's defaults to survive a preset change
+    /// would first [`Self::pruned`] against the new preset and then set what
+    /// differs.
+    ///
+    /// A trigger's parameter is the one the new preset gives it in that slot,
+    /// or the slot's own when the preset does not bind it. The old preset's
+    /// parameter does not travel: `Space` on `page.next` never reverses under
+    /// Modern, but a user's `Space` under Type A would, and a file can say
+    /// only the second.
+    ///
+    /// # Panics
+    ///
+    /// Never, unless a preset's default shortcuts are not triggers, which the
+    /// roster's tests rule out.
     #[must_use]
     pub fn rebased(mut self, base: Preset) -> Self {
+        let defaults = Keymap::preset(base).expect("the preset's shortcuts are triggers");
+        for (slot, assignments) in &mut self.slots {
+            for assignment in assignments {
+                *assignment = defaults.restored(*slot, assignment.trigger);
+            }
+        }
         self.base = base;
         self
     }
@@ -783,6 +804,19 @@ impl Keymap {
     /// The triggers a slot answers to before the user's changes.
     pub fn default_assignments(&self, slot: Slot) -> &[Assignment] {
         self.defaults.get(&slot).map_or(&[], Vec::as_slice)
+    }
+
+    /// The assignment `trigger` stands for in `slot` in a document or an
+    /// editor: the preset's own, parameter included, or the slot's.
+    pub(crate) fn restored(&self, slot: Slot, trigger: Trigger) -> Assignment {
+        self.default_assignments(slot)
+            .iter()
+            .find(|assignment| assignment.trigger == trigger)
+            .copied()
+            .unwrap_or(Assignment {
+                trigger,
+                argument: None,
+            })
     }
 
     /// Triggers claimed twice, in a fixed order.
@@ -1380,6 +1414,24 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_readers_fixed_keys_are_free_in_every_preset() {
+        // The reader runs these after the keymap declines them: a quarter
+        // turn, and the sampling switch on N and, where N is taken, Shift+S.
+        for preset in Preset::ALL {
+            let keymap = Keymap::preset(preset).unwrap();
+            for key in ["Shift+[", "Shift+]", "{", "}", "Shift+S"] {
+                assert_eq!(runs(&keymap, key), None, "{preset:?}: {key}");
+            }
+            let n = runs(&keymap, "N");
+            assert_eq!(
+                n.is_some(),
+                preset.scheme == InputScheme::Vim,
+                "{preset:?}: only Vim gives N away"
+            );
+        }
     }
 
     #[test]

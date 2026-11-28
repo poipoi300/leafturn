@@ -4832,12 +4832,26 @@ fn a_long_notice_leaves_the_rows_room_at_the_smallest_window() {
 
 // The preset switcher.
 
-/// Chooses a preset the way the keyboard does: focus a control, press Enter.
-fn choose_preset(window: &mut TestAppWindow<SettingsWindow>, scheme: usize, order: usize) {
-    window.update(|view, window, cx| view.shortcuts.presets[scheme].focus(window, cx));
-    activate_focused(window);
-    window.update(|view, window, cx| view.shortcuts.orders[order].focus(window, cx));
-    activate_focused(window);
+/// Which of the switcher's two groups has the keyboard.
+#[derive(Clone, Copy)]
+enum Group {
+    Scheme,
+    Order,
+}
+
+fn group_focus(view: &SettingsWindow, group: Group) -> gpui_kit::FocusHandle {
+    match group {
+        Group::Scheme => view.shortcuts.preset_scheme.clone(),
+        Group::Order => view.shortcuts.preset_order.clone(),
+    }
+}
+
+/// Puts the keyboard in a group and types `keys` there, as the window's
+/// own key handling gets them.
+fn type_in(window: &mut TestAppWindow<SettingsWindow>, group: Group, keys: &str) {
+    window.update(|view, window, cx| group_focus(view, group).focus(window, cx));
+    window.simulate_keystrokes(keys);
+    window.draw();
 }
 
 fn preset_of(window: &TestAppWindow<SettingsWindow>) -> lt_command::Preset {
@@ -4862,11 +4876,8 @@ fn the_preset_switcher_applies_live_saves_and_survives_a_reload() {
     assert_eq!(angle(&reader), 0.0);
 
     // mpv, left to right, by the keyboard: both groups say what is chosen.
-    let mpv = InputScheme::ALL
-        .iter()
-        .position(|scheme| *scheme == InputScheme::Mpv)
-        .unwrap();
-    choose_preset(&mut window, mpv, 1);
+    type_in(&mut window, Group::Scheme, "end");
+    type_in(&mut window, Group::Order, "right");
     let expected = Preset {
         scheme: InputScheme::Mpv,
         order: PageReadOrder::LeftToRight,
@@ -4896,19 +4907,15 @@ fn the_preset_switcher_applies_live_saves_and_survives_a_reload() {
     assert_eq!(ShortcutEditor::new(&loaded).unwrap().preset(), expected);
 
     // Vim, right to left: its keys replace mpv's, and the status says so.
-    let vim = InputScheme::ALL
-        .iter()
-        .position(|scheme| *scheme == InputScheme::Vim)
-        .unwrap();
-    choose_preset(&mut window, vim, 0);
+    type_in(&mut window, Group::Scheme, "left");
+    type_in(&mut window, Group::Order, "left");
     assert_eq!(bound(&window, page_left), ["Left", "h"]);
     assert_eq!(
         notice(&window).as_deref(),
         Some("Preset set to Vim, right to left.")
     );
     // Choosing what is chosen changes nothing and says so.
-    window.update(|view, window, cx| view.shortcuts.presets[vim].focus(window, cx));
-    activate_focused(&mut window);
+    type_in(&mut window, Group::Scheme, "enter");
     assert_eq!(
         notice(&window).as_deref(),
         Some("The preset is already Vim, right to left.")
@@ -4979,58 +4986,200 @@ fn the_preset_switcher_scrolls_with_the_rows_and_stays_reachable_when_small() {
     // the room the smallest window gives them.
     let room = window.read(|view, _| f32::from(view.scroll.bounds().size.height));
     assert!(room >= 100.0, "the panel has {room} px");
-    let in_view = |window: &TestAppWindow<SettingsWindow>,
-                   pick: fn(&SettingsWindow) -> gpui_kit::FocusHandle| {
-        window.read(|view, _| {
-            let control = view
-                .shortcuts
-                .reveal
-                .bounds_of(&pick(view))
-                .expect("laid out");
-            let panel = view.scroll.bounds();
-            control.top() >= panel.top() && control.bottom() <= panel.bottom()
-        })
-    };
-    for (group, position) in [(0, 0), (1, 1)] {
+    for group in [Group::Scheme, Group::Order, Group::Scheme] {
+        window.update(|view, _, _| view.scroll.set_offset(point(px(0.0), px(-600.0))));
+        frame(&mut window);
         window.update(|view, window, cx| {
-            let focus = if group == 0 {
-                view.shortcuts.presets[position].clone()
-            } else {
-                view.shortcuts.orders[position].clone()
-            };
+            let focus = group_focus(view, group);
             view.shortcuts.reveal.focus(&focus, window, cx);
         });
         for _ in 0..4 {
             frame(&mut window);
         }
-        let (control, panel) = window.read(|view, _| {
-            let focus = if group == 0 {
-                &view.shortcuts.presets[position]
-            } else {
-                &view.shortcuts.orders[position]
-            };
-            (view.shortcuts.reveal.bounds_of(focus), view.scroll.bounds())
+        let (focused, control, panel) = window.update(|view, window, _| {
+            let focus = group_focus(view, group);
+            (
+                focus.is_focused(window),
+                view.shortcuts.reveal.bounds_of(&focus),
+                view.scroll.bounds(),
+            )
         });
+        assert!(focused);
         let control = control.expect("laid out");
         assert!(
             control.top() >= panel.top() && control.bottom() <= panel.bottom(),
-            "group {group}: {control:?} in {panel:?}"
+            "{control:?} in {panel:?}"
         );
     }
-    // Scrolled away, the keyboard brings a control back.
-    window.update(|view, _, _| view.scroll.set_offset(point(px(0.0), px(-600.0))));
-    frame(&mut window);
-    window.update(|view, window, cx| {
-        view.shortcuts
-            .reveal
-            .focus(&view.shortcuts.presets[5].clone(), window, cx);
-    });
-    for _ in 0..4 {
-        frame(&mut window);
-    }
-    window.update(|view, window, _| assert!(view.shortcuts.presets[5].is_focused(window)));
-    assert!(in_view(&window, |view| view.shortcuts.presets[5].clone()));
     // The rows still follow the switcher, one lead child above the first.
     window.update(|view, window, cx| view.go_to_found_shortcut(window, cx));
     window.draw();
+}
+
+#[test]
+fn a_failed_keymap_write_is_reported_and_retried_by_choosing_again() {
+    use lt_command::{InputScheme, PageReadOrder, Preset};
+    let mut app = TestApp::new();
+    let (directory, keymap, _reader, mut window) = shortcuts_window(&mut app);
+    // A directory where the file belongs cannot be written to, on any system.
+    std::fs::create_dir(&keymap).unwrap();
+    let vim = Preset {
+        scheme: InputScheme::Vim,
+        order: PageReadOrder::RightToLeft,
+    };
+    window.update(|view, _, cx| view.set_preset(vim, cx));
+    app.run_until_parked();
+    window.draw();
+    let save_failure = |window: &TestAppWindow<SettingsWindow>| {
+        window.read(|view, cx| view.model.read(cx).keymap_save_error().map(str::to_owned))
+    };
+    let failure = save_failure(&window).expect("the write failed");
+    assert!(!failure.is_empty());
+    // The footer does not claim the file was saved, and names the failure.
+    let footer = |window: &TestAppWindow<SettingsWindow>| {
+        window.read(|view, cx| (view.saved_line(cx), view.save_failure(cx)))
+    };
+    let (line, alert) = footer(&window);
+    assert!(line.starts_with("Not saved to"), "{line}");
+    let alert = alert.expect("an alert");
+    assert!(alert.contains("Could not save the shortcuts"), "{alert}");
+    assert!(alert.contains(&failure), "{alert}");
+    assert_eq!(preset_of(&window), vim);
+
+    // Choosing the same preset again changes nothing and writes again.
+    std::fs::remove_dir(&keymap).unwrap();
+    window.update(|view, _, cx| view.set_preset(vim, cx));
+    app.run_until_parked();
+    window.draw();
+    assert_eq!(save_failure(&window), None);
+    let text = written_keymap(&keymap);
+    assert!(text.contains("PresetInputScheme = \"Vim\""), "{text}");
+    let (line, alert) = footer(&window);
+    assert!(line.starts_with("Saved to"), "{line}");
+    assert_eq!(alert, None);
+    drop(directory);
+}
+
+#[test]
+fn each_preset_group_is_one_tab_stop_that_the_arrows_move_through() {
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::editor::first_slot;
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    let focused = |window: &mut TestAppWindow<SettingsWindow>| {
+        window.update(|view, window, _| {
+            (
+                view.shortcuts.preset_scheme.is_focused(window),
+                view.shortcuts.preset_order.is_focused(window),
+            )
+        })
+    };
+    // Tab from the page's tab enters the scheme group, then the order group,
+    // then the rows, and Shift+Tab goes back the same way.
+    window.update(|view, window, cx| view.tabs[Page::ALL.len()].focus(window, cx));
+    window.simulate_keystroke("tab");
+    assert_eq!(focused(&mut window), (true, false));
+    window.simulate_keystroke("tab");
+    assert_eq!(focused(&mut window), (false, true));
+    window.simulate_keystroke("tab");
+    assert_eq!(focused(&mut window), (false, false));
+    window.simulate_keystroke("shift-tab");
+    assert_eq!(focused(&mut window), (false, true));
+    window.simulate_keystroke("shift-tab");
+    assert_eq!(focused(&mut window), (true, false));
+
+    // The arrows choose, wrapping at the ends; Home and End jump.
+    let scheme = |window: &TestAppWindow<SettingsWindow>| preset_of(window).scheme;
+    let order = |window: &TestAppWindow<SettingsWindow>| preset_of(window).order;
+    window.simulate_keystroke("right");
+    assert_eq!(scheme(&window), InputScheme::TypeB);
+    window.simulate_keystroke("down");
+    assert_eq!(scheme(&window), InputScheme::TypeC);
+    window.simulate_keystroke("end");
+    assert_eq!(scheme(&window), InputScheme::Mpv);
+    window.simulate_keystroke("right");
+    assert_eq!(
+        scheme(&window),
+        InputScheme::TypeA,
+        "right wraps to the first"
+    );
+    window.simulate_keystroke("left");
+    assert_eq!(scheme(&window), InputScheme::Mpv, "left wraps to the last");
+    window.simulate_keystroke("up");
+    assert_eq!(scheme(&window), InputScheme::Vim);
+    window.simulate_keystroke("home");
+    assert_eq!(scheme(&window), InputScheme::TypeA);
+    // A key with a modifier, or one the group does not use, is not its own.
+    window.simulate_keystroke("ctrl-right");
+    window.simulate_keystroke("x");
+    assert_eq!(scheme(&window), InputScheme::TypeA);
+    assert_eq!(
+        notice(&window).as_deref(),
+        Some("Preset set to Type A, right to left.")
+    );
+    // The group stays focused as its choice moves.
+    assert_eq!(focused(&mut window), (true, false));
+
+    window.simulate_keystroke("tab");
+    assert_eq!(order(&window), PageReadOrder::RightToLeft);
+    window.simulate_keystroke("right");
+    assert_eq!(order(&window), PageReadOrder::LeftToRight);
+    window.simulate_keystroke("end");
+    assert_eq!(order(&window), PageReadOrder::LeftToRight);
+    window.simulate_keystroke("home");
+    assert_eq!(order(&window), PageReadOrder::RightToLeft);
+    window.simulate_keystroke("left");
+    assert_eq!(order(&window), PageReadOrder::LeftToRight);
+
+    // Enter and Space choose what is chosen again.
+    for key in ["enter", "space"] {
+        window.simulate_keystroke(key);
+        assert_eq!(
+            notice(&window).as_deref(),
+            Some("The preset is already Type A, left to right."),
+            "{key}"
+        );
+    }
+    // The rows follow: in a left-to-right preset the right click turns on.
+    assert_eq!(
+        bound(&window, first_slot(CommandId::NextPage)),
+        ["PageDown", "RightClick"]
+    );
+}
+
+#[test]
+fn a_look_pack_keymap_is_named_on_the_shortcuts_page_while_it_is_on() {
+    use lt_settings::native::LookSettings;
+    use lt_theme::{Density, OptIn};
+    let notice =
+        |window: &TestAppWindow<SettingsWindow>| window.read(|view, cx| view.look_pack_notice(cx));
+    let mut app = TestApp::new();
+    let (_reader, window) = open(&mut app, NativeSettings::default(), None);
+    assert_eq!(notice(&window), None);
+    for (pack, keymap, named) in [
+        (Some("pack"), true, true),
+        (Some("pack"), false, false),
+        (None, true, false),
+    ] {
+        let mut app = TestApp::new();
+        let settings = NativeSettings {
+            look: LookSettings {
+                density: Density::Comfortable,
+                pack: pack.map(Into::into),
+                opt_in: OptIn {
+                    keymap,
+                    layout: false,
+                },
+            },
+            ..NativeSettings::default()
+        };
+        let (_reader, mut window) = open(&mut app, settings, None);
+        window.update(|view, window, cx| view.select_page(Section::Shortcuts, window, cx));
+        window.draw();
+        let shown = notice(&window);
+        assert_eq!(shown.is_some(), named, "{pack:?} {keymap}");
+        if let Some(shown) = shown {
+            assert!(shown.contains("pack's preset"), "{shown}");
+        }
+    }
 }

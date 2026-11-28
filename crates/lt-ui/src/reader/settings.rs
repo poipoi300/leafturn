@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, CursorStyle, Entity, EventEmitter, Global,
     InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    StatefulInteractiveElement as _, Styled as _, div, px, svg,
+    StatefulInteractiveElement as _, Styled as _, Task, div, px, svg,
 };
 use lt_command::Preset;
 use lt_core::effect::EffectProfiles;
@@ -65,6 +65,10 @@ pub struct SettingsModel {
     shortcuts: ShortcutEditor,
     keymap_file: Option<PathBuf>,
     keymap_writer: Option<async_channel::Sender<Overrides>>,
+    /// Why the last write of `keymap.toml` failed, until one succeeds.
+    keymap_save_error: Option<String>,
+    /// Takes the keymap writer's results back onto the UI thread.
+    keymap_results: Option<Task<()>>,
 }
 
 impl EventEmitter<SettingEdited> for SettingsModel {}
@@ -84,7 +88,9 @@ impl SettingsModel {
     pub fn install(settings: NativeSettings, file: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
         let writer = file.clone().map(|path| {
             let file = SettingsFile::new(path);
-            spawn_writer(cx, "settings", move |burst: Vec<Edit>| write(&file, &burst))
+            spawn_writer(cx, "settings", None, move |burst: Vec<Edit>| {
+                write(&file, &burst)
+            })
         });
         let shortcuts = ShortcutEditor::new(&Overrides::new(Preset::default()))
             .expect("the preset's shortcuts are triggers");
@@ -95,6 +101,8 @@ impl SettingsModel {
             shortcuts,
             keymap_file: None,
             keymap_writer: None,
+            keymap_save_error: None,
+            keymap_results: None,
         });
         cx.set_global(Installed(model.clone()));
         model
@@ -125,6 +133,12 @@ impl SettingsModel {
         &self.shortcuts
     }
 
+    /// Why the last write of the shortcuts failed, until a write succeeds.
+    #[must_use]
+    pub fn keymap_save_error(&self) -> Option<&str> {
+        self.keymap_save_error.as_deref()
+    }
+
     /// The file shortcut changes are saved to, if any.
     #[must_use]
     pub fn keymap_file(&self) -> Option<&Path> {
@@ -140,13 +154,34 @@ impl SettingsModel {
         file: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let (results, saved) = async_channel::unbounded::<Result<(), String>>();
         self.keymap_writer = file.clone().map(|path| {
             let file = KeymapFile::new(path);
-            spawn_writer(cx, "shortcuts", move |burst: Vec<Overrides>| {
-                let latest = burst.last().expect("a burst holds an edit");
-                file.save(latest).map_err(|error| error.to_string())
-            })
+            spawn_writer(
+                cx,
+                "shortcuts",
+                Some(results),
+                move |burst: Vec<Overrides>| {
+                    let latest = burst.last().expect("a burst holds an edit");
+                    file.save(latest).map_err(|error| error.to_string())
+                },
+            )
         });
+        // Each write's outcome is what the footer reports.
+        self.keymap_results = Some(cx.spawn(async move |model, cx| {
+            while let Ok(result) = saved.recv().await {
+                if model
+                    .update(cx, |model, cx| {
+                        model.keymap_save_error = result.err();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        self.keymap_save_error = None;
         self.keymap_file = file;
         self.shortcuts = shortcuts;
         cx.emit(KeymapEdited);
@@ -165,11 +200,15 @@ impl SettingsModel {
         cx: &mut Context<Self>,
     ) -> Result<bool, E> {
         let changed = change(&mut self.shortcuts)?;
+        // A change that changes nothing still tries again to save what the
+        // last failed write could not.
+        if (changed || self.keymap_save_error.is_some())
+            && let Some(writer) = &self.keymap_writer
+        {
+            // An unbounded channel only refuses sends after quitting closes it.
+            let _ = writer.try_send(self.shortcuts.overrides().clone());
+        }
         if changed {
-            if let Some(writer) = &self.keymap_writer {
-                // An unbounded channel only refuses sends after quitting closes it.
-                let _ = writer.try_send(self.shortcuts.overrides().clone());
-            }
             cx.emit(KeymapEdited);
             cx.notify();
         }
@@ -292,10 +331,12 @@ impl ReaderView {
 }
 
 /// Runs `write` on each burst of values sent to the returned channel, in
-/// order, off the UI thread. A failure is reported and the next burst tried.
+/// order, off the UI thread. A failure is reported and the next burst tried;
+/// each outcome is also sent to `results`.
 fn spawn_writer<T: Send + 'static>(
     cx: &mut App,
     what: &'static str,
+    results: Option<async_channel::Sender<Result<(), String>>>,
     mut write: impl FnMut(Vec<T>) -> Result<(), String> + Send + 'static,
 ) -> async_channel::Sender<T> {
     let (sender, edits) = async_channel::unbounded::<T>();
@@ -306,8 +347,13 @@ fn spawn_writer<T: Send + 'static>(
             while let Ok(next) = edits.try_recv() {
                 burst.push(next);
             }
-            if let Err(error) = write(burst) {
+            let result = write(burst);
+            if let Err(error) = &result {
                 eprintln!("Could not save {what} — {error}");
+            }
+            if let Some(results) = &results {
+                // The receiver is gone once the model is.
+                let _ = results.try_send(result);
             }
         }
     });

@@ -15,6 +15,7 @@ use crate::{
     drag::{DragActionId, DragCategory, DragKey},
     gesture::{Gesture, GestureError, TapZone},
     keymap::{Assignment, Keymap, KeymapError, Overrides, Slot},
+    keymap_file,
     tap_grid::TapZoneGrid,
     trigger::Trigger,
 };
@@ -629,7 +630,11 @@ impl ShortcutEditor {
         }
         let defaults = Keymap::preset(preset)?;
         let overrides = self.overrides.clone().rebased(preset).pruned(&defaults);
-        self.keymap = Keymap::new(preset, &overrides)?;
+        let keymap = Keymap::new(preset, &overrides)?;
+        // What the editor holds is what `keymap.toml` must be able to say.
+        keymap_file::encode(&overrides)
+            .map_err(|error| KeymapError::Unsavable(error.to_string()))?;
+        self.keymap = keymap;
         self.overrides = overrides;
         Ok(true)
     }
@@ -1603,6 +1608,97 @@ mod tests {
         assert!(editor.has_drag_changes());
         assert_eq!(editor.overrides().tap_grid(), Some(grid));
         assert!(!editor.has_shortcut_changes());
+    }
+
+    /// What the editor holds must be what `keymap.toml` can say, and say back.
+    fn assert_saves(editor: &ShortcutEditor, label: &str) {
+        let text = keymap_file::encode(editor.overrides())
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let loaded = keymap_file::decode(&text).unwrap();
+        assert_eq!(&loaded, editor.overrides(), "{label}: {text}");
+        let reloaded = ShortcutEditor::new(&loaded).unwrap();
+        for slot in editor.keymap().slots() {
+            assert_eq!(
+                reloaded.keymap().assignments(slot),
+                editor.keymap().assignments(slot),
+                "{label}: {slot:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_preset_switch_never_leaves_changes_the_file_cannot_hold() {
+        let next = first_slot(CommandId::NextPage);
+        let modern = preset(InputScheme::Modern, PageReadOrder::RightToLeft);
+        let type_a = Preset::default();
+
+        // Modern's Space never reverses. Type A has no Space, and a file
+        // can only say that Space on this slot reverses.
+        let mut editor = ShortcutEditor::new(&Overrides::new(modern)).unwrap();
+        editor
+            .bind(next, trigger("Shift+K"), Resolution::Refuse)
+            .unwrap();
+        assert!(editor.set_preset(type_a).unwrap());
+        assert_saves(&editor, "Modern to Type A");
+        let space = editor
+            .keymap()
+            .assignments(next)
+            .iter()
+            .find(|assignment| assignment.trigger == trigger("Space"))
+            .copied()
+            .unwrap();
+        assert_eq!(space.argument, None);
+
+        // And the other way: the user's Space under Type A reverses, which
+        // is not what Modern's Space does.
+        let mut editor = ShortcutEditor::new(&Overrides::new(type_a)).unwrap();
+        editor
+            .bind(next, trigger("Space"), Resolution::Refuse)
+            .unwrap();
+        editor
+            .bind(next, trigger("Shift+K"), Resolution::Refuse)
+            .unwrap();
+        assert!(editor.set_preset(modern).unwrap());
+        assert_saves(&editor, "Type A to Modern");
+        assert!(editor.shortcut(next).modified);
+        let space = editor
+            .keymap()
+            .assignments(next)
+            .iter()
+            .find(|assignment| assignment.trigger == trigger("Space"))
+            .copied()
+            .unwrap();
+        assert_eq!(
+            space.argument,
+            Some(lt_command::Argument::Reversible(false))
+        );
+
+        // Every pair of presets, with a change on a reversible slot.
+        for from in Preset::ALL {
+            for to in Preset::ALL {
+                let mut editor = ShortcutEditor::new(&Overrides::new(from)).unwrap();
+                editor
+                    .bind(next, trigger("Ctrl+Shift+K"), Resolution::Refuse)
+                    .unwrap();
+                editor.set_preset(to).unwrap();
+                assert_saves(&editor, &format!("{from:?} to {to:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn rebasing_gives_each_trigger_the_new_presets_parameter() {
+        let next = first_slot(CommandId::NextPage);
+        let mut overrides = Overrides::new(Preset::default());
+        overrides.set(
+            next,
+            vec![Assignment {
+                trigger: trigger("Space"),
+                argument: Some(lt_command::Argument::Reversible(false)),
+            }],
+        );
+        let moved = overrides.rebased(preset(InputScheme::TypeB, PageReadOrder::LeftToRight));
+        assert_eq!(moved.get(next).unwrap()[0].argument, None);
     }
 
     #[test]

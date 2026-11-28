@@ -462,7 +462,7 @@ impl ReaderView {
     /// The two transform keys that have no roster command, and so no entry in
     /// the keymap: a quarter turn, which NeeView's navigator makes with a
     /// shifted bracket, and the switch between nearest-neighbour and bilinear
-    /// sampling. The keymap has already declined the key. Every roster command
+    /// sampling, which has two keys. The keymap has already declined the key. Every roster command
     /// runs from the keymap alone.
     pub(super) fn transform_key(
         &mut self,
@@ -476,7 +476,10 @@ impl ReaderView {
         let step = match (key, shift) {
             ("{", _) | ("[", true) => -90.0,
             ("}", _) | ("]", true) => 90.0,
-            ("n", false) => {
+            // N, and Shift+S for the schemes that give N to something else.
+            // A bound N belongs to its command even when it ran nowhere.
+            ("n", false) if self.input.keymap().lookup(&sampling_n()).is_some() => return false,
+            ("n", false) | ("s", true) => {
                 self.transforms.filter = if self.transforms.filter == Filter::Nearest {
                     Filter::Bilinear
                 } else {
@@ -505,4 +508,9 @@ impl ReaderView {
         cx.notify();
         true
     }
+}
+
+/// The N key as a trigger.
+fn sampling_n() -> lt_input::Trigger {
+    "N".parse().expect("N is a key")
 }

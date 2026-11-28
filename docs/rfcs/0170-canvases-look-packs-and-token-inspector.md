@@ -211,7 +211,10 @@ while `Look.ApplyLayout` and `Look.ApplyKeymap` are on. The layout applies when
 its opt-in turns on, or when a pack loads with it on. Turning it off leaves the
 panels as they are. A layout never writes the panel settings. While
 `ApplyKeymap` is on, the pack's keymap is the base and the user's own shortcut
-changes apply over it. Turning it off restores the user's keymap. A keymap the
+changes apply over it. The pack's preset sets the reading order and the input
+scheme; a scheme the user chose in Settings other than Type A gives its keys
+where the pack's keymap names none, as RFC 95 says, and the Shortcuts page
+says so while the pack's keymap is on. Turning it off restores the user's keymap. A keymap the
 reader cannot read is reported and leaves the user's keymap in place.
 
 ## Token inspector

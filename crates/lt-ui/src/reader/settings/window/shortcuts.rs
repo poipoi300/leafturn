@@ -90,6 +90,21 @@ impl SubTab {
     }
 }
 
+/// The two parts of a preset the switcher chooses.
+#[derive(Clone, Copy)]
+enum PresetPart {
+    Scheme,
+    Order,
+}
+
+/// A reading order as the switcher's choice names it.
+const fn order_title(order: PageReadOrder) -> &'static str {
+    match order {
+        PageReadOrder::RightToLeft => "Right to left",
+        PageReadOrder::LeftToRight => "Left to right",
+    }
+}
+
 /// The page's focusable controls and the binding being recorded.
 pub(super) struct State {
     /// The sub-tab shown.
@@ -101,10 +116,10 @@ pub(super) struct State {
     pub(super) taps: taps::State,
     /// Every slot, in roster order; a row's position names its elements.
     pub(super) slots: Vec<Slot>,
-    /// One per input scheme, in [`InputScheme::ALL`] order, then one per
-    /// reading order, in [`PageReadOrder::ALL`] order: the preset switcher.
-    pub(super) presets: [FocusHandle; InputScheme::ALL.len()],
-    pub(super) orders: [FocusHandle; PageReadOrder::ALL.len()],
+    /// The preset switcher's two radio groups: the input scheme and the
+    /// reading order. Each is one Tab stop.
+    pub(super) preset_scheme: FocusHandle,
+    pub(super) preset_order: FocusHandle,
     pub(super) add: Vec<FocusHandle>,
     pub(super) reset: Vec<FocusHandle>,
     pub(super) remove: HashMap<(Slot, Trigger), FocusHandle>,
@@ -146,8 +161,8 @@ impl State {
             drags,
             gestures,
             taps,
-            presets: std::array::from_fn(|_| stop()),
-            orders: std::array::from_fn(|_| stop()),
+            preset_scheme: stop(),
+            preset_order: stop(),
             add: slots.iter().map(|_| stop()).collect(),
             reset: slots.iter().map(|_| stop()).collect(),
             slots,
@@ -990,9 +1005,23 @@ impl SettingsWindow {
         self.model.read(cx).shortcuts().preset()
     }
 
+    /// What to tell the user while a look pack's keymap is on, which decides
+    /// the preset the readers start from.
+    #[must_use]
+    pub fn look_pack_notice(&self, cx: &App) -> Option<&'static str> {
+        let look = &self.model.read(cx).settings().look;
+        (look.pack.is_some() && look.opt_in.keymap).then_some(
+            "A look pack's keymap is on, so readers start from the pack's preset \
+             and reading order. The scheme chosen here still gives its keys \
+             wherever the pack's keymap is silent, and your changes apply over both.",
+        )
+    }
+
     /// The preset's two parts as radio groups: the input scheme, then the
     /// reading order its page keys assume. They sit in the scrolling panel so
-    /// that the fixed heading stays compact in a small window.
+    /// that the fixed heading stays compact in a small window. Each group is
+    /// one Tab stop, as the Settings pages' groups are, and the arrows, Home
+    /// and End move its choice.
     pub(super) fn preset_switcher(
         &self,
         palette: Palette,
@@ -1000,17 +1029,31 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> Div {
         let current = self.preset(cx);
+        let group =
+            |id: &'static str, label: &'static str, focus: &FocusHandle, kind: PresetPart| {
+                div()
+                    .id(id)
+                    .track_focus(focus)
+                    .role(Role::RadioGroup)
+                    .aria_label(label)
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                        view.preset_key(kind, event, window, cx);
+                    }))
+                    .child(self.shortcuts.reveal.probe(focus, px(RING)))
+            };
         let choice = |id: (&'static str, usize),
-                      focus: &FocusHandle,
                       label: &'static str,
                       selected: bool,
+                      ring: bool,
                       position: usize,
                       of: usize| {
             let ink = palette.ink;
             let rows = palette.rows;
             div()
                 .id(id)
-                .track_focus(focus)
                 .role(Role::RadioButton)
                 .aria_label(label)
                 .aria_toggled(if selected {
@@ -1028,7 +1071,7 @@ impl SettingsWindow {
                 .items_center()
                 .rounded_md()
                 .border(px(RING))
-                .border_color(if focus.is_focused(window) {
+                .border_color(if ring {
                     ink
                 } else if selected {
                     palette.boundary()
@@ -1048,53 +1091,47 @@ impl SettingsWindow {
                 .hover(move |style| style.bg(rows.hover))
                 .active(move |style| style.bg(rows.pressed))
                 .child(label)
-                .child(self.shortcuts.reveal.probe(focus, px(RING)))
         };
-        let mut schemes = div()
-            .id("preset-schemes")
-            .role(Role::RadioGroup)
-            .aria_label("Preset")
-            .flex()
-            .flex_wrap()
-            .gap_1();
+        let focus = &self.shortcuts.preset_scheme;
+        let mut schemes = group("preset-schemes", "Preset", focus, PresetPart::Scheme);
         for (position, scheme) in InputScheme::ALL.into_iter().enumerate() {
+            let selected = scheme == current.scheme;
             schemes = schemes.child(
                 choice(
                     ("preset-scheme", position),
-                    &self.shortcuts.presets[position],
                     scheme.label(),
-                    scheme == current.scheme,
+                    selected,
+                    selected && focus.is_focused(window),
                     position,
                     InputScheme::ALL.len(),
                 )
-                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.shortcuts.preset_scheme.focus(window, cx);
                     let order = view.preset(cx).order;
                     view.set_preset(Preset { scheme, order }, cx);
                 })),
             );
         }
-        let mut orders = div()
-            .id("preset-orders")
-            .role(Role::RadioGroup)
-            .aria_label("Preset reading order")
-            .flex()
-            .flex_wrap()
-            .gap_1();
+        let focus = &self.shortcuts.preset_order;
+        let mut orders = group(
+            "preset-orders",
+            "Preset reading order",
+            focus,
+            PresetPart::Order,
+        );
         for (position, order) in PageReadOrder::ALL.into_iter().enumerate() {
-            let label = match order {
-                PageReadOrder::RightToLeft => "Right to left",
-                PageReadOrder::LeftToRight => "Left to right",
-            };
+            let selected = order == current.order;
             orders = orders.child(
                 choice(
                     ("preset-order", position),
-                    &self.shortcuts.orders[position],
-                    label,
-                    order == current.order,
+                    order_title(order),
+                    selected,
+                    selected && focus.is_focused(window),
                     position,
                     PageReadOrder::ALL.len(),
                 )
-                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.shortcuts.preset_order.focus(window, cx);
                     let scheme = view.preset(cx).scheme;
                     view.set_preset(Preset { scheme, order }, cx);
                 })),
@@ -1113,9 +1150,73 @@ impl SettingsWindow {
             .child(heading(
                 "Preset: the keys every command starts with. What you changed stays.",
             ))
+            .children(self.look_pack_notice(cx).map(|notice| {
+                div()
+                    .id("preset-look-pack")
+                    .role(Role::Note)
+                    .aria_label(notice)
+                    .text_size(px(12.0))
+                    .text_color(palette.ink)
+                    .child(notice)
+            }))
             .child(schemes)
             .child(heading("Reading order the preset's page keys assume"))
             .child(orders)
+    }
+
+    /// Arrows and Home and End move a preset group's choice, wrapping at the
+    /// ends; Enter and Space choose what is chosen again, which saves a
+    /// preset the last write lost. Keys with a modifier are not the group's.
+    fn preset_key(
+        &mut self,
+        part: PresetPart,
+        event: &KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = match part {
+            PresetPart::Scheme => &self.shortcuts.preset_scheme,
+            PresetPart::Order => &self.shortcuts.preset_order,
+        };
+        if event.keystroke.modifiers.modified() || !focus.is_focused(window) {
+            return;
+        }
+        let current = self.preset(cx);
+        let (position, last) = match part {
+            PresetPart::Scheme => (
+                InputScheme::ALL
+                    .iter()
+                    .position(|scheme| *scheme == current.scheme),
+                InputScheme::ALL.len() - 1,
+            ),
+            PresetPart::Order => (
+                PageReadOrder::ALL
+                    .iter()
+                    .position(|order| *order == current.order),
+                PageReadOrder::ALL.len() - 1,
+            ),
+        };
+        let position = position.expect("every choice is listed");
+        let next = match event.keystroke.key.as_str() {
+            "enter" | "space" => position,
+            "left" | "up" => position.checked_sub(1).unwrap_or(last),
+            "right" | "down" if position < last => position + 1,
+            "right" | "down" | "home" => 0,
+            "end" => last,
+            _ => return,
+        };
+        let chosen = match part {
+            PresetPart::Scheme => Preset {
+                scheme: InputScheme::ALL[next],
+                ..current
+            },
+            PresetPart::Order => Preset {
+                order: PageReadOrder::ALL[next],
+                ..current
+            },
+        };
+        self.set_preset(chosen, cx);
+        cx.stop_propagation();
     }
 
     /// Returns every shortcut slot to the preset, leaving drag actions,

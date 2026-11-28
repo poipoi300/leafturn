@@ -286,7 +286,7 @@ pub fn encode(overrides: &Overrides) -> Result<String, EncodeError> {
             {
                 return Err(EncodeError::Duplicate { slot, trigger });
             }
-            if *assignment != restored(&defaults, slot, trigger) {
+            if *assignment != defaults.restored(slot, trigger) {
                 return Err(EncodeError::Argument { slot, trigger });
             }
             triggers.push(Value::String(trigger.to_string()));
@@ -748,19 +748,6 @@ fn locate_slots(table: &DeTable<'_>, line: &impl Fn(usize) -> usize) -> BTreeMap
     lines
 }
 
-/// The assignment a document's trigger stands for in `slot`.
-fn restored(defaults: &Keymap, slot: Slot, trigger: Trigger) -> Assignment {
-    defaults
-        .default_assignments(slot)
-        .iter()
-        .find(|assignment| assignment.trigger == trigger)
-        .copied()
-        .unwrap_or(Assignment {
-            trigger,
-            argument: None,
-        })
-}
-
 fn assignments(
     defaults: &Keymap,
     slot: Slot,
@@ -787,7 +774,7 @@ fn assignments(
                 trigger,
             });
         }
-        assignments.push(restored(defaults, slot, trigger));
+        assignments.push(defaults.restored(slot, trigger));
     }
     Ok(assignments)
 }

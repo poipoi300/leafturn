@@ -10,8 +10,8 @@ use std::{
 };
 
 use gpui_kit::{App, AppContext as _, Context, Global, Task, Window};
-use lt_command::{Argument, CommandId, InputSettings, ToggleMode};
-use lt_input::{Keymap, Overrides, keymap_file};
+use lt_command::{Argument, CommandId, InputScheme, InputSettings, Preset, ToggleMode};
+use lt_input::{Assignment, Keymap, Overrides, Slot, keymap_file};
 use lt_settings::native::LookSettings;
 use lt_theme::{Density, FontFile, Layout, LookPack, OptIn};
 
@@ -96,9 +96,47 @@ pub(super) fn user_overrides(keymap: &Keymap) -> Overrides {
     overrides
 }
 
+/// The slots a chosen input scheme binds differently from the pack's, which
+/// the pack's own changes do not name, with the keys the scheme gives them.
+///
+/// The pack's keymap is the base, so its preset sets the reading order and the
+/// scheme it names. A user who moved off Type A, the scheme a file without a
+/// choice has, chose another scheme on purpose, and that choice is not one of
+/// their changes to remember, because it is a preset's own keys. It applies
+/// over the pack's scheme wherever the pack's keymap says nothing, with the
+/// pack's reading order.
+fn chosen_scheme_keys(pack: &Overrides, user: &Overrides) -> Vec<(Slot, Vec<Assignment>)> {
+    if user.base.scheme == InputScheme::default() || user.base.scheme == pack.base.scheme {
+        return Vec::new();
+    }
+    let chosen = Preset {
+        scheme: user.base.scheme,
+        order: pack.base.order,
+    };
+    let (Ok(chosen), Ok(base)) = (Keymap::preset(chosen), Keymap::preset(pack.base)) else {
+        return Vec::new();
+    };
+    let same = |a: &[Assignment], b: &[Assignment]| {
+        a.len() == b.len() && a.iter().all(|assignment| b.contains(assignment))
+    };
+    chosen
+        .slots()
+        .filter(|slot| pack.get(*slot).is_none() && user.get(*slot).is_none())
+        .filter(|slot| {
+            !same(
+                chosen.default_assignments(*slot),
+                base.default_assignments(*slot),
+            )
+        })
+        .map(|slot| (slot, chosen.default_assignments(slot).to_vec()))
+        .collect()
+}
+
 /// A pack's keymap with the user's own changes on top. Any trigger, drag key,
 /// mouse gesture or tap zone the user bound leaves every pack entry that held
-/// it, so the user's binding wins regardless of roster or table order.
+/// it, so the user's binding wins regardless of roster or table order. A
+/// scheme the user chose gives its keys where the pack has none; see
+/// [`chosen_scheme_keys`].
 pub(super) fn layered(pack: &Overrides, user: &Overrides) -> Overrides {
     let taken_triggers: Vec<_> = user
         .iter()
@@ -118,6 +156,13 @@ pub(super) fn layered(pack: &Overrides, user: &Overrides) -> Overrides {
         .collect();
 
     let mut layered = Overrides::new(pack.base);
+    for (slot, assignments) in chosen_scheme_keys(pack, user) {
+        let kept = assignments
+            .into_iter()
+            .filter(|assignment| !taken_triggers.contains(&assignment.trigger))
+            .collect();
+        layered.set(slot, kept);
+    }
     for (slot, assignments) in pack.iter() {
         let kept = assignments
             .iter()

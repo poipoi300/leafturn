@@ -2039,3 +2039,146 @@ fn a_touch_lift_after_deactivation_and_reactivation_does_not_tap() {
     settle(&mut app, &mut window);
     assert_eq!(shown(&window), [START + 1]);
 }
+
+// Shift with an arrow steps one page. NeeView's presets leave it to the
+// reader; Leafturn's schemes bind it, so it can be unbound and reversal decides
+// its direction.
+
+#[test]
+fn shift_arrows_step_by_the_keymap_in_leafturns_schemes_and_obey_reversal() {
+    for scheme in [InputScheme::Modern, InputScheme::Mpv] {
+        for book in [ReadOrder::RightToLeft, ReadOrder::LeftToRight] {
+            for reverse_page_move in [true, false] {
+                let case = format!("{scheme:?} {book:?} reversal {reverse_page_move}");
+                let mut app = TestApp::new();
+                let mut window = open(
+                    &mut app,
+                    options(
+                        book,
+                        InputSettings {
+                            reverse_page_move,
+                            ..settings(scheme, PageReadOrder::RightToLeft)
+                        },
+                        &Overrides::default(),
+                    ),
+                );
+                // The preset's left is the next page. A book that reads the
+                // other way sends it back when reversal is on.
+                let reversed = reverse_page_move && book == ReadOrder::LeftToRight;
+                let (left, right) = if reversed {
+                    (START - 1, START + 1)
+                } else {
+                    (START + 1, START - 1)
+                };
+                window.simulate_keystroke("shift-left");
+                settle(&mut app, &mut window);
+                assert_eq!(shown(&window), [left], "{case}: Shift+Left");
+                window.simulate_keystroke("shift-right");
+                settle(&mut app, &mut window);
+                assert_eq!(shown(&window), [START], "{case}: Shift+Right undoes it");
+                window.simulate_keystroke("shift-right");
+                settle(&mut app, &mut window);
+                assert_eq!(shown(&window), [right], "{case}: Shift+Right");
+            }
+        }
+    }
+}
+
+#[test]
+fn unbinding_a_shift_arrow_in_leafturns_schemes_leaves_it_doing_nothing() {
+    use lt_input::{ShortcutEditor, editor::first_slot};
+    for scheme in [InputScheme::Modern, InputScheme::Mpv] {
+        let preset = Preset {
+            scheme,
+            order: PageReadOrder::RightToLeft,
+        };
+        let mut editor = ShortcutEditor::new(&Overrides::new(preset)).unwrap();
+        assert!(
+            editor
+                .unbind(
+                    first_slot(CommandId::NextOnePage),
+                    "Shift+Left".parse().unwrap()
+                )
+                .unwrap()
+        );
+        let mut app = TestApp::new();
+        let mut window = open(
+            &mut app,
+            options(
+                ReadOrder::RightToLeft,
+                settings(scheme, PageReadOrder::RightToLeft),
+                editor.overrides(),
+            ),
+        );
+        window.simulate_keystroke("shift-left");
+        settle(&mut app, &mut window);
+        assert_eq!(shown(&window), [START], "{scheme:?}: the unbound key moved");
+        // Its partner still works.
+        window.simulate_keystroke("shift-right");
+        settle(&mut app, &mut window);
+        assert_eq!(shown(&window), [START - 1], "{scheme:?}");
+    }
+}
+
+#[test]
+fn neeviews_presets_keep_the_readers_own_shift_arrows() {
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        options(
+            ReadOrder::RightToLeft,
+            settings(InputScheme::TypeA, PageReadOrder::RightToLeft),
+            &Overrides::default(),
+        ),
+    );
+    window.simulate_keystroke("shift-left");
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START + 1]);
+}
+
+#[test]
+fn sampling_toggles_on_n_and_on_shift_s_where_a_scheme_gives_n_away() {
+    use lt_raster::compose::Filter;
+    for (scheme, key) in [
+        (InputScheme::TypeA, "n"),
+        (InputScheme::Modern, "n"),
+        (InputScheme::Vim, "shift-s"),
+        (InputScheme::Mpv, "shift-s"),
+    ] {
+        let mut app = TestApp::new();
+        let mut window = open(
+            &mut app,
+            options(
+                ReadOrder::RightToLeft,
+                settings(scheme, PageReadOrder::RightToLeft),
+                &Overrides::default(),
+            ),
+        );
+        let filter =
+            |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.transforms.filter);
+        let start = filter(&window);
+        let other = if start == Filter::Nearest {
+            Filter::Bilinear
+        } else {
+            Filter::Nearest
+        };
+        window.simulate_keystroke(key);
+        assert_eq!(filter(&window), other, "{scheme:?} {key}");
+        window.simulate_keystroke(key);
+        assert_eq!(filter(&window), start, "{scheme:?} {key}");
+    }
+    // Vim's N is the next book's, even in a reader with no other book, and
+    // the sampling stays where it was.
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        options(
+            ReadOrder::RightToLeft,
+            settings(InputScheme::Vim, PageReadOrder::RightToLeft),
+            &Overrides::default(),
+        ),
+    );
+    let start = window.read(|view, _| view.transforms.filter);
+    window.simulate_keystroke("n");
+    window.read(|view, _| assert_eq!(view.transforms.filter, start));
+}

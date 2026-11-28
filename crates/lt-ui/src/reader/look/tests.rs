@@ -643,3 +643,78 @@ fn user_drag_gesture_tap_and_grid_overrides_layer_above_look_packs_and_survive_r
         assert_eq!(view.input().tap_grid().at(0.8, 0.2), TapZone::R1);
     });
 }
+
+/// What a reader's keymap runs for `text`.
+fn runs(window: &TestAppWindow<ReaderView>, text: &str) -> Option<CommandId> {
+    let trigger: Trigger = text.parse().unwrap();
+    window.read(|view, _| {
+        view.input()
+            .keymap()
+            .lookup(&trigger)
+            .map(|binding| binding.slot.command)
+    })
+}
+
+/// Opens a reader whose look pack keymap, `pack`, has `user` on top.
+fn layer(app: &mut TestApp, pack: Overrides, user: Overrides) -> TestAppWindow<ReaderView> {
+    let mut window = open(app, LookSettings::default());
+    window.update(|view, window, cx| {
+        view.look.pack_shortcuts = Some(pack);
+        view.look.user_shortcuts = user;
+        view.apply_shortcuts(window, cx);
+        assert_eq!(view.look.keymap_note, None);
+    });
+    window
+}
+
+#[test]
+fn a_personal_key_survives_switching_to_a_scheme_that_gives_it_under_a_type_a_pack() {
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::{Resolution, ShortcutEditor, editor::first_slot};
+    let type_a = Preset::default();
+    let zoom = first_slot(CommandId::ZoomIn);
+    let wheel: Trigger = "Ctrl+WheelUp".parse().unwrap();
+    // The user adds Ctrl+WheelUp to zoom in, then switches to Modern, which
+    // binds it itself, so the editor no longer lists it as a change.
+    let mut editor = ShortcutEditor::new(&Overrides::new(type_a)).unwrap();
+    editor.bind(zoom, wheel, Resolution::Refuse).unwrap();
+    editor
+        .set_preset(Preset {
+            scheme: InputScheme::Modern,
+            order: PageReadOrder::RightToLeft,
+        })
+        .unwrap();
+    assert!(!editor.has_shortcut_changes());
+
+    let mut app = TestApp::new();
+    let window = layer(&mut app, Overrides::new(type_a), editor.overrides().clone());
+    assert_eq!(runs(&window, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    // Modern's other keys come with it, and Type A's stay where Modern has
+    // nothing to say.
+    assert_eq!(runs(&window, "Space"), Some(CommandId::NextPage));
+    assert_eq!(runs(&window, "LeftClick"), Some(CommandId::NextPage));
+    assert_eq!(runs(&window, "H"), Some(CommandId::ToggleHistory));
+
+    // A key the pack's own keymap sets stays the pack's.
+    let mut pack = Overrides::new(type_a);
+    pack.set(
+        first_slot(CommandId::NextPage),
+        vec![Assignment {
+            trigger: "J".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    let window = layer(&mut app, pack, editor.overrides().clone());
+    assert_eq!(runs(&window, "J"), Some(CommandId::NextPage));
+    assert_eq!(runs(&window, "Space"), None);
+    assert_eq!(runs(&window, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+
+    // A user who never left Type A gets the pack's scheme, whole.
+    let pack = Preset {
+        scheme: InputScheme::TypeB,
+        order: PageReadOrder::RightToLeft,
+    };
+    let window = layer(&mut app, Overrides::new(pack), Overrides::new(type_a));
+    assert_eq!(runs(&window, "WheelDown"), Some(CommandId::NextPage));
+    assert_eq!(runs(&window, "Ctrl+WheelUp"), None);
+}

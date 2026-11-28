@@ -210,18 +210,49 @@ instead, as RFC 0001 says the editor lists the keymap's conflicts.
 **Preset.** At the top of Keys & Clicks, above the rows and scrolling with
 them, two radio groups choose the preset: the input scheme (Type A, Type B,
 Type C, Modern, Vim, mpv) and the reading order its page keys assume. Each
-choice is a button, reached by Tab and pressed with Enter. A choice
-applies at once to every open reader, is written to `[Command]`, ends any
-recording in progress and says "Preset set to Vim, left to right." in the
-status line. Changing the preset keeps the user's changes: a slot they
-changed keeps their triggers and wins over the new preset's keys wherever the
-two meet, with the key the preset gives to another command listed as run
+group is one Tab stop that enters at its choice. The arrows move the choice,
+wrapping at the ends, Home and End jump to the first and the last, and Enter
+or Space choose what is chosen again; a click chooses too. A choice applies at
+once to every open reader, is written to `[Command]`, ends any recording in
+progress and says "Preset set to Vim, left to right." in the status line. A
+search hides the groups, so that the page shows only what answers it.
+
+*What a switch keeps.* Changing the preset keeps the user's changes: a slot
+they changed keeps their triggers and wins over the new preset's keys wherever
+the two meet, with the key the preset gives to another command listed as run
 instead; a change that equals what the new preset gives is dropped as
-redundant. Drag actions, gestures, tap zones and the tap-zone grid are not
-touched. Reset all is how the changes are discarded. The binding inspector
-credits a key to "NeeView's preset (Type A, right to left)" or, for Leafturn's
-schemes, "Leafturn's preset (Vim, left to right)". A search hides the
-groups, so that the page shows only what answers it.
+redundant. A trigger's parameter is the new preset's own for it, or the slot's
+when the preset does not bind it, because that is all `keymap.toml` can say:
+Modern's Space on `page.next` never reverses, a user's Space under Type A
+reverses with the book. The editor checks that what it holds can be written
+before it takes the switch. Everything else is kept as saved: drag actions,
+tap-zone grid geometry, and the tap zones and gestures the user changed.
+
+*What a reading order changes.* The reading order a preset assumes trades each
+pair of page commands' keys, wheel directions and mouse-gesture defaults, so a
+saved gesture change that equals the other order's default is dropped as
+redundant, as a key is. Tap-zone defaults stay with their commands in both
+orders; tap assignments and the grid's geometry stay as saved. A zone bound to
+a reversible command, `page.next` for one, runs the opposite page command on a
+book that reads the other way when reversal is on, from the book's order at the
+time of the tap, as every reversible key does.
+
+*A look pack's keymap.* While a look pack's keymap is on (RFC 0170's
+`Look.ApplyKeymap`), the pack's keymap is the base: its preset sets the reading
+order and the scheme readers start from. The scheme chosen here applies over
+the pack's scheme wherever the pack's keymap names nothing, unless it is Type A,
+which is what a file with no choice means, and the user's own changes apply
+over both. The Settings page says so while the pack's keymap is on, so a
+choice that readers do not follow whole is not a surprise.
+
+*Saving.* A write of `keymap.toml` that fails is reported in the footer, which
+then says "Not saved to" the file and why, instead of "Saved to". Choosing the
+preset again, or any change that changes nothing, writes again, and a write that
+succeeds clears the report.
+
+The binding inspector credits a key to "NeeView's preset (Type A, right to
+left)" or, for Leafturn's schemes, "Leafturn's preset (Vim, left to right)".
+Reset all is how the changes are discarded.
 
 **Removing and resetting.** Each trigger is a button that removes it. Reset
 on a changed row returns it to the preset's triggers; when another command
@@ -238,10 +269,13 @@ stands behind them:
 - Opening a folder has Ctrl+Shift+O (Cmd+Shift+O on macOS).
 - A quarter turn, which NeeView's navigator makes, is Shift with a square
   bracket (the window system may name the key by the brace instead).
-- N switches between nearest-neighbour and bilinear sampling.
+- N and Shift+S switch between nearest-neighbour and bilinear sampling. Vim
+  gives N to the next book, so Shift+S is the key there. No preset binds
+  Shift+S, and the keymap, which answers first, can still bind either key.
 
-Flip horizontally has no key by default: NeeView gives H to the history panel
-in every preset, and V flips vertically.
+Flip horizontally has no key in NeeView's presets: NeeView gives H to the
+history panel in every one, and V flips vertically. Modern flips horizontally
+on Shift+H.
 
 Every accepted change applies to every open reader at once and is written to
 `keymap.toml` off the UI thread, the latest of a burst once. The page is
