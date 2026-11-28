@@ -2,8 +2,8 @@
 //!
 //! Window events go to [`lt_input::InputRouter`], which applies the keymap, presets
 //! and the reversal and wheel settings. What comes back is a registered
-//! command or a pan delta. Commands run through the same dispatchers a
-//! palette or script would use.
+//! command or a drag step, which `drag_actions` runs. Commands run through
+//! the same dispatchers a palette or script would use.
 
 use gpui_kit::{
     App, Context, DispatchPhase, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
@@ -275,6 +275,7 @@ impl ReaderView {
             Outcome::Held | Outcome::AccessKey | Outcome::Pending(_) | Outcome::Cancelled => true,
             Outcome::Captured | Outcome::Unbound => false,
         };
+        self.flush_drag_events(window, cx);
         self.sync_which_key(window, cx);
         self.sync_gesture_hud(window, cx);
         handled
@@ -711,9 +712,9 @@ impl ReaderView {
         let logical = point(event.position);
         let pressed = event.pressed_button.and_then(button);
         let context = self.scene(window, cx).context;
-        let delta = self
-            .input
-            .moved(context, logical, modifiers(event.modifiers), pressed);
+        self.input
+            .pointer_moved(context, logical, modifiers(event.modifiers), pressed);
+        self.flush_drag_events(window, cx);
         self.sync_gesture_hud(window, cx);
         if pressed.is_none() {
             self.loupe.cancel_hold();
@@ -722,16 +723,6 @@ impl ReaderView {
             }
         } else {
             self.loupe.cancel_moved_hold(logical);
-        }
-        let Some(delta) = delta else {
-            self.drag_pan_remainder = DevicePoint::default();
-            return;
-        };
-        let scale = f64::from(window.scale_factor());
-        let delta = DevicePoint::new(delta.x * scale, delta.y * scale);
-        if !self.pan_drag(delta, cx) {
-            self.input.cancel_drag();
-            self.drag_pan_remainder = DevicePoint::default();
         }
     }
 
