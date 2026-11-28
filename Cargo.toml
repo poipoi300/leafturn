@@ -12,6 +12,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+bzip2 = "0.6.1"
+crc32fast = "1.5.5"
 # Kit ships breaking releases weekly; upgrade the whole GPUI family together.
 gpui-kit = { version = "=0.10.0", features = ["profiler"] }
 image = { version = "0.25", default-features = false }
@@ -24,6 +26,7 @@ lt-source = { path = "crates/lt-source", version = "0.1.0" }
 lt-ui = { path = "crates/lt-ui", version = "0.1.0" }
 moxcms = "0.8.1"
 pollster = "0.4"
+ppmd-rust = "1.5.2"
 serde_json = "1"
 # Matches the wgpu that GPUI's Linux renderer pins, so one copy is built.
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "gles"] }

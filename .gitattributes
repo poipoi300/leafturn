@@ -4,6 +4,8 @@ oracle/samples/**/initial/*.json text eol=lf
 oracle/samples/**/final/*.json text eol=lf
 oracle/cases/*.json text eol=lf
 
+workers/lt-archive-worker/tests/fixtures/*.7z binary
+
 # Linux packaging metadata and shell scripts keep Unix line endings.
 packaging/linux/** text eol=lf
 scripts/*.sh text eol=lf

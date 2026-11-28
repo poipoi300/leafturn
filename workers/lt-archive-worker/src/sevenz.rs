@@ -12,6 +12,8 @@ use sevenz_rust2::{Archive, Block, BlockDecoder, EncoderMethod, Error, Password}
 
 use super::stream::MAX_HEADERS;
 
+mod member_codec;
+
 const SIGNATURE: &[u8] = b"7z\xbc\xaf\x27\x1c";
 // The decoder uses signed positions for its bounded seeks.
 const MAX_SOURCE_BYTES: u64 = i64::MAX.unsigned_abs();
@@ -230,7 +232,17 @@ impl SevenzSession {
         work_bytes: u64,
         read_bytes: u64,
     ) -> Result<Vec<u8>, ProviderError> {
-        let memory_kib = block_decoder_limit(&self.archive.blocks[block], work_bytes)?;
+        let folder = &self.archive.blocks[block];
+        if let Some(codec) = member_codec::Codec::for_block(folder) {
+            if folder.get_unpack_size() > work_bytes {
+                return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+            }
+            let mut reader = ArchiveSource::new(&*self.source, read_bytes);
+            let decoded = codec.read_member(&mut reader, &self.archive, block, index, size);
+            return reader.finish(decoded);
+        }
+
+        let memory_kib = block_decoder_limit(folder, work_bytes)?;
         let mut reader = ArchiveSource::new(&*self.source, read_bytes);
         let password = Password::empty();
         let decoder = BlockDecoder::new_with_memory_limit(
@@ -251,12 +263,7 @@ impl SevenzSession {
                 // The decoder drains and verifies preceding entries before it advances.
                 return Ok(true);
             }
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(size)
-                .map_err(|_| Error::from(io::Error::from(io::ErrorKind::OutOfMemory)))?;
-            bytes.resize(size, 0);
-            data.read_exact(&mut bytes)?;
+            let bytes = read_member_bytes(data, size)?;
             // Finish the member so trailing stream and checksum errors reach the caller.
             if data.read(&mut [0])? != 0 {
                 return Err(Error::Other("member exceeds its declared size".into()));
@@ -267,6 +274,16 @@ impl SevenzSession {
         reader.finish(decoded)?;
         output.ok_or_else(|| ProviderError::Corrupt("compression block omitted its member".into()))
     }
+}
+
+fn read_member_bytes(data: &mut dyn Read, size: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    bytes.resize(size, 0);
+    data.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn block_decoder_limit(folder: &Block, work_bytes: u64) -> Result<usize, ProviderError> {
@@ -364,6 +381,8 @@ mod tests {
 
     const SOLID: &[u8] = include_bytes!("../tests/fixtures/solid.cb7");
     const BCJ2: &[u8] = include_bytes!("../tests/fixtures/bcj2-lzma.7z");
+    const PPMD: &[u8] = include_bytes!("../tests/fixtures/ppmd.7z");
+    const BZIP2: &[u8] = include_bytes!("../tests/fixtures/bzip2-solid.7z");
     const FIRST: &[u8] =
         include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-64-adam7.png");
     const SECOND: &[u8] =
@@ -566,6 +585,116 @@ mod tests {
     }
 
     #[test]
+    fn member_codecs_charge_block_work_and_propagate_source_read_limits() {
+        for (bytes, block, work_bytes) in [
+            (PPMD, 1, SECOND.len() as u64),
+            (BZIP2, 0, (FIRST.len() + SECOND.len()) as u64),
+        ] {
+            let source = CountedSource::new(bytes);
+            let bytes_read = Arc::clone(&source.bytes_read);
+            let session = SevenzSession::open(Box::new(source)).unwrap();
+            let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+            assert!((1..=MAX_OPEN_READ_BYTES).contains(&open_read_bytes));
+            assert_eq!(
+                session.read_block_member(
+                    block,
+                    3,
+                    SECOND.len(),
+                    work_bytes - 1,
+                    MAX_MEMBER_READ_BYTES
+                ),
+                Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+            );
+            assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+
+            let read_budget = 100;
+            assert_eq!(
+                session.read_block_member(block, 3, SECOND.len(), work_bytes, read_budget),
+                Err(ProviderError::LimitExceeded(Limit::ReadBytes))
+            );
+            assert_eq!(
+                bytes_read.load(Ordering::Relaxed),
+                open_read_bytes + read_budget
+            );
+            assert_eq!(
+                session.read_block_member(
+                    block,
+                    3,
+                    SECOND.len(),
+                    work_bytes,
+                    MAX_MEMBER_READ_BYTES
+                ),
+                Ok(SECOND.to_vec())
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unbounded_ppmd_models_and_member_codec_chains_before_reading() {
+        let large = include_bytes!("../tests/fixtures/ppmd-large-model.7z");
+        let source = CountedSource::new(large);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        assert_eq!(
+            session.read_member(2, READ_CHUNK),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        );
+        assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+
+        for bytes in [PPMD, BZIP2] {
+            let source = CountedSource::new(bytes);
+            let bytes_read = Arc::clone(&source.bytes_read);
+            let mut session = SevenzSession::open(Box::new(source)).unwrap();
+            let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+            let coders = &mut session.archive.blocks[0].coders;
+            coders.push(coders[0].clone());
+            assert_eq!(
+                session.read_member(2, READ_CHUNK),
+                Err(ProviderError::Unsupported)
+            );
+            assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+        }
+    }
+
+    #[test]
+    fn solid_bzip2_verifies_preceding_members_and_the_full_block_crc() {
+        let mut session = SevenzSession::open(Box::new(CountedSource::new(BZIP2))).unwrap();
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(FIRST);
+        crc.update(SECOND);
+        session.archive.blocks[0].has_crc = true;
+        session.archive.blocks[0].crc = u64::from(crc.finalize());
+        assert_eq!(session.read_member(3, READ_CHUNK).unwrap(), SECOND);
+
+        session.archive.blocks[0].crc ^= 1;
+        assert!(matches!(
+            session.read_member(3, READ_CHUNK),
+            Err(ProviderError::Corrupt(_))
+        ));
+        assert_eq!(session.read_member(2, READ_CHUNK).unwrap(), FIRST);
+
+        session.archive.files[2].crc ^= 1;
+        assert!(matches!(
+            session.read_member(3, READ_CHUNK),
+            Err(ProviderError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn solid_bzip2_rejects_member_sizes_that_do_not_fill_the_block() {
+        let mut session = SevenzSession::open(Box::new(CountedSource::new(BZIP2))).unwrap();
+        let last = &mut session.archive.files[3];
+        last.has_crc = false;
+        last.size -= 1;
+        assert!(matches!(
+            session.read_member(3, READ_CHUNK),
+            Err(ProviderError::Corrupt(ref message))
+                if message.contains("decoded block size does not match its declared size")
+        ));
+    }
+
+    #[test]
     fn bcj2_charges_all_coder_outputs_and_preserves_read_errors() {
         let source = CountedSource::new(BCJ2);
         let bytes_read = Arc::clone(&source.bytes_read);
@@ -600,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn bcj2_preserves_source_cancellation() {
+    fn member_reads_preserve_source_cancellation() {
         struct CancellableSource {
             inner: CountedSource,
             cancelled: Arc<AtomicBool>,
@@ -619,14 +748,19 @@ mod tests {
             }
         }
 
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let source = CancellableSource {
-            inner: CountedSource::new(BCJ2),
-            cancelled: Arc::clone(&cancelled),
-        };
-        let mut session = SevenzSession::open(Box::new(source)).unwrap();
-        cancelled.store(true, Ordering::Relaxed);
-        assert_eq!(session.read_member(0, 384), Err(ProviderError::Cancelled));
+        for (bytes, index) in [(BCJ2, 0), (PPMD, 3), (BZIP2, 3)] {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let source = CancellableSource {
+                inner: CountedSource::new(bytes),
+                cancelled: Arc::clone(&cancelled),
+            };
+            let mut session = SevenzSession::open(Box::new(source)).unwrap();
+            cancelled.store(true, Ordering::Relaxed);
+            assert_eq!(
+                session.read_member(index, READ_CHUNK),
+                Err(ProviderError::Cancelled)
+            );
+        }
     }
 
     #[test]
