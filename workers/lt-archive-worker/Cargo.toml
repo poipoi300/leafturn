@@ -14,6 +14,7 @@ crc32fast.workspace = true
 libc = "0.2.191"
 lt-codec-worker = { path = "../lt-codec-worker", version = "0.1.0" }
 lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std"] }
 ppmd-rust.workspace = true
 sevenz-rust2 = { version = "0.25", default-features = false }
 

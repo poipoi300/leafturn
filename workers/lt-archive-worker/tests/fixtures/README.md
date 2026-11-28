@@ -25,6 +25,48 @@ from the table.
 | `encrypted-data.7z` | `-m0=LZMA2 -pfixture -mhe=off` |
 | `encrypted-header.7z` | `-m0=LZMA2 -pfixture -mhe=on` |
 
+### Solid cursor fixtures
+
+`lzma2-solid-blocks.7z` contains two LZMA2 blocks with three synthetic
+members each. In an empty directory, run the following with 7-Zip 26.06.
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+
+for i in range(6):
+    path = Path(f"page-{i}.txt")
+    path.write_bytes(f"Leafturn solid member {i}.\n".encode() * 100)
+    path.chmod(0o644)
+PY
+7z a -t7z -mmt=1 -mtm=off -mtc=off -mta=off -mhc=off -m0=LZMA2 -ms=3f \
+  lzma2-solid-blocks.7z 'page-*.txt'
+```
+
+`copy-solid.7z` uses one Copy block with three seven-byte members and
+checksums on the block and each member. Generate it with Python.
+
+```python
+from pathlib import Path
+from zlib import crc32
+
+def crc(content):
+    return crc32(content).to_bytes(4, "little")
+
+members = [f"page-{i}\n".encode() for i in range(3)]
+data = b"".join(members)
+names = b"\0" + "".join(f"page-{i}.txt\0" for i in range(3)).encode("utf-16-le")
+# PackInfo and UnpackInfo for one stored stream with a block CRC.
+header = bytes([1, 4, 6, 0, 1, 9, len(data), 0, 7, 11, 1, 0, 1, 1, 0, 12, len(data), 10, 1])
+# SubStreamsInfo for three members followed by FilesInfo.
+header += crc(data) + bytes([0, 8, 13, 3, 9, len(members[0]), len(members[1]), 10, 1])
+header += b"".join(map(crc, members)) + bytes([0, 0, 5, 3, 17, len(names)]) + names + bytes([0, 0])
+start = len(data).to_bytes(8, "little") + len(header).to_bytes(8, "little") + crc(header)
+Path("copy-solid.7z").write_bytes(b"7z\xbc\xaf\x27\x1c\x00\x04" + crc(start) + start + data + header)
+```
+
+### Optional member codecs
+
 For `ppmd-large-model.7z`, raise both advertised model sizes from 64 KiB to
 128 MiB and update the checksums. The packed members are identical.
 

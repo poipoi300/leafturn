@@ -160,6 +160,31 @@ fn opens_and_reads_a_sparse_two_gib_archive() {
 }
 
 #[test]
+fn the_confined_worker_reuses_restarts_and_closes_solid_cursors() {
+    let mut worker = worker();
+    let confinement = worker.stats().confinement;
+    assert!(confinement.no_new_privs && confinement.seccomp && confinement.landlock_abi >= 1);
+
+    let path = fixture("lzma2-solid-blocks.7z");
+    for tokens in [[0, 2, 3, 0], [2, 5, 0, 1]] {
+        let source = FileSource::open(&path).unwrap();
+        let mut session = worker.open(Box::new(source)).unwrap();
+        for token in tokens {
+            let expected = format!("Leafturn solid member {token}.\n").repeat(100);
+            assert_eq!(
+                session.read_member(token, MEMBER_BYTES).unwrap(),
+                expected.as_bytes()
+            );
+        }
+        // Both sessions close while a block is only partly consumed.
+    }
+    let stats = worker.stats();
+    assert_eq!(stats.spawns, 1);
+    assert_eq!(stats.failures, 0);
+    assert_eq!(stats.deadline_kills, 0);
+}
+
+#[test]
 fn reads_bcj2_with_lzma_streams_through_the_confined_worker() {
     let mut worker = worker();
     let source = FileSource::open(&fixture("bcj2-lzma.7z")).unwrap();

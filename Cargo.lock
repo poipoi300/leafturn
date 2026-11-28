@@ -5259,6 +5259,7 @@ dependencies = [
  "lt-format-host",
  "lt-png",
  "lt-provider-zip",
+ "lzma-rust2",
  "ppmd-rust",
  "sevenz-rust2",
  "tempfile",
