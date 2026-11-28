@@ -433,7 +433,13 @@ impl ReaderView {
     /// shifted bracket, and the switch between nearest-neighbour and bilinear
     /// sampling. The keymap has already declined the key. Every roster command
     /// runs from the keymap alone.
-    pub(super) fn transform_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
+    pub(super) fn transform_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // The window system names a shifted bracket by the brace on one
         // platform and by the bracket with Shift held on another.
         let step = match (key, shift) {
@@ -453,6 +459,11 @@ impl ReaderView {
         let Some((_, frame)) = self.transforms.centres else {
             return false;
         };
+        // The turn ends a drag that is moving the view, keeping its work, so a
+        // later update or Escape cannot put the old angle back over it.
+        if self.input.end_drag(lt_input::DragCancel::Command) {
+            self.flush_drag_events(window, cx);
+        }
         self.transforms.manual.rotate_quarter(step, frame);
         let stretch = self.transforms.preferences.rotate_stretch_enabled;
         self.transforms.turned(stretch);

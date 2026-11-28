@@ -1197,6 +1197,16 @@ impl PanZoom {
         changed
     }
 
+    /// Where a zoom about [`TransformCenter::Auto`] would hold the content
+    /// still in `geometry`, which includes where the frame's origin left the
+    /// centre on an axis that has no room to travel. Nothing changes, so the
+    /// answer is the one the next [`Self::zoom`] uses.
+    #[must_use]
+    pub fn auto_zoom_centre(&self, geometry: Geometry) -> Point {
+        let mut auto = self.auto;
+        auto.point(geometry.content, geometry.view)
+    }
+
     /// A zoom command. `pointer` is the cursor in view coordinates. Returns
     /// whether the scale changed.
     pub fn zoom(
@@ -1392,6 +1402,78 @@ impl Glide {
     /// Draws the logical position at once.
     pub fn cancel(&mut self) {
         *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod auto_centre_tests {
+    use super::*;
+
+    #[test]
+    fn the_auto_centre_keeps_the_edge_an_exact_fit_axis_was_placed_at() {
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let preferences = TransformPreferences {
+            view_horizontal_origin: HorizontalOrigin::Right,
+            view_vertical_origin: VerticalOrigin::Bottom,
+            ..TransformPreferences::default()
+        };
+        let mut pan_zoom = PanZoom::new(&preferences, Duration::ZERO);
+        // As wide as the view and half as tall, so only the vertical axis can
+        // travel, and the frame is placed at the origin.
+        let geometry = Geometry {
+            content: Rect::new(0.0, 0.0, 400.0, 150.0),
+            view,
+        };
+        let mut transform = ViewTransform::default();
+        pan_zoom.settle(
+            ViewContext {
+                preferences: &preferences,
+                order: ReadOrder::LeftToRight,
+                geometry,
+            },
+            Turn::Next,
+            &mut transform,
+        );
+        let placed = Geometry {
+            content: geometry
+                .content
+                .translate(transform.offset().x, transform.offset().y),
+            view,
+        };
+        let before = pan_zoom;
+        let centre = pan_zoom.auto_zoom_centre(placed);
+        assert_eq!(pan_zoom, before, "asking changes nothing");
+        // The exact-fit horizontal axis keeps its placement edge, not the middle.
+        assert_ne!(centre.x, view.center().x);
+        assert!((0.0..=view.max.x).contains(&centre.x));
+        // The vertical axis follows the content centre's place in its range.
+        let rate = (placed.content.center().y - 75.0) / (300.0 - 150.0);
+        assert!((centre.y - view.height() * rate).abs() < 1e-9);
+        // And a zoom holds that same point.
+        let mut zoomed = ViewTransform::default();
+        pan_zoom.zoom(
+            ViewContext {
+                preferences: &TransformPreferences {
+                    scale_center: TransformCenter::Auto,
+                    ..preferences
+                },
+                order: ReadOrder::LeftToRight,
+                geometry: placed,
+            },
+            &mut zoomed,
+            Point::default(),
+            Zoom {
+                fraction: 1.0,
+                snap: false,
+                zoom_in: true,
+            },
+        );
+        // Doubling about `centre` moves the content centre away from it by its
+        // distance to it.
+        assert_eq!(
+            zoomed.offset().x,
+            (placed.content.center().x - centre.x).round_ties_even()
+        );
     }
 }
 

@@ -7,6 +7,8 @@
 //! first stroke, so a plain right click never flashes it, and leaves with the
 //! gesture: on release, on Escape, on losing focus or when a text field takes
 //! the pointer. It never takes focus and never answers the pointer.
+//!
+//! Escape also abandons a drag action, which ends the same way.
 
 use gpui_kit::{
     Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent,
@@ -117,6 +119,7 @@ impl ReaderView {
         // An overlay, a text field or loupe mode that took the pointer ends
         // the gesture for good, not just while it holds it.
         self.input.end_gesture_outside_viewer(scene.context);
+        self.flush_drag_events(window, cx);
         let state = self
             .input
             .gesture_hud(scene)
@@ -138,7 +141,7 @@ impl ReaderView {
         if !event.is_held {
             self.escape_spent = false;
         }
-        if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+        if event.keystroke.key != "escape" {
             return;
         }
         // Repeats of the Escape that cancelled the gesture stay consumed, so
@@ -148,7 +151,13 @@ impl ReaderView {
             cx.stop_propagation();
             return;
         }
-        if self.gesture_hud.is_none() {
+        // A drag ends on Escape with its modifiers still held. A gesture's
+        // Escape is a plain one.
+        let dragging = self.input.drag_in_progress();
+        if event.keystroke.modifiers.modified() && !dragging {
+            return;
+        }
+        if self.gesture_hud.is_none() && !dragging {
             return;
         }
         let Ok(chord) = Chord::from_event(

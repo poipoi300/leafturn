@@ -17,6 +17,7 @@ use lt_core::book_setting::ReadOrder;
 
 use crate::{
     chord::{Chord, Key, Modifiers, NamedKey},
+    drag::{ActiveDrag, DragActionId, DragCancel, DragEvent, DragKey, DragKeymap, DragPhase},
     focus::VIEWER_LOUPE_SCOPE,
     gesture::{
         Gesture, GestureBuilder, GestureHudState, GestureNext, MINIMUM_GESTURE_DISTANCE, TapZone,
@@ -166,6 +167,13 @@ pub struct InputRouter {
     keymap: Keymap,
     mouse: MouseRecognizer,
     mouse_gesture: Option<GestureBuilder>,
+    drags: DragKeymap,
+    /// Where the latest press went down, which a drag starts from.
+    pressed_at: Point,
+    /// The drag action in progress, once the pointer crossed the drag distance.
+    drag: Option<ActiveDrag>,
+    /// The drag's steps since they were last taken.
+    drag_events: Vec<DragEvent>,
     tap_grid: TapZoneGrid,
     vertical: WheelCounter,
     horizontal: WheelCounter,
@@ -174,6 +182,16 @@ pub struct InputRouter {
     /// has no key-up event, so its repeats are told apart from new presses
     /// until another chord is pressed.
     spent: Option<Chord>,
+    /// Escape cancelled a drag, and repeats of the key stay spent whatever
+    /// modifiers it is held with until another key goes down.
+    spent_escape: bool,
+    /// A drag stopped because its modifiers matched no action, with the
+    /// buttons it held. The click stays spent, and a move with modifiers that
+    /// match an action starts it from there.
+    stalled: Option<crate::Buttons>,
+    /// The modifiers the gesture in progress was armed with, which it keeps
+    /// while they stay held.
+    gesture_modifiers: Modifiers,
 }
 
 impl InputRouter {
@@ -184,11 +202,18 @@ impl InputRouter {
             keymap: Keymap::new(settings.preset, overrides)?,
             mouse: MouseRecognizer::default(),
             mouse_gesture: None,
+            drags: DragKeymap::new(),
+            pressed_at: Point::default(),
+            drag: None,
+            drag_events: Vec::new(),
             tap_grid: TapZoneGrid::neeview(),
             vertical: WheelCounter::default(),
             horizontal: WheelCounter::default(),
             pending: None,
             spent: None,
+            spent_escape: false,
+            stalled: None,
+            gesture_modifiers: Modifiers::default(),
         })
     }
 
@@ -208,6 +233,21 @@ impl InputRouter {
         self.tap_grid = grid;
     }
 
+    /// The keys that start the drag actions.
+    pub const fn drag_keymap(&self) -> &DragKeymap {
+        &self.drags
+    }
+
+    /// Replaces the keys that start the drag actions. A drag in progress
+    /// ends without finishing, since its action may no longer be bound to
+    /// the buttons held. [`Self::reconfigure`] leaves the keys as they are.
+    pub fn set_drag_keymap(&mut self, drags: DragKeymap) {
+        self.stalled = None;
+        self.abandon_drag(DragCancel::Command);
+        self.mouse.cancel_drag();
+        self.drags = drags;
+    }
+
     /// The effective keymap.
     pub const fn keymap(&self) -> &Keymap {
         &self.keymap
@@ -225,22 +265,28 @@ impl InputRouter {
         self.settings = settings;
         self.pending = None;
         self.spent = None;
+        self.spent_escape = false;
         Ok(())
     }
 
     /// A key went down, or repeated.
     pub fn key(&mut self, scene: Scene, chord: Chord, repeat: bool) -> Outcome {
-        // Escape abandons a gesture that has strokes, and the button's release
-        // then ends nothing. Before the first stroke it is an ordinary key.
+        // Escape abandons a drag, or a gesture that has strokes, and the
+        // button's release then ends nothing. Before the first stroke it is an
+        // ordinary key.
+        // A drag ends on Escape even with the modifiers that started it held,
+        // including when paused for modifiers that match no action.
         if scene.context == Context::Viewer
-            && sequence::is_escape(&chord)
-            && self
-                .mouse_gesture
-                .as_ref()
-                .is_some_and(|drawn| !drawn.is_empty())
+            && ((chord.key == Key::Named(NamedKey::Escape) && self.drag_in_progress())
+                || (sequence::is_escape(&chord)
+                    && self
+                        .mouse_gesture
+                        .as_ref()
+                        .is_some_and(|drawn| !drawn.is_empty())))
         {
             // The cancelling Escape ends a waiting key sequence too, and its
             // repeats stay spent until another chord is pressed.
+            self.spent_escape |= self.end_drag(DragCancel::Escape);
             self.cancel_click();
             self.pending = None;
             self.spent = Some(chord);
@@ -264,11 +310,15 @@ impl InputRouter {
         }
         // The key that ended a sequence, held down, does not run as a
         // plain key of its own.
-        if repeat && self.spent == Some(chord) {
+        if repeat
+            && (self.spent == Some(chord)
+                || (self.spent_escape && chord.key == Key::Named(NamedKey::Escape)))
+        {
             return Outcome::Held;
         }
         if !repeat {
             self.spent = None;
+            self.spent_escape = false;
         }
         match self.route_key(scene.context, chord) {
             KeyRoute::Captured(_) => Outcome::Captured,
@@ -369,20 +419,43 @@ impl InputRouter {
         click_count: usize,
     ) -> Outcome {
         self.pending = None;
+        let stalled = self.stalled.take();
         if scene.context.in_text() {
+            if stalled.is_some() {
+                self.mouse.cancel();
+            }
+            self.abandon_drag(DragCancel::Context);
             self.mouse_gesture = None;
             return Outcome::Captured;
+        }
+        // Another button ends the drag (or paused drag) it joins, and is spent with it.
+        if self.drag.is_some() || stalled.is_some_and(|buttons| !buttons.contains(button)) {
+            self.abandon_drag(DragCancel::Button);
+            self.mouse.press(button, at, modifiers, click_count);
+            self.cancel_click();
+            return Outcome::Cancelled;
+        }
+        if stalled.is_some() {
+            self.mouse.cancel();
         }
         let drawn = self.mouse_gesture.take();
         let was_armed = self.mouse.armed();
         let double = self.mouse.press(button, at, modifiers, click_count);
-        if scene.context == Context::Viewer
-            && button == Button::Right
-            && self.mouse.held().without(Button::Right).is_empty()
-            && modifiers == Modifiers::default()
-        {
+        self.pressed_at = at;
+        let resolved = self
+            .drags
+            .resolve(DragKey::of(modifiers, self.mouse.held()));
+        // A gesture with no stroke yet gives way to a chord of buttons that
+        // starts a drag action, which then measures its distance from here.
+        let chord = scene.context == Context::Viewer
+            && drawn.as_ref().is_some_and(GestureBuilder::is_empty)
+            && resolved.is_some_and(|action| action.starts_drag());
+        if scene.context == Context::Viewer && resolved == Some(DragActionId::Gesture) {
             self.mouse_gesture = Some(GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, at));
-        } else if let Some(mut drawn) = drawn.filter(|drawn| !was_armed || !drawn.is_empty()) {
+            self.gesture_modifiers = modifiers;
+        } else if let Some(mut drawn) =
+            drawn.filter(|drawn| !chord && (!was_armed || !drawn.is_empty()))
+        {
             self.mouse.cancel();
             if drawn.is_empty() {
                 return Outcome::Unbound;
@@ -404,12 +477,37 @@ impl InputRouter {
         outcome
     }
 
-    /// A button came up over the page.
+    /// A button came up over the page, wherever the pointer last moved to.
+    /// A drag then ends at its last point; [`Self::release_at`] says where
+    /// the release was.
     pub fn release(&mut self, scene: Scene, button: Button, modifiers: Modifiers) -> Outcome {
+        self.release_at(scene, button, modifiers, None)
+    }
+
+    /// A button came up over the page, with the pointer at `at` if the
+    /// window system said, which a drag ends at.
+    pub fn release_at(
+        &mut self,
+        scene: Scene,
+        button: Button,
+        modifiers: Modifiers,
+        at: Option<Point>,
+    ) -> Outcome {
         if scene.context.in_text() {
+            if self.stalled.take().is_some() {
+                self.mouse.cancel();
+            }
+            self.finish_drag(scene.context, button, at);
             self.mouse.release_elsewhere(button);
             self.mouse_gesture = None;
             return Outcome::Captured;
+        }
+        if self.finish_drag(scene.context, button, at) || self.finish_stalled(button) {
+            self.mouse.release_elsewhere(button);
+            return Outcome::Unbound;
+        }
+        if scene.context != Context::Viewer && self.stalled.take().is_some() {
+            self.mouse.cancel();
         }
         if let Some(drawn) = self.released_gesture(scene.context, button) {
             self.mouse.release_elsewhere(button);
@@ -475,6 +573,25 @@ impl InputRouter {
     /// A button came up away from the page. A captured gesture can still
     /// finish here, but an ordinary click cannot.
     pub fn release_elsewhere(&mut self, scene: Scene, button: Button) -> Outcome {
+        self.release_elsewhere_at(scene, button, None)
+    }
+
+    /// [`Self::release_elsewhere`] with the pointer at `at`, which a drag ends
+    /// at.
+    pub fn release_elsewhere_at(
+        &mut self,
+        scene: Scene,
+        button: Button,
+        at: Option<Point>,
+    ) -> Outcome {
+        if scene.context != Context::Viewer {
+            if self.stalled.take().is_some() {
+                self.mouse.cancel();
+            }
+        } else {
+            self.finish_stalled(button);
+        }
+        self.finish_drag(scene.context, button, at);
         self.mouse.release_elsewhere(button);
         self.released_gesture(scene.context, button)
             .map_or(Outcome::Unbound, |drawn| {
@@ -499,74 +616,262 @@ impl InputRouter {
         }
     }
 
-    /// The pointer moved. Returns the delta for NeeView's default Move drag,
-    /// the unmodified left button in the normal viewer. A move without a
-    /// pressed button clears stale pointer state while leaving keys alone.
-    pub fn moved(
+    /// The pointer moved with `pressed` down, if any, and `modifiers` held.
+    /// Past the drag distance in the normal viewer, the buttons and modifiers
+    /// held start the drag action [`Self::drag_keymap`] binds to them, which
+    /// spends the click. Its steps wait for [`Self::take_drag_events`]. A move
+    /// without a pressed button ends a drag whose release was missed and
+    /// clears stale pointer state, leaving keys alone.
+    pub fn pointer_moved(
         &mut self,
         context: Context,
         at: Point,
         modifiers: Modifiers,
         pressed: Option<Button>,
-    ) -> Option<Point> {
+    ) {
         if pressed.is_none() {
+            self.stalled = None;
+            self.abandon_drag(DragCancel::Lost);
             self.mouse.reset();
             self.mouse_gesture = None;
-            return None;
+            return;
         }
+        let armed = self.gesture_modifiers;
         if let Some(drawn) = self.mouse_gesture.as_mut() {
             if context != Context::Viewer || pressed != Some(Button::Right) {
                 self.cancel_click();
-            } else if modifiers == Modifiers::default() || !drawn.is_empty() {
+            } else if modifiers == armed || !drawn.is_empty() {
                 drawn.moved(at);
             } else {
                 self.mouse_gesture = None;
             }
         }
-        let delta = self.mouse.moved(at)?;
-        let held = self.mouse.held();
-        if context == Context::Viewer
-            && modifiers == Modifiers::default()
-            && pressed == Some(Button::Left)
-            && held.contains(Button::Left)
-            && held.without(Button::Left).is_empty()
-        {
-            Some(delta)
-        } else {
+        if let Some(active) = self.drag {
+            if context != Context::Viewer {
+                self.abandon_drag(DragCancel::Context);
+            } else if self.mouse.held() != active.buttons {
+                self.abandon_drag(DragCancel::Button);
+            } else {
+                let moved = self.mouse.moved(at);
+                // As in NeeView, the key is resolved again whenever the
+                // modifiers change: another action takes the drag over from
+                // here, and if none is bound the drag waits for modifiers that
+                // match one, with its click spent.
+                let wanted = self.drag_action(DragKey::of(modifiers, active.buttons));
+                if wanted == Some(active.action) {
+                    if let Some(delta) = moved {
+                        self.drag_step(DragPhase::Update, delta, at);
+                    }
+                    return;
+                }
+                self.abandon_drag(DragCancel::Modifiers);
+                if let Some(action) = wanted {
+                    self.begin_drag(action, active.buttons, at, at, Point::default());
+                } else {
+                    self.stalled = Some(active.buttons);
+                }
+                return;
+            }
             self.mouse.cancel();
-            None
+            return;
         }
+        if let Some(buttons) = self.stalled {
+            if context != Context::Viewer || !self.mouse.dragging() || self.mouse.held() != buttons
+            {
+                self.stalled = None;
+                self.mouse.cancel();
+                return;
+            }
+            self.mouse.moved(at);
+            if let Some(action) = self.drag_action(DragKey::of(modifiers, buttons)) {
+                self.begin_drag(action, buttons, at, at, Point::default());
+            }
+            return;
+        }
+        let Some(delta) = self.mouse.moved(at) else {
+            return;
+        };
+        let held = self.mouse.held();
+        let resolved = (context == Context::Viewer
+            && self.mouse_gesture.is_none()
+            && pressed.is_some_and(|button| held.contains(button)))
+        .then(|| self.drags.resolve(DragKey::of(modifiers, held)))
+        .flatten();
+        if resolved == Some(DragActionId::Gesture) {
+            // The buttons and modifiers became the gesture's only now, such as
+            // by letting go of a modifier after pressing: the stroke is drawn
+            // from the press, and the click is spent.
+            let mut drawn = GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, self.pressed_at);
+            drawn.moved(at);
+            self.mouse_gesture = Some(drawn);
+            self.gesture_modifiers = modifiers;
+            self.mouse.cancel();
+            return;
+        }
+        let Some(action) = resolved.filter(|action| action.starts_drag()) else {
+            self.mouse.cancel();
+            return;
+        };
+        let origin = self.pressed_at;
+        self.begin_drag(action, held, origin, at, delta);
+    }
+
+    /// The drag action `key` starts, if the reader runs it.
+    fn drag_action(&self, key: DragKey) -> Option<DragActionId> {
+        self.drags
+            .resolve(key)
+            .filter(|action| action.starts_drag())
+    }
+
+    /// Starts `action` as the drag of `buttons`, which began at `origin`, with
+    /// the pointer now at `at` having moved `delta`.
+    fn begin_drag(
+        &mut self,
+        action: DragActionId,
+        buttons: crate::Buttons,
+        origin: Point,
+        at: Point,
+        delta: Point,
+    ) {
+        self.stalled = None;
+        self.drag = Some(ActiveDrag {
+            action,
+            buttons,
+            origin,
+            last: origin,
+        });
+        self.drag_step(DragPhase::Start, delta, at);
+    }
+
+    /// The drag in progress, if the pointer has crossed the drag distance.
+    pub const fn active_drag(&self) -> Option<ActiveDrag> {
+        self.drag
+    }
+
+    /// Whether a drag is active or paused for modifiers that match no action.
+    #[must_use]
+    pub const fn drag_in_progress(&self) -> bool {
+        self.drag.is_some() || self.stalled.is_some()
+    }
+
+    /// The steps the drag has taken since the last call, oldest first.
+    pub fn take_drag_events(&mut self) -> Vec<DragEvent> {
+        std::mem::take(&mut self.drag_events)
+    }
+
+    /// Records a step of the drag in progress and moves its last point.
+    fn drag_step(&mut self, phase: DragPhase, delta: Point, at: Point) {
+        let Some(active) = self.drag.as_mut() else {
+            return;
+        };
+        active.last = at;
+        self.drag_events.push(DragEvent {
+            action: active.action,
+            phase,
+            origin: active.origin,
+            at,
+            delta,
+        });
+    }
+
+    /// Ends a paused drag when one of its buttons comes up, clearing both the
+    /// pause and the recognizer's dragging state together. An untracked release
+    /// leaves the pause intact.
+    fn finish_stalled(&mut self, button: Button) -> bool {
+        if !self.stalled.is_some_and(|buttons| buttons.contains(button)) {
+            return false;
+        }
+        self.stalled = None;
+        self.mouse.cancel();
+        true
+    }
+
+    /// Ends the drag that `button`'s release finishes. A release in a context
+    /// that took the pointer abandons it instead. Returns whether the release
+    /// belonged to the drag, and so is spent.
+    fn finish_drag(&mut self, context: Context, button: Button, at: Option<Point>) -> bool {
+        let Some(active) = self.drag.filter(|active| active.buttons.contains(button)) else {
+            return false;
+        };
+        if context == Context::Viewer {
+            self.drag = None;
+            let at = at.unwrap_or(active.last);
+            self.drag_events.push(DragEvent {
+                action: active.action,
+                phase: DragPhase::End,
+                origin: active.origin,
+                at,
+                delta: Point {
+                    x: at.x - active.last.x,
+                    y: at.y - active.last.y,
+                },
+            });
+        } else {
+            self.abandon_drag(DragCancel::Context);
+        }
+        true
+    }
+
+    /// Ends the drag in progress without finishing it. Returns whether there
+    /// was one.
+    fn abandon_drag(&mut self, reason: DragCancel) -> bool {
+        let Some(active) = self.drag.take() else {
+            return false;
+        };
+        self.drag_events.push(DragEvent {
+            action: active.action,
+            phase: DragPhase::Cancel(reason),
+            origin: active.origin,
+            at: active.last,
+            delta: Point::default(),
+        });
+        true
     }
 
     /// The window lost focus: no button is down, and no key sequence waits.
     pub fn reset(&mut self) {
+        self.abandon_drag(DragCancel::Deactivated);
         self.mouse.reset();
         self.mouse_gesture = None;
         self.pending = None;
         self.spent = None;
+        self.spent_escape = false;
+        self.stalled = None;
     }
 
     /// Spends the current pointer gesture without forgetting held buttons,
     /// such as when a long-press timer activates hold-to-zoom loupe mode.
     pub fn cancel_click(&mut self) {
+        self.stalled = None;
+        self.abandon_drag(DragCancel::Command);
         self.mouse.cancel();
         self.mouse_gesture = None;
     }
 
-    /// Abandons the mouse gesture in progress when input is no longer going
-    /// to the normal viewer, such as when a text overlay or loupe mode takes
-    /// over: the button's later release then runs nothing, even if the viewer
-    /// has input again by then. Returns whether one was abandoned.
+    /// Abandons the mouse gesture or drag in progress when input is no longer
+    /// going to the normal viewer, such as when a text overlay or loupe mode
+    /// takes over: the button's later release then runs nothing, even if the
+    /// viewer has input again by then. Returns whether one was abandoned.
     pub fn end_gesture_outside_viewer(&mut self, context: Context) -> bool {
+        if context != Context::Viewer && self.stalled.take().is_some() {
+            self.mouse.cancel();
+        }
+        let dragging = context != Context::Viewer && self.drag.is_some();
+        if dragging {
+            self.abandon_drag(DragCancel::Context);
+            self.mouse.cancel();
+        }
         let abandon = context != Context::Viewer && self.mouse_gesture.is_some();
         if abandon {
             self.cancel_click();
         }
-        abandon
+        abandon || dragging
     }
 
     /// Stops a drag when the reader replaces the frame it was moving.
     pub fn cancel_drag(&mut self) {
+        self.stalled = None;
+        self.abandon_drag(DragCancel::Replaced);
         self.mouse.cancel_drag();
     }
 
@@ -580,6 +885,18 @@ impl InputRouter {
     #[must_use]
     pub fn captures_mouse_press(&self) -> bool {
         self.mouse_gesture.is_some() && !self.mouse.armed()
+    }
+
+    /// Ends the drag in progress, or one paused for modifiers that match no
+    /// action, for `reason` and spends its click, leaving held buttons alone.
+    /// Returns whether there was one.
+    pub fn end_drag(&mut self, reason: DragCancel) -> bool {
+        let paused = self.stalled.take().is_some();
+        let ended = self.abandon_drag(reason);
+        if ended || paused {
+            self.mouse.cancel();
+        }
+        ended || paused
     }
 
     /// A wheel turned. `units` is the rotation in 120-unit notches' worth:
@@ -1095,10 +1412,8 @@ mod tests {
                     Outcome::Unbound
                 );
                 assert!(!router.captures_mouse_press());
-                assert_eq!(
-                    router.moved(scene.context, end, modifiers, Some(Button::Right)),
-                    None
-                );
+                router.pointer_moved(scene.context, end, modifiers, Some(Button::Right));
+                assert_eq!(router.take_drag_events(), []);
                 assert!(router.captures_mouse_press());
                 let outcome = router.press(scene, button, end, modifiers, 1);
                 if button == Button::Left {
@@ -1131,7 +1446,7 @@ mod tests {
         let at = Point { x: 80.0, y: 40.0 };
         let modifiers = Modifiers::default();
         router.press(scene(0), Button::Right, at, modifiers, 1);
-        router.moved(
+        router.pointer_moved(
             Context::Viewer,
             Point { y: 80.0, ..at },
             modifiers,
@@ -1195,7 +1510,7 @@ mod tests {
         let at = Point { x: 80.0, y: 40.0 };
         let modifiers = Modifiers::default();
         router.press(scene(0), Button::Right, at, modifiers, 1);
-        router.moved(
+        router.pointer_moved(
             Context::Viewer,
             Point { x: 40.0, ..at },
             modifiers,
@@ -1233,7 +1548,7 @@ mod tests {
         let at = Point { x: 80.0, y: 40.0 };
         let modifiers = Modifiers::default();
         router.press(scene(0), Button::Right, at, modifiers, 1);
-        router.moved(
+        router.pointer_moved(
             Context::Viewer,
             Point { x: 40.0, ..at },
             modifiers,
