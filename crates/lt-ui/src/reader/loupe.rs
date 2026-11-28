@@ -114,17 +114,19 @@ impl LoupeController {
         self.hold_timer = None;
     }
 
-    /// Tracks pointer motion in logical and device pixels. Cancels a pending
-    /// long-press if the pointer moves past the drag threshold, and pans the
-    /// magnified view when loupe is active. Returns whether the view should redraw.
-    pub fn note_pointer(&mut self, logical: lt_input::mouse::Point, device: Point) -> bool {
-        self.last_pointer = Some(device);
+    /// Cancels a pending long press when held motion passes the drag threshold.
+    pub fn cancel_moved_hold(&mut self, logical: lt_input::mouse::Point) {
         if let Some(pending) = self.pending
             && ((logical.x - pending.logical_start.x).abs() > MINIMUM_DRAG_DISTANCE
                 || (logical.y - pending.logical_start.y).abs() > MINIMUM_DRAG_DISTANCE)
         {
             self.cancel_hold();
         }
+    }
+
+    /// Tracks the pointer over the viewport and pans the active loupe.
+    pub fn note_pointer(&mut self, device: Point) -> bool {
+        self.last_pointer = Some(device);
         self.state.move_pointer(device)
     }
 
@@ -478,7 +480,11 @@ mod tests {
         );
 
         // Pointer motion pans the magnified view without touching underlying manual offset.
-        window.simulate_mouse_move(at(CANVAS.0 + 30.0, CANVAS.1 - 20.0));
+        window.simulate_event(gpui_kit::MouseMoveEvent {
+            position: at(CANVAS.0 + 30.0, CANVAS.1 - 20.0),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
         window.draw();
         let active_transform = window.read(|view, _| {
             let vp = view.loupe.last_viewport.unwrap();
@@ -512,6 +518,56 @@ mod tests {
     }
 
     #[test]
+    fn a_move_without_the_button_cancels_pending_and_active_hold_loupe() {
+        let mut app = TestApp::new();
+        let settings = lt_command::InputSettings {
+            preset: lt_command::Preset {
+                scheme: lt_command::InputScheme::TypeB,
+                ..lt_command::Preset::default()
+            },
+            ..lt_command::InputSettings::default()
+        };
+        let mut window = open(
+            &mut app,
+            ReaderOptions {
+                loupe: LoupeConfig {
+                    long_button_down_time_ms: 100.0,
+                    ..LoupeConfig::default()
+                },
+                input: InputRouter::new(settings, &Overrides::new(settings.preset)).unwrap(),
+                ..ReaderOptions::default()
+            },
+        );
+        let start = at(CANVAS.0, CANVAS.1);
+        let nearby = start + point(px(1.0), px(-1.0));
+        window.simulate_mouse_down(start, MouseButton::Left);
+        assert!(window.read(|view, _| view.loupe.has_pending_timer()));
+        window.simulate_mouse_move(nearby);
+        assert!(!window.read(|view, _| view.loupe.has_pending_timer()));
+        app.advance_clock(Duration::from_millis(150));
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+        window.simulate_mouse_up(nearby, MouseButton::Left);
+        settle(&mut app, &mut window);
+        assert_eq!(window.read(|view, _| indices(view)), [0]);
+
+        window.simulate_mouse_down(start, MouseButton::Left);
+        app.advance_clock(Duration::from_millis(150));
+        settle(&mut app, &mut window);
+        assert!(window.read(|view, _| view.loupe.is_hold()));
+        window.simulate_mouse_move(nearby);
+        assert!(!window.read(|view, _| view.loupe_active()));
+        assert!(window.read(|view, _| view.input.held().is_empty()));
+        wheel(&mut window, -1.0);
+        settle(&mut app, &mut window);
+        assert_eq!(
+            window.read(|view, _| indices(view)),
+            [1],
+            "the plain wheel turns"
+        );
+    }
+
+    #[test]
     fn dragging_or_short_click_cancels_long_press_timer_without_leaking() {
         let mut app = TestApp::new();
         let options = ReaderOptions {
@@ -526,7 +582,11 @@ mod tests {
         // Dragging past MINIMUM_DRAG_DISTANCE cancels the pending timer.
         window.simulate_mouse_down(at(CANVAS.0, CANVAS.1), MouseButton::Left);
         assert!(window.read(|view, _| view.loupe.has_pending_timer()));
-        window.simulate_mouse_move(at(CANVAS.0 + 25.0, CANVAS.1));
+        window.simulate_event(gpui_kit::MouseMoveEvent {
+            position: at(CANVAS.0 + 25.0, CANVAS.1),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
         assert!(!window.read(|view, _| view.loupe.has_pending_timer()));
         app.advance_clock(Duration::from_millis(150));
         settle(&mut app, &mut window);
