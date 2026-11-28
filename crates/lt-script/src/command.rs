@@ -7,9 +7,14 @@ use lt_command::{
 };
 use lt_core::book_setting::ReadOrder;
 
+mod structured;
+
+use structured::{FOCUS, PAN, ROTATE, SCROLL_PAGE, STRETCH_CYCLE, StructuredBinding, ZOOM};
+pub use structured::{ParameterField, ParameterFieldType, StructuredParameter};
+
 /// An explicit Luau argument the script host can decode.
 #[derive(Clone, Copy, Debug)]
-pub enum ScalarParameter {
+pub enum CommandParameter {
     /// A boolean.
     Boolean,
     /// A one-based whole page number.
@@ -21,6 +26,8 @@ pub enum ScalarParameter {
         /// Accepted spellings paired with their decoded arguments.
         members: &'static [(&'static str, Argument)],
     },
+    /// A table with named fields.
+    Structured(StructuredParameter),
 }
 
 /// The arguments supported by a command spelling's `Execute` method.
@@ -28,10 +35,10 @@ pub enum ScalarParameter {
 pub enum ExecuteParameter {
     /// Only omission or `nil`, including when the spelling supplies a preset.
     DefaultOnly,
-    /// Omission, `nil` or a scalar override.
-    Optional(ScalarParameter),
-    /// A scalar value must be supplied.
-    Required(ScalarParameter),
+    /// Omission, `nil` or an explicit override.
+    Optional(CommandParameter),
+    /// An explicit value must be supplied.
+    Required(CommandParameter),
 }
 
 /// A registered spelling understood by the runtime and its callable shape.
@@ -55,12 +62,12 @@ pub fn command_bindings() -> impl Iterator<Item = CommandBinding> {
                 return None;
             };
             let spec = id.spec();
-            let scalar =
-                parameter_kind(spec.parameters).and_then(|kind| parameter_binding(kind).scalar());
-            let execute = match (spec.invocation(preset).is_ok(), scalar) {
+            let parameter = parameter_kind(spec.parameters)
+                .and_then(|kind| parameter_binding(kind).parameter());
+            let execute = match (spec.invocation(preset).is_ok(), parameter) {
                 (true, None) => Some(ExecuteParameter::DefaultOnly),
-                (true, Some(scalar)) => Some(ExecuteParameter::Optional(scalar)),
-                (false, Some(scalar)) => Some(ExecuteParameter::Required(scalar)),
+                (true, Some(parameter)) => Some(ExecuteParameter::Optional(parameter)),
+                (false, Some(parameter)) => Some(ExecuteParameter::Required(parameter)),
                 (false, None) => None,
             };
             Some(CommandBinding { name, execute })
@@ -83,17 +90,18 @@ pub(crate) enum ParameterBinding {
         name: &'static str,
         members: &'static [(&'static str, Argument)],
     },
-    Structured,
+    Structured(StructuredBinding),
     Unsupported,
 }
 
 impl ParameterBinding {
-    const fn scalar(self) -> Option<ScalarParameter> {
+    const fn parameter(self) -> Option<CommandParameter> {
         match self {
-            Self::Boolean(_) => Some(ScalarParameter::Boolean),
-            Self::PageNumber => Some(ScalarParameter::PageNumber),
-            Self::Choice { name, members } => Some(ScalarParameter::Choice { name, members }),
-            Self::Structured | Self::Unsupported => None,
+            Self::Boolean(_) => Some(CommandParameter::Boolean),
+            Self::PageNumber => Some(CommandParameter::PageNumber),
+            Self::Choice { name, members } => Some(CommandParameter::Choice { name, members }),
+            Self::Structured(binding) => Some(CommandParameter::Structured(binding.shape)),
+            Self::Unsupported => None,
         }
     }
 }
@@ -128,12 +136,12 @@ pub(crate) const fn parameter_binding(kind: ArgumentKind) -> ParameterBinding {
                 ("Auto", Argument::Background(Background::Auto)),
             ],
         },
-        ArgumentKind::ScrollPage
-        | ArgumentKind::StretchCycle
-        | ArgumentKind::Pan
-        | ArgumentKind::Zoom
-        | ArgumentKind::Rotate
-        | ArgumentKind::Focus => ParameterBinding::Structured,
+        ArgumentKind::ScrollPage => ParameterBinding::Structured(SCROLL_PAGE),
+        ArgumentKind::StretchCycle => ParameterBinding::Structured(STRETCH_CYCLE),
+        ArgumentKind::Pan => ParameterBinding::Structured(PAN),
+        ArgumentKind::Zoom => ParameterBinding::Structured(ZOOM),
+        ArgumentKind::Rotate => ParameterBinding::Structured(ROTATE),
+        ArgumentKind::Focus => ParameterBinding::Structured(FOCUS),
         ArgumentKind::EffectProfile | ArgumentKind::StripOrientation => {
             ParameterBinding::Unsupported
         }

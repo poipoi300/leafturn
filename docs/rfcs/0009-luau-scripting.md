@@ -197,11 +197,39 @@ Page lists are made as they are read, so a large book costs nothing until a
 script walks it; `ipairs` does not take them. A setting is a boolean, a
 finite number, a whole number, UTF-8 text or one member of an enumeration,
 spelled as NeeView writes it; any other value raises an error naming what
-the setting takes. `Execute` takes a scalar parameter (a boolean, a page
-number from 1, a reading order, `"Toggle"`, `"On"` or `"Off"`, or a
-background); a command whose parameter is structured runs with its default
-until the generated parameter bindings land. A name with no Leafturn action
-raises the reason: a later phase, a clone, or a script command.
+the setting takes. `Execute` accepts the parameter declared for that
+command. Scalar parameters include booleans, whole page numbers from 1,
+reading orders, `"Toggle"`, `"On"` and `"Off"`, and backgrounds. When a
+name has no Leafturn action, the error explains why.
+
+### Structured command parameters
+
+With `Execute()` or `Execute(nil)`, the command uses the alias preset if
+present, then the command default if present. A required parameter without
+a preset raises an error when omitted. An explicit table supplies the
+entire parameter, including when the alias has a preset. For example,
+`nv.Command.ViewScrollRight:Execute()` uses that alias's rightward pan
+preset. `nv.Command["view.pan"]:Execute({ direction = "Left", fraction = 0.5,
+allow_cross_scroll = false })` supplies a leftward pan.
+
+All listed fields are required. Keys and enum strings are case-sensitive.
+The host reads stored table entries directly. A missing or unknown field,
+wrong value type or out-of-range number raises an error before queuing the
+command. Numeric fields accept finite numbers within the stated bounds,
+with both endpoints included.
+
+| Parameter and commands | Table fields |
+| --- | --- |
+| ScrollPage · `page.scroll.previous`, `page.scroll.next` | `reversible` and `pages_as_one` booleans, `pattern` one of `"NType"`, `"ZType"`, `"Diagonal"`, `"Vertical"`, `"Horizontal"`, `fraction` from 0.1 to 1 of the viewport, `end_margin` nonnegative in logical pixels, `stop_seconds` a nonnegative duration representable by the host, and `stop_at` either `"Line"` or `"Page"`. |
+| StretchCycle · `view.stretch.toggle` | `wrap` controls whether the cycle wraps. `actual_size`, `fit`, `fill`, `match_area`, `fit_height` and `fit_width` enable the corresponding modes in that order. All fields are booleans. |
+| Pan · `view.pan` | `direction` one of `"Up"`, `"Down"`, `"Left"`, `"Right"`, `fraction` from 0 to 1 of the viewport, and `allow_cross_scroll` boolean. |
+| Zoom · `view.zoom.in`, `view.zoom.out` | `fraction` from 0 to 1 and `snap_to_default` boolean. Zoom in multiplies the scale by `1 + fraction` and zoom out divides by that factor. |
+| Rotate · `view.rotate.left`, `view.rotate.right` | `degrees` a whole number from 0 to 180 in the direction named by the command, and `stretch` boolean to refit after rotation. |
+| Focus · `window.focus.reader` | `close_panels` and `toggle` booleans. They control whether focusing the page closes open panels and whether focus can toggle back. |
+
+The same table shapes work with the corresponding NeeView command aliases.
+Effect profile and strip orientation still use their defaults or alias
+presets where available.
 
 ## Typings
 
@@ -217,16 +245,16 @@ cargo run --locked -p xtask -- luau-definitions --check
 
 The last two commands regenerate the checked-in file and check it for drift,
 respectively. The generator uses the `lt-command` roster, the script host's
-resolver and scalar decoder, and the NeeView schema in `lt-settings`.
+resolver and parameter bindings, and the NeeView schema in `lt-settings`.
 
 - Command completion offers Leafturn IDs and runnable NeeView spellings,
-  including supported retired aliases. A required scalar must be supplied
-  unless the spelling supplies a preset. A structured parameter can use a
-  preset or default where one exists. `ViewScrollRight:Execute()` and
-  `SetPageOrientationVertical:Execute()` use presets. Their canonical IDs,
-  `view.pan` and `view.strip.orientation.set`, require arguments the host
-  cannot decode. The declarations omit those IDs, disposed commands such
-  as `ToggleMediaPlay`, cloned commands and `Script_<stem>` commands.
+  including supported retired aliases. The declarations give `view.pan` a
+  required `LeafturnPan` table and its NeeView aliases an optional one.
+  Scripts can use the exported record types to annotate parameter tables.
+  `SetPageOrientationVertical:Execute()` uses its preset. Its canonical ID
+  `view.strip.orientation.set` requires an argument the host cannot decode
+  and is omitted, along with disposed commands such as `ToggleMediaPlay`,
+  cloned commands and `Script_<stem>` commands.
 - `nv.Config` describes only the paths exercised by typed snapshots in the
   headless facade and port tests. For example, `ImageCustomSize.Size` is
   comma-separated text in those snapshots and an opaque `Size` in the
@@ -240,8 +268,9 @@ resolver and scalar decoder, and the NeeView schema in `lt-settings`.
 
 The host checks grants, command availability is checked at commit, and
 the editor cannot enforce every runtime condition. These include numeric
-bounds and whole numbers, UTF-8 input, and read-only numeric page indices
-and dotted command keys, which luau-lsp 1.70.1 lets scripts assign. The
+bounds and whole numbers, extra keys in structurally compatible parameter
+tables, UTF-8 input, and read-only numeric page indices and dotted command
+keys, which luau-lsp 1.70.1 lets scripts assign. The
 definition file adds `nv` to the editor's standard Luau environment. The
 runtime applies the library and global restrictions listed above.
 
@@ -282,7 +311,7 @@ it is not a proof. Nothing is evaluated.
 | `nv.Book.Page(i)`, `nv.Book.PageSize` | `nv.Book.Pages[i + 1]`, `#nv.Book.Pages` |
 | `!=`, `!`, `&&`, `\|\|`, `+` on strings, `var` | `~=`, `not`, `and`, `or`, `..`, `local` |
 | `path.match(/\(A\)/)` | `string.find(path, "%(A%)")` |
-| `nv.Command.X.Patch({...}).Execute()` | `nv.Command.X:Execute(parameter)` for a scalar parameter; none yet for structured ones |
+| `nv.Command.X.Patch({...}).Execute()` | `nv.Command.X:Execute(parameter)` with a scalar or a complete parameter table as documented above |
 | `nv.Command.X.Parameter.Y = ...`, `.ShortCutKey = ...` | none yet: parameters and bindings live in `keymap.toml` |
 | `System.IO.File.Exists(path)` | none yet: a scoped file-exists check needs its own grant |
 | `nv.ShowDialog`, `nv.ShowInputDialog` | none: a callback cannot wait for the user; `nv.ShowMessage` can say it |

@@ -399,7 +399,7 @@ fn expected(setting: &Setting) -> String {
     }
 }
 
-fn describe(value: &Value) -> String {
+pub(crate) fn describe(value: &Value) -> String {
     match value {
         Value::String(text) => preview(&text.as_bytes()),
         Value::Number(number) => number.to_string(),
@@ -700,10 +700,7 @@ impl UserData for CommandAccessor {
             let spec = id.spec();
             let argument = match argument {
                 None => preset,
-                Some(value) => Some(
-                    argument_from(spec.parameters, &value)
-                        .map_err(|reason| Error::runtime(format!("{action}: {reason}")))?,
-                ),
+                Some(value) => Some(argument_from(&action, spec.parameters, &value)?),
             };
             let invocation = spec
                 .invocation(argument)
@@ -713,11 +710,12 @@ impl UserData for CommandAccessor {
     }
 }
 
-/// A scalar Luau value as the command's parameter. Structured parameters
-/// take their defaults until the parameter bindings are generated.
-fn argument_from(schema: ParameterSchema, value: &Value) -> Result<Argument, String> {
+/// Decode an explicit Luau argument using the command's schema.
+fn argument_from(action: &str, schema: ParameterSchema, value: &Value) -> mlua::Result<Argument> {
     let Some(kind) = parameter_kind(schema) else {
-        return Err("the command takes no parameter".to_owned());
+        return Err(Error::runtime(format!(
+            "{action}: the command takes no parameter"
+        )));
     };
     let argument = match (parameter_binding(kind), value) {
         (ParameterBinding::Boolean(make), Value::Boolean(value)) => Some(make(*value)),
@@ -732,12 +730,13 @@ fn argument_from(schema: ParameterSchema, value: &Value) -> Result<Argument, Str
                     .find_map(|&(name, argument)| (name == &*text).then_some(argument))
             })
         }
-        (ParameterBinding::Structured, _) => {
-            return Err(format!(
-                "its {kind:?} parameter cannot be passed yet; call Execute() for the default"
-            ));
-        }
+        (ParameterBinding::Structured(binding), _) => return binding.decode(action, value),
         _ => None,
     };
-    argument.ok_or_else(|| format!("its {kind:?} parameter does not take {}", describe(value)))
+    argument.ok_or_else(|| {
+        Error::runtime(format!(
+            "{action}: its {kind:?} parameter does not take {}",
+            describe(value)
+        ))
+    })
 }
