@@ -1102,15 +1102,35 @@ fn rebinding_in_the_middle_of_a_drag_ends_it() {
         [DragPhase::Cancel(DragCancel::Command)]
     );
     assert_eq!(router.active_drag(), None);
-    // A reconfigured keymap leaves the drag keys alone.
-    let mut keys = DragKeymap::new();
-    keys.unbind(DragActionId::Gesture);
-    router.set_drag_keymap(keys.clone());
+    // Reconfiguring with unchanged drag keys keeps an active drag running,
+    // while reconfiguring with changed drag keys cancels it cleanly.
+    let (mut router, _) = start("", Button::Left);
     let settings = InputSettings::default();
-    router
-        .reconfigure(settings, &Overrides::new(settings.preset))
-        .unwrap();
-    assert_eq!(router.drag_keymap(), &keys);
+    let mut shortcut_only = Overrides::new(settings.preset);
+    shortcut_only.unbind(lt_input::editor::first_slot(
+        lt_command::CommandId::RefitView,
+    ));
+    router.reconfigure(settings, &shortcut_only).unwrap();
+    assert!(
+        router.active_drag().is_some(),
+        "an unrelated shortcut edit leaves the active drag running"
+    );
+    assert_eq!(router.take_drag_events(), []);
+
+    let mut drag_override = Overrides::new(settings.preset);
+    drag_override.set_drag(DragActionId::Move, key("MiddleButton"));
+    drag_override.unbind_drag(DragActionId::Gesture);
+    router.reconfigure(settings, &drag_override).unwrap();
+    assert_eq!(
+        phases(&router.take_drag_events()),
+        [DragPhase::Cancel(DragCancel::Command)]
+    );
+    assert_eq!(router.active_drag(), None);
+    assert_eq!(router.drag_keymap(), &drag_override.drag_keymap());
+
+    // Initializing a router from overrides starts with those drag keys too.
+    let fresh = InputRouter::new(settings, &drag_override).unwrap();
+    assert_eq!(fresh.drag_keymap(), &drag_override.drag_keymap());
 }
 
 #[test]

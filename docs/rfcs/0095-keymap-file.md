@@ -1,19 +1,20 @@
 # RFC 95 · The keymap file and the shortcut editor
 
-Issue [#95](https://github.com/poipoi300/leafturn/issues/95) · Extends
+Issues [#95](https://github.com/poipoi300/leafturn/issues/95) and
+[#167](https://github.com/poipoi300/leafturn/issues/167) · Extends
 [RFC 0001 · Stable command IDs](0001-command-ids.md) and the config schema
 of [RFC 0001 · Native reader settings](0001-native-reader-settings.md) under
 PLAN §§8.3 and 11.
 
-A reader who cannot see or change what a key does cannot use the reader every
-day. The settings window gets a Shortcuts page, and the user's changes are
-saved in `keymap.toml`, a new file of the config schema.
+A reader who cannot see or change what a key, drag, gesture or tap does cannot
+use the reader every day. The settings window gets a Shortcuts page, and the
+user's changes are saved in `keymap.toml`, a file of the config schema.
 
 ## `keymap.toml`
 
 The file sits beside `settings.toml`, in the same directory as the
 `--settings` file. Without `--settings`, shortcut changes last for the
-session, like other settings edits. It holds the user's changes to one
+session, like other settings edits. It holds the user's sparse changes to one
 preset and nothing else:
 
 ```toml
@@ -29,9 +30,39 @@ PresetPageReadOrder = "RightToLeft"
 
 [Shortcuts."view.pan"]
 ViewScrollUp = ["w"]
+
+[DragActions]
+Move = "MiddleButton"
+Angle = ""
+MarqueeZoom = "Shift+LeftButton"
+
+[Gestures]
+"page.next" = ["L", "RL"]
+"book.reload" = []
+
+[Gestures."view.pan"]
+ViewScrollUp = ["U"]
+
+[TapZones]
+"page.first" = ["TouchCenter"]
+"page.previous" = ["TouchR1"]
+
+[TapGrid]
+column_split = 0.35
+row_split = 0.5
+mirror_rtl = true
+
+[TapGrid.center]
+left = 0.33
+top = 0.0
+right = 0.66
+bottom = 0.75
 ```
 
-- `schema_version` is the integer `1`. Any other value, or none, fails.
+- `schema_version` is the integer `1`. Any other value, or none, fails. Every
+  table after `Command` is optional and omitted when nothing in it differs
+  from the defaults, so `schema_version = 1` files written before `[DragActions]`,
+  `[Gestures]`, `[TapZones]` and `[TapGrid]` load unchanged.
 - `Command` names the preset the changes are from, with NeeView 46.3's
   config names and spellings: `PresetInputScheme` is `TypeA`, `TypeB` or
   `TypeC`, and `PresetPageReadOrder` is `RightToLeft` or `LeftToRight`. A
@@ -55,13 +86,46 @@ ViewScrollUp = ["w"]
   reverses. Any other trigger runs with its upstream name's parameter. The
   writer refuses a change it could not read back this way rather than
   changing what a binding does.
-- An unknown table, key, command ID or upstream name fails.
+- `DragActions` maps a canonical `DragActionId` name (`Angle`, `AngleSlider`,
+  `Scale`, `ScaleSlider`, `BaseScale`, `BaseScaleSlider`, `FlipHorizontal`,
+  `FlipVertical`, `Move`, `MoveScale`, `MarqueeZoom`, `WindowMove`, `Gesture`)
+  to its `DragKey` string (`"LeftButton"`, `"Ctrl+MiddleButton"`, or `""` to
+  unbind). Values are parsed case-insensitively and written canonically. Any
+  action matching NeeView's default key is omitted, and an unknown action name
+  fails.
+- `Gestures` maps command slots to lists of mouse gesture strings (`"L"`,
+  `"UD"`, `"RLC"`, or `[]` to unbind), using the same single-slot list and
+  multi-slot upstream-name subtable addressing as `Shortcuts`. Gesture strings
+  are parsed case-insensitively and written canonically (`U`, `D`, `L`, `R`,
+  `C`). Duplicate gestures in one list fail both decoding and encoding. Slots
+  whose gestures equal the preset's, in any order, are omitted.
+- `TapZones` maps command slots to lists of tap-zone names (`"TouchL1"`,
+  `"TouchL2"`, `"TouchR1"`, `"TouchR2"`, `"TouchCenter"`, or `[]` to unbind),
+  with the same slot addressing as `Shortcuts` and `Gestures`. Zone names are
+  parsed case-insensitively and written canonically, duplicate zones in one
+  list fail decoding and encoding, and slots matching the preset's touch zones
+  are omitted.
+- `TapGrid` configures the tap-zone geometry (`TapZoneGrid`):
+  - `column_split`: finite float strictly in `(0.0, 1.0)`, defaulting to `0.5`
+    (`TapZoneGrid::neeview().column()`) when omitted.
+  - `row_split`: finite float strictly in `(0.0, 1.0)`, defaulting to `0.5`
+    (`TapZoneGrid::neeview().row()`) when omitted.
+  - `mirror_rtl`: boolean, defaulting to `true` when omitted inside `TapGrid`.
+  - `center`: either `false` (disables `TouchCenter`) or a `{ left, top, right,
+    bottom }` table of finite floats in `[0.0, 1.0]` with `left < right` and
+    `top < bottom`, defaulting to NeeView's centre rectangle when omitted.
+  When the resulting grid equals `TapZoneGrid::neeview()`, `TapGrid` is
+  omitted; otherwise the writer writes `column_split`, `row_split`,
+  `mirror_rtl` and `center` deterministically so saving and reading back
+  always reproduces the pruned overrides.
+- An unknown table, key, action name, command ID or upstream name, or a non-finite
+  or out-of-bounds `TapGrid` value, fails.
 
-The writer leaves out every slot whose triggers equal the preset's, in any
-order, so removing a key and adding it back, or resetting a command, removes
-the command from the file. With no changes, `Shortcuts` is absent. A change
-of preset is not offered yet. A file whose `Command` table names a preset
-applies its lists on top of that preset.
+The writer leaves out every slot or action whose bindings equal the defaults,
+so removing a binding and adding it back, or resetting a row, removes it from
+the file. With no changes across `Shortcuts`, `DragActions`, `Gestures`,
+`TapZones` and `TapGrid`, all five tables are absent. A file whose `Command`
+table names a preset applies its changes on top of that preset.
 
 Loading and saving follow `settings.toml`. A failed load leaves the file in
 place and reads `keymap.toml.previous` when it is valid, reporting the

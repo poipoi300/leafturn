@@ -15,10 +15,7 @@
 //! who made each binding: NeeView's preset, Leafturn, or the user, with the
 //! line of `keymap.toml` that holds the change.
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     AccessibleAction, App, AppContext as _, ClickEvent, Context, CursorStyle, ElementId, Entity,
@@ -35,9 +32,12 @@ use gpui_kit::{
 };
 use lt_command::{CommandId, InputScheme, Invocation, PageReadOrder, Preset};
 use lt_input::{
-    Button, Chord, Explanation, GestureBuilder, Input, KeySequence, MouseAction, MouseTrigger,
-    Origin, Overrides, Scene, ScopeState, Shadowed, ShadowedBy, Slot, TapZone, Trigger, Verdict,
-    Wheel, gesture::MINIMUM_GESTURE_DISTANCE, keymap_file, mouse::MouseRecognizer,
+    Bound, Button, Chord, Explanation, GestureBuilder, Input, KeySequence, MouseAction,
+    MouseTrigger, Origin, Overrides, Scene, ScopeState, Shadowed, ShadowedBy, TapZone, Trigger,
+    Verdict, Wheel,
+    gesture::MINIMUM_GESTURE_DISTANCE,
+    keymap_file::{self, KeymapLocations},
+    mouse::MouseRecognizer,
 };
 use lt_theme::{BackgroundMode, ColorToken};
 
@@ -133,8 +133,8 @@ struct Session {
     file_text: Option<String>,
     /// Where the user's changes are saved, if anywhere.
     file: Option<PathBuf>,
-    /// The line of `keymap.toml` that lists each changed command.
-    lines: BTreeMap<Slot, usize>,
+    /// The line of `keymap.toml` that lists each changed entry.
+    lines: KeymapLocations,
 }
 
 /// The inspector's pad, field, guards and open session, if any.
@@ -197,14 +197,14 @@ fn preset_name(preset: Preset) -> String {
     format!("{scheme}, {order}")
 }
 
-/// The line of `keymap.toml` that lists each changed command: in the file
+/// The line of `keymap.toml` that lists each changed entry: in the file
 /// as it is on disk when it holds exactly these changes, else in the text
 /// the changes are saved as.
-fn located(overrides: &Overrides, file_text: Option<&str>) -> BTreeMap<Slot, usize> {
+fn located(overrides: &Overrides, file_text: Option<&str>) -> KeymapLocations {
     match file_text.filter(|text| keymap_file::decode(text).is_ok_and(|read| read == *overrides)) {
-        Some(text) => keymap_file::locate(text),
+        Some(text) => keymap_file::locate_all(text),
         None => keymap_file::encode(overrides)
-            .map(|text| keymap_file::locate(&text))
+            .map(|text| keymap_file::locate_all(&text))
             .unwrap_or_default(),
     }
 }
@@ -262,7 +262,7 @@ impl ReaderView {
         let (command, origin) = match &explanation.verdict {
             Verdict::Runs { invocation, bound } => (
                 Some(invocation.id()),
-                Some(self.origin_text(bound.origin, bound.slot, session)),
+                Some(self.origin_text(bound, session)),
             ),
             _ => (None, None),
         };
@@ -376,7 +376,7 @@ impl ReaderView {
             gesture: None,
             file_text: None,
             file: None,
-            lines: BTreeMap::new(),
+            lines: KeymapLocations::default(),
         });
         // The lines a change is on come from the file as it is on disk,
         // read off the UI thread, and meanwhile from the text it is saved as.
@@ -775,8 +775,8 @@ impl ReaderView {
 
     /// Who made a binding, and for the user's change the file and the line
     /// that hold it.
-    fn origin_text(&self, origin: Origin, slot: Slot, session: &Session) -> String {
-        match origin {
+    fn origin_text(&self, bound: &Bound, session: &Session) -> String {
+        match bound.origin {
             Origin::Preset(preset) => format!("NeeView's preset ({})", preset_name(preset)),
             Origin::Leafturn => "Leafturn's default".to_owned(),
             Origin::User => session.file.as_ref().map_or_else(
@@ -784,7 +784,7 @@ impl ReaderView {
                 |path| {
                     let line = session
                         .lines
-                        .get(&slot)
+                        .line_for(bound.slot, bound.input)
                         .map_or_else(String::new, |line| format!(", line {line}"));
                     format!("your change in {}{line}", path.display())
                 },
@@ -805,7 +805,7 @@ impl ReaderView {
             "{} → {}, by {}: {why}",
             bound.input,
             title(bound.slot.command),
-            self.origin_text(bound.origin, bound.slot, session)
+            self.origin_text(bound, session)
         )
     }
 

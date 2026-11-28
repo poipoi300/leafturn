@@ -197,16 +197,19 @@ pub struct InputRouter {
 impl InputRouter {
     /// A router for `settings` with the user's `overrides`.
     pub fn new(settings: InputSettings, overrides: &Overrides) -> Result<Self, KeymapError> {
+        let keymap = Keymap::new(settings.preset, overrides)?;
+        let drags = keymap.drag_keymap().clone();
+        let tap_grid = *keymap.tap_grid();
         Ok(Self {
             settings,
-            keymap: Keymap::new(settings.preset, overrides)?,
+            keymap,
             mouse: MouseRecognizer::default(),
             mouse_gesture: None,
-            drags: DragKeymap::new(),
+            drags,
             pressed_at: Point::default(),
             drag: None,
             drag_events: Vec::new(),
-            tap_grid: TapZoneGrid::neeview(),
+            tap_grid,
             vertical: WheelCounter::default(),
             horizontal: WheelCounter::default(),
             pending: None,
@@ -227,10 +230,12 @@ impl InputRouter {
         &self.tap_grid
     }
 
-    /// Replaces the tap-zone grid. Held buttons and the click in progress are
-    /// kept, and [`Self::reconfigure`] leaves the grid as it is.
+    /// Replaces the tap-zone grid directly, keeping held buttons and any click
+    /// in progress. A later [`Self::reconfigure`] applies the grid from its
+    /// overrides.
     pub const fn set_tap_grid(&mut self, grid: TapZoneGrid) {
         self.tap_grid = grid;
+        self.keymap.set_tap_grid(grid);
     }
 
     /// The keys that start the drag actions.
@@ -238,14 +243,16 @@ impl InputRouter {
         &self.drags
     }
 
-    /// Replaces the keys that start the drag actions. A drag in progress
-    /// ends without finishing, since its action may no longer be bound to
-    /// the buttons held. [`Self::reconfigure`] leaves the keys as they are.
+    /// Replaces the keys that start the drag actions directly. A drag in
+    /// progress ends without finishing, since its action may no longer be bound
+    /// to the buttons held. A later [`Self::reconfigure`] applies the drag keys
+    /// from its overrides.
     pub fn set_drag_keymap(&mut self, drags: DragKeymap) {
         self.stalled = None;
         self.abandon_drag(DragCancel::Command);
         self.mouse.cancel_drag();
-        self.drags = drags;
+        self.drags = drags.clone();
+        self.keymap.set_drag_keymap(drags);
     }
 
     /// The effective keymap.
@@ -254,15 +261,31 @@ impl InputRouter {
     }
 
     /// Replaces the settings and overrides, keeping the buttons held. A key
-    /// sequence that was waiting ends, since its bindings may have changed.
-    /// The router is unchanged if the keymap cannot be built.
+    /// sequence that was waiting ends, since its bindings may have changed, and
+    /// an active drag ends only when the drag keymap itself changed. The router
+    /// is unchanged if the keymap cannot be built.
     pub fn reconfigure(
         &mut self,
         settings: InputSettings,
         overrides: &Overrides,
     ) -> Result<(), KeymapError> {
-        self.keymap = Keymap::new(settings.preset, overrides)?;
+        let keymap = Keymap::new(settings.preset, overrides)?;
+        let drags = keymap.drag_keymap().clone();
+        let tap_grid = *keymap.tap_grid();
+        self.keymap = keymap;
         self.settings = settings;
+        if self.drags != drags {
+            self.end_drag(DragCancel::Command);
+            if self.mouse_gesture.is_some()
+                && drags.resolve(DragKey::of(self.gesture_modifiers, self.mouse.held()))
+                    != Some(DragActionId::Gesture)
+            {
+                self.mouse_gesture = None;
+                self.mouse.cancel_drag();
+            }
+            self.drags = drags;
+        }
+        self.tap_grid = tap_grid;
         self.pending = None;
         self.spent = None;
         self.spent_escape = false;
@@ -1223,9 +1246,20 @@ impl InputRouter {
             });
         }
         if loupe_wheel.is_none()
-            && let (Input::Trigger(trigger), Some(binding)) = (input, binding)
+            && let Some(binding) = binding
         {
-            shadowed.extend(self.losers(input, trigger, binding.slot));
+            match input {
+                Input::Trigger(trigger) => {
+                    shadowed.extend(self.losers(input, trigger, binding.slot));
+                }
+                Input::Gesture(gesture) => {
+                    shadowed.extend(self.gesture_losers(input, gesture, binding.slot));
+                }
+                Input::Tap(zone) => {
+                    shadowed.extend(self.tap_losers(input, zone, binding.slot));
+                }
+                Input::Sequence(_) => {}
+            }
         }
         self.explanation(scene, input, verdict, 1, shadowed, |scope| {
             scope != Scope::Viewer || binding.is_some()
@@ -1321,6 +1355,28 @@ impl InputRouter {
     fn losers(&self, input: Input, trigger: Trigger, runner: Slot) -> Vec<Shadowed> {
         self.keymap
             .holders(trigger)
+            .filter(|slot| *slot != runner)
+            .map(|slot| Shadowed {
+                bound: self.bound(input, slot),
+                by: ShadowedBy::Binding(runner),
+            })
+            .collect()
+    }
+
+    fn gesture_losers(&self, input: Input, gesture: Gesture, runner: Slot) -> Vec<Shadowed> {
+        self.keymap
+            .gesture_holders(gesture)
+            .filter(|slot| *slot != runner)
+            .map(|slot| Shadowed {
+                bound: self.bound(input, slot),
+                by: ShadowedBy::Binding(runner),
+            })
+            .collect()
+    }
+
+    fn tap_losers(&self, input: Input, zone: TapZone, runner: Slot) -> Vec<Shadowed> {
+        self.keymap
+            .tap_holders(zone)
             .filter(|slot| *slot != runner)
             .map(|slot| Shadowed {
                 bound: self.bound(input, slot),

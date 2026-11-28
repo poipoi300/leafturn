@@ -2526,3 +2526,144 @@ fn returning_to_the_start_keeps_a_base_scale_with_more_places_than_a_drag_stores
     assert!(same_rect(content(&window), before.1));
     up(&mut window, from, MouseButton::Middle);
 }
+
+#[test]
+fn settings_model_edits_propagate_drags_gestures_taps_and_grid_live_and_persist() {
+    use crate::reader::settings::SettingsModel;
+    use lt_command::Preset;
+    use lt_input::{Resolution, ShortcutEditor, TapZone, TapZoneGrid, editor::first_slot};
+    use lt_settings::{keymap::KeymapFile, native::NativeSettings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let keymap_path = dir.path().join("keymap.toml");
+    let mut app = TestApp::new();
+    let model = app.update(|cx| SettingsModel::install(NativeSettings::default(), None, cx));
+    let mut window = open(&mut app, DragKeymap::new());
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&Overrides::new(Preset::default())).unwrap();
+            model.use_keymap(editor, Some(keymap_path.clone()), cx);
+        });
+    });
+    settle(&mut app, &mut window);
+
+    // Start a marquee drag after binding MarqueeZoom to Shift+LeftButton.
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model
+                .edit_shortcuts(
+                    |editor| {
+                        editor.bind_drag(
+                            DragActionId::MarqueeZoom,
+                            key("Shift+LeftButton"),
+                            Resolution::Reassign,
+                        )
+                    },
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    settle(&mut app, &mut window);
+
+    let from = view_centre(&mut window);
+    down(&mut window, from, MouseButton::Left, shift());
+    drag(
+        &mut window,
+        by(from, 50.0, 40.0),
+        MouseButton::Left,
+        shift(),
+    );
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        Some(DragActionId::MarqueeZoom)
+    );
+    assert!(marquee(&window).is_some());
+
+    // Editing gestures, tap zones and the tap-zone grid without changing drag
+    // keys leaves the active marquee drag running while updating the reader.
+    let first = first_slot(CommandId::FirstPage);
+    let custom_grid = TapZoneGrid::new(0.3, 0.5, None, true).unwrap();
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model
+                .edit_shortcuts(
+                    |editor| {
+                        editor.bind_gesture(first, "DU".parse().unwrap(), Resolution::Refuse)?;
+                        editor.bind_tap(first, TapZone::Center, Resolution::Refuse)?;
+                        Ok::<_, lt_input::EditError>(editor.set_tap_grid(custom_grid)?)
+                    },
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    settle(&mut app, &mut window);
+    assert_eq!(
+        window.read(|view, _| view.active_drag_action()),
+        Some(DragActionId::MarqueeZoom),
+        "non-drag edits keep the active drag session intact"
+    );
+    assert!(marquee(&window).is_some());
+    window.read(|view, _| {
+        assert_eq!(view.input().tap_grid(), &custom_grid);
+        assert_eq!(
+            view.input().keymap().tap(TapZone::Center).unwrap().slot,
+            first
+        );
+        assert_eq!(
+            view.input()
+                .keymap()
+                .gesture(&"DU".parse().unwrap())
+                .unwrap()
+                .slot,
+            first
+        );
+    });
+
+    // Editing drag actions while the marquee drag is active cancels the session
+    // and clears its rubber band immediately.
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model
+                .edit_shortcuts(
+                    |editor| {
+                        editor.bind_drag(
+                            DragActionId::Scale,
+                            key("MiddleButton"),
+                            Resolution::Refuse,
+                        )
+                    },
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    settle(&mut app, &mut window);
+    assert_eq!(window.read(|view, _| view.active_drag_action()), None);
+    assert_eq!(marquee(&window), None);
+    up(&mut window, by(from, 50.0, 40.0), MouseButton::Left);
+
+    // Drawing the newly bound `DU` gesture shows First page in the live HUD and
+    // jumps to page 0 on release.
+    down(&mut window, from, MouseButton::Right, NONE);
+    drag(&mut window, by(from, 0.0, 40.0), MouseButton::Right, NONE);
+    drag(&mut window, from, MouseButton::Right, NONE);
+    assert_eq!(
+        window.read(|view, _| view.gesture_hud().and_then(|hud| hud.matched)),
+        Some(CommandId::FirstPage.spec().title.to_owned())
+    );
+    up(&mut window, from, MouseButton::Right);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [0]);
+
+    // Everything persisted sparsely to `keymap.toml` and reloads identically.
+    let loaded = KeymapFile::new(&keymap_path).load().unwrap();
+    let expected = app.read(|cx| model.read(cx).shortcuts().overrides().clone());
+    assert_eq!(loaded.overrides(), &expected);
+    assert_eq!(loaded.overrides().tap_grid(), Some(custom_grid));
+    assert_eq!(
+        loaded.overrides().get_drag(DragActionId::Scale),
+        Some(key("MiddleButton"))
+    );
+}

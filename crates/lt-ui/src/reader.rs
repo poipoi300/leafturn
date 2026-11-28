@@ -1476,10 +1476,9 @@ impl ReaderView {
             window,
             |view, model, settings::KeymapEdited, window, cx| {
                 view.look.user_shortcuts = model.read(cx).shortcuts().overrides().clone();
-                view.apply_shortcuts();
+                view.apply_shortcuts(window, cx);
                 // A sequence waiting under the old keymap is forgotten.
                 view.sync_which_key(window, cx);
-                view.sync_gesture_hud(window, cx);
                 // The palette and the inspector state the shortcuts as they are now.
                 view.restate_palette(window, cx);
                 view.restate_inspector(cx);
@@ -1557,7 +1556,12 @@ impl ReaderView {
     /// Rebuilds the keymap from the user's shortcut changes, keeping the
     /// other input settings and the buttons held. The changes name the
     /// preset they are from, which becomes the reader's.
-    fn use_shortcuts(&mut self, overrides: &Overrides) {
+    fn use_shortcuts(
+        &mut self,
+        overrides: &Overrides,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let settings = InputSettings {
             preset: overrides.base,
             ..*self.input.settings()
@@ -1565,6 +1569,8 @@ impl ReaderView {
         self.input
             .reconfigure(settings, overrides)
             .expect("the settings model holds shortcuts that build a keymap");
+        self.flush_drag_events(window, cx);
+        self.sync_gesture_hud(window, cx);
     }
 
     /// Opens the settings window, or brings it forward, for `app.settings`.

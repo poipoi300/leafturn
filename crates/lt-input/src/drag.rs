@@ -222,6 +222,45 @@ impl DragKey {
     pub const fn is_valid(self) -> bool {
         !self.buttons.is_empty()
     }
+
+    /// Parses a `keymap.toml` drag-key spelling case-insensitively (`LeftButton`,
+    /// `ctrl+middlebutton`, or empty for [`Self::NONE`]), without discarding
+    /// trailing comma-separated entries.
+    ///
+    /// # Errors
+    ///
+    /// Refuses unknown modifier or button names and non-empty chords that name
+    /// no mouse button.
+    pub fn parse_insensitive(text: &str) -> Result<Self, DragKeyError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Self::NONE);
+        }
+        let mut key = Self::NONE;
+        for raw in text.split('+') {
+            let part = raw.trim();
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => key.modifiers.ctrl = true,
+                "alt" | "option" | "opt" => key.modifiers.alt = true,
+                "shift" => key.modifiers.shift = true,
+                "windows" | "meta" | "cmd" | "command" | "super" | "win" => {
+                    key.modifiers.meta = true;
+                }
+                "leftbutton" | "leftdrag" => key.buttons.insert(Button::Left),
+                "middlebutton" | "middledrag" => key.buttons.insert(Button::Middle),
+                "rightbutton" | "rightdrag" => key.buttons.insert(Button::Right),
+                "xbutton1" | "xbutton1button" | "xbutton1drag" => key.buttons.insert(Button::Back),
+                "xbutton2" | "xbutton2button" | "xbutton2drag" => {
+                    key.buttons.insert(Button::Forward);
+                }
+                _ => return Err(DragKeyError::Unsupported(part.to_owned())),
+            }
+        }
+        if key.buttons.is_empty() {
+            return Err(DragKeyError::NoButton(text.to_owned()));
+        }
+        Ok(key)
+    }
 }
 
 /// Why text is not a drag key.
@@ -595,6 +634,33 @@ mod tests {
             DragKey::of(Modifiers::CTRL, Buttons::NONE).to_string(),
             "",
             "modifiers alone are unbound"
+        );
+        for (spelling, canonical) in [
+            ("leftbutton", "LeftButton"),
+            ("  ctrl + shift + middlebutton ", "Ctrl+Shift+MiddleButton"),
+            ("windows+alt+rightdrag", "Alt+Windows+RightButton"),
+            ("opt+cmd+xbutton1button", "Alt+Windows+XButton1"),
+            ("super+xbutton2drag", "Windows+XButton2"),
+            ("", ""),
+            ("   ", ""),
+        ] {
+            let parsed = DragKey::parse_insensitive(spelling).unwrap();
+            assert_eq!(parsed.to_string(), canonical, "{spelling}");
+        }
+        for bad in [
+            "Hyper+LeftButton",
+            "LeftButton, RightButton",
+            "Ctrl+",
+            "+LeftButton",
+        ] {
+            assert!(matches!(
+                DragKey::parse_insensitive(bad),
+                Err(DragKeyError::Unsupported(_))
+            ));
+        }
+        assert_eq!(
+            DragKey::parse_insensitive("ctrl+shift"),
+            Err(DragKeyError::NoButton("ctrl+shift".into()))
         );
     }
 

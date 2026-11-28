@@ -4,7 +4,7 @@ use gpui_kit::{
     EntityInputHandler as _, KeyBinding, Keystroke, MouseDownEvent, Pixels, Point as GpuiPoint,
     TestApp, TestAppWindow, point, px,
 };
-use lt_input::{Assignment, Overrides};
+use lt_input::{Assignment, Overrides, Slot};
 use lt_settings::native::NativeSettings;
 
 use super::*;
@@ -485,9 +485,8 @@ fn a_users_binding_wins_and_the_default_it_beat_is_listed() {
         }],
     );
     window.update(|view, window, cx| {
-        view.use_shortcuts(&overrides);
+        view.use_shortcuts(&overrides, window, cx);
         view.restate_inspector(cx);
-        let _ = window;
     });
     window.simulate_keystroke("f");
     let rotated = report(&window);
@@ -505,8 +504,8 @@ fn a_users_binding_wins_and_the_default_it_beat_is_listed() {
     );
     assert!(rotated.spoken().contains("Made by your change"));
     // Changing the keymap while open explains the input again.
-    window.update(|view, _, cx| {
-        view.use_shortcuts(&Overrides::new(lt_command::Preset::default()));
+    window.update(|view, window, cx| {
+        view.use_shortcuts(&Overrides::new(lt_command::Preset::default()), window, cx);
         view.restate_inspector(cx);
     });
     assert_eq!(report(&window).command, Some(CommandId::FitToWindow));
@@ -579,6 +578,72 @@ fn a_change_saved_to_keymap_toml_names_the_file_and_its_line() {
     settle(&mut app, &mut window);
     type_input(&mut window, "Shift+Q");
     assert_eq!(report(&window).origin.unwrap(), format!("{prefix}{line}"));
+
+    // User-overridden gestures and tap zones report their own `[Gestures]` and
+    // `[TapZones]` lines in `keymap.toml`, distinct from `[Shortcuts]` lines,
+    // and list any preset binding they took the gesture or tap zone from.
+    std::fs::remove_file(&keymap).unwrap();
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let mut overrides = Overrides::new(lt_command::Preset::default());
+            overrides.set_gestures(rotate, vec!["UD".parse().unwrap()]);
+            let editor = ShortcutEditor::new(&overrides).unwrap();
+            model.use_keymap(editor, Some(keymap.clone()), cx);
+            model
+                .edit_shortcuts(
+                    |editor| {
+                        editor.bind(
+                            rotate,
+                            "Shift+Q".parse().unwrap(),
+                            lt_input::Resolution::Refuse,
+                        )?;
+                        editor.bind_tap(rotate, TapZone::Center, lt_input::Resolution::Refuse)
+                    },
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    settle(&mut app, &mut window);
+    let saved_text = std::fs::read_to_string(&keymap).unwrap();
+
+    type_input(&mut window, "Shift+Q");
+    let shortcut_line: usize = report(&window).origin.unwrap()[prefix.len()..]
+        .parse()
+        .unwrap();
+
+    type_input(&mut window, "Gesture:UD");
+    let gesture_report = report(&window);
+    assert_eq!(gesture_report.command, Some(CommandId::RotateRight));
+    let gesture_line: usize = gesture_report.origin.unwrap()[prefix.len()..]
+        .parse()
+        .unwrap();
+    assert_ne!(gesture_line, shortcut_line);
+    assert!(
+        saved_text
+            .lines()
+            .nth(gesture_line - 1)
+            .unwrap()
+            .contains("view.rotate.right"),
+        "gesture line {gesture_line} of\n{saved_text}"
+    );
+    assert_eq!(gesture_report.shadowed.len(), 1);
+    assert!(gesture_report.shadowed[0].contains("Reload book"));
+
+    type_input(&mut window, "TouchCenter");
+    let tap_report = report(&window);
+    assert_eq!(tap_report.command, Some(CommandId::RotateRight));
+    let tap_line: usize = tap_report.origin.unwrap()[prefix.len()..].parse().unwrap();
+    assert_ne!(tap_line, shortcut_line);
+    assert_ne!(tap_line, gesture_line);
+    assert!(
+        saved_text
+            .lines()
+            .nth(tap_line - 1)
+            .unwrap()
+            .contains("view.rotate.right"),
+        "tap line {tap_line} of\n{saved_text}"
+    );
 }
 
 #[test]
