@@ -744,8 +744,8 @@ impl Walk {
     /// may round its region or the layer into other pixels than the plan
     /// sizes them with: the layers around it, which a band leaves, and the
     /// band, which only a lone band at the top leaves out. Within an
-    /// `feImage`'s region, whose content resvg draws as the plan does, only
-    /// the layers around count.
+    /// `feImage`'s region or a pattern tile, whose content resvg draws from
+    /// its own origin as the plan does, only the layers around count.
     fn settled(
         &mut self,
         group: &Group,
@@ -760,8 +760,8 @@ impl Walk {
             return Ok(());
         }
         let shifts = match scope.frame {
-            Frame::Region => scope.depth,
-            Frame::Band | Frame::Tile => scope.depth + 2,
+            Frame::Region | Frame::Tile => scope.depth,
+            Frame::Band => scope.depth + 2,
         };
         if shifts == 0
             || !group
@@ -1308,12 +1308,23 @@ impl Walk {
                 };
                 // A layer within that asserts its inputs' size must find the
                 // corner and the region where the plan does, however the
-                // moves of the layers around and the band round.
-                if holds_asserting(image.root())
-                    && (drifts(filter.rect(), transform, scope.depth + 2)
-                        || drifts(primitive.rect(), transform, scope.depth + 2))
+                // moves of the layers around and the band round. `moved`
+                // already accounts for this filter's own layer, so only outer
+                // layers (and the band itself) can introduce unmodelled drift.
+                let shifts = match scope.frame {
+                    Frame::Region | Frame::Tile => scope.depth.saturating_sub(1),
+                    Frame::Band => scope.depth + 1,
+                };
+                if shifts > 0
+                    && holds_asserting(image.root())
+                    && (drifts(filter.rect(), transform, shifts)
+                        || drifts(primitive.rect(), transform, shifts))
                 {
-                    return Err(beyond());
+                    if scope.frame == Frame::Band && scope.depth == 1 {
+                        self.windows.lone = true;
+                    } else {
+                        return Err(beyond());
+                    }
                 }
                 let (area, subregion) = (int_rect(area)?, int_rect(subregion)?);
                 #[expect(clippy::cast_precision_loss, reason = "as resvg converts the corner")]

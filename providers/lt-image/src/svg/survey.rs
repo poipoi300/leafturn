@@ -373,7 +373,9 @@ const PAINTED: [&str; 10] = [
     "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "textPath",
 ];
 /// Elements that take markers.
-const MARKABLE: [&str; 4] = ["path", "line", "polyline", "polygon"];
+const MARKABLE: [&str; 7] = [
+    "rect", "circle", "ellipse", "line", "polyline", "polygon", "path",
+];
 /// Elements whose text a `text` element draws.
 const TEXTUAL: [&str; 5] = ["text", "tspan", "textPath", "a", "tref"];
 /// Elements converted where they are referenced, never in place.

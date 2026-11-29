@@ -3087,3 +3087,63 @@ fn an_fe_image_s_region_and_corner_round_as_resvg_moves_them() {
         refused_for_memory(&svg, SvgFonts::None);
     }
 }
+
+#[test]
+fn markers_on_basic_shapes_are_priced_and_bounded() {
+    let huge_marker = r##"<defs><marker id="m" overflow="visible" viewBox="0 0 1 1" markerWidth="1e30" markerHeight="1"><rect width="1" height="1"/></marker></defs>"##;
+    for shape in [
+        r##"<rect width="10" height="10" stroke="black" stroke-width="1e10" marker-start="url(#m)"/>"##,
+        r##"<circle cx="5" cy="5" r="5" stroke="black" stroke-width="1e10" marker-start="url(#m)"/>"##,
+        r##"<ellipse cx="5" cy="5" rx="5" ry="4" stroke="black" stroke-width="1e10" marker-start="url(#m)"/>"##,
+    ] {
+        refused_for_memory(&svg_of(&format!("{huge_marker}{shape}")), SvgFonts::None);
+    }
+    // Working-set pricing through `self.marked` covers basic shapes too:
+    // a 6-level 4x use fan-out inside a marker exceeds the parse budget on
+    // rect, circle, and ellipse just as it does on path.
+    let fanout = r##"<defs><g id="u0"><rect width="1" height="1"/></g><g id="u1"><use href="#u0"/><use href="#u0"/><use href="#u0"/><use href="#u0"/></g><g id="u2"><use href="#u1"/><use href="#u1"/><use href="#u1"/><use href="#u1"/></g><g id="u3"><use href="#u2"/><use href="#u2"/><use href="#u2"/><use href="#u2"/></g><g id="u4"><use href="#u3"/><use href="#u3"/><use href="#u3"/><use href="#u3"/></g><g id="u5"><use href="#u4"/><use href="#u4"/><use href="#u4"/><use href="#u4"/></g><g id="u6"><use href="#u5"/><use href="#u5"/><use href="#u5"/><use href="#u5"/></g><marker id="heavy" viewBox="0 0 1 1" markerWidth="2" markerHeight="2"><use href="#u6"/><use href="#u6"/><use href="#u6"/><use href="#u6"/></marker></defs>"##;
+    for shape in [
+        r##"<rect width="10" height="10" stroke="black" marker-mid="url(#heavy)"/>"##,
+        r##"<circle cx="5" cy="5" r="5" stroke="black" marker-mid="url(#heavy)"/>"##,
+        r##"<ellipse cx="5" cy="5" rx="5" ry="4" stroke="black" marker-mid="url(#heavy)"/>"##,
+    ] {
+        refused_for_memory(&svg_of(&format!("{fanout}{shape}")), SvgFonts::None);
+    }
+    let filtered = r##"<defs><marker id="m"><rect width="1" height="1"/></marker></defs><rect x="-3e38" width="3e38" height="10" stroke="black" marker-start="url(#m)" filter="blur(1)"/>"##;
+    refused_for_memory(&svg_of(filtered), SvgFonts::None);
+    let plain = svg_of(
+        r##"<defs><marker id="ok" viewBox="0 0 1 1" markerWidth="2" markerHeight="2"><rect width="1" height="1"/></marker></defs><rect width="10" height="10" stroke="black" marker-start="url(#ok)"/>"##,
+    );
+    assert_eq!(opened_and_rendered(&plain), Ok(()));
+}
+
+#[test]
+fn ordinary_patterns_and_fe_image_with_default_obb_filters_render() {
+    // 1.2_f32 * 20.0 = 24.000002_f32 sits within f32 ULP drift of 24.0, so an
+    // over-broad drift guard rejected both of these valid 1x SVGs even though
+    // pattern tiles render from (0, 0) and a top-level single-band feImage can
+    // use a lone band.
+    let pattern = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><pattern id="p" width="30" height="30" patternUnits="userSpaceOnUse"><filter id="l"><feDiffuseLighting><feDistantLight/></feDiffuseLighting></filter><rect x="5" y="5" width="20" height="20" filter="url(#l)"/></pattern><rect width="30" height="30" fill="url(#p)"/></svg>"##;
+    let fe_image = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><defs><filter id="l"><feDiffuseLighting><feDistantLight/></feDiffuseLighting></filter><g id="k"><rect x="2" y="2" width="15" height="15" filter="url(#l)"/></g><filter id="f"><feImage href="#k"/></filter></defs><rect x="5" y="5" width="20" height="20" filter="url(#f)"/></svg>"##;
+    for (name, svg) in [("pattern", pattern), ("fe_image", fe_image)] {
+        assert_eq!(opened_and_rendered(svg), Ok(()), "{name}");
+    }
+}
+
+#[test]
+fn an_embedded_gif_whose_logical_screen_exceeds_max_edge_is_dropped() {
+    // 40-byte GIF89a with a 65535x1 logical screen descriptor and a 1x1 frame.
+    let gif = "data:image/gif;base64,R0lGODlh//8BAIAAAP8AAAAAACwAAAAAAQABAAACAkQBADs=";
+    let image = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="1e34" height="1e34" preserveAspectRatio="xMidYMid slice" href="{gif}"/></svg>"##
+    );
+    let fe_image_plain = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feImage href="{gif}" width="10" height="10"/></filter><rect width="10" height="10" filter="url(#f)"/></svg>"##
+    );
+    let fe_image_slice = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><filter id="f" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feImage href="{gif}" width="1e34" height="1e34" preserveAspectRatio="xMidYMid slice"/></filter><rect width="10" height="10" filter="url(#f)"/></svg>"##
+    );
+    assert_eq!(opened_and_rendered(&image), Ok(()));
+    assert_eq!(opened_and_rendered(&fe_image_plain), Ok(()));
+    refused_for_memory(&fe_image_slice, SvgFonts::None);
+}

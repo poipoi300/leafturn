@@ -554,6 +554,13 @@ fn embedded_image(data: Arc<Vec<u8>>, seen: &Mutex<Seen>) -> Option<ImageKind> {
     let mut seen = seen.lock().ok()?;
     seen.entry(Arc::clone(&data))
         .or_insert_with(|| {
+            let blob = imagesize::blob_size(&data).ok()?;
+            let blob_ok = blob.width > 0
+                && blob.height > 0
+                && u32::try_from(blob.width.max(blob.height)).is_ok_and(|side| side <= MAX_EDGE);
+            if !blob_ok {
+                return None;
+            }
             let kind = kind(data);
             let raster = plan::raster(&kind)?;
             (raster.size.0.max(raster.size.1) <= MAX_EDGE && raster.bytes <= FIXED_BYTES)

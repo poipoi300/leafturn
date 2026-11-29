@@ -15,8 +15,10 @@
 //! or before it and ending at or after it, is at least as wide as the box,
 //! which no position within the box absorbs, so a filter's or mask's region
 //! is refused only when it could reach past any `f32` or does not cover the
-//! box. A pattern's tile, a fraction of the box, is admitted where it
-//! could be absorbed only by a box narrower than 2^-7 user units.
+//! box. A pattern's tile, a fraction of the box, is admitted on `rect`,
+//! `circle`, and `ellipse` with a proven least box where the tile stands
+//! beside the box's position (at least `2^-22` of it), and elsewhere only
+//! when the tile covers the box.
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::SQRT_2;
@@ -45,12 +47,11 @@ pub(super) type Reaches = HashMap<(NodeId, u32, u32, [u32; 2], [u32; 2]), Option
 /// The tight bounds of each shape's path, by the same key.
 pub(super) type Bounds = HashMap<(NodeId, u32, u32), Option<Rect>>;
 
-/// The shapes usvg draws as one path, whose box is the path's.
+/// The shapes usvg draws as one path, whose box is the path's, and on
+/// which usvg places markers that join their box.
 const SHAPES: [&str; 7] = [
     "rect", "circle", "ellipse", "line", "polyline", "polygon", "path",
 ];
-/// The shapes usvg places markers on, which join their box.
-const MARKED: [&str; 4] = ["path", "line", "polyline", "polygon"];
 /// The elements whose children make up their box in their own units.
 const GROUPS: [&str; 6] = ["g", "a", "switch", "svg", "symbol", "marker"];
 /// The elements usvg converts a group for, which takes their clip path,
@@ -759,7 +760,7 @@ impl<'a, 'input> Survey<'a, 'input> {
 
     /// Whether usvg places markers on `node`, which inherits `inherited`.
     fn marks(&self, node: Node, inherited: &Inherited) -> bool {
-        MARKED.contains(&node.tag_name().name())
+        SHAPES.contains(&node.tag_name().name())
             && [MARKER_START, MARKER_MID, MARKER_END]
                 .iter()
                 .any(|&slot| inherited.refs[slot].is_some())
