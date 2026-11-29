@@ -433,6 +433,7 @@ impl ReaderView {
             CommandId::TogglePageSort
             | CommandId::SortPagesByEntry
             | CommandId::SortPagesByName => self.sort_mode.is_some(),
+            CommandId::BaseScaleUp | CommandId::BaseScaleDown => !self.strip.enabled,
             CommandId::TogglePageList => self.page_list.listing.is_some(),
             CommandId::ToggleHistory => super::history::HistoryPanel::available(cx),
             _ => true,

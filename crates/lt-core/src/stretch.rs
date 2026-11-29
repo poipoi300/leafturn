@@ -54,15 +54,29 @@ impl StretchCycle {
     /// Advances in registry order, keeping the current mode at a dead end.
     #[must_use]
     pub fn next(self, current: StretchMode) -> StretchMode {
-        let modes = StretchMode::ORDER;
-        let index = modes
-            .iter()
-            .position(|&mode| mode == current)
-            .expect("all modes are ordered");
-        let candidates = modes.into_iter().zip(self.enabled);
-        let forward = candidates.clone().skip(index + 1);
-        let wrapped = candidates.take(if self.wrap { index } else { 0 });
-        forward
+        self.step(StretchMode::ORDER.into_iter().zip(self.enabled), current)
+    }
+
+    /// Steps backward, skipping disabled presets and respecting the wrap setting.
+    #[must_use]
+    pub fn previous(self, current: StretchMode) -> StretchMode {
+        self.step(
+            StretchMode::ORDER.into_iter().zip(self.enabled).rev(),
+            current,
+        )
+    }
+
+    fn step(
+        self,
+        candidates: impl Iterator<Item = (StretchMode, bool)> + Clone,
+        current: StretchMode,
+    ) -> StretchMode {
+        let after = candidates
+            .clone()
+            .skip_while(|&(mode, _)| mode != current)
+            .skip(1);
+        let wrapped = candidates.take_while(|&(mode, _)| self.wrap && mode != current);
+        after
             .chain(wrapped)
             .find_map(|(mode, enabled)| enabled.then_some(mode))
             .unwrap_or(current)
@@ -223,6 +237,18 @@ impl StretchFrame {
     #[must_use]
     pub const fn canvas(self) -> Rect {
         self.canvas
+    }
+
+    /// Stretch policy this frame was measured with.
+    #[must_use]
+    pub const fn policy(self) -> StretchPolicy {
+        self.policy
+    }
+
+    /// Automatic quarter-turn rotation applied to the frame, in degrees.
+    #[must_use]
+    pub const fn automatic_angle(self) -> f64 {
+        self.automatic_angle
     }
 
     /// Size of the equal-height spread before stretch and auto-rotation.

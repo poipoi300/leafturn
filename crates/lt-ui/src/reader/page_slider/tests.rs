@@ -388,6 +388,8 @@ fn page_slider_maps_endpoints_and_jumps_in_both_reading_directions() {
         command_state(&window).window,
         Some(WindowState {
             slider_visible: false,
+            stretch_enlarge: true,
+            stretch_reduce: true,
             ..WindowState::default()
         })
     );

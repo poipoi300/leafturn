@@ -828,7 +828,7 @@ note = "Leafturn samples the outer perimeter of the displayed frame at the coars
 [[rules]]
 ids = ["cmd.SetBackgroundAuto"]
 tests = [
-    "test:lt-ui::every_neeview_canvas_command_selects_its_canvas_and_the_toggle_steps_through_them",
+    "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them",
     "test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity",
 ]
 input_accepted = true
@@ -2640,3 +2640,115 @@ tests = [
     "test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate",
     "test:lt-ui::reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi",
 ]
+
+[[rules]]
+ids = ["cmd.TogglePageModeReverse"]
+tests = [
+    "test:lt-command::wave_b_view_commands_publish_parameters_labels_and_shortcuts",
+    "test:lt-ui::reverse_page_mode_and_single_last_page_commands_respect_boundaries",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Use the forward command’s IsLoop parameter while stepping backward. With cycling disabled, reverse stops at single-page mode and forward stops at facing mode."
+
+[[rules]]
+ids = ["cmd.ToggleIsSupportedSingleLastPage"]
+tests = [
+    "test:lt-ui::reverse_page_mode_and_single_last_page_commands_respect_boundaries",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Applies Toggle, On or Off in facing mode and publishes the new checkmark. Showing the last page alone changes the final frame."
+
+[[rules]]
+ids = ["cmd.SetDefaultPageSetting"]
+tests = [
+    "test:lt-ui::default_page_settings_copy_the_live_template_and_keep_the_visible_occurrence",
+]
+input_accepted = true
+behaviour_matches = false
+note = "Copies the configured BookSettingDefault values. The open reader reapplies the layout, base scale, effect profile and supported order around the current occurrence. It copies recursive_folder into the book setting; open/reload folder-recursion wiring and additional sort modes are pending."
+
+[[rules]]
+ids = ["cmd.ToggleStretchModeReverse"]
+tests = [
+    "test:lt-ui::left_wheel_up_cycles_stretch_backward_and_spends_the_click",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Cycles backward over the configured stretch presets and honors IsLoop. LeftButton+WheelUp runs the reverse command and consumes the click. Leafturn requires a visible page."
+
+[[rules]]
+ids = ["cmd.ToggleStretchAllowScaleUp", "cmd.ToggleStretchAllowScaleDown"]
+tests = [
+    "test:lt-ui::stretch_limits_toggle_independently_and_change_the_rendered_scale",
+]
+input_accepted = true
+behaviour_matches = false
+note = "Toggle, On and Off apply independently to stretch enlargement and reduction, update the checkmark and refit the visible frame. Leafturn keeps the two limits for the lifetime of the reader."
+
+[[rules]]
+ids = ["cmd.ViewBaseScaleUp", "cmd.ViewBaseScaleDown"]
+tests = [
+    "test:lt-ui::base_scale_commands_snap_clamp_and_record_the_book_scale",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Changes the book’s base scale by the shared relative step, with optional snap at 100%. Leafturn applies the same rounding and bounds as the base-scale drag and remembers the new scale even with base-scale rendering disabled. Continuous strip uses its own zoom."
+
+[[rules]]
+ids = ["cmd.ToggleBackground", "cmd.SetBackgroundCheck", "cmd.SetBackgroundCheckDark", "cmd.SetBackgroundCustom"]
+tests = [
+    "test:lt-command::every_neeview_canvas_command_resolves_and_the_inspector_reports_its_state",
+    "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Steps through the six NeeView canvases in order, with the themed canvas entering the cycle at Black. Check, CheckDark and Custom select their canvas directly and expose its checked state."
+
+[[rules]]
+ids = ["cmd.TogglePageOrientation", "cmd.SetPageOrientationHorizontal", "cmd.SetPageOrientationVertical"]
+tests = [
+    "test:lt-ui::strip_orientation_commands_keep_the_anchor_and_save_the_setting",
+]
+input_accepted = true
+behaviour_matches = false
+note = "Toggles or selects the orientation, writes Book.Orientation and preserves the anchor while relaying out the strip. The Leafturn setting applies to strip mode."
+
+[[rules]]
+ids = ["cmd.ToggleIsSupportedSingleFirstPage"]
+tests = [
+    "test:lt-ui::toggle_spread_shift_regroups_facing_spreads_and_emits_event",
+    "test:lt-ui::command_state_reflects_strip_shift_and_slideshow_checkmarks",
+]
+input_accepted = true
+behaviour_matches = false
+note = "Toggle, On and Off change the per-book choice. In facing mode, the first page stands alone while the flag is set. Leafturn also allows the choice to be made in single-page mode."
+
+[[rules]]
+ids = ["cmd.ToggleSlideShow"]
+tests = [
+    "test:lt-ui::slideshow_play_pause_advance_loop_stop_at_end_and_zero_timers",
+    "test:lt-ui::command_state_reflects_strip_shift_and_slideshow_checkmarks",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Toggle, On and Off start and pause the slideshow, and checked state follows playback. The NeeView alias retains F5 in its metadata. Leafturn presets give F5 to book reload."
+
+[[rules]]
+ids = ["cmd.ToggleVisibleFileInfo"]
+tests = [
+    "test:lt-ui::toggle_file_info_command_and_neeview_alias_control_panel",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Toggles the File Info panel. The NeeView alias and the I shortcut run the same command."
+
+[[rules]]
+ids = ["cmd.ToggleVisibleEffectInfo"]
+tests = [
+    "test:lt-ui::the_effects_panel_command_toggles_with_the_keyboard_in_and_out_of_it",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Toggle, On and Off change the Effects panel’s visibility. The E shortcut opens or closes the panel."

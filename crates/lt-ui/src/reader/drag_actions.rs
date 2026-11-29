@@ -189,6 +189,15 @@ fn base_scale_value(target: f64) -> Option<f64> {
 }
 
 impl Transforms {
+    fn base_scale_centre(&self, geometry: lt_core::pan_zoom::Geometry, pointer: Point) -> Point {
+        match self.preferences.scale_center {
+            TransformCenter::View => geometry.view.center(),
+            TransformCenter::Auto => self.pan_zoom.auto_zoom_centre(geometry),
+            TransformCenter::Target => geometry.content.center(),
+            TransformCenter::Cursor => pointer,
+        }
+    }
+
     /// Puts back the transform and position state a drag began from.
     fn restore(&mut self, saved: (ViewTransform, PanZoom)) {
         self.glide.cancel();
@@ -570,12 +579,7 @@ impl ReaderView {
         }
         let preferences = transforms.preferences;
         let target = transforms.manual.target(frame);
-        let scale_centre = match preferences.scale_center {
-            TransformCenter::View => geometry.view.center(),
-            TransformCenter::Auto => transforms.pan_zoom.auto_zoom_centre(geometry),
-            TransformCenter::Target => geometry.content.center(),
-            TransformCenter::Cursor => pointer,
-        };
+        let scale_centre = transforms.base_scale_centre(geometry, pointer);
         self.drag_actions.session = Some(Session {
             action: event.action,
             saved: (transforms.manual, transforms.pan_zoom),
@@ -772,6 +776,10 @@ impl ReaderView {
         ) {
             return;
         }
+        self.record_base_scale(cx);
+    }
+
+    fn record_base_scale(&self, cx: &mut Context<Self>) {
         let base_scale = self.transforms.book.base_scale;
         // Sending fails only once the loader has stopped.
         let _ = self.commands.try_send(Navigation {
@@ -779,6 +787,32 @@ impl ReaderView {
             command: Command::BaseScale(base_scale),
         });
         cx.emit(BaseScaleChanged(base_scale));
+    }
+
+    pub(super) fn step_base_scale(
+        &mut self,
+        fraction: f64,
+        snap: bool,
+        increase: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let transforms = &mut self.transforms;
+        let Some(geometry) = transforms.geometry else {
+            return;
+        };
+        let start = transforms.book.base_scale;
+        let target = lt_core::pan_zoom::zoom_scale(start, fraction.clamp(0.0, 1.0), snap, increase);
+        let centre = transforms.base_scale_centre(geometry, Transforms::pointer(window));
+        if transforms.base_scale_from(
+            (transforms.manual, transforms.pan_zoom),
+            start,
+            target,
+            centre,
+            self.sizing.preferences.base_scale_enabled,
+        ) {
+            self.record_base_scale(cx);
+        }
     }
 
     /// Sets the book's base scale to `target` about the drag's scale centre,

@@ -16,6 +16,20 @@ pub enum PageMode {
     WidePage,
 }
 
+impl PageMode {
+    /// Steps through the page modes, optionally wrapping at the ends.
+    #[must_use]
+    pub const fn step(self, forward: bool, wrap: bool) -> Self {
+        match (self, forward) {
+            (Self::SinglePage, true) => Self::WidePage,
+            (Self::WidePage, false) => Self::SinglePage,
+            _ if wrap && forward => Self::SinglePage,
+            _ if wrap => Self::WidePage,
+            _ => self,
+        }
+    }
+}
+
 /// Which way the book opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadOrder {

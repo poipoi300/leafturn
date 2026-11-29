@@ -212,7 +212,8 @@ impl Default for ReaderStretch {
 struct FitKey {
     canvas: Rect,
     content: Rect,
-    mode: StretchMode,
+    policy: StretchPolicy,
+    automatic_angle: f64,
     revision: u64,
 }
 
@@ -260,12 +261,16 @@ impl ReaderSizing {
             CommandId::FitToArea => StretchMode::MatchArea,
             CommandId::FitToHeight => StretchMode::FitHeight,
             CommandId::FitToWidth => StretchMode::FitWidth,
-            CommandId::CycleStretch => {
+            id @ (CommandId::CycleStretch | CommandId::CycleStretchReverse) => {
                 let Some(Argument::StretchCycle(cycle)) = command.argument() else {
                     unreachable!("cycle invocations always have a configuration");
                 };
                 let current = self.selection.mode();
-                let next = cycle.next(current);
+                let next = if id == CommandId::CycleStretch {
+                    cycle.next(current)
+                } else {
+                    cycle.previous(current)
+                };
                 if current == next {
                     return true;
                 }
@@ -300,7 +305,8 @@ impl ReaderSizing {
         let key = FitKey {
             canvas: frame.canvas(),
             content: frame.content_bounds(),
-            mode: self.selection.mode(),
+            policy: frame.policy(),
+            automatic_angle: frame.automatic_angle(),
             revision,
         };
         let refit = frame.refit_scale_at(angle);
@@ -340,11 +346,11 @@ impl ReaderSizing {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Command {
     Turn(Turn, TurnUnit),
     Jump(usize, Option<PageRequest>),
     Book(BookEdit),
+    ResetPageSettings(Box<BookSetting>),
     Sort(SortCommand),
     /// The book uses the effect profile with this id. The frame stays as it
     /// is, and the book hears of the change, so it remembers the profile
@@ -369,7 +375,9 @@ enum Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BookEdit {
     /// Show this many pages, or the other page mode.
-    PageMode(Option<PageMode>),
+    PageMode(PageMode),
+    /// Step through the page modes, in command order or in reverse.
+    CyclePageMode { forward: bool, wrap: bool },
     /// Read in this direction, or the other one.
     ReadOrder(Option<ReadOrder>),
     /// Count a wide page as two.
@@ -378,16 +386,23 @@ enum BookEdit {
     DividePage(ToggleMode),
     /// Shift spread pairing by toggling single-first-page (`spread.shift`).
     SpreadShift(ToggleMode),
+    /// Show the last page alone.
+    SingleLastPage(ToggleMode),
 }
 
 impl BookEdit {
     /// The edit a registered book command asks for.
     fn from_invocation(command: Invocation) -> Option<Self> {
         Some(match (command.id(), command.argument()) {
-            // Two page modes make the loop and the toggle one.
-            (CommandId::TogglePageMode, _) => Self::PageMode(None),
-            (CommandId::SetSinglePage, _) => Self::PageMode(Some(PageMode::SinglePage)),
-            (CommandId::SetFacingPages, _) => Self::PageMode(Some(PageMode::WidePage)),
+            (
+                id @ (CommandId::TogglePageMode | CommandId::CyclePageModeReverse),
+                Some(Argument::PageModeLoop(wrap)),
+            ) => Self::CyclePageMode {
+                forward: id == CommandId::TogglePageMode,
+                wrap,
+            },
+            (CommandId::SetSinglePage, _) => Self::PageMode(PageMode::SinglePage),
+            (CommandId::SetFacingPages, _) => Self::PageMode(PageMode::WidePage),
             (CommandId::ToggleReadOrder, _) => Self::ReadOrder(None),
             (CommandId::SetReadOrder, Some(Argument::ReadOrder(order))) => {
                 Self::ReadOrder(Some(order))
@@ -395,7 +410,9 @@ impl BookEdit {
             (CommandId::ToggleWidePages, Some(Argument::Toggle(mode))) => Self::WidePage(mode),
             (CommandId::ToggleDividePages, Some(Argument::Toggle(mode))) => Self::DividePage(mode),
             (CommandId::ToggleSpreadShift, Some(Argument::Toggle(mode))) => Self::SpreadShift(mode),
-            (CommandId::ToggleSpreadShift, None) => Self::SpreadShift(ToggleMode::Toggle),
+            (CommandId::ToggleSingleLastPage, Some(Argument::Toggle(mode))) => {
+                Self::SingleLastPage(mode)
+            }
             _ => return None,
         })
     }
@@ -404,14 +421,15 @@ impl BookEdit {
     /// requirement declared on the command in `lt-command`.
     fn allowed(self, book: &BookSetting) -> bool {
         let id = match self {
-            Self::PageMode(None) => CommandId::TogglePageMode,
-            Self::PageMode(Some(PageMode::SinglePage)) => CommandId::SetSinglePage,
-            Self::PageMode(Some(PageMode::WidePage)) => CommandId::SetFacingPages,
+            Self::CyclePageMode { .. } => CommandId::TogglePageMode,
+            Self::PageMode(PageMode::SinglePage) => CommandId::SetSinglePage,
+            Self::PageMode(PageMode::WidePage) => CommandId::SetFacingPages,
             Self::ReadOrder(None) => CommandId::ToggleReadOrder,
             Self::ReadOrder(Some(_)) => CommandId::SetReadOrder,
             Self::WidePage(_) => CommandId::ToggleWidePages,
             Self::DividePage(_) => CommandId::ToggleDividePages,
             Self::SpreadShift(_) => CommandId::ToggleSpreadShift,
+            Self::SingleLastPage(_) => CommandId::ToggleSingleLastPage,
         };
         match id.spec().availability {
             lt_command::Availability::PageMode(required) => book.page_mode == required,
@@ -424,47 +442,40 @@ impl BookEdit {
         if !self.allowed(book) {
             return false;
         }
-        fn toggled(mode: ToggleMode, value: bool) -> bool {
-            match mode {
-                ToggleMode::Toggle => !value,
-                ToggleMode::On => true,
-                ToggleMode::Off => false,
-            }
+        fn set<T: Copy + PartialEq>(current: &mut T, next: T) -> bool {
+            std::mem::replace(current, next) != next
         }
-        let before = (
-            book.page_mode,
-            book.read_order,
-            book.wide_page,
-            book.divide_page,
-            book.single_first_page,
-        );
+
         match self {
-            Self::PageMode(mode) => {
-                book.page_mode = mode.unwrap_or(match book.page_mode {
-                    PageMode::SinglePage => PageMode::WidePage,
-                    PageMode::WidePage => PageMode::SinglePage,
-                });
+            Self::PageMode(mode) => set(&mut book.page_mode, mode),
+            Self::CyclePageMode { forward, wrap } => {
+                let mode = book.page_mode.step(forward, wrap);
+                set(&mut book.page_mode, mode)
             }
             Self::ReadOrder(order) => {
-                book.read_order = order.unwrap_or(match book.read_order {
+                let order = order.unwrap_or(match book.read_order {
                     ReadOrder::RightToLeft => ReadOrder::LeftToRight,
                     ReadOrder::LeftToRight => ReadOrder::RightToLeft,
                 });
+                set(&mut book.read_order, order)
             }
-            Self::WidePage(mode) => book.wide_page = toggled(mode, book.wide_page),
-            Self::DividePage(mode) => book.divide_page = toggled(mode, book.divide_page),
+            Self::WidePage(mode) => {
+                let next = mode.apply(book.wide_page);
+                set(&mut book.wide_page, next)
+            }
+            Self::DividePage(mode) => {
+                let next = mode.apply(book.divide_page);
+                set(&mut book.divide_page, next)
+            }
             Self::SpreadShift(mode) => {
-                book.single_first_page = toggled(mode, book.single_first_page);
+                let next = mode.apply(book.single_first_page);
+                set(&mut book.single_first_page, next)
+            }
+            Self::SingleLastPage(mode) => {
+                let next = mode.apply(book.single_last_page);
+                set(&mut book.single_last_page, next)
             }
         }
-        before
-            != (
-                book.page_mode,
-                book.read_order,
-                book.wide_page,
-                book.divide_page,
-                book.single_first_page,
-            )
     }
 }
 
@@ -483,7 +494,6 @@ impl SortCommand {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Navigation {
     intent: u64,
     command: Command,
@@ -730,14 +740,25 @@ impl<F: PageLoader> FrameLoader<F> {
         &mut self,
         frame: PageFrame,
         anchor: FrameAnchor,
-        command: Command,
+        in_strip: bool,
+        command: &Command,
     ) -> Option<FrameAnchor> {
-        match command {
+        match *command {
             Command::Turn(turn, unit) => frame.step(turn, unit, self.count),
             Command::Jump(index, occurrence) => {
                 jump_anchor(self.count, self.listing.as_deref(), index, occurrence)
             }
-            Command::Book(edit) => edit.apply(&mut self.options.book).then(|| frame.restart()),
+            Command::Book(edit) => edit
+                .apply(&mut self.options.book)
+                .then(|| if in_strip { anchor } else { frame.restart() }),
+            Command::ResetPageSettings(ref defaults) => {
+                let anchor = if in_strip { anchor } else { frame.restart() };
+                let sorted = self.sort(defaults.sort_mode.reader_mode(), anchor);
+                let mode = self.options.book.sort_mode;
+                self.options.book.clone_from(defaults);
+                self.options.book.sort_mode = mode;
+                Some(sorted.unwrap_or(anchor))
+            }
             Command::Profile(id) => {
                 self.options.book.effect_profile_id = id;
                 None
@@ -746,23 +767,20 @@ impl<F: PageLoader> FrameLoader<F> {
                 self.options.book.base_scale = base_scale;
                 None
             }
-            Command::Sort(command) => {
-                if !self.sortable {
-                    return None;
-                }
-                let current = self.options.book.sort_mode;
-                let mode = command.mode(current);
-                if mode == current {
-                    return None;
-                }
-                let index = self.decode.sort(mode, anchor.index())?;
-                self.options.book.sort_mode = mode;
-                self.cache.clear();
-                self.listing = self.decode.listing();
-                Some(anchor.with_index(index))
-            }
+            Command::Sort(command) => self.sort(command.mode(self.options.book.sort_mode), anchor),
             Command::StripWindow { .. } | Command::StripPosition { .. } => None,
         }
+    }
+
+    fn sort(&mut self, mode: PageSortMode, anchor: FrameAnchor) -> Option<FrameAnchor> {
+        if !self.sortable || mode == self.options.book.sort_mode {
+            return None;
+        }
+        let index = self.decode.sort(mode, anchor.index())?;
+        self.options.book.sort_mode = mode;
+        self.cache.clear();
+        self.listing = self.decode.listing();
+        Some(anchor.with_index(index))
     }
 }
 
@@ -1163,7 +1181,7 @@ impl ReaderView {
                         if let Command::Profile(_) | Command::BaseScale(_) = command {
                             // A setting the reader already shows: no frame
                             // answers it.
-                            loader.command(frame, anchor, command);
+                            loader.command(frame, anchor, in_strip, &command);
                             continue;
                         }
                         answers = Some(intent);
@@ -1194,20 +1212,25 @@ impl ReaderView {
                         let was_strip = std::mem::take(&mut in_strip);
                         // Every step uses the result of the previous command. This
                         // matters when a shift or a direction change regroups a spread.
-                        if moved && matches!(command, Command::Turn(..) | Command::Book(_)) {
+                        if moved
+                            && matches!(
+                                command,
+                                Command::Turn(..)
+                                    | Command::Book(_)
+                                    | Command::ResetPageSettings(_)
+                            )
+                        {
                             last = loader.load(anchor);
                             frame = last.frame;
                             moved = false;
                         }
-                        match (loader.command(frame, anchor, command), command) {
+                        match (loader.command(frame, anchor, was_strip, &command), &command) {
                             (Some(next), _) => {
-                                if !was_strip || !matches!(command, Command::Book(_)) {
-                                    anchor = next;
-                                }
+                                anchor = next;
                                 moved = true;
                                 edge = None;
                             }
-                            (None, Command::Turn(turn, _)) => edge = Some(turn),
+                            (None, Command::Turn(turn, _)) => edge = Some(*turn),
                             (None, _) => moved |= was_strip,
                         }
                     }
@@ -1666,6 +1689,8 @@ impl ReaderView {
             filmstrip_hidden: self.filmstrip.auto_hide,
             effects_enabled: self.effects.enabled(),
             effects_panel_visible: self.effects.open,
+            stretch_enlarge: self.sizing.preferences.policy.allow_up,
+            stretch_reduce: self.sizing.preferences.policy.allow_down,
             token_inspector: self.inspector.is_open(),
             ..lt_command::WindowState::default()
         }
@@ -1723,6 +1748,31 @@ impl ReaderView {
 
     /// Dispatch a registered command that controls the reader's page sizing.
     pub fn dispatch_stretch(&mut self, command: Invocation, cx: &mut Context<Self>) -> bool {
+        if let (
+            id @ (CommandId::ToggleStretchEnlarge | CommandId::ToggleStretchReduce),
+            Some(Argument::Toggle(toggle)),
+        ) = (command.id(), command.argument())
+        {
+            if self.loading {
+                return false;
+            }
+            let policy = &mut self.sizing.preferences.policy;
+            let allowed = if id == CommandId::ToggleStretchEnlarge {
+                &mut policy.allow_up
+            } else {
+                &mut policy.allow_down
+            };
+            let next = toggle.apply(*allowed);
+            if next != *allowed {
+                *allowed = next;
+                self.sizing.refit_requested = false;
+                self.transforms.manual.set_scale(1.0);
+                self.transforms.glide.cancel();
+                self.transforms.pan_zoom.reanchor();
+            }
+            cx.notify();
+            return true;
+        }
         if (self.visible.is_empty() && (!self.strip.enabled || self.frame.is_none()))
             || !self.sizing.run(command)
         {
@@ -1814,6 +1864,9 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if command.id() == CommandId::ResetPageSettings {
+            return self.reset_page_settings(window, cx);
+        }
         let Some(edit) = BookEdit::from_invocation(command) else {
             return false;
         };
@@ -1832,6 +1885,32 @@ impl ReaderView {
             return false;
         }
         self.spread_shift_dirty |= matches!(edit, BookEdit::SpreadShift(_));
+        true
+    }
+
+    fn reset_page_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.frame.is_none() || self.loading {
+            return false;
+        }
+        let mut defaults = settings::SettingsModel::global(cx)
+            .map(|model| model.read(cx).settings().default_book.clone())
+            .unwrap_or_default();
+        let profiles = self.effect_profile_ids();
+        if !profiles.contains(&defaults.effect_profile_id) {
+            defaults.effect_profile_id = profiles.first().copied().unwrap_or_default();
+        }
+        let base_scale = defaults.base_scale;
+        let effect_profile = defaults.effect_profile_id;
+        let shifts_spread = self.transforms.book.single_first_page != defaults.single_first_page;
+        if !self.queue_navigation(Command::ResetPageSettings(Box::new(defaults)), window, cx) {
+            return false;
+        }
+        self.spread_shift_dirty |= shifts_spread;
+        self.transforms.book.base_scale = base_scale;
+        self.transforms
+            .rebase(self.sizing.base_scale(&self.transforms.book));
+        cx.emit(BaseScaleChanged(base_scale));
+        self.select_effect_profile(effect_profile, cx);
         true
     }
 
@@ -2481,6 +2560,11 @@ impl ReaderView {
             _ => Turn::Next,
         };
         let intent = self.intent + 1;
+        let kind = match command {
+            Command::Turn(..) => probe::InputKind::Turn,
+            Command::Jump(..) => probe::InputKind::Jump,
+            _ => probe::InputKind::Other,
+        };
         let queued = self
             .commands
             .try_send(Navigation { intent, command })
@@ -2496,16 +2580,7 @@ impl ReaderView {
             self.log.inputs.push(probe::Input {
                 generation: self.intent,
                 at: std::time::Instant::now(),
-                kind: match command {
-                    Command::Turn(..) => probe::InputKind::Turn,
-                    Command::Jump(..) => probe::InputKind::Jump,
-                    Command::Book(_)
-                    | Command::Sort(_)
-                    | Command::Profile(_)
-                    | Command::BaseScale(_)
-                    | Command::StripWindow { .. }
-                    | Command::StripPosition { .. } => probe::InputKind::Other,
-                },
+                kind,
             });
         }
         if self.scheduled && !strip_window {

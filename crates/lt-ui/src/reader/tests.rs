@@ -482,7 +482,7 @@ fn a_watched_neeview_theme_reads_its_based_on_beside_it_and_names_its_lines() {
 /// palette reports which one is on, and `ToggleBackground` steps through
 /// every canvas in NeeView's order.
 #[test]
-fn every_neeview_canvas_command_selects_its_canvas_and_the_toggle_steps_through_them() {
+fn every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them() {
     let mut app = TestApp::new();
     let mut window = app.open_window(|window, cx| {
         ReaderView::new(
@@ -493,6 +493,10 @@ fn every_neeview_canvas_command_selects_its_canvas_and_the_toggle_steps_through_
         )
     });
     window.update(|view, window, cx| {
+        let toggle = background("ToggleBackground");
+        assert_eq!(view.appearance.background, BackgroundMode::Themed);
+        assert!(view.dispatch_registered(toggle, window, cx));
+        assert_eq!(view.appearance.background, BackgroundMode::Black);
         for (name, mode, color) in [
             (
                 "SetBackgroundCheck",
@@ -514,17 +518,16 @@ fn every_neeview_canvas_command_selects_its_canvas_and_the_toggle_steps_through_
             assert_eq!(view.appearance.background, mode);
             let state = view.command_state(window, cx);
             assert_eq!(state.window.unwrap().background, Some(color));
+            assert_eq!(set_background(color).checked(&state), Some(true));
         }
-        let toggle = background("ToggleBackground");
         let mut seen = Vec::new();
-        for _ in 0..BackgroundMode::ALL.len() {
+        for _ in 0..6 {
             assert!(view.dispatch_registered(toggle, window, cx));
             seen.push(view.appearance.background);
         }
         assert_eq!(
             seen,
             [
-                BackgroundMode::Themed,
                 BackgroundMode::Black,
                 BackgroundMode::White,
                 BackgroundMode::Auto,
@@ -1109,7 +1112,7 @@ fn sort_commands_keep_the_occurrence_and_decode_in_the_new_order() {
     let spread = loader.load(anchor).frame;
     assert_eq!((spread.first(), spread.last()), (0, 1));
     assert_eq!(
-        loader.command(spread, anchor, Command::Sort(SortCommand::Toggle)),
+        loader.command(spread, anchor, false, &Command::Sort(SortCommand::Toggle)),
         Some(FrameAnchor::from_edge(0, Turn::Previous))
     );
 
@@ -1597,6 +1600,375 @@ fn stretch_shortcuts_and_registered_presets_share_the_reader_selection() {
 }
 
 #[test]
+fn stretch_limits_toggle_independently_and_change_the_rendered_scale() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Stretch limits".into(),
+            ReaderOptions {
+                stretch: ReaderStretch {
+                    tracking: true,
+                    ..ReaderStretch::default()
+                },
+                ..ReaderOptions::default()
+            },
+            || {
+                Ok((NonZeroUsize::new(2).unwrap(), |index| {
+                    let (w, h) = if index == 0 { (40, 56) } else { (4_000, 5_600) };
+                    Ok(picture(index, w, h))
+                }))
+            },
+            window,
+            cx,
+        )
+    });
+    window.draw();
+
+    let exercise =
+        |window: &mut TestAppWindow<ReaderView>, name, allow: f64, stretches: fn(f64) -> bool| {
+            let invocation = |toggle| {
+                resolve_neeview(name)
+                    .unwrap()
+                    .invocation(Some(Argument::Toggle(toggle)))
+                    .unwrap()
+                    .unwrap()
+            };
+            let height = |view: &ReaderView| view.transforms.geometry.unwrap().content.height();
+            let fitted = window.read(|view, _| height(view));
+            assert!(stretches(fitted));
+            window.update(|view, window, cx| {
+                assert_eq!(
+                    invocation(ToggleMode::Off).checked(&view.command_state(window, cx)),
+                    Some(true)
+                );
+                // Manual zoom and pan must be cleared and reanchored when a limit changes.
+                view.transforms.manual.set_scale(2.5);
+                view.transforms.pan_zoom.detach();
+                assert!(view.dispatch_registered(invocation(ToggleMode::Off), window, cx));
+                assert_eq!(view.transforms.manual.scale(), 1.0);
+                assert!(view.transforms.pan_zoom.anchored());
+                assert_eq!(
+                    invocation(ToggleMode::Off).checked(&view.command_state(window, cx)),
+                    Some(false)
+                );
+                // A no-op Off preserves manual zoom.
+                view.transforms.manual.set_scale(1.5);
+                assert!(view.dispatch_registered(invocation(ToggleMode::Off), window, cx));
+                assert_eq!(view.transforms.manual.scale(), 1.5);
+                view.transforms.manual.set_scale(1.0);
+            });
+            window.draw();
+            window.read(|view, _| assert!((height(view) - allow).abs() < 0.01));
+            // Rotate 90 degrees and zoom before re-enabling the limit: tracking
+            // must refit the rotated frame under the updated StretchPolicy.
+            window.update(|view, window, cx| {
+                let rotate_right = CommandId::RotateRight.spec().invocation(None).unwrap();
+                assert!(view.dispatch_registered(rotate_right, window, cx));
+                view.transforms.manual.set_scale(2.0);
+                view.transforms.pan_zoom.detach();
+                assert!(view.dispatch_registered(invocation(ToggleMode::Toggle), window, cx));
+                assert_eq!(view.transforms.manual.scale(), 1.0);
+                assert!(view.transforms.pan_zoom.anchored());
+                assert_eq!(
+                    invocation(ToggleMode::Toggle).checked(&view.command_state(window, cx)),
+                    Some(true)
+                );
+            });
+            window.draw();
+            window.read(|view, _| {
+                assert!(view.transforms.pan_zoom.anchored());
+                assert_ne!(view.transforms.manual.scale(), 2.0);
+                assert!(view.transforms.manual.scale() > 0.0);
+                let bounds = view.transforms.geometry.unwrap().content;
+                assert!(stretches(bounds.width().max(bounds.height())));
+            });
+            // Reset rotation and confirm the upright frame returns to `fitted`.
+            window.update(|view, window, cx| {
+                let reset = CommandId::ResetView.spec().invocation(None).unwrap();
+                assert!(view.dispatch_registered(reset, window, cx));
+                view.sizing.refit_requested = true;
+            });
+            window.draw();
+            window.read(|view, _| assert!((height(view) - fitted).abs() < 0.01));
+        };
+    exercise(&mut window, "ToggleStretchAllowScaleUp", 56.0, |height| {
+        height > 56.0
+    });
+    window.simulate_keystroke("pagedown");
+    exercise(
+        &mut window,
+        "ToggleStretchAllowScaleDown",
+        5600.0,
+        |height| height < 5600.0,
+    );
+}
+
+#[test]
+fn base_scale_commands_snap_clamp_and_record_the_book_scale() {
+    for enabled in [true, false] {
+        let mut app = TestApp::new();
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let captured = changes.clone();
+        let options = ReaderOptions {
+            book: BookSetting {
+                base_scale: 0.9,
+                ..BookSetting::default()
+            },
+            stretch: ReaderStretch {
+                base_scale_enabled: enabled,
+                ..ReaderStretch::default()
+            },
+            ..ReaderOptions::default()
+        };
+        let mut window = app.open_window(move |window, cx| {
+            cx.subscribe_self(move |_, BaseScaleChanged(scale), _| {
+                captured.lock().unwrap().push(*scale);
+            })
+            .detach();
+            ReaderView::with_options(
+                "Base scale".into(),
+                options,
+                || Ok((NonZeroUsize::new(3).unwrap(), |index| Ok(page(index)))),
+                window,
+                cx,
+            )
+        });
+        window.draw();
+        let mut step = |name, arg, expected| {
+            let command = resolve_neeview(name)
+                .unwrap()
+                .invocation(arg)
+                .unwrap()
+                .unwrap();
+            window.update(|view, window, cx| {
+                assert!(view.dispatch_registered(command, window, cx));
+                assert_eq!(view.book_setting().base_scale, expected);
+                assert_eq!(view.transforms.manual.scale(), 1.0);
+                assert_eq!(
+                    view.sizing.base_scale(view.book_setting()),
+                    if enabled { expected } else { 1.0 }
+                );
+            });
+            window.draw();
+        };
+        step("ViewBaseScaleUp", None, 1.0);
+        step(
+            "ViewBaseScaleDown",
+            Some(Argument::Zoom {
+                fraction: 0.25,
+                snap_to_default: false,
+            }),
+            0.8,
+        );
+        step("ViewBaseScaleUp", None, 0.96);
+        for _ in 0..12 {
+            window.update(|view, window, cx| {
+                let double = CommandId::BaseScaleUp
+                    .spec()
+                    .invocation(Some(Argument::Zoom {
+                        fraction: 1.0,
+                        snap_to_default: false,
+                    }))
+                    .unwrap();
+                assert!(view.dispatch_registered(double, window, cx));
+            });
+        }
+        window.simulate_keystroke("pagedown");
+        window.read(|view, _| {
+            assert_eq!(indices(view), [1]);
+            assert_eq!(
+                view.book_setting().base_scale,
+                lt_core::pan_zoom::ZOOM_LIMITS.1
+            );
+        });
+        let changes = changes.lock().unwrap();
+        assert_eq!(&changes[..3], &[1.0, 0.8, 0.96]);
+        assert_eq!(changes.last(), Some(&lt_core::pan_zoom::ZOOM_LIMITS.1));
+        assert_eq!(changes.len(), 14);
+    }
+}
+
+#[test]
+fn default_page_settings_copy_the_live_template_and_keep_the_visible_occurrence() {
+    use lt_core::book_setting::AutoRotate;
+    use lt_settings::native::{
+        NativeSettings,
+        catalog::{self, SettingValue},
+    };
+
+    let mut app = TestApp::new();
+    let defaults = BookSetting {
+        page: String::new(),
+        page_mode: PageMode::WidePage,
+        read_order: ReadOrder::LeftToRight,
+        divide_page: true,
+        single_first_page: true,
+        single_last_page: true,
+        wide_page: false,
+        recursive_folder: true,
+        sort_mode: PageSortMode::FileName,
+        auto_rotate: AutoRotate::ForcedLeft,
+        base_scale: 1.5,
+        effect_profile_id: 0,
+    };
+    let model = app.update(|cx| {
+        settings::SettingsModel::install(
+            NativeSettings {
+                default_book: defaults.clone(),
+                ..NativeSettings::default()
+            },
+            None,
+            cx,
+        )
+    });
+    let mut window = open_sortable_reader(&mut app, BookSetting::default(), Arc::default());
+    window.draw();
+    let handle = window.read(|view, _| {
+        view.page_list
+            .listing
+            .as_ref()
+            .unwrap()
+            .order()
+            .request(0)
+            .unwrap()
+            .handle()
+    });
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model
+                .edit(
+                    catalog::find("BookSettingDefault.BaseScale").unwrap(),
+                    SettingValue::Number(1.25),
+                    cx,
+                )
+                .unwrap();
+        })
+    });
+    let mut expected = defaults;
+    expected.base_scale = 1.25;
+    window.update(|view, window, cx| {
+        let before_width = view.transforms.geometry.unwrap().content.width();
+        assert!(view.dispatch_registered(background("SetDefaultPageSetting"), window, cx));
+        // Base scale rebases synchronously without waiting for the next draw.
+        let after_width = view.transforms.geometry.unwrap().content.width();
+        assert!((after_width - before_width * 1.25).abs() < 0.01);
+    });
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.book_setting(), &expected);
+        assert_eq!(indices(view), [2]);
+        let order = view.page_list.listing.as_ref().unwrap().order();
+        assert_eq!(order.ordinal(handle), Some(2));
+    });
+    window.simulate_keystroke("pageup");
+    window.read(|view, _| assert_eq!(view.book_setting(), &expected));
+
+    // After arriving at a facing pair via a backward turn, SetDefaultPageSetting
+    // must restart from frame.first() (and its first half when divide_page turns on)
+    // across both the scheduled loader (with sort change) and the closure FrameLoader.
+    let reset_single_divided = BookSetting {
+        page_mode: PageMode::SinglePage,
+        read_order: ReadOrder::LeftToRight,
+        divide_page: true,
+        sort_mode: PageSortMode::FileName,
+        auto_rotate: AutoRotate::ForcedRight,
+        base_scale: 1.0,
+        ..BookSetting::default()
+    };
+    app.update(|cx| {
+        settings::SettingsModel::install(
+            NativeSettings {
+                default_book: reset_single_divided.clone(),
+                ..NativeSettings::default()
+            },
+            None,
+            cx,
+        )
+    });
+
+    // Scheduled loader: Entry facing spread [0, 1] -> [2] -> backward to [0, 1].
+    // Sorting around frame.first() (slot 0) lands on FileName ordinal 2 (not slot 1 -> 0).
+    let mut scheduled = open_sortable_reader(
+        &mut app,
+        BookSetting {
+            page_mode: PageMode::WidePage,
+            single_first_page: false,
+            single_last_page: false,
+            sort_mode: PageSortMode::Entry,
+            ..BookSetting::default()
+        },
+        Arc::default(),
+    );
+    scheduled.draw();
+    let slot0 = scheduled.read(|view, _| {
+        view.page_list
+            .listing
+            .as_ref()
+            .unwrap()
+            .order()
+            .request(0)
+            .unwrap()
+            .handle()
+    });
+    scheduled.simulate_keystroke("pagedown");
+    scheduled.read(|view, _| assert_eq!(indices(view), [2]));
+    scheduled.simulate_keystroke("pageup");
+    scheduled.read(|view, _| assert_eq!(indices(view), [1, 0]));
+    scheduled.update(|view, window, cx| {
+        assert!(view.dispatch_registered(background("SetDefaultPageSetting"), window, cx));
+    });
+    scheduled.draw();
+    scheduled.read(|view, _| {
+        assert_eq!(indices(view), [2]);
+        let order = view.page_list.listing.as_ref().unwrap().order();
+        assert_eq!(order.ordinal(slot0), Some(2));
+    });
+
+    // Closure-backed FrameLoader: 4 wide pages in facing mode with single_first_page
+    // gives frames [0], [1, 2], [3]. Step to [3], then batch Turn::Previous +
+    // SetDefaultPageSetting to exercise FrameLoader's batch reload and frame.restart().
+    let mut direct = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Direct reset".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    page_mode: PageMode::WidePage,
+                    single_first_page: true,
+                    single_last_page: true,
+                    wide_page: false,
+                    ..BookSetting::default()
+                },
+                ..ReaderOptions::default()
+            },
+            || {
+                Ok((NonZeroUsize::new(4).unwrap(), |index| {
+                    Ok(picture(index, 800, 400))
+                }))
+            },
+            window,
+            cx,
+        )
+    });
+    direct.draw();
+    direct.simulate_keystroke("pagedown");
+    direct.read(|view, _| assert_eq!(indices(view), [2, 1]));
+    direct.simulate_keystroke("pagedown");
+    direct.read(|view, _| assert_eq!(indices(view), [3]));
+    direct.update(|view, window, cx| {
+        assert!(view.dispatch_registered(background("PrevPage"), window, cx));
+        assert!(view.dispatch_registered(background("SetDefaultPageSetting"), window, cx));
+    });
+    direct.draw();
+    direct.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        let page1 = view.visible[0].as_ref().unwrap();
+        assert_eq!(page1.placement.portion, PagePortion::Left);
+        assert_eq!(view.book_setting().page_mode, PageMode::SinglePage);
+        assert!(view.book_setting().divide_page);
+    });
+}
+
+#[test]
 fn tracking_reapplies_stretch_without_changing_book_scale() {
     let book = BookSetting {
         base_scale: 2.0,
@@ -1652,6 +2024,34 @@ fn tracking_reapplies_stretch_without_changing_book_scale() {
         sizing.fit(wider, 90.0, 1.5, false, 1),
         Some(Fit {
             scale: wider.refit_scale_at(90.0),
+            at_origin: true
+        })
+    );
+    // Changing stretch limits or automatic rotation on the same frame refits at origin.
+    let no_enlarge = StretchPolicy {
+        allow_up: false,
+        ..policy
+    }
+    .measure(
+        Rect::from_size(100.0, 200.0),
+        None,
+        Rect::from_size(200.0, 300.0),
+        0.0,
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(
+        sizing.fit(no_enlarge, 90.0, 1.5, false, 1),
+        Some(Fit {
+            scale: no_enlarge.refit_scale_at(90.0),
+            at_origin: true
+        })
+    );
+    let auto_rotated = no_enlarge.with_auto_rotation(90.0);
+    assert_eq!(
+        sizing.fit(auto_rotated, 0.0, 1.5, false, 1),
+        Some(Fit {
+            scale: auto_rotated.refit_scale_at(0.0),
             at_origin: true
         })
     );
@@ -5732,7 +6132,7 @@ mod transition {
     fn a_scheduled_jump_keeps_the_frame_for_the_move_like_a_turn() {
         for command in [
             Command::Jump(2, None),
-            Command::Book(BookEdit::PageMode(None)),
+            Command::Book(BookEdit::PageMode(PageMode::WidePage)),
         ] {
             let mut app = TestApp::new();
             let mut window = scheduled(

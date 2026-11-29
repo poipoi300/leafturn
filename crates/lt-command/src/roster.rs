@@ -170,8 +170,8 @@ const ZOOM_IN: &str = "=,Plus,Shift+=";
 const ZOOM_OUT: &str = "Minus,_,Shift+Minus";
 
 use Availability::{
-    Always, Book, Close, Filmstrip, Fullscreen, Jump, Loupe, LoupeActive, Pages, Parent, Reload,
-    Sibling, Slider, SlideshowPause, SlideshowToggle, Turn, Window,
+    Always, Book, Close, Filmstrip, Fullscreen, Jump, Loupe, LoupeActive, Pages, Parent,
+    ReadyWindow, Reload, Sibling, Slider, SlideshowPause, SlideshowToggle, Turn, Window,
 };
 
 roster! {
@@ -253,6 +253,15 @@ roster! {
         parameters: ParameterSchema::Optional(Argument::PageModeLoop(true)),
         native_shortcut: Some("S"),
         osd: OsdPolicy::WhenChromeHidden;
+    CyclePageModeReverse => "page.mode.toggle-reverse", "Cycle page mode backward", Book, &[
+        nv!("TogglePageModeReverse", show_message: true, parameter_type: Some("TogglePageMode"), parameter_owner: Some("TogglePageMode")),
+    ],
+        parameters: ParameterSchema::Optional(Argument::PageModeLoop(true)),
+        osd: OsdPolicy::WhenChromeHidden;
+    ResetPageSettings => "page.settings.reset", "Restore default page settings", Book, &[
+        nv!("SetDefaultPageSetting", show_message: true),
+    ],
+        osd: OsdPolicy::WhenChromeHidden;
     SetSinglePage => "page.mode.single", "Single page", Book, &[
         nv!("SetPageModeOne", shortcut: "Ctrl+1", mouse_gesture: "RU", show_message: true),
     ],
@@ -300,6 +309,23 @@ roster! {
     ],
         parameters: ParameterSchema::Optional(Argument::StretchCycle(StretchCycle::ALL)),
         native_shortcut: Some("Z"),
+        osd: OsdPolicy::WhenChromeHidden;
+    CycleStretchReverse => "view.stretch.toggle-reverse", "Cycle stretch mode backward", Pages, &[
+        nv!("ToggleStretchModeReverse", shortcut: "LeftButton+WheelUp", show_message: true, parameter_type: Some("ToggleStretchMode"), parameter_owner: Some("ToggleStretchMode")),
+    ],
+        parameters: ParameterSchema::Optional(Argument::StretchCycle(StretchCycle::ALL)),
+        osd: OsdPolicy::WhenChromeHidden;
+    ToggleStretchEnlarge => "view.stretch.enlarge-toggle", "Allow stretch to enlarge", ReadyWindow, &[
+        nv!("ToggleStretchAllowScaleUp", show_message: true, parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::StretchEnlarge,
+        osd: OsdPolicy::WhenChromeHidden;
+    ToggleStretchReduce => "view.stretch.reduce-toggle", "Allow stretch to reduce", ReadyWindow, &[
+        nv!("ToggleStretchAllowScaleDown", show_message: true, parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::StretchReduce,
         osd: OsdPolicy::WhenChromeHidden;
     ActualSize => "view.stretch.actual", "Actual size", Pages, &[nv!("SetStretchModeNone", show_message: true)],
         checked_state: Checked::Stretch(Stretch::ActualSize),
@@ -354,6 +380,14 @@ roster! {
         nv!("ViewScaleDown", shortcut: "RightButton+WheelDown", parameter_type: Some("ViewScale"), parameter_owner: Some("ViewScaleUp")),
     ],
         native_shortcut: Some(ZOOM_OUT),
+        parameters: ZOOM;
+    BaseScaleUp => "view.base-scale.up", "Increase base scale", Pages, &[
+        nv!("ViewBaseScaleUp", parameter_type: Some("ViewScale")),
+    ],
+        parameters: ZOOM;
+    BaseScaleDown => "view.base-scale.down", "Decrease base scale", Pages, &[
+        nv!("ViewBaseScaleDown", parameter_type: Some("ViewScale"), parameter_owner: Some("ViewBaseScaleUp")),
+    ],
         parameters: ZOOM;
     ResetView => "view.reset", "Reset view", Pages, &[nv!("ViewReset")],
         native_shortcut: Some("Shift+R");
@@ -517,6 +551,12 @@ roster! {
     ],
         parameters: TOGGLE,
         checked_state: Checked::SpreadShift,
+        osd: OsdPolicy::WhenChromeHidden;
+    ToggleSingleLastPage => "spread.single-last.toggle", "Show last page alone", Availability::PageMode(PageMode::WidePage), &[
+        nv!("ToggleIsSupportedSingleLastPage", show_message: true, parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::SingleLastPage,
         osd: OsdPolicy::WhenChromeHidden;
     ToggleSlideshow => "slideshow.toggle", "Toggle slideshow", SlideshowToggle, &[
         nv!("ToggleSlideShow", shortcut: "F5", show_message: true, parameter_type: Some("Toggle"), reader_drop: "F5"),

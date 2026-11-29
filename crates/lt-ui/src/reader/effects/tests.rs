@@ -491,7 +491,7 @@ mod reader {
     }
 
     #[test]
-    fn the_panel_toggles_with_the_keyboard_in_and_out_of_it() {
+    fn the_effects_panel_command_toggles_with_the_keyboard_in_and_out_of_it() {
         let mut app = TestApp::new();
         install(&mut app, None);
         let mut window = reader(&mut app, 1);

@@ -80,31 +80,32 @@ impl Owner {
     /// The dispatcher that runs `id`, if the reader runs it.
     pub(super) const fn of(id: CommandId) -> Option<Self> {
         use CommandId::{
-            ActualSize, BindingInspector, CommandPalette, CycleStretch, FillWindow, FirstPage,
+            ActualSize, BaseScaleDown, BaseScaleUp, BindingInspector, CommandPalette,
+            CyclePageModeReverse, CycleStretch, CycleStretchReverse, FillWindow, FirstPage,
             FitToArea, FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical,
             FocusReader, Fullscreen, JumpPage, LastPage, LoupeOff, LoupeOn, LoupeScaleDown,
             LoupeScaleUp, MaximizeWindow, NextEffectProfile, NextOnePage, NextPage, NextScrollPage,
             OpenSettings, PageLeft, PageRight, PanView, PauseSlideshow, PlaySlideshow,
             PreviousEffectProfile, PreviousOnePage, PreviousPage, PreviousScrollPage, QuickOpen,
-            RefitView, ResetView, RotateLeft, RotateRight, SetBackground, SetEffectProfile,
-            SetFacingPages, SetReadOrder, SetSinglePage, SetStripOrientation, SortPagesByEntry,
-            SortPagesByName, ToggleBackground, ToggleDividePages, ToggleEffects,
+            RefitView, ResetPageSettings, ResetView, RotateLeft, RotateRight, SetBackground,
+            SetEffectProfile, SetFacingPages, SetReadOrder, SetSinglePage, SetStripOrientation,
+            SortPagesByEntry, SortPagesByName, ToggleBackground, ToggleDividePages, ToggleEffects,
             ToggleEffectsPanel, ToggleFileInfo, ToggleFilmstrip, ToggleHideFilmstrip,
             ToggleHidePageSlider, ToggleHistory, ToggleLoupe, TogglePageList, TogglePageMode,
-            TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleSlideshow, ToggleSpreadShift,
+            TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleSingleLastPage,
+            ToggleSlideshow, ToggleSpreadShift, ToggleStretchEnlarge, ToggleStretchReduce,
             ToggleStripMode, ToggleStripOrientation, ToggleWidePages, TokenInspector, ZoomIn,
             ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
             | FirstPage | LastPage => Self::Turn,
-            PanView | ZoomIn | ZoomOut | ResetView | NextScrollPage | PreviousScrollPage => {
-                Self::View
-            }
+            PanView | ZoomIn | ZoomOut | BaseScaleUp | BaseScaleDown | ResetView
+            | NextScrollPage | PreviousScrollPage => Self::View,
             RotateLeft | RotateRight | FlipHorizontal | FlipVertical => Self::Transform,
-            CycleStretch => Self::Cycle,
+            CycleStretch | CycleStretchReverse => Self::Cycle,
             ActualSize | FitToWindow | FillWindow | FitToArea | FitToHeight | FitToWidth
-            | RefitView => Self::Stretch,
+            | RefitView | ToggleStretchEnlarge | ToggleStretchReduce => Self::Stretch,
             TogglePageSort | SortPagesByEntry | SortPagesByName => Self::Sort,
             TogglePageList => Self::PageList,
             ToggleHistory => Self::History,
@@ -121,7 +122,8 @@ impl Owner {
             TokenInspector => Self::Inspector,
             OpenSettings => Self::Settings,
             TogglePageMode | SetSinglePage | SetFacingPages | ToggleReadOrder | SetReadOrder
-            | ToggleWidePages | ToggleDividePages | ToggleSpreadShift => Self::Book,
+            | CyclePageModeReverse | ResetPageSettings | ToggleWidePages | ToggleDividePages
+            | ToggleSpreadShift | ToggleSingleLastPage => Self::Book,
             ToggleStripMode | ToggleStripOrientation | SetStripOrientation => Self::Strip,
             ToggleSlideshow | PlaySlideshow | PauseSlideshow => Self::Slideshow,
             CommandPalette => Self::Palette,
@@ -351,7 +353,8 @@ impl ReaderView {
                 // default one.
                 let command =
                     if command.argument() == Some(Argument::StretchCycle(StretchCycle::ALL)) {
-                        CommandId::CycleStretch
+                        command
+                            .id()
                             .spec()
                             .invocation(Some(Argument::StretchCycle(self.sizing.preferences.cycle)))
                             .expect("the cycle takes a cycle")
