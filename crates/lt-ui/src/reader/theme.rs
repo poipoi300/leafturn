@@ -494,6 +494,9 @@ impl Appearance {
     pub fn run_background_command(&mut self, command: Invocation) -> bool {
         self.background = match (command.id(), command.argument()) {
             (CommandId::SetBackground, Some(Argument::Background(color))) => canvas_mode(color),
+            (CommandId::ToggleBackground, _) if self.background == BackgroundMode::Custom => {
+                BackgroundMode::Black
+            }
             (CommandId::ToggleBackground, _) => self.background.next(),
             _ => return false,
         };

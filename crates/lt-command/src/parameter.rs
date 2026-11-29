@@ -14,6 +14,17 @@ pub enum ToggleMode {
     Off,
 }
 
+impl ToggleMode {
+    /// Applies this operation to the current value.
+    pub const fn apply(self, current: bool) -> bool {
+        match self {
+            Self::Toggle => !current,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
 /// Reader canvases a background command selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Background {

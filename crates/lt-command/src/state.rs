@@ -108,6 +108,10 @@ pub struct WindowState {
     pub effects_enabled: bool,
     /// The Effects panel is shown.
     pub effects_panel_visible: bool,
+    /// Stretch may enlarge the frame.
+    pub stretch_enlarge: bool,
+    /// Stretch may reduce the frame.
+    pub stretch_reduce: bool,
     /// The live token inspector is open.
     pub token_inspector: bool,
 }
@@ -178,6 +182,8 @@ pub enum Availability {
     Always,
     /// A reader window must exist.
     Window,
+    /// A reader window must exist and must not be loading.
+    ReadyWindow,
     /// The target window must be able to change fullscreen state.
     Fullscreen,
     /// The window's filmstrip must be enabled, as NeeView's
@@ -236,6 +242,14 @@ impl Availability {
         match self {
             Self::Always => return Ok(()),
             Self::Window => return state.window.as_ref().map(|_| ()).ok_or(Reason::NoWindow),
+            Self::ReadyWindow => {
+                state.window.ok_or(Reason::NoWindow)?;
+                return if state.loading {
+                    Err(Reason::Loading)
+                } else {
+                    Ok(())
+                };
+            }
             Self::Filmstrip => {
                 let window = state.window.ok_or(Reason::NoWindow)?;
                 return window
@@ -370,6 +384,10 @@ pub enum Checked {
     PageSort(PageSortMode),
     /// Current stretch preset.
     Stretch(Stretch),
+    /// Stretch may enlarge the frame.
+    StretchEnlarge,
+    /// Stretch may reduce the frame.
+    StretchReduce,
     /// Horizontal flip is active.
     FlipHorizontal,
     /// Vertical flip is active.
@@ -410,6 +428,8 @@ pub enum Checked {
     StripOrientation,
     /// Spread alignment is shifted (single first page).
     SpreadShift,
+    /// The last page is shown alone in a facing spread.
+    SingleLastPage,
     /// Slideshow playback is currently active.
     Slideshow,
 }
@@ -431,6 +451,8 @@ impl Checked {
             Self::DividePage => book?.settings.divide_page,
             Self::PageSort(sort) => book?.settings.sort_mode == sort,
             Self::Stretch(stretch) => book?.stretch == stretch,
+            Self::StretchEnlarge => window?.stretch_enlarge,
+            Self::StretchReduce => window?.stretch_reduce,
             Self::FlipHorizontal => book?.flipped_horizontal,
             Self::FlipVertical => book?.flipped_vertical,
             Self::Bookmark => book?.bookmarked,
@@ -464,6 +486,7 @@ impl Checked {
                 book?.strip_orientation == orientation
             }
             Self::SpreadShift => book?.settings.single_first_page,
+            Self::SingleLastPage => book?.settings.single_last_page,
             Self::Slideshow => book?.slideshow_playing,
         })
     }

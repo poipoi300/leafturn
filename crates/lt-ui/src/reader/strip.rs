@@ -538,10 +538,10 @@ impl ReaderView {
                     StripOrientation::Horizontal => StripOrientation::Vertical,
                     StripOrientation::Vertical => StripOrientation::Horizontal,
                 };
-                self.set_strip_orientation(next, window, cx);
+                self.change_strip_orientation(next, window, cx);
             }
             (CommandId::SetStripOrientation, Some(Argument::StripOrientation(orientation))) => {
-                self.set_strip_orientation(orientation, window, cx);
+                self.change_strip_orientation(orientation, window, cx);
             }
             _ => return false,
         }
@@ -620,6 +620,22 @@ impl ReaderView {
             if self.frame.is_some() {
                 self.queue_navigation(Command::Jump(return_page, occurrence), window, cx);
             }
+        }
+    }
+
+    fn change_strip_orientation(
+        &mut self,
+        orientation: StripOrientation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.strip.orientation != orientation {
+            self.set_strip_orientation(orientation, window, cx);
+            super::settings::remember(
+                "Book.Orientation",
+                |settings| settings.strip.orientation = orientation,
+                cx,
+            );
         }
     }
 

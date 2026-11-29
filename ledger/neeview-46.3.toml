@@ -721,8 +721,8 @@ source = "NeeView/Command/Commands/ToggleStretchModeReverseCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Switch stretch (reverse): Switch the stretch in sequence. (reverse)"
-tests = []
+expected = "Switch stretch (reverse): Switch the stretch in sequence. (reverse) Cycles backward over the configured stretch presets and honors IsLoop. LeftButton+WheelUp runs the reverse command and consumes the click. Leafturn requires a visible page."
+tests = ["test:lt-ui::left_wheel_up_cycles_stretch_backward_and_spends_the_click"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -736,10 +736,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetStretchModeNone"
@@ -893,8 +892,8 @@ source = "NeeView/Command/Commands/ToggleStretchAllowScaleUpCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Allow stretch scale up: Allow scale up on stretch."
-tests = []
+expected = "Allow stretch scale up: Allow scale up on stretch. Toggle, On and Off apply independently to stretch enlargement and reduction, update the checkmark and refit the visible frame. Leafturn keeps the two limits for the lifetime of the reader."
+tests = ["test:lt-ui::stretch_limits_toggle_independently_and_change_the_rendered_scale"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -907,10 +906,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleStretchAllowScaleDown"
@@ -918,8 +916,8 @@ source = "NeeView/Command/Commands/ToggleStretchAllowScaleDownCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Allow stretch scale down: Allow scale down on stretch."
-tests = []
+expected = "Allow stretch scale down: Allow scale down on stretch. Toggle, On and Off apply independently to stretch enlargement and reduction, update the checkmark and refit the visible frame. Leafturn keeps the two limits for the lifetime of the reader."
+tests = ["test:lt-ui::stretch_limits_toggle_independently_and_change_the_rendered_scale"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -932,10 +930,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleNearestNeighbor"
@@ -967,8 +964,8 @@ source = "NeeView/Command/Commands/ToggleBackgroundCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Switch background: Switch the background sequentially."
-tests = []
+expected = "Switch background: Switch the background sequentially. Steps through the six NeeView canvases in order, with the themed canvas entering the cycle at Black. Check, CheckDark and Custom select their canvas directly and expose its checked state."
+tests = ["test:lt-command::every_neeview_canvas_command_resolves_and_the_inspector_reports_its_state", "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them"]
 
 [rows.defaults]
 group = "Effect"
@@ -979,10 +976,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetBackgroundBlack"
@@ -1035,7 +1031,7 @@ tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Image colored background: Set the background color from the image. Specifically, the color of the upper left pixel of the image is used. Resolves to view.background.set with the Auto canvas and uses the outer perimeter sampler described in mode.BackgroundType.Auto."
-tests = ["test:lt-ui::every_neeview_canvas_command_selects_its_canvas_and_the_toggle_steps_through_them", "test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity"]
+tests = ["test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them", "test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity"]
 
 [rows.defaults]
 group = "Effect"
@@ -1056,8 +1052,8 @@ source = "NeeView/Command/Commands/SetBackgroundCheckCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "White checkered background: Make the background a white checkered pattern."
-tests = []
+expected = "White checkered background: Make the background a white checkered pattern. Steps through the six NeeView canvases in order, with the themed canvas entering the cycle at Black. Check, CheckDark and Custom select their canvas directly and expose its checked state."
+tests = ["test:lt-command::every_neeview_canvas_command_resolves_and_the_inspector_reports_its_state", "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them"]
 
 [rows.defaults]
 group = "Effect"
@@ -1068,10 +1064,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetBackgroundCheckDark"
@@ -1079,8 +1074,8 @@ source = "NeeView/Command/Commands/SetBackgroundCheckDarkCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Black checkered background: Make the background a black checkered pattern."
-tests = []
+expected = "Black checkered background: Make the background a black checkered pattern. Steps through the six NeeView canvases in order, with the themed canvas entering the cycle at Black. Check, CheckDark and Custom select their canvas directly and expose its checked state."
+tests = ["test:lt-command::every_neeview_canvas_command_resolves_and_the_inspector_reports_its_state", "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them"]
 
 [rows.defaults]
 group = "Effect"
@@ -1091,10 +1086,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetBackgroundCustom"
@@ -1102,8 +1096,8 @@ source = "NeeView/Command/Commands/SetBackgroundCustomCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Custom Background: Make the background a custom background."
-tests = []
+expected = "Custom Background: Make the background a custom background. Steps through the six NeeView canvases in order, with the themed canvas entering the cycle at Black. Check, CheckDark and Custom select their canvas directly and expose its checked state."
+tests = ["test:lt-command::every_neeview_canvas_command_resolves_and_the_inspector_reports_its_state", "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them"]
 
 [rows.defaults]
 group = "Effect"
@@ -1114,10 +1108,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleTopmost"
@@ -1458,8 +1451,8 @@ source = "NeeView/Command/Commands/ToggleVisibleFileInfoCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle information panel: Toggle visible / hide of the information panel."
-tests = []
+expected = "Toggle information panel: Toggle visible / hide of the information panel. Toggles the File Info panel. The NeeView alias and the I shortcut run the same command."
+tests = ["test:lt-ui::toggle_file_info_command_and_neeview_alias_control_panel"]
 
 [rows.defaults]
 group = "Panel"
@@ -1472,10 +1465,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleVisibleNavigator"
@@ -1508,8 +1500,8 @@ source = "NeeView/Command/Commands/ToggleVisibleEffectInfoCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle effects panel: Toggle visible / hide of the effects panel."
-tests = []
+expected = "Toggle effects panel: Toggle visible / hide of the effects panel. Toggle, On and Off change the Effects panel’s visibility. The E shortcut opens or closes the panel."
+tests = ["test:lt-ui::the_effects_panel_command_toggles_with_the_keyboard_in_and_out_of_it"]
 
 [rows.defaults]
 group = "Panel"
@@ -1522,10 +1514,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleVisibleFoldersTree"
@@ -1952,8 +1943,8 @@ source = "NeeView/Command/Commands/ToggleSlideShowCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle slideshow: Toggle play / stop of the slideshow."
-tests = []
+expected = "Toggle slideshow: Toggle play / stop of the slideshow. Toggle, On and Off start and pause the slideshow, and checked state follows playback. The NeeView alias retains F5 in its metadata. Leafturn presets give F5 to book reload."
+tests = ["test:lt-ui::slideshow_play_pause_advance_loop_stop_at_end_and_zero_timers", "test:lt-ui::command_state_reflects_strip_shift_and_slideshow_checkmarks"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -1966,10 +1957,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ViewScrollNTypeUp"
@@ -2224,8 +2214,8 @@ source = "NeeView/Command/Commands/ViewBaseScaleUpCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Base scale zoom in: Enlarge the base scale."
-tests = []
+expected = "Base scale zoom in: Enlarge the base scale. Changes the book’s base scale by the shared relative step, with optional snap at 100%. Leafturn applies the same rounding and bounds as the base-scale drag and remembers the new scale even with base-scale rendering disabled. Continuous strip uses its own zoom."
+tests = ["test:lt-ui::base_scale_commands_snap_clamp_and_record_the_book_scale"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2238,10 +2228,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ViewBaseScaleDown"
@@ -2249,8 +2238,8 @@ source = "NeeView/Command/Commands/ViewBaseScaleDownCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Base scale zoom out: Reduces the base scale."
-tests = []
+expected = "Base scale zoom out: Reduces the base scale. Changes the book’s base scale by the shared relative step, with optional snap at 100%. Leafturn applies the same rounding and bounds as the base-scale drag and remembers the new scale even with base-scale rendering disabled. Continuous strip uses its own zoom."
+tests = ["test:lt-ui::base_scale_commands_snap_clamp_and_record_the_book_scale"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2264,10 +2253,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ViewRotateLeft"
@@ -3634,8 +3622,8 @@ source = "NeeView/Command/Commands/TogglePageModeReverseCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle page mode (reverse): Toggle page mode in sequence (reverse)"
-tests = []
+expected = "Toggle page mode (reverse): Toggle page mode in sequence (reverse) Use the forward command’s IsLoop parameter while stepping backward. With cycling disabled, reverse stops at single-page mode and forward stops at facing mode."
+tests = ["test:lt-command::wave_b_view_commands_publish_parameters_labels_and_shortcuts", "test:lt-ui::reverse_page_mode_and_single_last_page_commands_respect_boundaries"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -3649,10 +3637,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetPageModeOne"
@@ -3726,8 +3713,8 @@ source = "NeeView/Command/Commands/TogglePageOrientationCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle pages orientation: Switch between horizontal and vertical orientation."
-tests = []
+expected = "Toggle pages orientation: Switch between horizontal and vertical orientation. Toggles or selects the orientation, writes Book.Orientation and preserves the anchor while relaying out the strip. The Leafturn setting applies to strip mode."
+tests = ["test:lt-ui::strip_orientation_commands_keep_the_anchor_and_save_the_setting"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -3738,10 +3725,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetPageOrientationHorizontal"
@@ -3749,8 +3735,8 @@ source = "NeeView/Command/Commands/SetPageOrientationHorizontalCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Horizontal page layout: Align pages horizontally"
-tests = []
+expected = "Horizontal page layout: Align pages horizontally Toggles or selects the orientation, writes Book.Orientation and preserves the anchor while relaying out the strip. The Leafturn setting applies to strip mode."
+tests = ["test:lt-ui::strip_orientation_commands_keep_the_anchor_and_save_the_setting"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -3761,10 +3747,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetPageOrientationVertical"
@@ -3772,8 +3757,8 @@ source = "NeeView/Command/Commands/SetPageOrientationVerticalCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Vertical page layout: Align pages vertically"
-tests = []
+expected = "Vertical page layout: Align pages vertically Toggles or selects the orientation, writes Book.Orientation and preserves the anchor while relaying out the strip. The Leafturn setting applies to strip mode."
+tests = ["test:lt-ui::strip_orientation_commands_keep_the_anchor_and_save_the_setting"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -3784,10 +3769,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleBookReadOrder"
@@ -3909,8 +3893,8 @@ source = "NeeView/Command/Commands/ToggleIsSupportedSingleFirstPageCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Show first page alone: Even on 2 page display, the first page is displayed as 1 page."
-tests = []
+expected = "Show first page alone: Even on 2 page display, the first page is displayed as 1 page. Toggle, On and Off change the per-book choice. In facing mode, the first page stands alone while the flag is set. Leafturn also allows the choice to be made in single-page mode."
+tests = ["test:lt-ui::toggle_spread_shift_regroups_facing_spreads_and_emits_event", "test:lt-ui::command_state_reflects_strip_shift_and_slideshow_checkmarks"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -3923,10 +3907,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleIsSupportedSingleLastPage"
@@ -3934,8 +3917,8 @@ source = "NeeView/Command/Commands/ToggleIsSupportedSingleLastPageCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Show last page alone: Even on 2 page display, the last page is displayed on 1 page."
-tests = []
+expected = "Show last page alone: Even on 2 page display, the last page is displayed on 1 page. Applies Toggle, On or Off in facing mode and publishes the new checkmark. Showing the last page alone changes the final frame."
+tests = ["test:lt-ui::reverse_page_mode_and_single_last_page_commands_respect_boundaries"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -3948,10 +3931,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleIsRecursiveFolder"
@@ -4210,8 +4192,8 @@ source = "NeeView/Command/Commands/SetDefaultPageSettingCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Reset page setting: Restore the default page setting."
-tests = []
+expected = "Reset page setting: Restore the default page setting. Copies the configured BookSettingDefault values. The open reader reapplies the layout, base scale, effect profile and supported order around the current occurrence. Folder recursion takes effect on reopen. Additional sort modes are pending."
+tests = ["test:lt-ui::default_page_settings_copy_the_live_template_and_keep_the_visible_occurrence"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -4222,10 +4204,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleBookmark"

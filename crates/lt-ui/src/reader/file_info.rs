@@ -423,11 +423,12 @@ mod tests {
         let _ = ConflictResolution::Cicp;
     }
 
-    #[gpui_kit::test]
-    fn toggle_file_info_command_and_neeview_alias_control_panel(cx: &mut TestAppContext) {
+    #[test]
+    fn toggle_file_info_command_and_neeview_alias_control_panel() {
+        let mut cx = TestAppContext::single();
         let pipeline = ColorPipeline::sdr_srgb(ColorMetadata::untagged_srgb(AlphaMode::Opaque));
         let (view, vcx) = open_single_page(
-            cx,
+            &mut cx,
             "page-1.png",
             &pipeline,
             PixelFormat::Rgba8,

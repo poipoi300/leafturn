@@ -1136,6 +1136,134 @@ fn toggle_spread_shift_regroups_facing_spreads_and_emits_event() {
 }
 
 #[test]
+fn reverse_page_mode_and_single_last_page_commands_respect_boundaries() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Page settings".into(),
+            || Ok((NonZeroUsize::new(4).unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.draw();
+    let command = |name, arg| {
+        lt_command::resolve_neeview(name)
+            .unwrap()
+            .invocation(arg)
+            .unwrap()
+            .unwrap()
+    };
+    let reverse = command("TogglePageModeReverse", Some(Argument::PageModeLoop(false)));
+    let last = |mode| {
+        command(
+            "ToggleIsSupportedSingleLastPage",
+            Some(Argument::Toggle(mode)),
+        )
+    };
+    let mut run = |command, expected| {
+        let ran = window.update(|view, window, cx| view.dispatch_registered(command, window, cx));
+        window.draw();
+        window.read(|view, _| assert_eq!(view.book_setting().page_mode, expected));
+        ran
+    };
+    assert!(run(reverse, PageMode::SinglePage));
+    assert!(!run(last(ToggleMode::On), PageMode::SinglePage));
+    assert!(run(
+        command("TogglePageModeReverse", None),
+        PageMode::WidePage
+    ));
+    assert!(run(
+        command("TogglePageMode", Some(Argument::PageModeLoop(false))),
+        PageMode::WidePage
+    ));
+    assert!(run(reverse, PageMode::SinglePage));
+    assert!(run(command("TogglePageMode", None), PageMode::WidePage));
+
+    for (mode, checked, penultimate_frame) in [
+        (ToggleMode::On, true, vec![2]),
+        (ToggleMode::On, true, vec![2]),
+        (ToggleMode::Off, false, vec![3, 2]),
+        (ToggleMode::Toggle, true, vec![2]),
+    ] {
+        window.update(|view, window, cx| {
+            assert!(view.dispatch_registered(last(mode), window, cx));
+        });
+        window.draw();
+        window.update(|view, window, cx| {
+            let state = view.command_state(window, cx);
+            assert_eq!(last(mode).checked(&state), Some(checked));
+        });
+        window.simulate_keystrokes("home pagedown");
+        window.read(|view, _| assert_eq!(indices(view), penultimate_frame));
+        if checked {
+            window.simulate_keystroke("pagedown");
+            window.read(|view, _| assert_eq!(indices(view), [3]));
+        }
+    }
+}
+
+#[test]
+fn strip_orientation_commands_keep_the_anchor_and_save_the_setting() {
+    let mut app = TestApp::new();
+    let model = app.update(|cx| SettingsModel::install(NativeSettings::default(), None, cx));
+    let mut window = app.open_window(|window, cx| {
+        let options = ReaderOptions {
+            strip: StripSettings {
+                is_panorama: true,
+                ..StripSettings::default()
+            },
+            ..ReaderOptions::default()
+        };
+        ReaderView::with_loader(
+            "Strip orientation".into(),
+            options,
+            || Ok((NonZeroUsize::new(12).unwrap(), super::tests::listed(12))),
+            window,
+            cx,
+        )
+    });
+    window.draw();
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_registered(
+            invoke(CommandId::JumpPage, Some(Argument::PageNumber(7))),
+            window,
+            cx,
+        ));
+    });
+    window.draw();
+    let active = window.read(|view, _| view.strip_active_page());
+    assert_eq!(active, 6);
+    for (name, orientation) in [
+        ("SetPageOrientationVertical", StripOrientation::Vertical),
+        ("TogglePageOrientation", StripOrientation::Horizontal),
+        ("TogglePageOrientation", StripOrientation::Vertical),
+        ("SetPageOrientationHorizontal", StripOrientation::Horizontal),
+    ] {
+        let command = lt_command::resolve_neeview(name)
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        window.update(|view, window, cx| {
+            assert!(view.dispatch_registered(command, window, cx));
+            let state = view.command_state(window, cx);
+            assert_eq!(
+                invoke(
+                    CommandId::SetStripOrientation,
+                    Some(Argument::StripOrientation(orientation))
+                )
+                .checked(&state),
+                Some(true)
+            );
+            assert_eq!(model.read(cx).settings().strip.orientation, orientation);
+        });
+        window.draw();
+        window.read(|view, _| assert_eq!(view.strip_active_page(), active));
+    }
+}
+
+#[test]
 fn command_state_reflects_strip_shift_and_slideshow_checkmarks() {
     let mut app = TestApp::new();
     let mut window = app.open_window(|window, cx| {
