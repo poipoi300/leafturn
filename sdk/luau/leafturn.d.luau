@@ -174,6 +174,7 @@ declare extern type LeafturnCommandMap with
     read SetBackgroundWhite: LeafturnCommandBackgroundOptional
     read SetBookReadOrderLeft: LeafturnCommandReadOrderOptional
     read SetBookReadOrderRight: LeafturnCommandReadOrderOptional
+    read SetDefaultPageSetting: LeafturnCommandDefault
     read SetEffectProfile: LeafturnCommandDefault
     read SetFullScreen: LeafturnCommandToggleOptional
     read SetPageModeOne: LeafturnCommandDefault
@@ -200,12 +201,17 @@ declare extern type LeafturnCommandMap with
     read ToggleIsPanorama: LeafturnCommandDefault
     read ToggleIsSupportedDividePage: LeafturnCommandToggleOptional
     read ToggleIsSupportedSingleFirstPage: LeafturnCommandToggleOptional
+    read ToggleIsSupportedSingleLastPage: LeafturnCommandToggleOptional
     read ToggleIsSupportedWidePage: LeafturnCommandToggleOptional
     read TogglePageMode: LeafturnCommandBooleanOptional
+    read TogglePageModeReverse: LeafturnCommandBooleanOptional
     read TogglePageOrientation: LeafturnCommandDefault
     read ToggleSlideShow: LeafturnCommandToggleOptional
     read ToggleSortMode: LeafturnCommandDefault
+    read ToggleStretchAllowScaleDown: LeafturnCommandToggleOptional
+    read ToggleStretchAllowScaleUp: LeafturnCommandToggleOptional
     read ToggleStretchMode: LeafturnCommandStretchCycleOptional
+    read ToggleStretchModeReverse: LeafturnCommandStretchCycleOptional
     read ToggleViewFlipHorizontal: LeafturnCommandToggleOptional
     read ToggleViewFlipVertical: LeafturnCommandToggleOptional
     read ToggleVisibleEffectInfo: LeafturnCommandToggleOptional
@@ -217,6 +223,8 @@ declare extern type LeafturnCommandMap with
     read ToggleVisibleThumbnailList: LeafturnCommandToggleOptional
     read ToggleWindowMaximize: LeafturnCommandDefault
     read Unload: LeafturnCommandDefault
+    read ViewBaseScaleDown: LeafturnCommandZoomOptional
+    read ViewBaseScaleUp: LeafturnCommandZoomOptional
     read ViewReset: LeafturnCommandDefault
     read ViewRotateLeft: LeafturnCommandRotateOptional
     read ViewRotateRight: LeafturnCommandRotateOptional
@@ -252,11 +260,13 @@ declare extern type LeafturnCommandMap with
     ["page.mode.facing"]: LeafturnCommandDefault
     ["page.mode.single"]: LeafturnCommandDefault
     ["page.mode.toggle"]: LeafturnCommandBooleanOptional
+    ["page.mode.toggle-reverse"]: LeafturnCommandBooleanOptional
     ["page.next"]: LeafturnCommandBooleanOptional
     ["page.previous"]: LeafturnCommandBooleanOptional
     ["page.right"]: LeafturnCommandDefault
     ["page.scroll.next"]: LeafturnCommandScrollPageOptional
     ["page.scroll.previous"]: LeafturnCommandScrollPageOptional
+    ["page.settings.reset"]: LeafturnCommandDefault
     ["page.sort.entry"]: LeafturnCommandDefault
     ["page.sort.filename"]: LeafturnCommandDefault
     ["page.sort.toggle"]: LeafturnCommandDefault
@@ -288,8 +298,11 @@ declare extern type LeafturnCommandMap with
     ["slideshow.play"]: LeafturnCommandDefault
     ["slideshow.toggle"]: LeafturnCommandToggleOptional
     ["spread.shift"]: LeafturnCommandToggleOptional
+    ["spread.single-last.toggle"]: LeafturnCommandToggleOptional
     ["view.background.set"]: LeafturnCommandBackground
     ["view.background.toggle"]: LeafturnCommandDefault
+    ["view.base-scale.down"]: LeafturnCommandZoomOptional
+    ["view.base-scale.up"]: LeafturnCommandZoomOptional
     ["view.flip.horizontal"]: LeafturnCommandToggleOptional
     ["view.flip.vertical"]: LeafturnCommandToggleOptional
     ["view.loupe.off"]: LeafturnCommandDefault
@@ -304,10 +317,13 @@ declare extern type LeafturnCommandMap with
     ["view.rotate.right"]: LeafturnCommandRotateOptional
     ["view.stretch.actual"]: LeafturnCommandDefault
     ["view.stretch.area"]: LeafturnCommandBooleanOptional
+    ["view.stretch.enlarge-toggle"]: LeafturnCommandToggleOptional
     ["view.stretch.fill"]: LeafturnCommandBooleanOptional
     ["view.stretch.fit"]: LeafturnCommandBooleanOptional
     ["view.stretch.height"]: LeafturnCommandBooleanOptional
+    ["view.stretch.reduce-toggle"]: LeafturnCommandToggleOptional
     ["view.stretch.toggle"]: LeafturnCommandStretchCycleOptional
+    ["view.stretch.toggle-reverse"]: LeafturnCommandStretchCycleOptional
     ["view.stretch.width"]: LeafturnCommandBooleanOptional
     -- view.strip.orientation.set requires an argument the host cannot decode.
     ["view.strip.orientation.toggle"]: LeafturnCommandDefault
