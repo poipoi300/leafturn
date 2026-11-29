@@ -152,13 +152,28 @@ fn translation_status_follows_aliases_to_what_they_show() {
     assert!(english.translates("AddressBar.Back.ToolTip"));
     assert!(!english.translates("No.Such.Key"));
     let italian = Localizer::shared(Language::Italian);
-    // Aliases of a message the language leaves out are English text.
-    let untranslated = shared_references()
-        .iter()
-        .find(|(_, shown)| !shown.is_empty() && shown.iter().any(|id| !italian.own.contains(id)))
-        .map(|(id, _)| *id)
-        .expect("Italian leaves some aliased message out");
-    assert!(!italian.translates_id(untranslated, 0), "{untranslated}");
+    // The regex remarks go through the shared Homepage-DotNetRegex message.
+    assert!(italian.translates("SearchOp.Alias.Match.Re.Remarks"));
+    assert!(!italian.translates("BookConfig.FolderSortOrder"));
+
+    let references = shared_references();
+    let mut translated = italian.own.clone();
+    // Resolve one layer at a time from Italian messages and shared literals.
+    for _ in 0..MAX_ALIAS_DEPTH {
+        let resolved: Vec<_> = references
+            .iter()
+            .filter(|(_, shown)| shown.iter().all(|id| translated.contains(id)))
+            .map(|(&alias, _)| alias)
+            .collect();
+        translated.extend(resolved);
+    }
+    for alias in references.keys() {
+        assert_eq!(
+            italian.translates_id(alias, 0),
+            translated.contains(alias),
+            "{alias}"
+        );
+    }
 }
 
 #[test]

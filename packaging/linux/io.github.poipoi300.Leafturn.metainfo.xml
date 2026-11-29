@@ -38,6 +38,8 @@
     <mediatype>application/x-cbz</mediatype>
     <mediatype>application/vnd.comicbook-rar</mediatype>
     <mediatype>application/x-cbr</mediatype>
+    <mediatype>application/vnd.rar</mediatype>
+    <mediatype>application/x-rar</mediatype>
     <mediatype>application/x-7z-compressed</mediatype>
     <mediatype>application/x-cb7</mediatype>
     <mediatype>application/x-tar</mediatype>

@@ -99,10 +99,16 @@ The following surfaces are explicitly in scope for security reports:
   parsers that must remain isolated behind worker boundaries.
 - **Scripting** (`crates/lt-script`): the headless Luau host runs reviewed
   source in a fresh sandboxed VM with per-script grants, a heap cap and
-  cooperative deadlines and cancellation. Sandbox escapes and effects
-  outside the approved grants are in scope. Reader integration and a worker
-  with hard deadlines are pending. Legacy NeeView `.nvjs` files are read as
-  data for migration. See [RFC 0009](docs/rfcs/0009-luau-scripting.md).
+  cooperative deadlines and cancellation. The opt-in Unix headless worker
+  adds parent-enforced deadlines and validates replies before effects
+  reach the coordinator. On Linux it requires `no_new_privs`, Landlock,
+  seccomp and a 256 MiB process address-space cap (`RLIMIT_AS`) before it
+  reads any request. If setup fails the worker refuses to start. Sandbox
+  escapes, confinement failures, resource-limit bypasses and effects outside
+  the approved grants are in scope. Reader integration, confinement on other
+  platforms and packaged worker qualification are pending. Legacy NeeView
+  `.nvjs` files are read as data for migration.
+  See [RFC 0009](docs/rfcs/0009-luau-scripting.md).
 
 ### 4. Single-Instance Hand-Off and Local Privacy
 

@@ -312,7 +312,7 @@ tests = [
     "test:lt-ui::settings_window_is_keyboard_navigable_with_accessible_names",
     "test:lt-ui::shortcut_editor_rebinds_a_command_and_reports_conflicts",
 ]
-note = "Registered as `app.settings`, from the toolbar and Ctrl+, (Cmd+, on macOS), where upstream binds no key. The window holds the native settings, generated from one catalogue and searchable by Leafturn and NeeView names; upstream's other pages arrive with their settings. Its Shortcuts page stands in for upstream's command list: it lists every command's keyboard and mouse shortcuts, finds a command by name or by key, records and removes bindings with explicit conflict resolution, resets one command or all, and saves the changes sparsely to `keymap.toml` (RFC 95). Touch and mouse-gesture editing wait for those inputs."
+note = "Registered as `app.settings`, from the toolbar and Ctrl+, (Cmd+, on macOS), where upstream binds no key. The window holds the native settings, generated from one catalogue and searchable by Leafturn and NeeView names; upstream's other pages arrive with their settings. Its Shortcuts page stands in for upstream's command list: it lists every command's keyboard and mouse shortcuts, finds a command by name or by key, records and removes bindings with explicit conflict resolution, resets one command or all, and saves the changes sparsely to `keymap.toml` (RFC 95). Drag actions, mouse gestures and the tap-zone grid are edited there too, and its preset switcher includes the Modern, Vim and mpv presets."
 
 [[rules]]
 ids = ["cmd.ReloadSetting", "cmd.ExportBackup", "cmd.ImportBackup"]
@@ -979,6 +979,224 @@ owner = "lt-input"
 [[rules]]
 ids = ["drag.Move", "drag.Scale", "drag.Gesture"]
 tier = "P1"
+
+[[rules]]
+ids = ["drag.Angle"]
+tests = [
+    "test:lt-ui::angle_sweeps_about_the_view_centre_and_cancels_clean",
+    "test:lt-ui::angle_waits_for_a_pointer_far_enough_from_the_centre",
+    "test:lt-ui::angle_drag_rounds_to_the_angle_frequency",
+    "test:lt-input::each_default_key_starts_its_action_and_nothing_else_does",
+    "test:lt-input::keys_can_be_rebound_and_unbound",
+    "test:lt-input::drag_actions_gestures_tap_zones_and_tap_grid_round_trip_and_prune",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `Angle` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Rotates about the rotate centre by the angle the pointer sweeps, waits for the pointer to leave a dead zone around the centre, rounds to `AngleFrequency` and cancels back to the starting angle."
+
+[[rules]]
+ids = ["drag.AngleSlider"]
+tests = [
+    "test:lt-ui::angle_slider_turns_with_sideways_movement_and_sensitivity",
+    "test:lt-ui::angle_rounds_to_the_angle_frequency",
+    "test:lt-input::keys_can_be_rebound_and_unbound",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `AngleSlider` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Rotates by sideways pointer movement, scaled by the action's `Sensitivity` parameter and rounded to `AngleFrequency`."
+
+[[rules]]
+ids = ["drag.Scale"]
+tests = [
+    "test:lt-ui::scale_follows_the_pointers_distance_from_the_centre",
+    "test:lt-ui::an_auto_scale_centre_is_one_point_for_the_radius_and_the_zoom",
+    "test:lt-ui::a_radial_scale_onto_its_pivot_goes_to_the_smallest_zoom_and_comes_back_out",
+    "test:lt-input::keys_can_be_rebound_and_unbound",
+    "test:lt-ui::drag_actions_record_resolve_clear_reset_and_reach_readers_and_the_file",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `Scale` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Zooms by the pointer's distance from the scale centre, with an automatic centre that holds one pivot for the radius and the zoom, and clamps at the smallest zoom."
+
+[[rules]]
+ids = ["drag.ScaleSlider"]
+tests = [
+    "test:lt-ui::scale_slider_doubles_per_hundred_pixels_and_escape_restores_the_view",
+    "test:lt-ui::scale_slider_follows_sensitivity_and_stops_at_the_zoom_limits",
+    "test:lt-input::each_default_key_starts_its_action_and_nothing_else_does",
+    "test:lt-input::drag_actions_gestures_tap_zones_and_tap_grid_round_trip_and_prune",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `ScaleSlider` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Zooms by sideways movement, doubling per hundred pixels at default `Sensitivity`, within the zoom limits, and Escape restores the view."
+
+[[rules]]
+ids = ["drag.BaseScale"]
+tests = [
+    "test:lt-ui::base_scale_follows_the_pointers_distance_from_the_centre",
+    "test:lt-ui::a_base_scale_drag_zooms_about_the_scale_centre_of_the_cursor",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `BaseScale` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Changes the book's base scale by the pointer's distance from the scale centre, zooming about the cursor's scale centre and keeping the stored value a positive number."
+
+[[rules]]
+ids = ["drag.BaseScaleSlider"]
+tests = [
+    "test:lt-ui::base_scale_slider_doubles_per_hundred_pixels_and_escape_restores_the_book",
+    "test:lt-ui::base_scale_slider_follows_sensitivity_and_stays_a_positive_number",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `BaseScaleSlider` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Changes the book's base scale by sideways movement, doubling per hundred pixels at default `Sensitivity`; Escape restores the book."
+
+[[rules]]
+ids = ["drag.FlipHorizontal"]
+tests = [
+    "test:lt-ui::flip_horizontal_sets_the_flip_each_time_the_margin_is_crossed",
+    "test:lt-input::each_default_key_starts_its_action_and_nothing_else_does",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `FlipHorizontal` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Sets the horizontal flip each time the pointer crosses the margin sideways."
+
+[[rules]]
+ids = ["drag.FlipVertical"]
+tests = [
+    "test:lt-ui::flip_vertical_follows_the_pointer_up_and_down_and_escape_unflips",
+    "test:lt-input::keys_can_be_rebound_and_unbound",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `FlipVertical` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Sets the vertical flip as the pointer crosses the margin up and down; Escape restores the starting flip."
+
+[[rules]]
+ids = ["drag.Move"]
+tests = [
+    "test:lt-ui::a_move_drag_pans_and_escape_ends_it_where_it_is",
+    "test:lt-ui::canvas_left_drag_pans_past_the_threshold_and_spends_the_click",
+    "test:lt-ui::drag_pan_accumulates_signed_subpixels_at_fractional_display_scale",
+    "test:lt-input::each_default_key_starts_its_action_and_nothing_else_does",
+    "test:lt-input::keys_can_be_rebound_and_unbound",
+    "test:lt-input::drag_actions_gestures_tap_zones_and_tap_grid_round_trip_and_prune",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `Move` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Pans the page with the pointer, spends the click, accumulates sub-pixel movement at fractional display scales, and Escape ends the drag where it is."
+
+[[rules]]
+ids = ["drag.MoveScale"]
+tests = [
+    "test:lt-ui::move_scale_pans_faster_the_larger_the_page_is_against_the_view",
+    "test:lt-ui::move_scale_follows_sensitivity_and_never_goes_below_the_pointer",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `MoveScale` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "Pans faster the larger the page is against the view and follows `Sensitivity`, never below the pointer's own movement."
+
+[[rules]]
+ids = ["drag.MarqueeZoom"]
+tests = [
+    "test:lt-ui::marquee_zoom_draws_a_band_and_zooms_to_the_selection_on_release",
+    "test:lt-ui::a_narrow_marquee_zooms_within_the_limits_and_a_flat_one_zooms_nothing",
+    "test:lt-ui::a_marquee_zooms_to_where_the_button_came_up_not_where_it_last_moved",
+    "test:lt-ui::marquee_zoom_cancels_on_escape_a_second_button_and_losing_the_window",
+    "test:lt-input::keys_can_be_rebound_and_unbound",
+    "test:lt-input::drag_actions_gestures_tap_zones_and_tap_grid_round_trip_and_prune",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `MarqueeZoom` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = false
+note = "Draws a band over the page and zooms to where the button comes up, within the zoom limits; Escape, a second button or losing the window cancels. Differs from NeeView for a flat band: NeeView zooms a band with no width but some height by the finite height ratio, while Leafturn zooms nothing for a band with no width or no height."
+
+[[rules]]
+ids = ["drag.WindowMove"]
+tests = [
+    "test:lt-ui::right_then_left_before_a_stroke_moves_the_window_and_touches_nothing_else",
+    "test:lt-ui::left_then_right_is_the_same_window_move",
+    "test:lt-ui::a_platform_that_refuses_the_move_leaves_the_buttons_held",
+    "test:lt-ui::the_window_does_not_move_while_fullscreen_or_maximized_or_from_the_toolbar",
+    "test:lt-input::the_default_chord_of_both_buttons_is_the_window_move_from_the_second_press",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `WindowMove` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "The two-button chord asks the platform to move the window, from either press order, and leaves the buttons held when the platform refuses; it does nothing while fullscreen or maximized, or from the toolbar."
+
+[[rules]]
+ids = ["drag.Gesture"]
+tests = [
+    "test:lt-ui::a_canvas_gesture_dispatches_once_on_release",
+    "test:lt-ui::escape_cancels_the_gesture_and_its_release_runs_nothing",
+    "test:lt-ui::a_drawn_gesture_is_cancelled_by_focus_loss_or_a_move_without_a_button",
+    "test:lt-ui::a_palette_scrim_receives_the_first_press_during_a_gesture",
+    "test:lt-input::gesture_rebound_to_middle_button_or_chord_updates_hud_clicks_and_dispatches_on_release",
+    "test:lt-input::a_click_inside_the_gesture_is_a_stroke_and_ends_it",
+    "test:lt-input::a_press_inside_a_drawn_gesture_finishes_it_and_spends_both_releases",
+    "test:lt-input::strokes_accumulate_and_exact_matches_follow_the_keymap_and_reading_order",
+    "test:lt-input::defaults_are_neeviews",
+    "test:lt-input::names_round_trip_and_follow_the_table_order",
+]
+expected = "Drag action `Gesture` is bound to a mouse-button chord and its binding is saved to and restored from the `[DragActions]` table of `keymap.toml`. Importing the `DragActions` map of UserSetting.json is outstanding: the profile import declines it today."
+input_accepted = true
+behaviour_matches = true
+note = "The right-button mouse gesture draws strokes with a live overlay and runs the matched command once on release. A left press inside a drawn gesture submits a click stroke (`C`): a binding that ends in it runs at once, and with none the gesture is cancelled. A middle press cancels it, as do Escape, focus loss, a pointer move with no button and an overlay that takes the pointer. It can be rebound to another button or chord."
+
+[[rules]]
+ids = ["drag.Loupe"]
+tests = [
+    "test:lt-ui::hold_to_zoom_enters_pans_scales_and_restores_underlying_transform_on_release",
+    "test:lt-ui::a_move_without_the_button_cancels_pending_and_active_hold_loupe",
+    "test:lt-ui::touch_long_press_enters_pans_and_snaps_back_on_end_and_cancel",
+    "test:lt-ui::touch_long_press_recognised_by_gpui_claims_the_gesture_and_follows_the_finger",
+    "test:lt-ui::touch_long_press_is_ignored_when_it_cannot_hold_to_zoom",
+    "test:lt-ui::a_hold_on_the_revealed_overlay_slider_is_the_sliders_and_never_a_loupe",
+    "test:lt-ui::a_touch_down_before_deactivation_never_becomes_a_hold",
+    "test:lt-ui::disabling_hold_to_zoom_ends_a_touch_hold_and_the_rest_of_the_touch_is_a_no_op",
+    "test:lt-ui::the_mouse_does_not_steer_a_touch_hold",
+    "test:lt-ui::escape_exits_a_touch_hold_and_the_later_lift_is_a_no_op",
+    "test:lt-ui::touch_and_mouse_holds_never_end_each_other_and_a_toggled_loupe_survives_a_lift",
+    "test:lt-ui::a_touch_tap_after_a_finished_long_press_still_turns_the_page",
+    "test:lt-ui::a_touch_tap_after_a_raw_cancelled_touch_still_turns_the_page",
+]
+expected = "Hold-to-zoom, driven by its own mode and not a key of the `DragActions` map: holding the left button, or a single-finger long press where the backend emits touch events, enters the loupe at the pointer, moving pans the magnified view, and release or lift restores the view without changing zoom or pan or turning a page."
+input_accepted = true
+behaviour_matches = true
+note = "Mouse hold follows `Mouse.LongButtonDownMode`. Differs from NeeView for touch: NeeView gates a native touch hold on `Touch.HoldAction` (default `Drag`), while Leafturn gates the touch loupe on `Mouse.LongButtonDownMode` (default `Loupe`) and times it with GPUI's own long press, not `Mouse.LongButtonDownTime`. Mouse, touch and toggled loupes never end one another. Multi-finger and `Touch.HoldAction` handling are not implemented."
 
 # --- script API (§2.8) and the Susie contract (§2.7) -----------------------
 
@@ -1716,10 +1934,13 @@ input_accepted = true
 
 [[rules]]
 ids = ["file.Scripts/*.nvjs"]
-expected = "Legacy script files are report-only (RFC 0009). Profile import reads `Scripts/*.nvjs` from a directory or backup ZIP, parses headers for legacy binding metadata, and lists the script files as unsupported. The directory or backup stays unchanged. Separately, `lt_script::nvjs_report::Report` takes a path and decoded source text. It preserves the path and reports the trigger, line-level Luau replacements or gaps, required grants and a trigger-specific porting guide. Native scripting parity is tracked by the event, command and API rows."
+expected = "Legacy script files are report-only (RFC 0009). Profile import reads `Scripts/*.nvjs` from a directory or backup ZIP, parses headers for legacy binding metadata, and lists the script files as unsupported. The dry-run report, CLI and wizard show the trigger, line-level Luau replacements or gaps, and required grants. The directory or backup stays unchanged. Native scripting parity is tracked by the event, command and API rows."
 tests = [
     "test:lt-settings::script_headers_supply_default_bindings",
     "test:lt-settings::full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immutable",
+    "test:lt-settings::legacy_script_guidance_matches_for_directory_and_backup",
+    "test:lt-app::cli_legacy_script_guidance_is_read_only_in_text_and_json",
+    "test:lt-ui::legacy_script_guidance_is_visible_with_omission_details_on_review",
     "test:lt-script::a_page_change_script_needs_a_decision_for_its_file_check",
     "test:lt-script::startup_is_reported_as_a_command_not_the_startup_event",
 ]

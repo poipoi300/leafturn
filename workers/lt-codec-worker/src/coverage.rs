@@ -30,7 +30,7 @@ fn profile_path(pattern: &Path, pid: u32, nanos: u128) -> PathBuf {
 /// Opens this process's profile file and hands it to the coverage runtime,
 /// once, before the process confines itself. Does nothing outside a
 /// coverage build.
-pub(crate) fn keep_profile() {
+pub fn keep_profile() {
     #[cfg(coverage)]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();

@@ -27,7 +27,8 @@ pub use pool::{GLOBAL as RANGE_POOL, RANGE_POOL_BYTES, RangeLease, RangePool};
 pub use shaped::{Link, LinkProfile, ReadRecord, ShapedSource};
 pub use span_cache::{Cached, SPAN_CACHE_BYTES, SpanCache};
 pub use spool::{
-    AncestryBudget, BudgetSource, BudgetUsage, Spool, SpoolError, SpooledFile, extract_budget_limit,
+    AncestryBudget, BudgetSource, BudgetUsage, Spool, SpoolError, SpoolFile, SpooledFile,
+    extract_budget_limit,
 };
 pub use watch::{MountBlocked, ReadWatch, WatchedSource, is_mount_blocked};
 pub use window::Window;

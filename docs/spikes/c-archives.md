@@ -4,7 +4,7 @@ Status: **the backend decision is made on measurements; three items were not mea
 sign-off** (see [Decision](#decision)): the 40 ms round-trip half of the distant-seek gate (P4),
 successive ascending requests against a kept decoder cursor (P8, designed but not run), and PLAN §13's
 "huge progressive or tiled sources" (image-decode work, left to spike B). The ten-nearby-members
-criterion (P7) holds only inside one restart group and fails as written across blocks.
+criterion (P7) uses the approved one-restart-group scope.
 Branch `spike/c-archives`. Time box: 2–3 engineer-weeks (PLAN §13); this report is the output of one
 focused session, so the unmeasured items are listed rather than hidden.
 
@@ -216,7 +216,7 @@ Pass/fail here is against the thresholds fixed above. "Not measured" means no ru
 | P4 bytes for one distant member | 300 samples | `run8.jsonl`, `run7.jsonl` | `lt-provider-zip` 10,991 B mean (member + header) after the 0.79 MiB directory; `zip` 129,324 B (two 64 KiB reads); libarchive 54,269,948 B | member + directory + 512 KiB | **pass** on bytes for `lt-provider-zip` and `zip`; libarchive fails. **The 40 ms RTT latency half: not measured** |
 | P5 nested | 3 per row | `run8.jsonl`, `run7.jsonl` | ZIP→7z through a window: 0.6 MiB of 15.9 MiB read for a near member (spool: 15.9); ZIP→RAR 5 through a window opens and extracts | no spool of stored members | **pass** |
 | P6 1 GiB solid 7z, memory | 1 per backend | `run8.jsonl`, `run7.jsonl` | at most 43.1 MiB peak RSS on the one-block archive for every single-thread pass (`sevenz-rust2`, libarchive; 50.5 MiB at most on `solid-1g-blocks`); 756 MiB with 2 threads, 1,177 MiB with 4, 1,959 MiB with 8 | ≤ 900 MiB | **pass** at 1–2 threads; fails at ≥ 4 |
-| P7 ten nearby vs the faster farthest-alone run | 1 per row | `run8.jsonl`, `run7.jsonl` | 0.99–1.05× inside one restart group for every single-thread backend (threaded rows 0.99–1.17×, noisy); **9.2× on `solid-1g-blocks` at 25 %**, where the ten straddle a block boundary (2.0× multithreaded) | ≤ 1.4× | **pass inside a group, fail as written across blocks** (the restatement in Decision needs sign-off) |
+| P7 ten nearby vs the faster farthest-alone run | 1 per row | `run8.jsonl`, `run7.jsonl` | 0.99–1.05× inside one restart group for every single-thread backend (threaded rows 0.99–1.17×, noisy); **9.2× on `solid-1g-blocks` at 25 %**, where the ten straddle a block boundary (2.0× multithreaded) | ≤ 1.4× | **pass within one restart group** (the approved scope in [Decision](#decision)) |
 | P8 solid, expanded bytes | 1 per row | `run8.jsonl`, `run7.jsonl` | one batched call decodes exactly the prefix (970 MiB dropped for the member at 95 %): 1.00× | ≤ 1.15× | **pass for one batched call; successive ascending requests were not measured as a cursor** (the adapters restart each call: ten independent calls cost 8.8–10.0× in time within one block) |
 | P9 cancel acknowledged | 3 per row | `run8.jsonl`, `run7.jsonl` | medians 0.0–9.9 ms; worst single 11.3 ms (libarchive in skip mode, 570:1 archive) | ≤ 50 ms | **pass** on a source that never blocks, on this machine |
 | P10 first progress | 1 per row | `run8.jsonl`, `run7.jsonl` | ≤ 0.15 ms for every backend; longest silence between updates ≤ 4.4 ms single-thread, **0.13–3.0 s multi-thread on compressed content** (25–47 ms on stored noise) | ≤ 250 ms | **pass** (first update, on this machine); multi-thread cadence is too coarse for a progress bar |
@@ -637,20 +637,20 @@ tests that read `/proc` are Linux-only, and CI's portable job runs on pull reque
 
 ## Decision
 
-**The backend per format is decided, from measurements; four points need the maintainer's sign-off
-before they become PLAN text** (listed under [Proposals that need sign-off](#proposals-that-need-sign-off)).
-Against the criteria fixed above, everything passes except two: P7 holds only inside one restart group
-and fails as written across blocks (9.2×), and three items were **not measured** (the 40 ms round-trip
-half of P4, successive ascending requests against a kept decoder cursor in P8, and PLAN §13's huge
-progressive or tiled sources). Phase 1 (folder/CBZ reading MVP) can start on `lt-source` and
+**The backend per format is decided.** The maintainer adopted the P7 budget of at most 1.4×
+the time to fetch the farthest member alone when all ten members are in one restart group.
+Across groups, the cost is the sum of the required block prefixes. The measured cross-block
+batch took 9.2× the time to fetch its farthest member alone.
+Three items were **not measured** (the 40 ms round-trip half of P4, successive ascending requests
+against a kept decoder cursor in P8, and PLAN §13's huge progressive or tiled sources). Phase 1 (folder/CBZ reading MVP) can start on `lt-source` and
 `lt-provider-zip` as they are on this branch. The 7z/RAR work is Phase 2 and can start from the
 strategy below.
 
-Per criterion: **pass** P1, P2, P3, P5, P9, P11, P12, P13, P14, P15; **pass with a stated limit** P6
-(at most 2 decoder threads), P10 (first update; multi-thread cadence is too coarse); **partial** P4
-(bytes pass, the RTT latency half is inconclusive), P7 (fails as written across blocks), P8 (pass for one
-batched call, inconclusive for successive requests); **inconclusive** PLAN §13's huge progressive or
-tiled sources; P16 is the decision below.
+Per criterion: **pass** P1, P2, P3, P5, P7 (within one restart group), P9, P11, P12, P13, P14, P15;
+**pass with a stated limit** P6 (at most 2 decoder threads), P10 (first update; multi-thread cadence is too
+coarse); **partial** P4 (bytes pass, the RTT latency half is inconclusive), P8 (pass for one batched call,
+inconclusive for successive requests); **inconclusive** PLAN §13's huge progressive or tiled sources;
+P16 is the decision below.
 
 ### Backend per format
 
@@ -658,7 +658,7 @@ tiled sources; P16 is the decision below.
 | --- | --- | --- | --- |
 | ZIP, CBZ | **`lt-provider-zip`** (this branch) over `lt_source::ByteSource`, `flate2` for deflate | bundled, in process | Directory-only index (0.79 MiB read of 105 MiB), 55.6 MiB resident for 1M entries against 217 MiB for `zip` and 169 MiB for libarchive's own index, directory order and duplicates identical to NeeView's reader (.NET `ZipArchive`), exact bytes per member, typed errors, cancel at the source. **Not the `zip` crate:** it collapses duplicate names (it lists 6 of the 8 entries, so ordinals no longer match directory positions), builds a 3.9× larger index, reads 64 KiB per random member and has no streaming listing. **Not libarchive for ZIP:** on the 10k-entry fixture it reads 99 MiB of 105 MiB to list it (16 KiB members under a 64 KiB read block, so the fraction depends on member size), lists in data order and renames `\` to `/`. |
 | 7z, CB7 | **`sevenz-rust2`**, single decoder thread by default | archive worker (native, first-party) | Block table available from the header (0.2 ms), per-block decode (`BlockDecoder`), unrequested blocks never touched (291 ms for a far member against 7.8 s on a one-block archive), progress visible every chunk (longest silence ≤ 2.1 ms on the single-thread 1 GiB runs) and cancel acknowledged in at most 4.8 ms, at most 43 MiB on the one-block archive, memory-safe parser for hostile input (assumed benefit, not measured), Apache-2.0, thread count is a parameter. Costs about 38 % more time than libarchive in drain mode on the same data (7.8 vs 5.6 s; 2.8 vs 2.1 s) and has no equivalent of libarchive's skip mode for whole blocks. |
-| RAR 4, RAR 5, CBR | **libarchive**, reader-only build | the same archive worker | Reads all 12 unencrypted samples, exactly the 12 that 7-Zip 26.06 reads. The RAR reader files carry BSD-2-Clause headers (tag v3.8.1; the installed library is 3.8.11) and **say nothing about where the code came from**; whether that lets RAR travel in the main pack is the PLAN §11 rights review's call (see Proposals). |
+| RAR 4, RAR 5, CBR | **libarchive**, reader-only build | the same archive worker | Reads all 12 unencrypted samples, exactly the 12 that 7-Zip 26.06 reads. The RAR reader files carry BSD-2-Clause headers (tag v3.8.1; the installed library is 3.8.11) and do not establish provenance. The reader-only build is approved for the main archive pack, with per-channel rights and SBOM verification tracked in [#186](https://github.com/poipoi300/leafturn/issues/186). |
 | TAR, CBT, LZH, and any 7z method or filter `sevenz-rust2` rejects | libarchive, same worker | | libarchive covers them by design; **not measured** here (no TAR/LZH fixture; `sevenz-rust2` coverage of PPMd, bzip2, BCJ2 and AES was not tested because the fixtures use LZMA2). The host retries the next provider on an `Unsupported` error as PLAN §6.2 says. |
 | Optional pack: 7-Zip (`7z.so` or the command line) | separable, replaceable | child process or shared library | Fastest on archives written with multithreaded LZMA2 (0.86 s for the far member of `solid-1g` against 7.8 s single-thread `sevenz-rust2`, at 1,348 MiB; 199 ms on `solid-1g-blocks`), reads the same 12 of 16 RAR samples, and is the route that supports RAR passwords (**not tested**). LGPL-2.1-or-later, with the unRAR restriction on its RAR code, so it stays out of the main pack. |
 | Encrypted ZIP, 7z, RAR | none in 1.0 | | ZIP (ZipCrypto, WinZip AES-256) and 7z (AES-256, with and without encrypted headers): every backend returns a typed `unsupported`, and none returned data. RAR 5: libarchive `unsupported`. **RAR 4 through libarchive returns `corrupt`, which cannot be told from damage.** No password path was run. |
@@ -680,8 +680,8 @@ the reasons it is not the ZIP reader and why its names are labels only.
 | 7-Zip 26.06 (`7z`, `7z.so`) | LGPL-2.1-or-later for most code; its RAR decoders are LGPL **plus the unRAR restriction** (no fee for distributing unRAR; the code may not be used to re-create the RAR compression algorithm) | The route NeeView takes (`7z.dll`). A closed or mixed-licence pack must keep the restriction; LGPL means shipping the library separately and replaceable. This is why PLAN §7 makes RAR a separable pack *if 7-Zip's RAR code is used*. |
 | `unrar` crate 0.5.8 | `MIT OR Apache-2.0` wrapper | It binds the proprietary unRAR source, whose licence is not on the `deny.toml` allow-list. Not evaluated further. |
 
-The wording on libarchive's RAR readers rests on file headers only; whether that is enough for a given
-distribution channel is the per-channel rights review PLAN §11 already requires.
+The RAR licence evidence in this spike comes from the file headers. The PLAN §11 review verifies rights
+and the SBOM for each distribution channel under [#186](https://github.com/poipoi300/leafturn/issues/186).
 
 ### Solid-archive strategy (PLAN §4.5, made concrete)
 
@@ -732,9 +732,10 @@ distribution channel is the per-channel rights review PLAN §11 already requires
   source that returns promptly**. A read blocked on a 40 ms-RTT share cannot be interrupted by this
   mechanism and was not measured; keep an expansion-ratio regression fixture (570:1) for it.
 
-### Proposals that need sign-off
+### Maintainer sign-off
 
-Open budget and licensing decisions arising from these measurements (re-scoping the 1.4× solid-archive gate to one restart group and the RAR/libarchive provenance rights review) are tracked in #157.
+The maintainer approved the one-restart-group scope for P7 and the reader-only libarchive BSD-2-Clause
+RAR reader for the main archive pack in [#157](https://github.com/poipoi300/leafturn/issues/157).
 
 ### What this branch ships
 

@@ -60,12 +60,15 @@ Each field resolves independently through `SelectMode::resolve` and
 
 ## Transactional profile apply (`neeview::apply`)
 
-`apply_to_profile` writes imported state into a `ProfileTarget` covering four
+`apply_to_profile` writes imported state into a `ProfileTarget` covering five
 outputs:
 
 - `settings.toml` (native reader settings via `apply_settings_to_native`)
 - `keymap.toml` (preset and built-in shortcut overrides via
   `apply_keymap_to_overrides`)
+- `layouts/workspace.toml` (written as `neeview-classic` on a source's first
+  import when absent; preserved when already present; see
+  [RFC 0164](0164-layout-files.md))
 - `library.sqlite` uses the catalog's v3 import transaction for books, reading
   memory, history, bookmark trees, quick access, folder configuration and
   playlists. The merge preserves newer reading progress and records a batch for

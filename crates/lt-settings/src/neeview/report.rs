@@ -13,7 +13,9 @@ pub const LISTED_UNMAPPED: usize = 10_000;
 /// one is cut at a character boundary and ends in `…`.
 pub const LISTED_TEXT_BYTES: usize = 256;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+
+pub use super::script_guidance::ScriptGuidance;
 
 /// Why a value from a save file is not carried into the staged import.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -175,6 +177,10 @@ pub struct Report {
     pub declined: Vec<Declined>,
     /// Additional declined beyond the listing limit.
     pub declined_not_listed: usize,
+    /// Porting guidance for recognized legacy scripts, in source path order.
+    pub legacy_scripts: Vec<ScriptGuidance>,
+    /// Legacy scripts past the guidance listing limit.
+    pub legacy_scripts_not_listed: usize,
     /// Values left out, the first [`LISTED_UNMAPPED`] of them.
     pub unmapped: Vec<Unmapped>,
     /// Values left out past those listed.
@@ -200,7 +206,15 @@ pub struct Report {
     /// Additional notes beyond the listing limit.
     pub notes_not_listed: usize,
     /// Files with a value of the wrong type, whether listed or not.
+    #[serde(serialize_with = "display_file_names")]
     mistyped: BTreeSet<String>,
+}
+
+fn display_file_names<S: Serializer>(
+    files: &BTreeSet<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(files.iter().map(|file| display_text(file)))
 }
 
 impl Report {
@@ -220,10 +234,10 @@ impl Report {
             return;
         }
         self.declined.push(Declined {
-            file: clip(file),
-            at: clip(&at.into()),
+            file: display_text(file),
+            at: display_text(&at.into()),
             category,
-            reason: clip(&reason.into()),
+            reason: display_text(&reason.into()),
         });
     }
 
@@ -245,9 +259,9 @@ impl Report {
         let mut text = Clipped(Vec::new());
         let _ = serde_json::to_writer(&mut text, value);
         self.unmapped.push(Unmapped {
-            file: clip(file),
-            at: clip(&at.into()),
-            value: clip_bytes(&text.0),
+            file: display_text(file),
+            at: display_text(&at.into()),
+            value: text.display_json(),
             why,
         });
     }
@@ -277,9 +291,9 @@ impl Report {
             return;
         }
         self.conflicts.push(Conflict {
-            file: clip(file),
-            at: clip(&at.into()),
-            detail: clip(&detail.into()),
+            file: display_text(file),
+            at: display_text(&at.into()),
+            detail: display_text(&detail.into()),
         });
     }
 
@@ -300,7 +314,7 @@ impl Report {
     }
 
     pub(crate) fn unresolved_root(&mut self, root: &str) {
-        let key = clip(root);
+        let key = display_text(root);
         if self.unresolved_roots.len() < LISTED_UNMAPPED || self.unresolved_roots.contains_key(&key)
         {
             *self.unresolved_roots.entry(key).or_default() += 1;
@@ -312,7 +326,7 @@ impl Report {
 
 fn list_text(items: &mut Vec<String>, overflow: &mut usize, text: &str) {
     if items.len() < LISTED_UNMAPPED {
-        items.push(clip(text));
+        items.push(display_text(text));
     } else {
         *overflow += 1;
     }
@@ -338,25 +352,50 @@ impl io::Write for Clipped {
     }
 }
 
-pub(super) fn clip(text: &str) -> String {
-    clip_bytes(text.as_bytes())
+impl Clipped {
+    fn display_json(&self) -> String {
+        let text = match std::str::from_utf8(&self.0) {
+            Ok(text) => text,
+            Err(error) => {
+                std::str::from_utf8(&self.0[..error.valid_up_to()]).expect("valid up to here")
+            }
+        };
+        let omitted = self.0.len() > LISTED_TEXT_BYTES;
+        display_chars(text.chars().chain(omitted.then_some('…')), true)
+    }
 }
 
-/// The UTF-8 text of `bytes`, cut to [`LISTED_TEXT_BYTES`] with `…` added
-/// when anything was left out.
-fn clip_bytes(bytes: &[u8]) -> String {
-    let cut = bytes.len() > LISTED_TEXT_BYTES;
-    let kept = &bytes[..bytes.len().min(LISTED_TEXT_BYTES)];
-    // Only a cut can end inside a character.
-    let valid = match std::str::from_utf8(kept) {
-        Ok(text) => text,
-        Err(error) => std::str::from_utf8(&kept[..error.valid_up_to()]).expect("valid up to here"),
-    };
-    if cut {
-        format!("{valid}…")
-    } else {
-        valid.to_owned()
+/// Caps an untrusted label and makes display controls visible in a single row.
+pub(super) fn display_text(text: &str) -> String {
+    display_chars(text.chars(), false)
+}
+
+fn display_chars(chars: impl Iterator<Item = char>, json: bool) -> String {
+    let mut label = String::new();
+    for ch in chars {
+        if ch.is_control()
+            || matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        {
+            // JSON already escapes the ASCII controls that require escaping.
+            // Display controls in the remaining BMP range use JSON's spelling.
+            let escape = if json {
+                format!("\\u{:04x}", u32::from(ch))
+            } else {
+                ch.escape_debug().to_string()
+            };
+            if label.len() + escape.len() <= LISTED_TEXT_BYTES {
+                label.push_str(&escape);
+                continue;
+            }
+        } else if label.len() + ch.len_utf8() <= LISTED_TEXT_BYTES {
+            label.push(ch);
+            continue;
+        }
+        label.push('…');
+        break;
     }
+    label
 }
 
 impl fmt::Display for Report {
@@ -392,6 +431,21 @@ impl fmt::Display for Report {
             )?;
         }
         overflow(formatter, self.declined_not_listed)?;
+        if !self.legacy_scripts.is_empty() {
+            writeln!(formatter, "Legacy script porting guidance:")?;
+            for script in &self.legacy_scripts {
+                for line in script.lines(usize::MAX) {
+                    writeln!(formatter, "  {line}")?;
+                }
+            }
+            if self.legacy_scripts_not_listed > 0 {
+                writeln!(
+                    formatter,
+                    "  {} scripts not listed",
+                    self.legacy_scripts_not_listed
+                )?;
+            }
+        }
         writeln!(
             formatter,
             "Unmapped values: {}",
@@ -526,6 +580,46 @@ mod tests {
         assert!(text.contains(&format!("Unmapped values: {}\n", LISTED_UNMAPPED + 6)));
         assert!(text.contains("  … 6 more not listed\n"));
         assert!(!Report::default().to_string().contains("not listed"));
+    }
+
+    #[test]
+    fn display_rows_escape_controls_without_changing_mistyped_detection() {
+        let mut report = Report::default();
+        let label = "Label\n\u{202e}";
+        let value = Value::from(label);
+        let expected = r"Label\n\u{202e}";
+        report.decline(label, label, DeclineCategory::UnsupportedFeature, label);
+        report.unmapped(label, label, &value, OBJECT);
+        report.note(label.to_owned());
+        report.missing_path(label.to_owned());
+        report.unresolvable_path(label);
+        report.unresolved_root(label);
+        assert!(report.mistyped(label));
+        assert!(!report.mistyped(expected));
+        let decline = &report.declined[0];
+        let unmapped = &report.unmapped[0];
+        for displayed in [
+            &decline.file,
+            &decline.at,
+            &decline.reason,
+            &unmapped.file,
+            &unmapped.at,
+            &report.notes[0],
+            &report.missing[0],
+            &report.unresolvable[0],
+            report.unresolved_roots.keys().next().unwrap(),
+        ] {
+            assert_eq!(displayed, expected);
+        }
+        assert_eq!(unmapped.value, r#""Label\n\u202e""#);
+        assert_eq!(
+            serde_json::from_str::<Value>(&unmapped.value).unwrap(),
+            value
+        );
+        let text = report.to_string();
+        assert!(!text.contains('\u{202e}'));
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains('\u{202e}'));
     }
 
     #[test]

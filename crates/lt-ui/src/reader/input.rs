@@ -2,17 +2,18 @@
 //!
 //! Window events go to [`lt_input::InputRouter`], which applies the keymap, presets
 //! and the reversal and wheel settings. What comes back is a registered
-//! command or a pan delta. Commands run through the same dispatchers a
-//! palette or script would use.
+//! command or a drag step, which `drag_actions` runs. Commands run through
+//! the same dispatchers a palette or script would use.
 
 use gpui_kit::{
-    App, Context, DispatchPhase, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NavigationDirection, ScrollDelta, ScrollEvent, Window, canvas,
+    App, Context, DispatchPhase, IntoElement, KeyDownEvent, LongPressEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, ScrollDelta,
+    ScrollEvent, TouchDragEvent, TouchPhase, Window, canvas,
 };
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
 use lt_core::{geom::Point as DevicePoint, reading::Turn, spread::TurnUnit, stretch::StretchCycle};
 use lt_input::{
-    Button, Chord, InputRouter, MouseAction, MouseTrigger, Outcome, Scene, Trigger, Wheel,
+    Button, Chord, InputRouter, MouseAction, MouseTrigger, Outcome, Scene, TapArea, Trigger, Wheel,
     mouse::Point,
 };
 
@@ -59,6 +60,23 @@ pub(super) enum Owner {
 }
 
 impl Owner {
+    /// Whether the commands this dispatcher runs change the zoom, angle, flips
+    /// or page that a drag is moving.
+    pub(super) const fn changes_view(self) -> bool {
+        matches!(
+            self,
+            Self::Turn
+                | Self::View
+                | Self::Transform
+                | Self::Cycle
+                | Self::Stretch
+                | Self::Sort
+                | Self::Jump
+                | Self::Book
+                | Self::Strip
+        )
+    }
+
     /// The dispatcher that runs `id`, if the reader runs it.
     pub(super) const fn of(id: CommandId) -> Option<Self> {
         use CommandId::{
@@ -274,13 +292,40 @@ impl ReaderView {
             Outcome::Held | Outcome::AccessKey | Outcome::Pending(_) | Outcome::Cancelled => true,
             Outcome::Captured | Outcome::Unbound => false,
         };
+        self.flush_drag_events(window, cx);
         self.sync_which_key(window, cx);
+        self.sync_gesture_hud(window, cx);
         handled
     }
 
     /// Hands a registered command to the dispatcher that owns it. Returns
     /// whether the reader ran it.
     pub fn dispatch_registered(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Whatever the drag has queued is settled first. A command that
+        // changes or replaces what a drag moves ends it, keeping its work, so
+        // a later Escape cannot put the view back over the command.
+        self.flush_drag_events(window, cx);
+        let changes_view = Owner::of(command.id()).is_some_and(Owner::changes_view);
+        if changes_view {
+            // A pinch is zooming the state a command is about to change.
+            self.pinch.cancel();
+        }
+        if changes_view && self.input.end_drag(lt_input::DragCancel::Command) {
+            self.flush_drag_events(window, cx);
+        }
+        let ran = self.run_registered(command, window, cx);
+        // The command may have opened an overlay, entered loupe mode or
+        // changed the reading order under a gesture in progress.
+        self.sync_gesture_hud(window, cx);
+        ran
+    }
+
+    fn run_registered(
         &mut self,
         command: Invocation,
         window: &mut Window,
@@ -447,6 +492,19 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
+        // A mouse press sets the window's input modality to the mouse before
+        // it is dispatched, so a left press under touch modality is the one
+        // GPUI synthesizes for a recognised tap, and only that. It is spent
+        // on its release without touching the mouse's state.
+        self.touch_press = button == Button::Left && window.last_input_was_touch();
+        if self.touch_press {
+            let scene = self.scene(window, cx);
+            if scene.context.in_viewer() {
+                self.focus.focus(window, cx);
+                self.pause_slideshow_on_interaction(window, cx);
+            }
+            return;
+        }
         self.drag_pan_remainder = DevicePoint::default();
         let scene = self.scene(window, cx);
         if scene.context.in_viewer() {
@@ -457,7 +515,8 @@ impl ReaderView {
         let logical = point(event.position);
         let scale = f64::from(window.scale_factor());
         let device = DevicePoint::new(logical.x * scale, logical.y * scale);
-        let captured = self.input.captures_mouse_press() && !scene.context.in_text();
+        let captured = (self.input.captures_mouse_press() || self.input.drag_in_progress())
+            && !scene.context.in_text();
         let outcome = self.input.press(
             scene,
             button,
@@ -482,15 +541,22 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
+        if button == Button::Left && std::mem::take(&mut self.touch_press) {
+            self.touch_tapped(event, window, cx);
+            return;
+        }
         if self.input.held().contains(button) {
             self.drag_pan_remainder = DevicePoint::default();
         }
         self.loupe.cancel_hold();
-        let was_hold = self.loupe.is_hold();
+        let was_hold = self.loupe.is_mouse_hold();
         let scene = self.scene(window, cx);
-        let outcome = self
-            .input
-            .release(scene, button, modifiers(event.modifiers));
+        let outcome = self.input.release_at(
+            scene,
+            button,
+            modifiers(event.modifiers),
+            Some(point(event.position)),
+        );
         if was_hold {
             if !self.input.held().contains(Button::Left) {
                 self.exit_loupe(window, cx);
@@ -498,6 +564,54 @@ impl ReaderView {
             cx.stop_propagation();
             return;
         }
+        if self.apply_input(outcome, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The release of the press GPUI synthesizes for a recognised touch tap:
+    /// the tap runs its zone's binding. Mouse state is never touched, so a
+    /// physical button held across the tap still clicks when it comes up, and
+    /// the tap's `click_count`, which GPUI raises for quick taps, never makes
+    /// a mouse double click.
+    ///
+    /// GPUI's synthesized press and release both carry the lift position, and
+    /// it checks its touch slop only on `Moved`, so a finger that lands and
+    /// lifts far away with no move between still reads as a tap. The unclaimed
+    /// `TouchDragEvent::Started` carries the real start, kept in
+    /// `touch_origin`; a lift without an observed start (such as across window
+    /// deactivation) or beyond NeeView's `Touch.GestureMinimumDistance` from it
+    /// is no tap.
+    ///
+    /// Only backends that emit `TouchEvent` reach this. Verified emitters in the
+    /// GPUI this builds on are iOS and the web; macOS reports trackpad pinch and
+    /// scroll phases, not touches. Where the platform supplies a touch screen
+    /// as an emulated mouse click (Wayland, X11 and Windows do not emit
+    /// `TouchEvent`), that click keeps its `LeftClick` binding and no zone
+    /// runs. A native Windows touch tap needs upstream `gpui-fast-windows`
+    /// support, tracked as a follow-up.
+    fn touch_tapped(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(origin) = self.touch_origin.take() else {
+            return;
+        };
+        let scene = self.scene(window, cx);
+        // The page area leaves out the toolbar, the slider, the filmstrip and
+        // docked panels, so a tap on those is never a zone tap.
+        let scale = f64::from(window.scale_factor());
+        let page = self.viewport_rect(window);
+        let area = TapArea {
+            left: page.min.x / scale,
+            top: page.min.y / scale,
+            width: page.width() / scale,
+            height: page.height() / scale,
+        };
+        let outcome = self.input.touch_tap(
+            scene,
+            modifiers(window.modifiers()),
+            Some(origin),
+            point(event.position),
+            area,
+        );
         if self.apply_input(outcome, window, cx) {
             cx.stop_propagation();
         }
@@ -511,20 +625,49 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A synthesized touch release away from the page is no tap.
+        if event.button == MouseButton::Left && std::mem::take(&mut self.touch_press) {
+            return;
+        }
         self.loupe.cancel_hold();
         if let Some(button) = button(event.button)
             && self.input.held().contains(button)
         {
             self.drag_pan_remainder = DevicePoint::default();
             let scene = self.scene(window, cx);
-            let outcome = self.input.release_elsewhere(scene, button);
+            let outcome =
+                self.input
+                    .release_elsewhere_at(scene, button, Some(point(event.position)));
             self.apply_input(outcome, window, cx);
             if outcome.consumed() {
                 cx.stop_propagation();
             }
         }
-        if self.loupe.is_hold() && !self.input.held().contains(Button::Left) {
+        if self.loupe.is_mouse_hold() && !self.input.held().contains(Button::Left) {
             self.exit_loupe(window, cx);
+        }
+    }
+
+    /// Whether a press is the one GPUI synthesizes for a recognised tap, wherever
+    /// it lands: on docked chrome too, where the page never sees it, so the
+    /// release GPUI sends with it is never taken for a physical button's. The
+    /// pair is dispatched in one go, so the mark ends with it.
+    fn classify_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.touch_press = event.button == MouseButton::Left && window.last_input_was_touch();
+        if self.touch_press {
+            let reader = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = reader.update(cx, |reader, _| {
+                    reader.touch_press = false;
+                    reader.touch_origin = None;
+                    reader.touch_down_on_page = None;
+                });
+            });
         }
     }
 
@@ -539,10 +682,58 @@ impl ReaderView {
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = pressed.update(cx, |reader, cx| {
-                            if reader.input.captures_mouse_press() {
+                            reader.classify_press(event, window, cx);
+                            // A second button ends a drag that began on the page
+                            // even over chrome. A synthesized touch tap is no
+                            // second button.
+                            if reader.input.captures_mouse_press()
+                                || (reader.input.drag_in_progress() && !reader.touch_press)
+                            {
                                 reader.button_pressed(event, window, cx);
                             }
                         });
+                    }
+                });
+                // A touch's real start, which only this event carries. It is
+                // left unclaimed, so the touch stays a tap candidate.
+                let started = reader.clone();
+                window.on_mouse_event(move |event: &TouchDragEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = started.update(cx, |reader, _| match event.phase {
+                            TouchPhase::Started => {
+                                // A fresh touch is no pre-deactivation touch, and
+                                // must hit the unoccluded page hitbox during
+                                // Bubble to become hold-eligible.
+                                reader.touch_stale = false;
+                                reader.touch_origin = Some(point(event.start_position));
+                                reader.touch_down_on_page = Some(false);
+                            }
+                            TouchPhase::Ended | TouchPhase::Cancelled => {
+                                reader.touch_down_on_page = None;
+                            }
+                            TouchPhase::Moved => {}
+                        });
+                    }
+                });
+                // The later phases of a touch hold that started on the page,
+                // wherever the finger goes: the window sees them even off the
+                // page, as the mouse tracker below does for a held button. The
+                // start itself is the page's own, in `touch_hold_target`.
+                let long_pressed = reader.clone();
+                window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        if event.phase == TouchPhase::Started {
+                            let finish = long_pressed.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = finish.update(cx, |reader, _| {
+                                    reader.touch_down_on_page = None;
+                                });
+                            });
+                        } else {
+                            let _ = long_pressed.update(cx, |reader, cx| {
+                                reader.touch_long_pressed(event, window, cx);
+                            });
+                        }
                     }
                 });
                 let scrolled = reader.clone();
@@ -553,6 +744,16 @@ impl ReaderView {
                                 reader.scroll_wheel(event, window, cx);
                                 cx.stop_propagation();
                             }
+                        });
+                    }
+                });
+                // A pinch the page accepted is followed here, wherever the
+                // pointer goes, so it never loses a delta over chrome.
+                let pinched = reader.clone();
+                window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = pinched.update(cx, |reader, cx| {
+                            reader.pinch_gesture(event, window, cx);
                         });
                     }
                 });
@@ -577,7 +778,8 @@ impl ReaderView {
         let logical = point(event.position);
         let scale = f64::from(window.scale_factor());
         let device = DevicePoint::new(logical.x * scale, logical.y * scale);
-        if self.loupe.note_pointer(device) {
+        // A finger holds a touch loupe; the mouse does not steer it.
+        if !self.loupe.is_touch_hold() && self.loupe.note_pointer(device) {
             cx.notify();
         }
     }
@@ -594,26 +796,17 @@ impl ReaderView {
         let logical = point(event.position);
         let pressed = event.pressed_button.and_then(button);
         let context = self.scene(window, cx).context;
-        let delta = self
-            .input
-            .moved(context, logical, modifiers(event.modifiers), pressed);
+        self.input
+            .pointer_moved(context, logical, modifiers(event.modifiers), pressed);
+        self.flush_drag_events(window, cx);
+        self.sync_gesture_hud(window, cx);
         if pressed.is_none() {
             self.loupe.cancel_hold();
-            if self.loupe.is_hold() {
+            if self.loupe.is_mouse_hold() {
                 self.exit_loupe(window, cx);
             }
         } else {
             self.loupe.cancel_moved_hold(logical);
-        }
-        let Some(delta) = delta else {
-            self.drag_pan_remainder = DevicePoint::default();
-            return;
-        };
-        let scale = f64::from(window.scale_factor());
-        let delta = DevicePoint::new(delta.x * scale, delta.y * scale);
-        if !self.pan_drag(delta, cx) {
-            self.input.cancel_drag();
-            self.drag_pan_remainder = DevicePoint::default();
         }
     }
 
@@ -637,6 +830,8 @@ impl ReaderView {
             && self.input.held().is_empty();
         let mut handled = false;
         let mut strip = [0.0; 2];
+        let mut unbound = [false; 2];
+        let mut ran = false;
         for (axis, units) in [vertical, horizontal].into_iter().enumerate() {
             if units == 0.0 {
                 continue;
@@ -654,14 +849,12 @@ impl ReaderView {
                 action: MouseAction::Wheel(wheel),
             });
             let binding = self.input.keymap().lookup(&trigger).copied();
+            unbound[axis] = binding.is_none();
             let continuous = plain_strip
                 && binding.map_or(is_horizontal, |binding| {
                     !self.input.keymap().is_overridden(binding.slot)
                 });
             let outcome = self.input.wheel(scene, modifiers, is_horizontal, units);
-            if matches!(outcome, Outcome::Run { .. }) {
-                self.drag_pan_remainder = DevicePoint::default();
-            }
             if continuous {
                 let reversed = match (binding, outcome) {
                     (Some(binding), Outcome::Run { invocation, .. }) => {
@@ -673,10 +866,17 @@ impl ReaderView {
                 strip[axis] = if reversed { -units } else { units };
                 self.sync_which_key(window, cx);
             } else {
-                handled |= self.apply_input(outcome, window, cx);
+                let applied = self.apply_input(outcome, window, cx);
+                handled |= applied;
+                if matches!(outcome, Outcome::Run { times, .. } if times > 0) && applied {
+                    ran = true;
+                    self.drag_pan_remainder = DevicePoint::default();
+                }
             }
         }
         handled |= self.strip_wheel(strip[0], strip[1], window, cx);
+        handled |= self.precision_pan(event, scene, unbound, ran, window, cx);
+        self.sync_gesture_hud(window, cx);
         if handled {
             self.loupe.cancel_hold();
             cx.stop_propagation();

@@ -26,6 +26,10 @@ pub struct Point {
 /// NeeView's `Mouse.MinimumDragDistance`, in pixels.
 pub const MINIMUM_DRAG_DISTANCE: f64 = 5.0;
 
+/// NeeView's `Touch.GestureMinimumDistance`, in pixels: how far a touch moves
+/// on either axis before it is a drag rather than a tap.
+pub const TOUCH_DRAG_DISTANCE: f64 = 16.0;
+
 #[derive(Clone, Copy, Debug, Default)]
 enum Motion {
     #[default]
@@ -63,6 +67,12 @@ impl MouseRecognizer {
     /// The buttons that are down.
     pub const fn held(&self) -> Buttons {
         self.held
+    }
+
+    /// Whether the pointer has moved past the drag distance and the click is
+    /// spent, until the buttons come up or something cancels it.
+    pub const fn dragging(&self) -> bool {
+        matches!(self.motion, Motion::Dragging(_))
     }
 
     /// Whether a release would fire a click.
@@ -150,6 +160,13 @@ impl MouseRecognizer {
         self.motion = Motion::Idle;
     }
 
+    /// Starts a drag at `at` with the buttons held now, as NeeView's drag
+    /// state does when a second button joins a press that already moved.
+    /// The click is spent, and the first move is measured from `at`.
+    pub(crate) const fn start_drag(&mut self, at: Point) {
+        self.motion = Motion::Dragging(at);
+    }
+
     /// Stops a drag whose target disappeared, preserving a pending click.
     pub(crate) fn cancel_drag(&mut self) {
         if matches!(self.motion, Motion::Dragging(_)) {
@@ -203,6 +220,20 @@ mod tests {
         // The next press is a fresh gesture.
         mouse.press(Button::Right, AT, plain(), 1);
         assert!(mouse.release(Button::Right, plain()).is_some());
+    }
+
+    #[test]
+    fn a_drag_started_by_a_second_button_measures_from_there_and_fires_no_click() {
+        let mut mouse = MouseRecognizer::default();
+        mouse.press(Button::Right, AT, plain(), 1);
+        mouse.moved(Point { x: 20.0, y: 10.0 });
+        mouse.press(Button::Left, Point { x: 20.0, y: 10.0 }, plain(), 1);
+        mouse.start_drag(Point { x: 20.0, y: 10.0 });
+        assert!(!mouse.armed() && mouse.dragging());
+        let delta = mouse.moved(Point { x: 22.0, y: 10.0 }).unwrap();
+        assert_eq!(delta.x, 2.0, "no second distance to cross");
+        assert_eq!(mouse.release(Button::Left, plain()), None);
+        assert_eq!(mouse.release(Button::Right, plain()), None);
     }
 
     #[test]

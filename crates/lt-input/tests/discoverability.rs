@@ -570,6 +570,47 @@ fn a_users_binding_wins_and_the_default_it_took_is_listed() {
             )
         ]
     );
+
+    // User-overridden gestures and tap zones report Origin::User and the
+    // preset bindings they shadow.
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set_gestures(slot(CommandId::RotateRight), vec!["UD".parse().unwrap()]);
+    overrides.set_taps(slot(CommandId::FirstPage), vec![TapZone::L1]);
+    let custom = InputRouter::new(InputSettings::default(), &overrides).unwrap();
+    let ud = explain(&custom, viewer(0), "Gesture:UD");
+    assert_eq!(
+        runs(&ud),
+        (
+            CommandId::RotateRight,
+            slot(CommandId::RotateRight),
+            Origin::User
+        )
+    );
+    assert_eq!(
+        shadowed(&ud),
+        [(
+            CommandId::ReloadBook,
+            Origin::Preset(Preset::default()),
+            ShadowedBy::Binding(slot(CommandId::RotateRight))
+        )]
+    );
+    let l1 = explain(&custom, viewer(0), "TouchL1");
+    assert_eq!(
+        runs(&l1),
+        (
+            CommandId::FirstPage,
+            slot(CommandId::FirstPage),
+            Origin::User
+        )
+    );
+    assert_eq!(
+        shadowed(&l1),
+        [(
+            CommandId::NextPage,
+            Origin::Preset(Preset::default()),
+            ShadowedBy::Binding(slot(CommandId::FirstPage))
+        )]
+    );
 }
 
 #[test]

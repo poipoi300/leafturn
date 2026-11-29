@@ -42,6 +42,7 @@ struct Metadata {
 struct Package {
     name: String,
     manifest_path: PathBuf,
+    features: BTreeMap<String, Vec<String>>,
     targets: Vec<Target>,
 }
 
@@ -171,10 +172,11 @@ impl Workspace {
                 .parent()
                 .expect("a manifest has a parent directory")
                 .to_owned();
+            let defaults = default_features(&package.features);
             let targets = package
                 .targets
                 .into_iter()
-                .filter(|target| registers_tests(target, &manifest))
+                .filter(|target| registers_tests(target, &manifest, &defaults))
                 .map(|target| target.src_path)
                 .collect();
             crates.insert(package.name, Member { directory, targets });
@@ -213,12 +215,26 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> WorkspaceError + '_ {
     }
 }
 
+/// Package features enabled by Cargo's default feature and its local edges.
+fn default_features(features: &BTreeMap<String, Vec<String>>) -> BTreeSet<&str> {
+    let mut enabled = BTreeSet::new();
+    let mut pending = vec!["default"];
+    while let Some(feature) = pending.pop() {
+        if let Some(implied) = features.get(feature)
+            && enabled.insert(feature)
+        {
+            pending.extend(implied.iter().map(String::as_str));
+        }
+    }
+    enabled
+}
+
 /// Whether a plain `cargo nextest run` registers the `#[test]` functions of
 /// `target`: Cargo builds it for testing, it needs no feature that is off by
 /// default, and its manifest table leaves the libtest harness on. Cargo's
 /// metadata does not carry the harness switch, so that is read from the
 /// manifest table of the target's kind and name.
-fn registers_tests(target: &Target, manifest: &toml::Table) -> bool {
+fn registers_tests(target: &Target, manifest: &toml::Table, defaults: &BTreeSet<&str>) -> bool {
     let harness_off =
         |table: &toml::Value| table.get("harness").and_then(toml::Value::as_bool) == Some(false);
     let without_harness = match target.kind.first().map(String::as_str) {
@@ -233,7 +249,12 @@ fn registers_tests(target: &Target, manifest: &toml::Table) -> bool {
             }),
         _ => manifest.get("lib").is_some_and(harness_off),
     };
-    target.test && target.required_features.is_empty() && !without_harness
+    target.test
+        && !without_harness
+        && target
+            .required_features
+            .iter()
+            .all(|feature| defaults.contains(feature.as_str()))
 }
 
 /// Adds the tests of a source file whose out-of-line child modules live
@@ -868,6 +889,26 @@ pub(crate) mod tests {
         row.tests = vec!["test:lt-core::in_test_module".to_owned()];
         let error = validate(&model::render("", &[row]), &fixture.workspace).unwrap_err();
         assert!(error.to_string().contains("mod.rs: "), "{error}");
+    }
+
+    #[test]
+    fn a_test_targets_required_features_can_be_enabled_by_default() {
+        let fixture = fixture("default-features");
+        let root = &fixture.workspace.root;
+        fs::write(
+            root.join("crates/lt-core/Cargo.toml"),
+            format!(
+                "{}\n[features]\ndefault = [\"standard\"]\nstandard = [\"runtime\"]\nruntime = []\nextra = []\n\n\
+                 [[test]]\nname = \"odd\"\npath = \"checks/odd.rs\"\nrequired-features = [\"runtime\"]\n\n\
+                 [[test]]\nname = \"it\"\nrequired-features = [\"runtime\", \"extra\"]\n",
+                package("lt-core")
+            ),
+        )
+        .unwrap();
+        let workspace = Workspace::load(root).unwrap();
+        let tests = workspace.test_names("lt-core").unwrap().unwrap();
+        assert!(tests.contains("odd_path"));
+        assert!(!tests.contains("integration"));
     }
 
     #[test]

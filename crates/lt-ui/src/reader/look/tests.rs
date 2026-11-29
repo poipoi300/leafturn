@@ -17,7 +17,7 @@ use super::*;
 use crate::reader::{
     ReaderOptions,
     settings::SettingsModel,
-    tests::{listed, page},
+    tests::{indices, listed, page},
     theme::BUILT_IN_FILE,
     token_inspector::Region,
 };
@@ -330,7 +330,7 @@ fn the_layout_and_keymap_apply_only_while_opted_in_and_save_nothing() {
     edit(&mut app, "Look.ApplyKeymap", SettingValue::Bool(true));
     assert_eq!(q_runs(&window), Some(CommandId::FlipHorizontal));
     // The user's own changes stay on top of the pack's.
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         let mut mine = Overrides::new(Preset::default());
         mine.set(
             Slot {
@@ -340,12 +340,12 @@ fn the_layout_and_keymap_apply_only_while_opted_in_and_save_nothing() {
             vec![q()],
         );
         view.look.user_shortcuts = mine;
-        view.apply_shortcuts();
+        view.apply_shortcuts(window, cx);
     });
     assert_eq!(q_runs(&window), Some(CommandId::RotateRight));
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         view.look.user_shortcuts = Overrides::default();
-        view.apply_shortcuts();
+        view.apply_shortcuts(window, cx);
     });
     assert_eq!(q_runs(&window), Some(CommandId::FlipHorizontal));
     edit(&mut app, "Look.ApplyKeymap", SettingValue::Bool(false));
@@ -387,10 +387,10 @@ fn a_trigger_the_user_bound_leaves_every_pack_slot() {
         let both = layered(&pack, &user);
         assert_eq!(both.get(slot(pack_command)), Some(&[w][..]));
         assert_eq!(both.get(slot(user_command)), Some(&[q()][..]));
-        window.update(|view, _, _| {
+        window.update(|view, window, cx| {
             view.look.pack_shortcuts = Some(pack);
             view.look.user_shortcuts = user;
-            view.apply_shortcuts();
+            view.apply_shortcuts(window, cx);
             assert_eq!(view.look.keymap_note, None);
         });
         assert_eq!(q_runs(&window), Some(user_command));
@@ -478,7 +478,7 @@ fn a_keymap_the_reader_cannot_read_is_reported_and_the_users_stays() {
 
     // A keymap that names a slot its command lacks is refused when it is
     // built, and the user's keymap stays.
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         let mut wrong = Overrides::new(Preset::default());
         wrong.set(
             Slot {
@@ -488,17 +488,17 @@ fn a_keymap_the_reader_cannot_read_is_reported_and_the_users_stays() {
             vec![q()],
         );
         view.look.pack_shortcuts = Some(wrong);
-        view.apply_shortcuts();
+        view.apply_shortcuts(window, cx);
         let note = view.look.keymap_note.as_deref().unwrap();
         assert!(note.starts_with("keymap.toml: "), "{note}");
     });
     assert_ne!(q_runs(&window), Some(CommandId::FlipHorizontal));
     // A keymap that builds clears the note.
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         let mut right = Overrides::new(Preset::default());
         right.set(flip(), vec![q()]);
         view.look.pack_shortcuts = Some(right);
-        view.apply_shortcuts();
+        view.apply_shortcuts(window, cx);
         assert_eq!(view.look.keymap_note, None);
     });
     assert_eq!(q_runs(&window), Some(CommandId::FlipHorizontal));
@@ -541,4 +541,388 @@ fn a_layout_waits_for_the_book_to_have_a_page_list() {
     mine.set(flip(), vec![q()]);
     let keymap = Keymap::new(Preset::default(), &mine).unwrap();
     assert_eq!(user_overrides(&keymap).get(flip()), Some(&[q()][..]));
+}
+
+#[test]
+fn user_drag_gesture_tap_and_grid_overrides_layer_above_look_packs_and_survive_reader_init() {
+    use lt_input::{DragActionId, DragKey, DragKeymap, InputRouter, TapZone, TapZoneGrid};
+
+    let slot = |command| Slot {
+        command,
+        variant: 0,
+    };
+    let middle: DragKey = "MiddleButton".parse().unwrap();
+    let alt_middle: DragKey = "Alt+MiddleButton".parse().unwrap();
+    let pack_grid = TapZoneGrid::new(0.25, 0.5, None, false).unwrap();
+    let user_grid = TapZoneGrid::new(0.4, 0.6, None, true).unwrap();
+
+    let mut pack_overrides = Overrides::new(Preset::default());
+    pack_overrides.set_drag(DragActionId::Angle, middle);
+    pack_overrides.set_drag(DragActionId::Scale, alt_middle);
+    pack_overrides.set_gestures(
+        slot(CommandId::OpenBook),
+        vec!["DU".parse().unwrap(), "DR".parse().unwrap()],
+    );
+    pack_overrides.set_taps(
+        slot(CommandId::OpenBook),
+        vec![TapZone::Center, TapZone::R1],
+    );
+    pack_overrides.set_tap_grid(pack_grid);
+
+    let mut user = Overrides::new(Preset::default());
+    // MarqueeZoom comes after Angle in DragActionId::ALL, so layered must clear
+    // Angle's claimed MiddleButton from the pack.
+    user.set_drag(DragActionId::MarqueeZoom, middle);
+    user.set_gestures(slot(CommandId::FlipVertical), vec!["DU".parse().unwrap()]);
+    user.set_taps(slot(CommandId::FlipVertical), vec![TapZone::Center]);
+    user.set_tap_grid(user_grid);
+
+    let merged = layered(&pack_overrides, &user);
+    let drag_map = merged.drag_keymap();
+    assert_eq!(drag_map.resolve(middle), Some(DragActionId::MarqueeZoom));
+    assert_eq!(drag_map.resolve(alt_middle), Some(DragActionId::Scale));
+    let keymap = Keymap::new(merged.base, &merged).unwrap();
+    assert_eq!(
+        keymap.gesture(&"DU".parse().unwrap()).unwrap().slot.command,
+        CommandId::FlipVertical
+    );
+    assert_eq!(
+        keymap.gesture(&"DR".parse().unwrap()).unwrap().slot.command,
+        CommandId::OpenBook
+    );
+    assert_eq!(
+        keymap.tap(TapZone::Center).unwrap().slot.command,
+        CommandId::FlipVertical
+    );
+    assert_eq!(
+        keymap.tap(TapZone::R1).unwrap().slot.command,
+        CommandId::OpenBook
+    );
+    assert_eq!(keymap.tap_grid(), &user_grid);
+
+    // Without a user tap_grid override, the pack's tap_grid applies.
+    let mut no_user_grid = user.clone();
+    no_user_grid.reset_tap_grid();
+    assert_eq!(
+        layered(&pack_overrides, &no_user_grid).tap_grid(),
+        Some(pack_grid)
+    );
+
+    // ReaderView::with_options snapshots custom DragKeymap and TapZoneGrid from
+    // options.input so apply_shortcuts never loses test-configured routers,
+    // including an explicitly mirrored runtime TapZoneGrid.
+    let mirrored_grid = TapZoneGrid::new(0.3, 0.5, None, false).unwrap().mirrored();
+    assert!(mirrored_grid.is_mirrored());
+    assert_eq!(mirrored_grid.at(0.6, 0.2), TapZone::L1);
+    assert_eq!(mirrored_grid.at(0.8, 0.2), TapZone::R1);
+    let mut router =
+        InputRouter::new(lt_command::InputSettings::default(), &Overrides::default()).unwrap();
+    let custom_drags = DragKeymap::with_overrides([(DragActionId::Scale, middle)]);
+    router.set_drag_keymap(custom_drags.clone());
+    router.set_tap_grid(mirrored_grid);
+    let mut app = TestApp::new();
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Preserved".into(),
+            ReaderOptions {
+                input: router,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(5).unwrap(), listed(5))),
+            window,
+            cx,
+        )
+    });
+    app.run_until_parked();
+    window.update(|view, window, cx| view.apply_shortcuts(window, cx));
+    window.read(|view, _| {
+        assert_eq!(view.input().drag_keymap(), &custom_drags);
+        assert_eq!(view.input().tap_grid(), &mirrored_grid);
+        assert!(view.input().tap_grid().is_mirrored());
+        assert_eq!(view.input().tap_grid().at(0.6, 0.2), TapZone::L1);
+        assert_eq!(view.input().tap_grid().at(0.8, 0.2), TapZone::R1);
+    });
+}
+
+/// What a reader's keymap runs for `text`.
+fn runs(window: &TestAppWindow<ReaderView>, text: &str) -> Option<CommandId> {
+    let trigger: Trigger = text.parse().unwrap();
+    window.read(|view, _| {
+        view.input()
+            .keymap()
+            .lookup(&trigger)
+            .map(|binding| binding.slot.command)
+    })
+}
+
+/// Opens a reader whose look pack keymap, `pack`, has `user` on top.
+fn layer(app: &mut TestApp, pack: Overrides, user: Overrides) -> TestAppWindow<ReaderView> {
+    let mut window = open(app, LookSettings::default());
+    window.update(|view, window, cx| {
+        view.look.pack_shortcuts = Some(pack);
+        view.look.user_shortcuts = user;
+        view.apply_shortcuts(window, cx);
+        assert_eq!(view.look.keymap_note, None);
+    });
+    window
+}
+
+#[test]
+fn a_personal_key_survives_switching_to_a_scheme_that_gives_it_under_a_type_a_pack() {
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::{Resolution, ShortcutEditor, editor::first_slot};
+    let type_a = Preset::default();
+    let zoom = first_slot(CommandId::ZoomIn);
+    let wheel: Trigger = "Ctrl+WheelUp".parse().unwrap();
+    // The user adds Ctrl+WheelUp to zoom in, then switches to Modern, which
+    // binds it itself, so the editor no longer lists it as a change.
+    let mut editor = ShortcutEditor::new(&Overrides::new(type_a)).unwrap();
+    editor.bind(zoom, wheel, Resolution::Refuse).unwrap();
+    editor
+        .set_preset(Preset {
+            scheme: InputScheme::Modern,
+            order: PageReadOrder::RightToLeft,
+        })
+        .unwrap();
+    assert!(!editor.has_shortcut_changes());
+
+    let mut app = TestApp::new();
+    let window = layer(&mut app, Overrides::new(type_a), editor.overrides().clone());
+    assert_eq!(runs(&window, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+    // Modern's other keys come with it, and Type A's stay where Modern has
+    // nothing to say.
+    assert_eq!(runs(&window, "Space"), Some(CommandId::NextPage));
+    assert_eq!(runs(&window, "LeftClick"), Some(CommandId::NextPage));
+    assert_eq!(runs(&window, "H"), Some(CommandId::ToggleHistory));
+
+    // A key the pack's own keymap sets stays the pack's.
+    let mut pack = Overrides::new(type_a);
+    pack.set(
+        first_slot(CommandId::NextPage),
+        vec![Assignment {
+            trigger: "J".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    let window = layer(&mut app, pack, editor.overrides().clone());
+    assert_eq!(runs(&window, "J"), Some(CommandId::NextPage));
+    assert_eq!(runs(&window, "Space"), None);
+    assert_eq!(runs(&window, "Ctrl+WheelUp"), Some(CommandId::ZoomIn));
+
+    // A user who never left Type A gets the pack's scheme, whole.
+    let pack = Preset {
+        scheme: InputScheme::TypeB,
+        order: PageReadOrder::RightToLeft,
+    };
+    let window = layer(&mut app, Overrides::new(pack), Overrides::new(type_a));
+    assert_eq!(runs(&window, "WheelDown"), Some(CommandId::NextPage));
+    assert_eq!(runs(&window, "Ctrl+WheelUp"), None);
+}
+
+#[test]
+fn a_pack_binding_outranks_the_chosen_schemes_default_whatever_the_roster_order() {
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::editor::first_slot;
+    let key = |text: &str| Assignment {
+        trigger: text.parse().unwrap(),
+        argument: None,
+    };
+    // Vim gives H to the left turn, which comes before the history panel in
+    // the roster, and the pack gives H and F9 to the history panel.
+    let mut pack = Overrides::new(Preset::default());
+    pack.set(
+        first_slot(CommandId::ToggleHistory),
+        vec![key("H"), key("F9")],
+    );
+    let vim = Preset {
+        scheme: InputScheme::Vim,
+        order: PageReadOrder::RightToLeft,
+    };
+    let mut app = TestApp::new();
+    let window = layer(&mut app, pack.clone(), Overrides::new(vim));
+    assert_eq!(runs(&window, "H"), Some(CommandId::ToggleHistory));
+    assert_eq!(runs(&window, "F9"), Some(CommandId::ToggleHistory));
+    // The scheme's other keys are in force, and the reader's preset is the
+    // scheme's, in the pack's reading order.
+    assert_eq!(runs(&window, "L"), Some(CommandId::PageRight));
+    assert_eq!(runs(&window, "Left"), Some(CommandId::PageLeft));
+    assert_eq!(runs(&window, "Ctrl+H"), None);
+    window.read(|view, _| assert_eq!(view.input().settings().preset, vim));
+
+    // A pack of another scheme and order: the order is the pack's, the
+    // scheme the user's, and the pack's own entry still wins.
+    let mut pack = Overrides::new(Preset {
+        scheme: InputScheme::TypeB,
+        order: PageReadOrder::LeftToRight,
+    });
+    pack.set(first_slot(CommandId::ToggleHistory), vec![key("H")]);
+    let mpv = Preset {
+        scheme: InputScheme::Mpv,
+        order: PageReadOrder::RightToLeft,
+    };
+    let window = layer(&mut app, pack, Overrides::new(mpv));
+    window.read(|view, _| {
+        assert_eq!(
+            view.input().settings().preset,
+            Preset {
+                scheme: InputScheme::Mpv,
+                order: PageReadOrder::LeftToRight,
+            }
+        );
+    });
+    assert_eq!(runs(&window, "H"), Some(CommandId::ToggleHistory));
+    assert_eq!(runs(&window, "Backspace"), Some(CommandId::ResetView));
+}
+
+#[test]
+fn an_unbound_shift_arrow_stays_unbound_under_a_type_a_pack() {
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::{ShortcutEditor, editor::first_slot};
+    for scheme in [InputScheme::Modern, InputScheme::Mpv] {
+        let preset = Preset {
+            scheme,
+            order: PageReadOrder::RightToLeft,
+        };
+        let mut editor = ShortcutEditor::new(&Overrides::new(preset)).unwrap();
+        editor
+            .unbind(
+                first_slot(CommandId::NextOnePage),
+                "Shift+Left".parse().unwrap(),
+            )
+            .unwrap();
+        let mut app = TestApp::new();
+        let mut window = layer(
+            &mut app,
+            Overrides::new(Preset::default()),
+            editor.overrides().clone(),
+        );
+        window.read(|view, _| assert_eq!(view.input().settings().preset.scheme, scheme));
+        let before = window.read(|view, _| indices(view));
+        window.simulate_keystroke("shift-left");
+        app.run_until_parked();
+        assert_eq!(window.read(|view, _| indices(view)), before, "{scheme:?}");
+        // Its partner is still the keymap's.
+        window.simulate_keystroke("shift-right");
+        app.run_until_parked();
+        assert_eq!(window.read(|view, _| indices(view)), before, "{scheme:?}");
+        assert_eq!(
+            runs(&window, "Shift+Right"),
+            Some(CommandId::PreviousOnePage)
+        );
+    }
+}
+
+#[test]
+fn two_pack_entries_keep_their_order_when_a_scheme_makes_one_equal_to_its_keys() {
+    use lt_command::{InputScheme, PageReadOrder};
+    use lt_input::editor::first_slot;
+    let key = |text: &str| Assignment {
+        trigger: text.parse().unwrap(),
+        argument: None,
+    };
+    // Both entries list H. Under Type A the left turn comes first in the
+    // roster and keeps it, and Vim's own keys for it are the same list.
+    let mut pack = Overrides::new(Preset::default());
+    pack.set(first_slot(CommandId::PageLeft), vec![key("Left"), key("H")]);
+    pack.set(
+        first_slot(CommandId::ToggleHistory),
+        vec![key("H"), key("F9")],
+    );
+    let mut app = TestApp::new();
+    let type_a = layer(&mut app, pack.clone(), Overrides::new(Preset::default()));
+    assert_eq!(runs(&type_a, "H"), Some(CommandId::PageLeft));
+    let vim = Preset {
+        scheme: InputScheme::Vim,
+        order: PageReadOrder::RightToLeft,
+    };
+    let vim = layer(&mut app, pack, Overrides::new(vim));
+    assert_eq!(runs(&vim, "H"), Some(CommandId::PageLeft));
+    assert_eq!(runs(&vim, "F9"), Some(CommandId::ToggleHistory));
+}
+
+#[test]
+fn custom_reader_input_with_different_trigger_precedence_is_not_replaced_by_saved_overrides() {
+    use lt_command::{InputScheme, InputSettings, PageReadOrder};
+    use lt_input::{InputRouter, ShortcutEditor, editor::first_slot};
+
+    let key = |text: &str| Assignment {
+        trigger: text.parse().unwrap(),
+        argument: None,
+    };
+    let vim = Preset {
+        scheme: InputScheme::Vim,
+        order: PageReadOrder::RightToLeft,
+    };
+    let page_left = first_slot(CommandId::PageLeft);
+    let history = first_slot(CommandId::ToggleHistory);
+
+    // The saved model explicitly lists both slots, so PageLeft wins H in
+    // roster order.
+    let mut saved = Overrides::new(vim);
+    saved.set(page_left, vec![key("Left"), key("H")]);
+    saved.set(history, vec![key("H"), key("F9")]);
+
+    // A custom reader input leaves PageLeft implicit and overrides only
+    // History, so every slot's assignment list matches `saved`, yet History
+    // wins H.
+    let mut custom = Overrides::new(vim);
+    custom.set(history, vec![key("H"), key("F9")]);
+
+    let folder = tempfile::tempdir().unwrap();
+    pack(folder.path());
+    let look = LookSettings {
+        pack: Some(folder.path().to_path_buf()),
+        opt_in: OptIn {
+            keymap: true,
+            layout: false,
+        },
+        ..LookSettings::default()
+    };
+    let mut app = TestApp::new();
+    let settings = NativeSettings {
+        look: look.clone(),
+        ..NativeSettings::default()
+    };
+    let model = app.update(|cx| SettingsModel::install(settings, None, cx));
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            model.use_keymap(ShortcutEditor::new(&saved).unwrap(), None, cx);
+        });
+    });
+
+    let router = InputRouter::new(
+        InputSettings {
+            preset: vim,
+            ..InputSettings::default()
+        },
+        &custom,
+    )
+    .unwrap();
+    assert_eq!(
+        router
+            .keymap()
+            .lookup(&"H".parse().unwrap())
+            .map(|b| b.slot.command),
+        Some(CommandId::ToggleHistory)
+    );
+
+    let book = listed(20);
+    let reader = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Custom".into(),
+            ReaderOptions {
+                look,
+                input: router,
+                ..ReaderOptions::default()
+            },
+            move || Ok((NonZeroUsize::new(20).unwrap(), book)),
+            window,
+            cx,
+        )
+    });
+    app.run_until_parked();
+    // Even after the look pack loads and re-layers `user_shortcuts`, the
+    // reader kept its custom History precedence rather than adopting `saved`.
+    assert_eq!(runs(&reader, "H"), Some(CommandId::ToggleHistory));
+    assert_eq!(runs(&reader, "F9"), Some(CommandId::ToggleHistory));
 }

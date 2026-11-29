@@ -4,70 +4,12 @@
 //! commit 686a433), with Luau's `--` in place of `//`.
 
 use std::collections::BTreeSet;
-use std::fmt;
 
-use lt_command::{LegacyResolution, ScriptEvent, ScriptReference, resolve_neeview};
+use lt_command::ScriptEvent;
 use sha2::{Digest, Sha256};
 
-/// Largest script source the host compiles, in bytes.
-pub const MAX_SOURCE_BYTES: usize = 1 << 20;
-
-/// An effect a script may have beyond reading its snapshot. A script
-/// declares each one in its header, and its review allows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Grant {
-    /// Change settings through `nv.Config`.
-    Config,
-    /// Queue reader commands through `nv.Command`.
-    Command,
-    /// Show on-screen messages and toasts.
-    Message,
-}
-
-impl Grant {
-    /// Every grant.
-    pub const ALL: [Self; 3] = [Self::Config, Self::Command, Self::Message];
-
-    /// The spelling a header declares and a review shows.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Config => "config",
-            Self::Command => "command",
-            Self::Message => "message",
-        }
-    }
-
-    /// Reads a declared spelling.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|grant| grant.name() == name)
-    }
-}
-
-impl fmt::Display for Grant {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
-    }
-}
-
-/// What starts a script run.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Trigger {
-    /// One of NeeView's five events. The script handling it is the file
-    /// named after the event, such as `OnPageChanged`.
-    Event(ScriptEvent),
-    /// The script's own `Script_<stem>` command, run from a binding.
-    Command(String),
-}
-
-impl Trigger {
-    /// The stem of the script file this trigger runs.
-    pub fn stem(&self) -> &str {
-        match self {
-            Self::Event(event) => event.stem(),
-            Self::Command(stem) => stem,
-        }
-    }
-}
+use crate::metadata::script_event;
+use crate::{Grant, MAX_SOURCE_BYTES};
 
 /// Metadata from a script's leading comment block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -117,19 +59,21 @@ impl Script {
     /// Luau does not parse, is not part of the text. The source must
     /// compile; it is compiled again, from this text, for every run.
     pub fn new(stem: impl Into<String>, source: impl Into<String>) -> Result<Self, LoadError> {
-        let stem = stem.into();
-        let mut source = source.into();
+        let script = Self::prepare(stem.into(), source.into())?;
+        script.check_syntax().map_err(LoadError::Syntax)?;
+        Ok(script)
+    }
+
+    pub(crate) fn prepare(stem: String, mut source: String) -> Result<Self, LoadError> {
         if source.starts_with('\u{feff}') {
             source.drain(..'\u{feff}'.len_utf8());
         }
-        let name = format!("Script_{stem}");
-        let event = match resolve_neeview(&name) {
-            Ok(LegacyResolution::Script(ScriptReference {
-                stem: parsed,
-                event,
-                clone: None,
-            })) if parsed == stem => event,
-            _ => return Err(LoadError::InvalidStem(stem)),
+        Self::from_text(stem, source)
+    }
+
+    pub(crate) fn from_text(stem: String, source: String) -> Result<Self, LoadError> {
+        let Ok(event) = script_event(&stem) else {
+            return Err(LoadError::InvalidStem(stem));
         };
         if source.len() > MAX_SOURCE_BYTES {
             return Err(LoadError::TooLarge(source.len()));
@@ -142,9 +86,6 @@ impl Script {
             )));
         }
         let header = parse_header(&source)?;
-        crate::runtime::compiler()
-            .compile(&source)
-            .map_err(|error| LoadError::Syntax(error.to_string()))?;
         let digest = Sha256::digest(source.as_bytes()).into();
         Ok(Self {
             stem,
@@ -153,6 +94,18 @@ impl Script {
             header,
             digest,
         })
+    }
+
+    pub(crate) fn check_syntax(&self) -> Result<(), String> {
+        crate::runtime::compiler()
+            .compile(&self.source)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) const fn digest(&self) -> [u8; 32] {
+        self.digest
     }
 
     /// The file stem, which names the script's command.
@@ -290,6 +243,7 @@ fn header_tag(comment: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Trigger;
 
     fn grants(list: &[Grant]) -> BTreeSet<Grant> {
         list.iter().copied().collect()

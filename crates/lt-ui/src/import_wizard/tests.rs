@@ -97,6 +97,72 @@ fn open_wizard(
 }
 
 #[test]
+fn legacy_script_guidance_is_visible_with_omission_details_on_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let scripts = source.join("Scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    let settings_path = source.join("UserSetting.json");
+    let settings = r#"{
+        "Format": "NeeView/46.3.0",
+        "Commands": { "Script_OnPageChanged": { "Marker\n\u202e": "sample" } }
+    }"#;
+    fs::write(&settings_path, settings).unwrap();
+    let script = format!(
+        "// Synthetic\nnv.Args[nv.ShowMessage('PRIVATE_MESSAGE')]\nnv.MoveFile(a, b)\n\
+         nv.Config.View[lookup('PRIVATE_INDEX')] = 1\n{}",
+        "nv.Book.Path\n".repeat(190)
+    );
+    let path = scripts.join("OnPageChanged.nvjs");
+    fs::write(&path, &script).unwrap();
+    fs::write(scripts.join("TooBig.nvjs"), vec![b' '; (1 << 20) + 1]).unwrap();
+    fs::write(scripts.join("...nvjs"), "").unwrap();
+    for index in 1..30 {
+        fs::write(scripts.join(format!("Z{index:02}.nvjs")), "").unwrap();
+    }
+    let target = dir.path().join("profile");
+    let mut app = TestApp::new();
+    let (mut window, _) = open_wizard(&mut app, ProfileTarget::single(&target));
+    window.update(|view, window, cx| {
+        view.begin(window, cx);
+        view.set_source(source.to_str().unwrap(), window, cx);
+        view.preview(window, cx).unwrap();
+    });
+    window.draw();
+    window.update(|view, window, _| {
+        assert_eq!(view.step(), WizardStep::Review);
+        let painted = texts(window);
+        for expected in [
+            "Legacy script porting guidance",
+            "Scripts/OnPageChanged.nvjs",
+            "the OnPageChanged event",
+            "line 2: nv.ShowMessage -> nv.ShowMessage [message]",
+            "line 3: nv.MoveFile -> no replacement",
+            "files grant",
+            "grants for a port: message",
+            "line 4: nv.Config.View[…] -> no replacement [config]",
+            "Scripts/...nvjs: rename needed",
+            "Rename the Luau port",
+            "170 findings not listed",
+            "8 scripts not listed",
+            "Analysis omitted: decoded script is too large",
+            r"Commands.Script_OnPageChanged.Marker\n\u{202e}",
+        ] {
+            assert!(
+                painted.iter().any(|item| item.text().contains(expected)),
+                "{expected}"
+            );
+        }
+        assert!(!painted.iter().any(|item| item.text().contains("PRIVATE_")));
+        assert!(!painted.iter().any(|item| item.text().contains('\u{202e}')));
+        assert!(!painted.iter().any(|item| item.text().contains("Z22.nvjs")));
+    });
+    assert!(!target.exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), script);
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), settings);
+}
+
+#[test]
 fn wizard_walks_welcome_source_mapping_review_apply_and_idempotent_rerun() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("neeview-source");
@@ -189,6 +255,7 @@ fn wizard_walks_welcome_source_mapping_review_apply_and_idempotent_rerun() {
             .expect("apply report recorded");
         assert!(!report.is_noop());
         assert!(report.settings_written);
+        assert!(report.workspace_written);
         assert!(report.catalog_written);
     });
     assert_eq!(events.borrow().len(), 1);
@@ -214,7 +281,7 @@ fn wizard_walks_welcome_source_mapping_review_apply_and_idempotent_rerun() {
     second_window.draw();
     assert!(matches!(
         &second_events.borrow()[0],
-        ImportWizardEvent::Completed(report) if report.is_noop()
+        ImportWizardEvent::Completed(report) if report.is_noop() && !report.workspace_written
     ));
 }
 

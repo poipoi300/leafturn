@@ -3444,7 +3444,7 @@ mod viewport {
             scale: 1.0,
         });
         let place = |transforms: &mut Transforms| {
-            transforms.place(canvas.center(), 0.0, canvas, [fit, None]);
+            transforms.place(canvas.center(), 0.0, canvas, 1.0, [fit, None]);
         };
         place(&mut transforms);
         assert!(transforms.geometry.is_some());
@@ -6555,15 +6555,15 @@ fn the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling() {
     assert_eq!(angle(&window), 0.0);
     // A bracket alone is Rotate left and right, run by the keymap, so the
     // quarter turn leaves it alone.
-    window.update(|view, _, cx| {
-        assert!(!view.transform_key("[", false, cx));
-        assert!(!view.transform_key("]", false, cx));
+    window.update(|view, window, cx| {
+        assert!(!view.transform_key("[", false, window, cx));
+        assert!(!view.transform_key("]", false, window, cx));
     });
-    window.update(|view, _, cx| {
+    window.update(|view, window, cx| {
         view.transforms.preferences.rotate_stretch_enabled = true;
-        assert!(view.transform_key("{", false, cx));
+        assert!(view.transform_key("{", false, window, cx));
         assert!(view.sizing.refit_requested);
         view.transforms.centres = None;
-        assert!(!view.transform_key("{", false, cx));
+        assert!(!view.transform_key("{", false, window, cx));
     });
 }

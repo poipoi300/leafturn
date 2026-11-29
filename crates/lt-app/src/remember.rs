@@ -3,7 +3,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use lt_catalog::{
@@ -124,6 +124,69 @@ impl Library {
         if let Err(error) = self.journal.handle().flush() {
             eprintln!("Could not save the reading position — {error}");
         }
+    }
+}
+
+/// What a window has told the journal of its book.
+#[derive(Default)]
+struct Reports {
+    /// The latest reading, as it was reported.
+    last: Option<Reading>,
+    /// The base scale a drag settled on, which later readings carry.
+    base_scale: Option<f64>,
+}
+
+/// How a window reports its book to the journal. The loader reports each
+/// frame that settles, and the reader a base scale a drag settled on, from
+/// another thread. Both go through here under one lock, so the journal hears
+/// them in the order they happened, and a frame the loader settled before it
+/// heard of the base scale cannot take the setting back.
+#[derive(Clone)]
+pub(super) struct BookJournal {
+    journal: JournalHandle,
+    reports: Arc<Mutex<Reports>>,
+}
+
+impl BookJournal {
+    pub fn new(journal: JournalHandle) -> Self {
+        Self {
+            journal,
+            reports: Arc::default(),
+        }
+    }
+
+    /// Reports where reading stands, with the base scale the reader settled
+    /// on, if it has.
+    pub fn record(&self, mut reading: Reading) {
+        let mut reports = self.lock();
+        if let Some(base_scale) = reports.base_scale {
+            reading.setting.base_scale = base_scale;
+        }
+        reports.last = Some(reading.clone());
+        self.journal.record(reading);
+    }
+
+    /// The base scale a drag settled on. The book is remembered with it from
+    /// here on, and the reading it last reported is reported again with it, so
+    /// a book reopened before the loader hears of it recalls it too.
+    pub fn set_base_scale(&self, base_scale: f64) {
+        let mut reports = self.lock();
+        reports.base_scale = Some(base_scale);
+        if let Some(last) = reports.last.as_mut() {
+            last.setting.base_scale = base_scale;
+            self.journal.record(last.clone());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn last_reading(&self) -> Option<Reading> {
+        self.lock().last.clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Reports> {
+        self.reports
+            .lock()
+            .expect("the report lock is never held across a panic")
     }
 }
 

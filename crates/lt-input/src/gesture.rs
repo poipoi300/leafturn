@@ -10,7 +10,9 @@
 
 use std::{cmp::Ordering, fmt, str::FromStr};
 
-use crate::mouse::Point;
+use lt_command::CommandId;
+
+use crate::{mouse::Point, tap_grid::TapZoneGrid};
 
 /// One stroke of a mouse gesture: NeeView's `MouseDirection`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -74,7 +76,7 @@ pub struct Gesture {
     len: u8,
 }
 
-/// Why text is not a mouse gesture.
+/// Why text is not a mouse gesture, or why a gesture cannot be drawn.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum GestureError {
     /// No stroke at all.
@@ -86,6 +88,16 @@ pub enum GestureError {
     /// More strokes than [`MAX_STROKES`].
     #[error("a mouse gesture holds at most {MAX_STROKES} strokes")]
     TooLong,
+    /// The same directional stroke twice in a row, which pointer motion merges
+    /// into one stroke.
+    #[error("a mouse gesture cannot repeat {0} twice in a row")]
+    RepeatedStroke(char),
+    /// A click stroke without a directional stroke before it.
+    #[error("a mouse gesture cannot start with C; draw a direction first")]
+    LeadingClick,
+    /// A stroke after `C`, which submits the gesture as soon as it is clicked.
+    #[error("a mouse gesture ends on C and cannot continue after it")]
+    StrokeAfterClick,
 }
 
 impl Gesture {
@@ -107,6 +119,34 @@ impl Gesture {
             strokes: array,
             len: u8::try_from(strokes.len()).expect("at most sixteen strokes"),
         })
+    }
+
+    /// Checks that a binding can actually be drawn in the reader: it starts
+    /// with a directional stroke, never repeats the same stroke twice in a
+    /// row, and uses `C` at most once, as the final stroke.
+    ///
+    /// # Errors
+    ///
+    /// Says why the gesture cannot be drawn.
+    pub fn bindable(self) -> Result<Self, GestureError> {
+        let strokes = self.strokes();
+        if strokes.first() == Some(&Stroke::Click) {
+            return Err(GestureError::LeadingClick);
+        }
+        if strokes[..strokes.len().saturating_sub(1)].contains(&Stroke::Click) {
+            return Err(GestureError::StrokeAfterClick);
+        }
+        if let Some(pair) = strokes.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(GestureError::RepeatedStroke(pair[0].letter()));
+        }
+        Ok(self)
+    }
+
+    /// Whether pointer movement and a secondary-button click can draw this
+    /// gesture in the reader.
+    #[must_use]
+    pub fn is_drawable(&self) -> bool {
+        self.bindable().is_ok()
     }
 
     /// The strokes, first drawn first.
@@ -234,6 +274,12 @@ impl GestureBuilder {
         self.strokes.is_empty()
     }
 
+    /// The strokes drawn so far, first drawn first.
+    #[must_use]
+    pub fn strokes(&self) -> &[Stroke] {
+        &self.strokes
+    }
+
     /// The gesture drawn so far, if a stroke was. Strokes past
     /// [`MAX_STROKES`] are not part of it.
     #[must_use]
@@ -245,6 +291,49 @@ impl GestureBuilder {
 /// The angle in degrees between a unit vector and a move, either way round.
 fn angle((x, y): (f64, f64), (dx, dy): (f64, f64)) -> f64 {
     (x * dy - y * dx).atan2(x * dx + y * dy).to_degrees().abs()
+}
+
+/// One stroke that can follow the strokes of a gesture in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GestureNext {
+    /// The stroke.
+    pub stroke: Stroke,
+    /// The command the gesture runs if it ends with this stroke, after the
+    /// reading-order reversal. `None` when only longer gestures go on from it.
+    pub command: Option<CommandId>,
+    /// How many longer bound gestures go on from it.
+    pub longer: usize,
+}
+
+/// What a mouse gesture in progress would do, for the live gesture overlay.
+///
+/// The router builds it from the keymap and the book's reading order alone,
+/// so replaying the same events always gives the same states. Nothing here
+/// changes the router.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GestureHudState {
+    /// The strokes drawn so far, first drawn first. Empty between the press
+    /// and the first stroke.
+    pub strokes: Vec<Stroke>,
+    /// The command the gesture would run if the button came up now, after the
+    /// reading-order reversal.
+    pub exact: Option<CommandId>,
+    /// The strokes that can follow, in [`Stroke`] order.
+    pub next: Vec<GestureNext>,
+}
+
+impl GestureHudState {
+    /// The strokes as NeeView shows them: `↑↓`.
+    #[must_use]
+    pub fn symbols(&self) -> String {
+        self.strokes.iter().map(|stroke| stroke.symbol()).collect()
+    }
+
+    /// The strokes as NeeView stores them: `UD`.
+    #[must_use]
+    pub fn letters(&self) -> String {
+        self.strokes.iter().map(|stroke| stroke.letter()).collect()
+    }
 }
 
 /// One of NeeView's touch areas (`TouchArea`).
@@ -297,17 +386,23 @@ impl TapZone {
 
     /// The zone a touch at `x` and `y`, as fractions of the view's width and
     /// height, lands in. The centre zone takes precedence over the quarter it
-    /// overlaps, as `TouchAreaExtensions.GetTouchArea` decides.
+    /// overlaps, as `TouchAreaExtensions.GetTouchArea` decides. This is
+    /// [`TapZoneGrid::neeview`]'s answer.
     #[must_use]
     pub fn at(x: f64, y: f64) -> Self {
-        if 0.33 < x && x < 0.66 && y < 0.75 {
-            return Self::Center;
-        }
-        match (x < 0.5, y < 0.5) {
-            (true, true) => Self::L1,
-            (true, false) => Self::L2,
-            (false, true) => Self::R1,
-            (false, false) => Self::R2,
+        TapZoneGrid::neeview().at(x, y)
+    }
+
+    /// The zone on the other side of the screen, in the same row. The centre
+    /// has no other side.
+    #[must_use]
+    pub const fn mirrored(self) -> Self {
+        match self {
+            Self::L1 => Self::R1,
+            Self::L2 => Self::R2,
+            Self::R1 => Self::L1,
+            Self::R2 => Self::L2,
+            Self::Center => Self::Center,
         }
     }
 }
@@ -353,10 +448,35 @@ mod tests {
             Err(GestureError::TooLong)
         );
         assert!("U".repeat(MAX_STROKES).parse::<Gesture>().is_ok());
+        for valid in ["U", "D", "L", "R", "UD", "UL", "RL", "UC", "RLC", "UDLRC"] {
+            let parsed = gesture(valid);
+            assert!(parsed.is_drawable(), "{valid}");
+            assert_eq!(parsed.bindable(), Ok(parsed), "{valid}");
+        }
+        for (invalid, expected) in [
+            ("C", GestureError::LeadingClick),
+            ("CU", GestureError::LeadingClick),
+            ("CC", GestureError::LeadingClick),
+            ("UCD", GestureError::StrokeAfterClick),
+            ("UCC", GestureError::StrokeAfterClick),
+            ("RLCU", GestureError::StrokeAfterClick),
+            ("UU", GestureError::RepeatedStroke('U')),
+            ("DD", GestureError::RepeatedStroke('D')),
+            ("LL", GestureError::RepeatedStroke('L')),
+            ("RR", GestureError::RepeatedStroke('R')),
+            ("ULRR", GestureError::RepeatedStroke('R')),
+        ] {
+            let parsed = gesture(invalid);
+            assert!(!parsed.is_drawable(), "{invalid}");
+            assert_eq!(parsed.bindable(), Err(expected), "{invalid}");
+        }
         for error in [
             GestureError::Empty,
             GestureError::Stroke('x'),
             GestureError::TooLong,
+            GestureError::RepeatedStroke('U'),
+            GestureError::LeadingClick,
+            GestureError::StrokeAfterClick,
         ] {
             assert!(!error.to_string().is_empty());
         }

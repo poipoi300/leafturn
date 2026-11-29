@@ -9,8 +9,8 @@ use lt_command::{
 };
 use lt_core::book_setting::ReadOrder;
 use lt_input::{
-    Assignment, Chord, Context, InputRouter, Modifiers, Outcome, Overrides, Scene, Slot, Trigger,
-    mouse::Point, trigger::Button,
+    Assignment, Chord, Context, DragActionId, InputRouter, Modifiers, Outcome, Overrides, Scene,
+    Slot, Trigger, mouse::Point, trigger::Button,
 };
 
 const RTL: ReadOrder = ReadOrder::RightToLeft;
@@ -54,6 +54,23 @@ fn chord(text: &str) -> Chord {
 
 fn none() -> Modifiers {
     Modifiers::default()
+}
+
+/// A pointer move, and the pan the default move drag makes of it, if any.
+/// Whatever else the move produced is dropped.
+fn drag_pan(
+    input: &mut InputRouter,
+    context: Context,
+    at: Point,
+    modifiers: Modifiers,
+    pressed: Option<Button>,
+) -> Option<Point> {
+    input.pointer_moved(context, at, modifiers, pressed);
+    input
+        .take_drag_events()
+        .into_iter()
+        .find(|event| event.action == DragActionId::Move && event.continues())
+        .map(|event| event.delta)
 }
 
 fn run(outcome: Outcome) -> (CommandId, Option<Argument>, u32) {
@@ -508,7 +525,7 @@ fn wheel_turns_respect_axis_reverse_limits_and_focused_text() {
     input.press(at, Button::Left, ORIGIN, none(), 1);
     let far = Point { x: 80.0, y: 50.0 };
     assert_eq!(
-        input.moved(at.context, far, none(), Some(Button::Left)),
+        drag_pan(&mut input, at.context, far, none(), Some(Button::Left)),
         Some(Point { x: 30.0, y: 0.0 })
     );
     assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
@@ -702,15 +719,21 @@ fn drag_pan_replays_only_for_the_plain_left_button_in_the_viewer() {
 
     input.press(at, Button::Left, origin, none(), 1);
     assert_eq!(
-        input.moved(at.context, threshold, none(), Some(Button::Left)),
+        drag_pan(
+            &mut input,
+            at.context,
+            threshold,
+            none(),
+            Some(Button::Left)
+        ),
         None
     );
     assert_eq!(
-        input.moved(at.context, first, none(), Some(Button::Left)),
+        drag_pan(&mut input, at.context, first, none(), Some(Button::Left)),
         Some(first)
     );
     assert_eq!(
-        input.moved(at.context, second, none(), Some(Button::Left)),
+        drag_pan(&mut input, at.context, second, none(), Some(Button::Left)),
         Some(Point { x: -2.0, y: -1.0 }),
     );
     assert_eq!(
@@ -718,7 +741,7 @@ fn drag_pan_replays_only_for_the_plain_left_button_in_the_viewer() {
         CommandId::CycleStretch
     );
     assert_eq!(
-        input.moved(at.context, first, none(), Some(Button::Left)),
+        drag_pan(&mut input, at.context, first, none(), Some(Button::Left)),
         None
     );
     assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
@@ -726,13 +749,13 @@ fn drag_pan_replays_only_for_the_plain_left_button_in_the_viewer() {
     // Replacing a frame ends a drag while keeping the button held.
     input.press(at, Button::Left, origin, none(), 1);
     assert_eq!(
-        input.moved(at.context, first, none(), Some(Button::Left)),
+        drag_pan(&mut input, at.context, first, none(), Some(Button::Left)),
         Some(first)
     );
     input.cancel_drag();
     assert!(input.held().contains(Button::Left));
     assert_eq!(
-        input.moved(at.context, second, none(), Some(Button::Left)),
+        drag_pan(&mut input, at.context, second, none(), Some(Button::Left)),
         None
     );
     assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
@@ -748,9 +771,19 @@ fn drag_pan_replays_only_for_the_plain_left_button_in_the_viewer() {
         if other_held {
             input.press(at, Button::Right, origin, none(), 1);
         }
-        assert_eq!(input.moved(context, first, modifiers, pressed), None);
         assert_eq!(
-            input.moved(at.context, second, none(), Some(Button::Left)),
+            drag_pan(&mut input, context, first, modifiers, pressed),
+            None
+        );
+        // The same modifiers keep the same action, which is not a pan.
+        assert_eq!(
+            drag_pan(
+                &mut input,
+                at.context,
+                second,
+                modifiers,
+                Some(Button::Left)
+            ),
             None
         );
         assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
@@ -759,7 +792,7 @@ fn drag_pan_replays_only_for_the_plain_left_button_in_the_viewer() {
 
     input.press(at, Button::Right, origin, none(), 1);
     assert_eq!(
-        input.moved(at.context, first, none(), Some(Button::Right)),
+        drag_pan(&mut input, at.context, first, none(), Some(Button::Right)),
         None
     );
     assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
@@ -776,7 +809,7 @@ fn a_move_with_no_button_ends_a_stale_press_and_preserves_a_waiting_key_sequence
     ));
     let pending = input.pending();
 
-    assert_eq!(input.moved(at.context, ORIGIN, none(), None), None);
+    assert_eq!(drag_pan(&mut input, at.context, ORIGIN, none(), None), None);
     assert_eq!(input.pending(), pending);
     assert!(
         input.held().is_empty(),
@@ -798,7 +831,8 @@ fn a_live_right_drag_uses_the_gesture_threshold_and_preset_reversal() {
     let mut input = router(Preset::default());
     for (distance, expected) in [(5.0, Some(CommandId::PreviousPage)), (29.0, None)] {
         input.press(at, Button::Right, ORIGIN, none(), 1);
-        input.moved(
+        drag_pan(
+            &mut input,
             at.context,
             Point {
                 x: ORIGIN.x - distance,
@@ -824,7 +858,8 @@ fn a_live_right_drag_uses_the_gesture_threshold_and_preset_reversal() {
         let at = scene(book, 0);
         input.press(at, Button::Right, ORIGIN, none(), 1);
         for distance in [18.0, 30.0, 60.0] {
-            input.moved(
+            drag_pan(
+                &mut input,
                 at.context,
                 Point {
                     x: ORIGIN.x - distance,
@@ -849,7 +884,13 @@ fn draw_left(input: &mut InputRouter, scene: Scene) {
         Outcome::Unbound
     );
     assert_eq!(
-        input.moved(scene.context, LEFT_STROKE_END, none(), Some(Button::Right)),
+        drag_pan(
+            input,
+            scene.context,
+            LEFT_STROKE_END,
+            none(),
+            Some(Button::Right)
+        ),
         None
     );
 }
@@ -884,7 +925,7 @@ fn a_press_inside_a_drawn_gesture_finishes_it_and_spends_both_releases() {
         );
         // LC has no preset binding, and a middle press cancels L outright.
         assert_eq!(input.release(at, button, none()), Outcome::Unbound);
-        input.moved(at.context, ORIGIN, none(), Some(Button::Right));
+        drag_pan(&mut input, at.context, ORIGIN, none(), Some(Button::Right));
         assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
     }
     assert!(input.held().is_empty());
@@ -897,7 +938,7 @@ fn only_a_bound_wheel_turn_spends_a_drawn_gesture() {
     draw_left(&mut input, at);
     assert_eq!(run(input.wheel(at, none(), false, NOTCH / 2.0)).2, 0);
     assert!(input.held().contains(Button::Right));
-    input.moved(at.context, ORIGIN, none(), Some(Button::Right));
+    drag_pan(&mut input, at.context, ORIGIN, none(), Some(Button::Right));
     assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
 
     draw_left(&mut input, at);
@@ -920,7 +961,8 @@ fn a_modified_drag_cannot_supply_a_later_unmodified_stroke() {
     let mut input = InputRouter::new(InputSettings::default(), &overrides).unwrap();
 
     input.press(at, Button::Right, ORIGIN, none(), 1);
-    input.moved(
+    drag_pan(
+        &mut input,
         at.context,
         Point {
             x: ORIGIN.x + 100.0,
@@ -929,7 +971,8 @@ fn a_modified_drag_cannot_supply_a_later_unmodified_stroke() {
         ctrl,
         Some(Button::Right),
     );
-    input.moved(
+    drag_pan(
+        &mut input,
         at.context,
         Point {
             x: ORIGIN.x + 99.0,
@@ -941,7 +984,8 @@ fn a_modified_drag_cannot_supply_a_later_unmodified_stroke() {
     assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
 
     input.press(at, Button::Right, ORIGIN, none(), 1);
-    input.moved(
+    drag_pan(
+        &mut input,
         at.context,
         Point {
             x: ORIGIN.x + 4.0,
@@ -995,7 +1039,7 @@ fn a_drag_without_a_stroke_or_a_scope_change_cannot_rearm_a_click_chord() {
     ] {
         for count in [1, 2] {
             input.press(at, Button::Right, ORIGIN, none(), 1);
-            input.moved(at.context, end, none(), Some(Button::Right));
+            drag_pan(&mut input, at.context, end, none(), Some(Button::Right));
             assert!(input.captures_mouse_press());
             assert_eq!(
                 input.press(second_press, Button::Left, end, none(), count),
@@ -1015,6 +1059,30 @@ fn a_drag_without_a_stroke_or_a_scope_change_cannot_rearm_a_click_chord() {
 }
 
 #[test]
+fn a_right_then_left_click_with_no_drag_still_runs_its_click_chord() {
+    // The default window move is the same two buttons, but it needs a drag:
+    // a press and release in place is still `RightButton+LeftClick`.
+    let at = scene(RTL, 0);
+    let mut overrides = Overrides::default();
+    overrides.set(
+        slot(CommandId::BookmarkToggle),
+        vec![bind("RightButton+LeftClick", None)],
+    );
+    let mut input = InputRouter::new(InputSettings::default(), &overrides).unwrap();
+    input.press(at, Button::Right, ORIGIN, none(), 1);
+    assert_eq!(
+        input.press(at, Button::Left, ORIGIN, none(), 1),
+        Outcome::Unbound
+    );
+    assert_eq!(
+        id(input.release(at, Button::Left, none())),
+        CommandId::BookmarkToggle
+    );
+    assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
+    assert_eq!(input.take_drag_events(), []);
+}
+
+#[test]
 fn live_gestures_follow_the_viewer_scope_and_cancel_with_lost_buttons() {
     let at = scene(RTL, 0);
     let mut input = router(Preset::default());
@@ -1031,7 +1099,8 @@ fn live_gestures_follow_the_viewer_scope_and_cancel_with_lost_buttons() {
         (typing(0), none(), Outcome::Captured),
     ] {
         input.press(scope, Button::Right, ORIGIN, modifiers, 1);
-        input.moved(
+        drag_pan(
+            &mut input,
             scope.context,
             LEFT_STROKE_END,
             modifiers,
@@ -1058,7 +1127,7 @@ fn live_gestures_follow_the_viewer_scope_and_cancel_with_lost_buttons() {
         (loupe.context, Some(Button::Right)),
     ] {
         draw_left(&mut input, at);
-        input.moved(context, ORIGIN, none(), pressed);
+        drag_pan(&mut input, context, ORIGIN, none(), pressed);
         assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
     }
     assert_eq!(

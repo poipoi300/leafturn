@@ -32,7 +32,7 @@ migration only.
 | §4.1 `lt-script` | QuickJS host, `nv` compatibility facade, permissions | Luau host, `nv` facade, review gate and grants, command batches, `.nvjs` report |
 | §6.6 script row | `.nvjs` / Leafturn JS on a QuickJS worker, off until enabled | `.luau` on the script worker, one VM per run, off until reviewed |
 | §8.6 | QuickJS worker, `nv` facade, `SampleScripts/` as the suite, `leafturn.d.ts` | This RFC |
-| §9 import | Reads `Scripts/*.nvjs` | Lists unsupported script files and leaves them in the source. The standalone analyzer provides porting guidance. |
+| §9 import | Reads `Scripts/*.nvjs` | Lists unsupported script files, previews porting guidance, and leaves the files in the source. |
 | §13 Phase 3 | "QuickJS `nv`" | "Luau `nv`"; the `SampleScripts/` dispositions are the report and the Luau fixtures |
 
 ## The runtime
@@ -41,7 +41,7 @@ migration only.
   every run a fresh engine, created on the thread that runs it. The crate
   does not enable `send` or `luau-jit`: a VM never crosses threads, and
   every loop goes through the interpreter's interrupt.
-- **Source only.** The host compiles the reviewed text for every run
+- **Source only.** The runtime compiles the reviewed text for every run
   (`ChunkMode::Text`). Bytecode never comes from a file. A source is at most
   1 MiB, and one that does not compile cannot be loaded or reviewed.
 - **Libraries.** Base, `string`, `table`, `math`, `utf8` and `bit32`. Of the
@@ -66,7 +66,7 @@ migration only.
 | Limit | Default | Enforced by | Ends the run as |
 | --- | --- | --- | --- |
 | Heap | 16 MiB for the whole VM; zero leaves none | mlua's allocator cap (`Lua::set_memory_limit`) | `OutOfMemory` |
-| Wall time | 100 ms, compile included | the interrupt reads a monotonic clock at every safepoint: each call and each loop back-edge | `TimedOut` |
+| Wall time | 100 ms, compile included | the supervised headless host enforces a monotonic deadline for the child and its I/O. The runtime interrupt also checks time at each call and loop back-edge | `TimedOut` |
 | Cancellation | a `CancelToken` any thread may raise | the same interrupt, and again before the commit | `Cancelled` |
 | One batch | 256 operations and 64 KiB of text | the host, as each effect is queued | `BatchLimit` |
 | One dispatch | 64 runs | the host, as it starts each run that one call and the commits after it trigger | later triggers are `Skipped` |
@@ -86,18 +86,67 @@ an unbounded script string. A setting or command name longer than 128 bytes
 names nothing and is refused before it is copied, and an error quotes at
 most 64 bytes of the value it rejects.
 
-The interrupt runs between instructions. Compilation and a single native
-call run without a safepoint, and nothing in the VM bounds how long they
-take: `string.find(s, t, 1, true)` on strings of a few megabytes, well
-inside the heap cap, runs for tens of seconds, and neither the time limit
-nor a `CancelToken` stops it. `ScriptHost::dispatch` runs scripts on the
-caller's thread, so it must not run on the UI thread. A hard deadline over
-native calls, compilation and stalled host calls belongs to the supervisor
-that runs the script worker, which must kill an unresponsive worker before
-third-party scripts are enabled. Qualify the packaged worker's hard timeouts
-and memory recovery on all six target combinations before claiming them;
-mlua's own CI runs Luau only on Linux x86-64, Windows x86-64 and Apple
-silicon.
+The interrupt runs between instructions. Compilation and individual native
+calls can run without a safepoint. `Script::new` and `ScriptHost::dispatch`
+provide the in-process headless API. The caller must keep them off the UI
+thread. The blocking supervised headless API keeps compilation and execution
+in a disposable process.
+
+### Headless worker protocol
+
+With the `lt-script/worker` feature on Unix, the coordinator supplies an
+absolute path to a trusted local `lt-script-worker` executable.
+`ScriptWorker::load` checks syntax in a child and returns source that can be
+reviewed. `ScriptHost::dispatch_supervised` checks the review before taking a
+snapshot, then launches one child for each runnable callback with private
+standard input and output pipes, discarded standard error, and a cleared
+environment. The worker processes one request and exits.
+
+The internal protocol sends one UTF-8 JSON document per pipe, terminated by
+EOF, with a `version` of 1 and a typed `body`. Requests are capped at 8 MiB,
+including source, metadata, snapshot and arguments. A syntax check carries
+the stem and normalized text. A run carries that text and its SHA-256, the
+approved grants, the book and typed settings snapshot, arguments and limits.
+The child checks the digest and grant subset before compiling the text. It
+returns a typed failure or the ordered operations. Responses are capped at
+512 KiB, with diagnostics clipped to 4 KiB of UTF-8 text.
+
+The parent uses one deadline over startup, request transfer, execution,
+response transfer and validation. It requires a complete response and
+successful child exit, then rechecks the effect types, config membership,
+command arguments, grants and batch limits before any commit. The original
+trigger stays with the parent. Cancellation or deadline expiry discards the
+result and kills and reaps a running child. Nonblocking pipes keep a stalled
+peer from holding up deadline checks.
+
+The worker executable and its startup remain trusted. On Linux, before reading
+stdin, the single-threaded worker closes inherited descriptors above stderr,
+sets both `RLIMIT_AS` limits to 256 MiB (or the inherited soft limit if lower),
+disables core dumps, and requires `no_new_privs`, Landlock ABI 1 with no path
+grants, and seccomp. The syscall allow-list covers I/O on held descriptors,
+non-executable anonymous memory, seeding, clocks, signals and exit. It denies
+opening files, creating or connecting sockets, and starting processes or
+threads. Startup checks the thread count through procfs and requires
+`close_range`, working Landlock and seccomp.
+The supervisor reports startup refusal if the worker cannot install any
+required protection. Coverage builds forward `LLVM_PROFILE_FILE` and open
+one distinct profile before confinement so LLVM can flush to that descriptor.
+
+The 256 MiB address-space limit includes the default 16 MiB VM heap, the
+8 MiB wire request, its decoded form, compiler and host allocations, the
+stack and loaded code. Even with the default heap and a full request frame,
+232 MiB remains for those other allocations and mappings. Raising the
+coordinator's VM heap limit cannot raise the process cap. The worker restores
+default fatal-signal handling before installing the seccomp filter so the
+runtime can terminate on a fault. An allocation failure can end the worker
+without a response. The supervisor discards all effects from that run, and
+the next run launches a fresh child.
+
+The supervised API on other Unix targets uses the Luau sandbox and the
+existing parent deadline and cancellation checks. A Windows supervisor,
+reader integration and packaged qualification are pending. Qualify hard
+timeouts and memory recovery on all six target combinations before enabling
+scripts in the reader.
 
 ## One run
 
@@ -197,11 +246,39 @@ Page lists are made as they are read, so a large book costs nothing until a
 script walks it; `ipairs` does not take them. A setting is a boolean, a
 finite number, a whole number, UTF-8 text or one member of an enumeration,
 spelled as NeeView writes it; any other value raises an error naming what
-the setting takes. `Execute` takes a scalar parameter (a boolean, a page
-number from 1, a reading order, `"Toggle"`, `"On"` or `"Off"`, or a
-background); a command whose parameter is structured runs with its default
-until the generated parameter bindings land. A name with no Leafturn action
-raises the reason: a later phase, a clone, or a script command.
+the setting takes. `Execute` accepts the parameter declared for that
+command. Scalar parameters include booleans, whole page numbers from 1,
+reading orders, `"Toggle"`, `"On"` and `"Off"`, and backgrounds. When a
+name has no Leafturn action, the error explains why.
+
+### Structured command parameters
+
+With `Execute()` or `Execute(nil)`, the command uses the alias preset if
+present, then the command default if present. A required parameter without
+a preset raises an error when omitted. An explicit table supplies the
+entire parameter, including when the alias has a preset. For example,
+`nv.Command.ViewScrollRight:Execute()` uses that alias's rightward pan
+preset. `nv.Command["view.pan"]:Execute({ direction = "Left", fraction = 0.5,
+allow_cross_scroll = false })` supplies a leftward pan.
+
+All listed fields are required. Keys and enum strings are case-sensitive.
+The host reads stored table entries directly. A missing or unknown field,
+wrong value type or out-of-range number raises an error before queuing the
+command. Numeric fields accept finite numbers within the stated bounds,
+with both endpoints included.
+
+| Parameter and commands | Table fields |
+| --- | --- |
+| ScrollPage · `page.scroll.previous`, `page.scroll.next` | `reversible` and `pages_as_one` booleans, `pattern` one of `"NType"`, `"ZType"`, `"Diagonal"`, `"Vertical"`, `"Horizontal"`, `fraction` from 0.1 to 1 of the viewport, `end_margin` nonnegative in logical pixels, `stop_seconds` a nonnegative duration representable by the host, and `stop_at` either `"Line"` or `"Page"`. |
+| StretchCycle · `view.stretch.toggle` | `wrap` controls whether the cycle wraps. `actual_size`, `fit`, `fill`, `match_area`, `fit_height` and `fit_width` enable the corresponding modes in that order. All fields are booleans. |
+| Pan · `view.pan` | `direction` one of `"Up"`, `"Down"`, `"Left"`, `"Right"`, `fraction` from 0 to 1 of the viewport, and `allow_cross_scroll` boolean. |
+| Zoom · `view.zoom.in`, `view.zoom.out` | `fraction` from 0 to 1 and `snap_to_default` boolean. Zoom in multiplies the scale by `1 + fraction` and zoom out divides by that factor. |
+| Rotate · `view.rotate.left`, `view.rotate.right` | `degrees` a whole number from 0 to 180 in the direction named by the command, and `stretch` boolean to refit after rotation. |
+| Focus · `window.focus.reader` | `close_panels` and `toggle` booleans. They control whether focusing the page closes open panels and whether focus can toggle back. |
+
+The same table shapes work with the corresponding NeeView command aliases.
+Effect profile and strip orientation still use their defaults or alias
+presets where available.
 
 ## Typings
 
@@ -217,16 +294,16 @@ cargo run --locked -p xtask -- luau-definitions --check
 
 The last two commands regenerate the checked-in file and check it for drift,
 respectively. The generator uses the `lt-command` roster, the script host's
-resolver and scalar decoder, and the NeeView schema in `lt-settings`.
+resolver and parameter bindings, and the NeeView schema in `lt-settings`.
 
 - Command completion offers Leafturn IDs and runnable NeeView spellings,
-  including supported retired aliases. A required scalar must be supplied
-  unless the spelling supplies a preset. A structured parameter can use a
-  preset or default where one exists. `ViewScrollRight:Execute()` and
-  `SetPageOrientationVertical:Execute()` use presets. Their canonical IDs,
-  `view.pan` and `view.strip.orientation.set`, require arguments the host
-  cannot decode. The declarations omit those IDs, disposed commands such
-  as `ToggleMediaPlay`, cloned commands and `Script_<stem>` commands.
+  including supported retired aliases. The declarations give `view.pan` a
+  required `LeafturnPan` table and its NeeView aliases an optional one.
+  Scripts can use the exported record types to annotate parameter tables.
+  `SetPageOrientationVertical:Execute()` uses its preset. Its canonical ID
+  `view.strip.orientation.set` requires an argument the host cannot decode
+  and is omitted, along with disposed commands such as `ToggleMediaPlay`,
+  cloned commands and `Script_<stem>` commands.
 - `nv.Config` describes only the paths exercised by typed snapshots in the
   headless facade and port tests. For example, `ImageCustomSize.Size` is
   comma-separated text in those snapshots and an opaque `Size` in the
@@ -240,8 +317,9 @@ resolver and scalar decoder, and the NeeView schema in `lt-settings`.
 
 The host checks grants, command availability is checked at commit, and
 the editor cannot enforce every runtime condition. These include numeric
-bounds and whole numbers, UTF-8 input, and read-only numeric page indices
-and dotted command keys, which luau-lsp 1.70.1 lets scripts assign. The
+bounds and whole numbers, extra keys in structurally compatible parameter
+tables, UTF-8 input, and read-only numeric page indices and dotted command
+keys, which luau-lsp 1.70.1 lets scripts assign. The
 definition file adds `nv` to the editor's standard Luau environment. The
 runtime applies the library and global restrictions listed above.
 
@@ -249,13 +327,14 @@ runtime applies the library and global restrictions listed above.
 
 The NeeView profile importer reads `Scripts/*.nvjs` from a directory or
 backup ZIP and parses headers for staged legacy binding metadata. Its dry
-run lists the script files as unsupported. Applying the import leaves them
-in the source directory or backup, unchanged.
+run lists the script files as unsupported and shows line-level porting guidance
+in the CLI text and JSON reports and the wizard's Review step. Applying the
+import leaves the scripts in the source directory or backup, unchanged.
 
-The line-level porting report is currently available through the standalone
-Rust API `lt_script::nvjs_report::Report`, which takes a path and decoded
-source text. It keeps the path as supplied and analyzes the text without
-executing or translating it. Each report includes the following details.
+The importer shares its decoded text with `lt_script::nvjs_report::Report`.
+`lt-settings` uses `lt-script` with its default `runtime` feature disabled.
+The analysis takes the profile path and decoded source text. Each listed
+script includes the following details.
 
 - the trigger: the event the file name reserves, or its `Script_<stem>`
   command. `Startup.nvjs` is NeeView's example for its `--script` option,
@@ -266,6 +345,18 @@ executing or translating it. Each report includes the following details.
   replacement yet;
 - the grants a port declares, whether every line has a replacement, and the
   porting guide for its trigger.
+
+The import report normalizes member names and represents computed indices
+with an ellipsis. Comments, argument values and script bodies stay in the
+source. The report escapes display controls and clips long labels.
+
+To bound analysis, the importer lists the first 32 recognized scripts in
+profile path order and analyzes those whose decoded text fits in 1 MiB.
+The report keeps up to 128 findings per script. It derives grants and
+replacement coverage from all findings of each analyzed file. The wizard
+shows up to 24 scripts and 24 findings per script. Each preview reports
+omitted scripts and findings, and identifies listed files that exceeded the
+analysis limit.
 
 A tokenizer finds the members, so text in strings, comments and template
 literals is not read as a use. Where JavaScript's grammar needs a parser it
@@ -282,7 +373,7 @@ it is not a proof. Nothing is evaluated.
 | `nv.Book.Page(i)`, `nv.Book.PageSize` | `nv.Book.Pages[i + 1]`, `#nv.Book.Pages` |
 | `!=`, `!`, `&&`, `\|\|`, `+` on strings, `var` | `~=`, `not`, `and`, `or`, `..`, `local` |
 | `path.match(/\(A\)/)` | `string.find(path, "%(A%)")` |
-| `nv.Command.X.Patch({...}).Execute()` | `nv.Command.X:Execute(parameter)` for a scalar parameter; none yet for structured ones |
+| `nv.Command.X.Patch({...}).Execute()` | `nv.Command.X:Execute(parameter)` with a scalar or a complete parameter table as documented above |
 | `nv.Command.X.Parameter.Y = ...`, `.ShortCutKey = ...` | none yet: parameters and bindings live in `keymap.toml` |
 | `System.IO.File.Exists(path)` | none yet: a scoped file-exists check needs its own grant |
 | `nv.ShowDialog`, `nv.ShowInputDialog` | none: a callback cannot wait for the user; `nv.ShowMessage` can say it |
@@ -318,8 +409,8 @@ event, command and API rows. It records legacy script files as a superseded
 input format with migration evidence.
 
 - `file.Scripts/*.nvjs` is P3. The profile import fixture covers the
-  unsupported-file entry and source preservation for directory and backup
-  inputs. The standalone report fixtures cover the page-change handler's
+  unsupported-file entry, porting guidance and source preservation for
+  directory and backup inputs. The standalone report fixtures cover the page-change handler's
   file-check gap and the distinction between `Script_Startup` and
   `OnStartup`. The row records the tested migration behavior and leaves
   `input_accepted` false because profile import declines script installation.

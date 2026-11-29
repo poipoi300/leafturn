@@ -45,8 +45,9 @@ Dragging with the mouse to pan arrives with the drag actions.
 ## Rotation and flips
 
 Press **[** or **]** to rotate 45° left or right. Hold **Shift** for the
-navigator's quarter-turn with refit. **H** and **V** flip horizontally and
-vertically. **N** switches between filtered and exact nearest-neighbour
+navigator's quarter-turn with refit. **V** flips vertically. **H** toggles the
+History panel. Horizontal flip is unbound by default and can be bound in
+Shortcuts. **N** switches between filtered and exact nearest-neighbour
 sampling. Leafturn composes an interactive preview, then redraws at device
 resolution when the view settles.
 
@@ -75,6 +76,16 @@ that cannot be opened is an error in its window, and the window keeps working.
 Settings and reading position are saved in your configuration and data
 directories, or beside the program with `--portable`. Under Flatpak, **Alt+Up**
 on a picture asks you to grant its folder before showing the other pictures.
+
+## Importing from NeeView
+
+Start Leafturn with `--import-wizard` or run
+`lt-app import neeview <directory-or-backup.nvzip> --dry-run`. Add `--json`
+to the CLI for a structured report. Both previews include line-level porting
+guidance for legacy scripts, including how they run, their Luau replacements
+and required grants. The source files stay in the NeeView profile or backup.
+See [the scripting RFC](docs/rfcs/0009-luau-scripting.md#importing-nvjs) for the
+report limits.
 
 ## Page order
 

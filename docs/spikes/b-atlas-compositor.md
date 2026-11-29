@@ -433,6 +433,9 @@ frame.
 **Rung 4 is not required for still images.** Nothing in spike B's scope needed an
 external-frame primitive. It stays reserved for sustained video, 4K and smooth animated
 full-resolution transforms (spike E). None of its 8 weeks is spent now.
+The maintainer approved an opt-in build with a GPUI patch and a named owner
+if upstream declines the external-frame primitive needed for those workloads
+([#157](https://github.com/poipoi300/leafturn/issues/157)).
 
 **The stack decision does not reopen.** The stock paths meet the still-image budgets on
 Linux at 1440p with margin. The open risks are:

@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 use lt_command::Invocation;
 
-use crate::script::Trigger;
+use crate::Trigger;
 
 /// A value a script reads or writes through the facade.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "worker", derive(serde::Serialize, serde::Deserialize))]
 pub enum Scalar {
     /// A Luau boolean.
     Bool(bool),
@@ -29,6 +30,7 @@ pub enum Scalar {
 /// One setting and the values a script may give it. The variant is the
 /// setting's type, so a value cannot disagree with it.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "worker", derive(serde::Serialize))]
 pub enum Setting {
     /// A switch.
     Bool(bool),
@@ -60,10 +62,33 @@ impl Setting {
     }
 }
 
+#[cfg(feature = "worker")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum OwnedSetting {
+    Bool(bool),
+    Number(f64),
+    Integer(i64),
+    Text(String),
+    Enum { value: String, members: Vec<String> },
+}
+
+#[cfg(feature = "worker")]
+impl OwnedSetting {
+    pub(crate) fn value(&self) -> Scalar {
+        match self {
+            Self::Bool(value) => Scalar::Bool(*value),
+            Self::Number(value) => Scalar::Number(*value),
+            Self::Integer(value) => Scalar::Integer(*value),
+            Self::Text(value) | Self::Enum { value, .. } => Scalar::Text(value.clone()),
+        }
+    }
+}
+
 /// The settings a script reads under `nv.Config`, keyed by dotted path such
 /// as `View.BaseScale`. A path's leading segments are its sections.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Config(BTreeMap<String, Setting>);
+pub struct Config(pub(crate) BTreeMap<String, Setting>);
 
 impl Config {
     /// The setting at `path`, if there is one.
@@ -73,11 +98,7 @@ impl Config {
 
     /// Whether some setting lies under `path`.
     pub fn is_section(&self, path: &str) -> bool {
-        let prefix = format!("{path}.");
-        self.0
-            .range(prefix.clone()..)
-            .next()
-            .is_some_and(|(key, _)| key.starts_with(&prefix))
+        is_section(&self.0, path)
     }
 }
 
@@ -87,8 +108,18 @@ impl FromIterator<(String, Setting)> for Config {
     }
 }
 
+pub(crate) fn is_section<T>(settings: &BTreeMap<String, T>, path: &str) -> bool {
+    let prefix = format!("{path}.");
+    settings
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(key, _)| key.starts_with(&prefix))
+}
+
 /// One page of the open book.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "worker", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "worker", serde(deny_unknown_fields))]
 pub struct Page {
     /// Zero-based position in the book's current order, as upstream's `Index`.
     pub index: usize,
@@ -104,6 +135,8 @@ pub struct Page {
 
 /// A page on screen.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "worker", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "worker", serde(deny_unknown_fields))]
 pub struct ViewPage {
     /// The page shown.
     pub page: Page,
@@ -115,6 +148,8 @@ pub struct ViewPage {
 
 /// The open book.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "worker", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "worker", serde(deny_unknown_fields))]
 pub struct Book {
     /// The book's path.
     pub path: String,
@@ -157,6 +192,20 @@ pub enum Operation {
     Message(String),
     /// Show a toast notification.
     Toast(String),
+}
+
+impl Operation {
+    pub(crate) fn text_bytes(&self) -> usize {
+        match self {
+            Self::SetConfig {
+                value: Scalar::Text(text),
+                ..
+            }
+            | Self::Message(text)
+            | Self::Toast(text) => text.len(),
+            Self::SetConfig { .. } | Self::Execute(_) => 0,
+        }
+    }
 }
 
 /// The ordered effects of one finished run, applied as a unit.

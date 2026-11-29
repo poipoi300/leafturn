@@ -40,6 +40,47 @@ declare extern type LeafturnBook with
     read ViewPages: LeafturnViewPageList
 end
 
+export type LeafturnFocus = {
+    read close_panels: boolean,
+    read toggle: boolean,
+}
+
+export type LeafturnPan = {
+    read direction: "Up" | "Down" | "Left" | "Right",
+    read fraction: number,
+    read allow_cross_scroll: boolean,
+}
+
+export type LeafturnRotate = {
+    read degrees: number,
+    read stretch: boolean,
+}
+
+export type LeafturnScrollPage = {
+    read reversible: boolean,
+    read pattern: "NType" | "ZType" | "Diagonal" | "Vertical" | "Horizontal",
+    read fraction: number,
+    read end_margin: number,
+    read stop_seconds: number,
+    read stop_at: "Line" | "Page",
+    read pages_as_one: boolean,
+}
+
+export type LeafturnStretchCycle = {
+    read wrap: boolean,
+    read actual_size: boolean,
+    read fit: boolean,
+    read fill: boolean,
+    read match_area: boolean,
+    read fit_height: boolean,
+    read fit_width: boolean,
+}
+
+export type LeafturnZoom = {
+    read fraction: number,
+    read snap_to_default: boolean,
+}
+
 declare extern type LeafturnCommandBackground with
     function Execute(self, parameter: "Themed" | "Black" | "White" | "Auto"): ()
 end
@@ -56,8 +97,20 @@ declare extern type LeafturnCommandDefault with
     function Execute(self, parameter: nil): ()
 end
 
+declare extern type LeafturnCommandFocusOptional with
+    function Execute(self, parameter: (LeafturnFocus)?): ()
+end
+
 declare extern type LeafturnCommandPageNumber with
     function Execute(self, parameter: number): ()
+end
+
+declare extern type LeafturnCommandPan with
+    function Execute(self, parameter: LeafturnPan): ()
+end
+
+declare extern type LeafturnCommandPanOptional with
+    function Execute(self, parameter: (LeafturnPan)?): ()
 end
 
 declare extern type LeafturnCommandReadOrder with
@@ -68,15 +121,31 @@ declare extern type LeafturnCommandReadOrderOptional with
     function Execute(self, parameter: ("RightToLeft" | "LeftToRight")?): ()
 end
 
+declare extern type LeafturnCommandRotateOptional with
+    function Execute(self, parameter: (LeafturnRotate)?): ()
+end
+
+declare extern type LeafturnCommandScrollPageOptional with
+    function Execute(self, parameter: (LeafturnScrollPage)?): ()
+end
+
+declare extern type LeafturnCommandStretchCycleOptional with
+    function Execute(self, parameter: (LeafturnStretchCycle)?): ()
+end
+
 declare extern type LeafturnCommandToggleOptional with
     function Execute(self, parameter: ("Toggle" | "On" | "Off")?): ()
+end
+
+declare extern type LeafturnCommandZoomOptional with
+    function Execute(self, parameter: (LeafturnZoom)?): ()
 end
 
 declare extern type LeafturnCommandMap with
     read CancelFullScreen: LeafturnCommandToggleOptional
     read CloseApplication: LeafturnCommandDefault
     read FirstPage: LeafturnCommandBooleanOptional
-    read FocusMainView: LeafturnCommandDefault
+    read FocusMainView: LeafturnCommandFocusOptional
     read JumpPage: LeafturnCommandPageNumber
     read LastPage: LeafturnCommandBooleanOptional
     read LoadAs: LeafturnCommandDefault
@@ -89,13 +158,13 @@ declare extern type LeafturnCommandMap with
     read NextEffectProfile: LeafturnCommandDefault
     read NextOnePage: LeafturnCommandBooleanOptional
     read NextPage: LeafturnCommandBooleanOptional
-    read NextScrollPage: LeafturnCommandDefault
+    read NextScrollPage: LeafturnCommandScrollPageOptional
     read OpenOptionsWindow: LeafturnCommandDefault
     read PrevBook: LeafturnCommandDefault
     read PrevEffectProfile: LeafturnCommandDefault
     read PrevOnePage: LeafturnCommandBooleanOptional
     read PrevPage: LeafturnCommandBooleanOptional
-    read PrevScrollPage: LeafturnCommandDefault
+    read PrevScrollPage: LeafturnCommandScrollPageOptional
     read ReLoad: LeafturnCommandDefault
     read SetBackgroundAuto: LeafturnCommandBackgroundOptional
     read SetBackgroundBlack: LeafturnCommandBackgroundOptional
@@ -136,7 +205,7 @@ declare extern type LeafturnCommandMap with
     read TogglePageOrientation: LeafturnCommandDefault
     read ToggleSlideShow: LeafturnCommandToggleOptional
     read ToggleSortMode: LeafturnCommandDefault
-    read ToggleStretchMode: LeafturnCommandDefault
+    read ToggleStretchMode: LeafturnCommandStretchCycleOptional
     read ToggleViewFlipHorizontal: LeafturnCommandToggleOptional
     read ToggleViewFlipVertical: LeafturnCommandToggleOptional
     read ToggleVisibleEffectInfo: LeafturnCommandToggleOptional
@@ -149,15 +218,15 @@ declare extern type LeafturnCommandMap with
     read ToggleWindowMaximize: LeafturnCommandDefault
     read Unload: LeafturnCommandDefault
     read ViewReset: LeafturnCommandDefault
-    read ViewRotateLeft: LeafturnCommandDefault
-    read ViewRotateRight: LeafturnCommandDefault
-    read ViewScaleDown: LeafturnCommandDefault
+    read ViewRotateLeft: LeafturnCommandRotateOptional
+    read ViewRotateRight: LeafturnCommandRotateOptional
+    read ViewScaleDown: LeafturnCommandZoomOptional
     read ViewScaleStretch: LeafturnCommandDefault
-    read ViewScaleUp: LeafturnCommandDefault
-    read ViewScrollDown: LeafturnCommandDefault
-    read ViewScrollLeft: LeafturnCommandDefault
-    read ViewScrollRight: LeafturnCommandDefault
-    read ViewScrollUp: LeafturnCommandDefault
+    read ViewScaleUp: LeafturnCommandZoomOptional
+    read ViewScrollDown: LeafturnCommandPanOptional
+    read ViewScrollLeft: LeafturnCommandPanOptional
+    read ViewScrollRight: LeafturnCommandPanOptional
+    read ViewScrollUp: LeafturnCommandPanOptional
     ["app.binding-inspector"]: LeafturnCommandDefault
     ["app.close"]: LeafturnCommandDefault
     ["app.palette"]: LeafturnCommandDefault
@@ -186,8 +255,8 @@ declare extern type LeafturnCommandMap with
     ["page.next"]: LeafturnCommandBooleanOptional
     ["page.previous"]: LeafturnCommandBooleanOptional
     ["page.right"]: LeafturnCommandDefault
-    ["page.scroll.next"]: LeafturnCommandDefault
-    ["page.scroll.previous"]: LeafturnCommandDefault
+    ["page.scroll.next"]: LeafturnCommandScrollPageOptional
+    ["page.scroll.previous"]: LeafturnCommandScrollPageOptional
     ["page.sort.entry"]: LeafturnCommandDefault
     ["page.sort.filename"]: LeafturnCommandDefault
     ["page.sort.toggle"]: LeafturnCommandDefault
@@ -228,24 +297,24 @@ declare extern type LeafturnCommandMap with
     ["view.loupe.toggle"]: LeafturnCommandToggleOptional
     ["view.loupe.zoom.in"]: LeafturnCommandDefault
     ["view.loupe.zoom.out"]: LeafturnCommandDefault
-    -- view.pan requires an argument the host cannot decode.
+    ["view.pan"]: LeafturnCommandPan
     ["view.refit"]: LeafturnCommandDefault
     ["view.reset"]: LeafturnCommandDefault
-    ["view.rotate.left"]: LeafturnCommandDefault
-    ["view.rotate.right"]: LeafturnCommandDefault
+    ["view.rotate.left"]: LeafturnCommandRotateOptional
+    ["view.rotate.right"]: LeafturnCommandRotateOptional
     ["view.stretch.actual"]: LeafturnCommandDefault
     ["view.stretch.area"]: LeafturnCommandBooleanOptional
     ["view.stretch.fill"]: LeafturnCommandBooleanOptional
     ["view.stretch.fit"]: LeafturnCommandBooleanOptional
     ["view.stretch.height"]: LeafturnCommandBooleanOptional
-    ["view.stretch.toggle"]: LeafturnCommandDefault
+    ["view.stretch.toggle"]: LeafturnCommandStretchCycleOptional
     ["view.stretch.width"]: LeafturnCommandBooleanOptional
     -- view.strip.orientation.set requires an argument the host cannot decode.
     ["view.strip.orientation.toggle"]: LeafturnCommandDefault
     ["view.strip.toggle"]: LeafturnCommandDefault
-    ["view.zoom.in"]: LeafturnCommandDefault
-    ["view.zoom.out"]: LeafturnCommandDefault
-    ["window.focus.reader"]: LeafturnCommandDefault
+    ["view.zoom.in"]: LeafturnCommandZoomOptional
+    ["view.zoom.out"]: LeafturnCommandZoomOptional
+    ["window.focus.reader"]: LeafturnCommandFocusOptional
     ["window.fullscreen"]: LeafturnCommandToggleOptional
     ["window.maximize"]: LeafturnCommandDefault
 end

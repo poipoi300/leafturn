@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use lt_catalog::store::{BookResolution, Catalog};
 use lt_core::book_setting::{BookSettingPolicy, PageSelectMode, SelectMode};
 use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
-use lt_settings::native::SettingsFile;
+use lt_settings::{native::SettingsFile, neeview::apply::ProfileTarget};
 
 fn app(home: &Path) -> Command {
     let runtime = home.join("runtime");
@@ -100,6 +100,98 @@ fn write_sample_backup(path: &Path) {
 }
 
 #[test]
+fn cli_legacy_script_guidance_is_read_only_in_text_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let source = dir.path().join("source");
+    let script = source.join("Scripts/OnStartup.nvjs");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    let bytes = b"\xef\xbb\xbf// Synthetic\r\n\
+                  nv.Args[nv.ShowToast('PRIVATE_TOAST')];\r\n\
+                  system('PRIVATE_PROGRAM');\r\n\
+                  nv.Command['app.quick-open'].Execute()";
+    fs::write(&script, bytes).unwrap();
+    let settings = source.join("UserSetting.json");
+    let settings_bytes = br#"{
+        "Format": "NeeView/46.3.0",
+        "Config": { "Theme": { "ThemeType": "Light" } },
+        "Commands": { "Script_OnStartup": { "Marker\n\u202e": "Label\u202e" } }
+    }"#;
+    fs::write(&settings, settings_bytes).unwrap();
+    let target = dir.path().join("target");
+    let arguments = [
+        "import",
+        "neeview",
+        source.to_str().unwrap(),
+        "--dry-run",
+        "--profile",
+        target.to_str().unwrap(),
+    ];
+    let output = run(&arguments, &home);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "Legacy script porting guidance",
+        "Scripts/OnStartup.nvjs",
+        "the OnStartup event",
+        "line 2: nv.ShowToast -> nv.ShowToast [message]",
+        "line 3: system -> no replacement",
+        r#"line 4: nv.Command["app.quick-open"].Execute -> nv.Command["app.quick-open"]:Execute() [command]"#,
+        "process grant",
+        "grants for a port: command, message",
+        r#"Commands.Script_OnStartup.Marker\n\u{202e} = "Label\u202e""#,
+        "Dry run only:",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in {text}");
+    }
+    assert!(!text.contains("PRIVATE_"));
+    assert!(!text.contains('\u{202e}'));
+    let output = run(&[arguments.as_slice(), &["--json"]].concat(), &home);
+    assert!(output.status.success(), "{output:?}");
+    let (summary, dialect) = lt_settings::neeview::json::parse(&output.stdout).unwrap();
+    assert_eq!(dialect, lt_settings::neeview::json::Dialect::Strict);
+    assert_eq!(summary["dry_run"], true);
+    assert!(summary["apply"].is_null());
+    let guidance = &summary["report"]["legacy_scripts"][0];
+    assert_eq!(guidance["trigger"]["name"], "OnStartup");
+    assert_eq!(guidance["findings"][0]["line"], 2);
+    assert_eq!(guidance["findings"][1]["member"], "nv.ShowToast");
+    assert_eq!(guidance["findings"][2]["member"], "system");
+    assert!(!summary.to_string().contains('\u{202e}'));
+    assert!(!summary.to_string().contains("PRIVATE_"));
+    assert_eq!(fs::read(&script).unwrap(), bytes);
+    assert!(!target.exists());
+
+    let output = run(
+        &[
+            "import",
+            "neeview",
+            source.to_str().unwrap(),
+            "--profile",
+            target.to_str().unwrap(),
+            "--json",
+        ],
+        &home,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let (summary, _) = lt_settings::neeview::json::parse(&output.stdout).unwrap();
+    assert_eq!(summary["dry_run"], false);
+    assert_eq!(summary["apply"]["settings_written"], true);
+    assert!(
+        summary["report"]["declined"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["file"] == "Scripts/OnStartup.nvjs" && row["category"] == "UnsupportedFeature"
+            })
+    );
+    assert!(!target.join("Scripts").exists());
+    assert_eq!(fs::read(&script).unwrap(), bytes);
+    assert_eq!(fs::read(&settings).unwrap(), settings_bytes);
+}
+
+#[test]
 fn cli_dry_run_apply_idempotent_rerun_and_json_output_work_headlessly() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -146,7 +238,7 @@ fn cli_dry_run_apply_idempotent_rerun_and_json_output_work_headlessly() {
     assert!(dry_out.contains("Dry run only:"), "{dry_out}");
     assert!(!profile_dir.exists());
 
-    // 2) First apply commits atomically into --profile and writes all 4 files.
+    // 2) First apply commits atomically into --profile.
     let applied = run(
         &[
             "import",
@@ -170,6 +262,16 @@ fn cli_dry_run_apply_idempotent_rerun_and_json_output_work_headlessly() {
     assert!(
         applied_out.contains("Apply result: committed"),
         "{applied_out}"
+    );
+
+    assert!(
+        applied_out.contains("layouts/workspace.toml written: true"),
+        "{applied_out}"
+    );
+    let target = ProfileTarget::single(&profile_dir);
+    assert_eq!(
+        fs::read_to_string(target.workspace_path()).unwrap(),
+        "schema = 1\nworkspace = \"neeview-classic\"\n",
     );
 
     let settings = SettingsFile::new(profile_dir.join("settings.toml"))
@@ -229,6 +331,10 @@ fn cli_dry_run_apply_idempotent_rerun_and_json_output_work_headlessly() {
         "{json_out}"
     );
     assert!(json_out.contains("\"keymap_written\": false"), "{json_out}");
+    assert!(
+        json_out.contains("\"workspace_written\": false"),
+        "{json_out}"
+    );
     assert!(
         json_out.contains("\"catalog_written\": false"),
         "{json_out}"

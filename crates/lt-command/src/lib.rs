@@ -6,6 +6,7 @@ mod parameter;
 mod preset;
 mod roster;
 mod scene;
+mod scheme;
 mod state;
 
 pub use legacy::{
@@ -48,7 +49,11 @@ impl OsdPolicy {
     }
 }
 
-/// Input schemes from NeeView 46.3's command-table presets.
+/// Input schemes: NeeView 46.3's command-table presets and Leafturn's own.
+///
+/// `TypeA`, `TypeB` and `TypeC` are NeeView's. `Modern`, `Vim` and `Mpv` are
+/// Leafturn's: they start from Type A's keys and clicks, then replace the keys
+/// their conventions claim. See [`InputScheme::is_neeview`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InputScheme {
     /// Click to turn and wheel to scroll, the upstream default.
@@ -58,6 +63,13 @@ pub enum InputScheme {
     TypeB,
     /// Left or right click to turn and wheel to pan.
     TypeC,
+    /// A desktop image reader: Space turns pages and Ctrl and the wheel zoom.
+    Modern,
+    /// Vi-style keys: `h` and `l` turn, `j` and `k` pan, `g` and `G` jump.
+    Vim,
+    /// mpv-style keys: Space turns, `.` and `,` step, Backspace resets the
+    /// view and `f` is fullscreen.
+    Mpv,
 }
 
 /// One upstream name for a registered action and that name's preset defaults.

@@ -266,9 +266,10 @@ a 1 MiB page. A deflated member read the decoder's 512 KiB input buffer, a const
 measured; since #102 it reads the configured chunk like a stored one (pinned by
 `a_remote_member_reads_its_local_header_with_its_first_block`, not re-measured here), so a 128 KiB policy
 would hold for both methods.
-PLAN §12's "cancel acknowledged ≤ 50 ms" is a solid-group row; on this link it needs reads of 128 KiB or less at
-2–4 times the member fetch time. Proposal, for sign-off (PLAN is unchanged): state the remote ZIP row as
-"acknowledged within one read, ≤ 65 ms at the reference share".
+In [#157](https://github.com/poipoi300/leafturn/issues/157), the maintainer kept the shipped 512 KiB reads
+and adopted a remote ZIP cancel budget of **within one read, ≤ 65 ms at the reference share**.
+The 128 KiB reads needed for the solid-group target of ≤ 50 ms would make a page fetch 2.4× as slow
+with the combined local-header read (410 ms versus 170 ms).
 
 ### A blocked mount
 
@@ -332,7 +333,7 @@ the Windows captures of #19 (replayed under #80).
 | --- | --- |
 | 1. Bytes ≤ member + directory + 512 KiB | **Pass** on PLAN's fixture (1,377 KiB against 1,760) and at 10k, 100k and 1M entries; ≥ 383 KiB headroom, measured through the reader's credit and retry path. |
 | 2. p95 first preview ≤ 1.5 s | **First page: pass at every size**, 302 ms at 1M entries (312 ms on PLAN's fixture), in entry order and in the reader's file-name order. **Distant seek: pass** on PLAN's fixture (360 ms) and at 10k (409 ms) and 100k (882 ms) entries; **fails cold at 1M entries** (5.7 s, of which 2.95 s is the directory's transfer and 2.40 s its round trips), passes prefetched (172 ms). A cold distant seek, or a first page that must be the first by name, into a directory whose transfer alone passes 1.5 s needs a stated budget: proposed below. Simulated link. |
-| 3. Cancel acknowledgement | Source that returns: within one read, ≤ 65 ms by the model (64 ms sampled), stored and deflated. Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
+| 3. Cancel acknowledgement | At the reference share with 512 KiB reads, the approved budget is within one read and ≤ 65 ms for stored and deflated members (64 ms worst sampled). Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
 | 4. `blocked_zip_mount_keeps_foreground_work_available_elsewhere` | **Pass.** |
 
 ### Proposed budget for directories larger than the gate (for sign-off on #102)
@@ -386,4 +387,3 @@ Open work from this report is tracked in GitHub issues (reader mount quarantine 
 - Real SMB share and Windows UNC verification: #99.
 - Cold 1M-entry remote ZIPs: the first page does not wait for the directory (302 ms); the budget for a cold
   distant seek into a larger directory awaits sign-off on #102.
-- Maintainer decision on the remote ZIP cancel latency budget (`≤ 65 ms` vs `≤ 50 ms`): #157.

@@ -833,7 +833,7 @@ struct ReaderBook {
     /// Where a remembered book reopens.
     start: Option<StartPage>,
     /// Where reading is reported, if the library is open.
-    journal: Option<lt_catalog::journal::JournalHandle>,
+    journal: Option<remember::BookJournal>,
     /// Where the window's reader last settled, for a reload.
     position: adjacent::Position,
     /// The profile's thumbnail cache, if it opened.

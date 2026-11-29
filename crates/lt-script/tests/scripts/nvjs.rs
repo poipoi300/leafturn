@@ -95,6 +95,9 @@ fn startup_is_reported_as_a_command_not_the_startup_event() {
     );
     assert_eq!(report.grants(), [Grant::Config].into());
     assert!(report.guide().contains("not the OnStartup event"));
+    let patch_note = report.findings[0].note.as_deref().unwrap();
+    assert!(patch_note.contains("complete parameter table to :Execute(...)"));
+    assert!(patch_note.contains("SDK definitions"));
 }
 
 #[test]
