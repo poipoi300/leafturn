@@ -352,6 +352,20 @@ commands: `view.strip.toggle` (`ToggleIsPanorama`),
 metadata for replay but drops `F5` from Leafturn's presets because
 `book.reload` owns `F5`. See [RFC 0169](0169-strip-overlap-slideshow.md).
 
+[#172](https://github.com/poipoi300/leafturn/issues/172) adds the reverse page
+and stretch cycles, the single-last-page toggle, the page settings reset,
+the stretch limits, and per-book base-scale steps. The reverse cycles use
+the same parameters and direction-independent bindings as their forward
+counterparts. With looping off, a cycle stays at its endpoint. Reverse
+stretch uses `LeftButton+WheelUp`. The stretch-limit toggles change the
+current reader's stretch policy. Base-scale up and down share a relative
+step (20% by default) and optional 100% snap. They use the same limits and
+book memory as the base-scale drag. Page settings reset copies the
+configured defaults into the open book, preserving the visible occurrence
+when the supported sort order changes. It copies the folder recursion flag into
+the book setting; open and reload do not yet scan folders recursively from that
+flag.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -373,6 +387,8 @@ metadata for replay but drops `F5` from Leafturn's presets because
 | `page.last` | `LastPage` |
 | `page.jump` | `JumpPage` |
 | `page.mode.toggle` | `TogglePageMode` |
+| `page.mode.toggle-reverse` | `TogglePageModeReverse` |
+| `page.settings.reset` | `SetDefaultPageSetting` |
 | `page.mode.single` | `SetPageModeOne` |
 | `page.mode.facing` | `SetPageModeTwo` |
 | `reading.order.toggle` | `ToggleBookReadOrder` |
@@ -383,6 +399,9 @@ metadata for replay but drops `F5` from Leafturn's presets because
 | `page.sort.entry` | `SetSortModeEntry` |
 | `page.sort.filename` | `SetSortModeFileName` |
 | `view.stretch.toggle` | `ToggleStretchMode` |
+| `view.stretch.toggle-reverse` | `ToggleStretchModeReverse` |
+| `view.stretch.enlarge-toggle` | `ToggleStretchAllowScaleUp` |
+| `view.stretch.reduce-toggle` | `ToggleStretchAllowScaleDown` |
 | `view.stretch.actual` | `SetStretchModeNone` |
 | `view.stretch.fit` | `SetStretchModeUniform` |
 | `view.stretch.fill` | `SetStretchModeUniformToFill` |
@@ -393,6 +412,8 @@ metadata for replay but drops `F5` from Leafturn's presets because
 | `view.pan` | `ViewScrollUp`, `ViewScrollDown`, `ViewScrollLeft`, `ViewScrollRight` |
 | `view.zoom.in` | `ViewScaleUp` |
 | `view.zoom.out` | `ViewScaleDown` |
+| `view.base-scale.up` | `ViewBaseScaleUp` |
+| `view.base-scale.down` | `ViewBaseScaleDown` |
 | `view.reset` | `ViewReset` |
 | `view.rotate.left` | `ViewRotateLeft` |
 | `view.rotate.right` | `ViewRotateRight` |
@@ -441,6 +462,7 @@ metadata for replay but drops `F5` from Leafturn's presets because
 | `view.strip.orientation.toggle` | `TogglePageOrientation` |
 | `view.strip.orientation.set` | `SetPageOrientationHorizontal`, `SetPageOrientationVertical` |
 | `spread.shift` | `ToggleIsSupportedSingleFirstPage` |
+| `spread.single-last.toggle` | `ToggleIsSupportedSingleLastPage` |
 | `slideshow.toggle` | `ToggleSlideShow` |
 | `slideshow.play` | Leafturn |
 | `slideshow.pause` | Leafturn |

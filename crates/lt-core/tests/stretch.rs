@@ -120,6 +120,30 @@ fn stretch_policies_preserve_aspect_and_honor_scale_limits() {
         .next(Fill),
         Fill
     );
+
+    let mut mode = ActualSize;
+    for expected in [FitWidth, FitHeight, MatchArea, Fill, Fit, ActualSize] {
+        mode = StretchCycle::ALL.previous(mode);
+        assert_eq!(mode, expected);
+    }
+    assert_eq!(cycle.previous(FitHeight), ActualSize);
+    assert_eq!(cycle.previous(ActualSize), ActualSize);
+    assert_eq!(
+        StretchCycle {
+            wrap: true,
+            ..cycle
+        }
+        .previous(ActualSize),
+        FitHeight
+    );
+    assert_eq!(
+        StretchCycle {
+            enabled: [false; 6],
+            ..StretchCycle::ALL
+        }
+        .previous(Fill),
+        Fill
+    );
 }
 
 #[test]
@@ -147,6 +171,9 @@ fn auto_rotation_fits_the_whole_spread_and_manual_rotation_refits_separately() {
     let frame = StretchPolicy::default()
         .measure(left, Some(right), viewport, 0.0, 1.0)
         .unwrap();
+    assert_eq!(frame.policy(), StretchPolicy::default());
+    assert_eq!(frame.automatic_angle(), 0.0);
+    assert_eq!(frame.with_auto_rotation(90.0).automatic_angle(), 90.0);
     assert_eq!(frame.content_bounds(), Rect::from_size(200.0, 200.0));
     let portrait = Rect::from_size(100.0, 200.0);
     let frame = StretchPolicy::default()

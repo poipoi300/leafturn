@@ -191,6 +191,21 @@ impl ReaderView {
         let mut clear_cue = true;
         match (command.id(), command.argument()) {
             (
+                id @ (CommandId::BaseScaleUp | CommandId::BaseScaleDown),
+                Some(Argument::Zoom {
+                    fraction,
+                    snap_to_default,
+                }),
+            ) => {
+                self.step_base_scale(
+                    fraction,
+                    snap_to_default,
+                    id == CommandId::BaseScaleUp,
+                    window,
+                    cx,
+                );
+            }
+            (
                 CommandId::PanView,
                 Some(Argument::Pan {
                     direction,

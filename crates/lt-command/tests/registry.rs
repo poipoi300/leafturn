@@ -67,6 +67,60 @@ fn mvp_sort_commands_expose_only_entry_filename_and_toggle() {
 }
 
 #[test]
+fn wave_b_view_commands_publish_parameters_labels_and_shortcuts() {
+    use CommandId::*;
+    let english = lt_i18n::Localizer::new(lt_i18n::Language::English);
+    for id in [
+        CyclePageModeReverse,
+        ToggleSingleLastPage,
+        ResetPageSettings,
+        CycleStretchReverse,
+        ToggleStretchEnlarge,
+        ToggleStretchReduce,
+        BaseScaleUp,
+        BaseScaleDown,
+    ] {
+        let key = id.spec().upstream_title_key().unwrap();
+        assert!(!english.neeview(&key, &[]).unwrap().is_empty());
+    }
+    for preset in Preset::ALL {
+        let triggers = CycleStretchReverse.spec().preset_shortcuts(preset);
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].trigger, "LeftButton+WheelUp");
+    }
+
+    let mut state = ReaderState::default();
+    assert_eq!(
+        ToggleStretchEnlarge.spec().enabled(&state),
+        Err(DisabledReason::NoWindow)
+    );
+    state.window = Some(WindowState {
+        stretch_enlarge: true,
+        ..WindowState::default()
+    });
+    state.loading = true;
+    assert_eq!(
+        ToggleStretchEnlarge.spec().enabled(&state),
+        Err(DisabledReason::Loading)
+    );
+    state.loading = false;
+    assert_eq!(ToggleStretchEnlarge.spec().enabled(&state), Ok(()));
+    assert_eq!(ToggleStretchEnlarge.spec().checked(&state), Some(true));
+    assert_eq!(ToggleStretchReduce.spec().checked(&state), Some(false));
+
+    state.book = Some(BookState::default());
+    assert_eq!(
+        ToggleSingleLastPage.spec().enabled(&state),
+        Err(DisabledReason::RequiresFacingPages)
+    );
+    let book = state.book.as_mut().unwrap();
+    book.settings.page_mode = PageMode::WidePage;
+    book.settings.single_last_page = true;
+    assert_eq!(ToggleSingleLastPage.spec().enabled(&state), Ok(()));
+    assert_eq!(ToggleSingleLastPage.spec().checked(&state), Some(true));
+}
+
+#[test]
 fn neeview_command_names_resolve_or_have_an_explicit_disposition() {
     let ledger = ledger();
     let rows = command_rows(&ledger);
@@ -335,7 +389,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 90);
+    assert_eq!(published.len(), 98);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -398,6 +452,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             match spec.availability {
                 Availability::Always => Ok(()),
                 Availability::Window
+                | Availability::ReadyWindow
                 | Availability::Fullscreen
                 | Availability::Filmstrip
                 | Availability::Slider
@@ -499,7 +554,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 83);
+    assert_eq!(aliases.len(), 91);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [

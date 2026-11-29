@@ -10,7 +10,7 @@ use std::{
 use async_channel::{Receiver, Sender};
 use futures_lite::future;
 use lt_core::{
-    book_setting::BookSetting,
+    book_setting::{BookSetting, PageSortMode},
     page_order::PageListing,
     reading::Turn,
     spread::{FrameAnchor, Half, PageFrame, TurnUnit},
@@ -173,7 +173,7 @@ impl ReadState {
             .or_insert((f64::from(w), f64::from(h)));
     }
 
-    fn can_navigate(&self, command: Command) -> bool {
+    fn can_navigate(&self, command: &Command) -> bool {
         if self.strip_window.is_some()
             || matches!(
                 command,
@@ -273,6 +273,16 @@ impl ReadState {
                     return Navigated::Moved;
                 }
             }
+            Command::ResetPageSettings(defaults) => {
+                if self.strip_window.is_none() {
+                    self.anchor = frame.restart();
+                }
+                self.sort(defaults.sort_mode.reader_mode(), book);
+                let mode = self.options.book.sort_mode;
+                self.options.book = *defaults;
+                self.options.book.sort_mode = mode;
+                return Navigated::Moved;
+            }
             Command::Profile(id) => {
                 self.options.book.effect_profile_id = id;
                 return Navigated::Kept(None);
@@ -282,25 +292,30 @@ impl ReadState {
                 return Navigated::Kept(None);
             }
             Command::Sort(command) => {
-                let current = self.options.book.sort_mode;
-                let mode = command.mode(current);
-                if self.sortable
-                    && mode != current
-                    && let Some(index) = book.sort(mode, self.anchor.index())
-                {
-                    self.options.book.sort_mode = mode;
-                    self.anchor = self.anchor.with_index(index);
-                    self.listing = book.listing();
-                    self.thumbnails = book.thumbnails();
-                    // Geometry and forecasts refer to the previous ordinals.
-                    self.dimensions.clear();
-                    self.forget_prefetch();
-                    self.horizon = Horizon::default();
+                if self.sort(command.mode(self.options.book.sort_mode), book) {
                     return Navigated::Moved;
                 }
             }
         }
         Navigated::Stayed(None)
+    }
+
+    fn sort(&mut self, mode: PageSortMode, book: &mut impl ScheduledBook) -> bool {
+        if !self.sortable || mode == self.options.book.sort_mode {
+            return false;
+        }
+        let Some(index) = book.sort(mode, self.anchor.index()) else {
+            return false;
+        };
+        self.options.book.sort_mode = mode;
+        self.anchor = self.anchor.with_index(index);
+        self.listing = book.listing();
+        self.thumbnails = book.thumbnails();
+        // Geometry and forecasts refer to the previous ordinals.
+        self.dimensions.clear();
+        self.forget_prefetch();
+        self.horizon = Horizon::default();
+        true
     }
 
     fn begin(&mut self, client: &Client, book: &impl ScheduledBook) {
@@ -963,12 +978,13 @@ pub(super) async fn run(
         let mut edge = None;
         while pending
             .front()
-            .is_some_and(|input| state.can_navigate(input.command))
+            .is_some_and(|input| state.can_navigate(&input.command))
         {
             let input = pending.pop_front().unwrap();
+            let strip_window = matches!(input.command, Command::StripWindow { .. });
             match state.navigate(input, client.now(), &mut book) {
                 Navigated::Moved => {
-                    if !matches!(input.command, Command::StripWindow { .. }) {
+                    if !strip_window {
                         state.strip_window = None;
                     }
                     moved = true;
@@ -1021,7 +1037,7 @@ pub(super) async fn run(
             // A rejected job can supply dimensions without sending a Ready event.
             if pending
                 .front()
-                .is_some_and(|input| state.can_navigate(input.command))
+                .is_some_and(|input| state.can_navigate(&input.command))
             {
                 continue;
             }

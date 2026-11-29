@@ -149,18 +149,17 @@ impl BackgroundMode {
     /// The canvas NeeView's `ToggleBackground` selects after this one.
     ///
     /// Upstream steps through `BackgroundType` in declaration order and wraps
-    /// (`BackgroundStyleExceptions.GetToggle`). Leafturn's themed canvas comes
-    /// first, so a reader on the default canvas starts the upstream cycle.
+    /// (`BackgroundStyleExceptions.GetToggle`). Leafturn's themed canvas
+    /// enters that six-canvas cycle at [`Self::Black`].
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Themed => Self::Black,
+            Self::Themed | Self::Custom => Self::Black,
             Self::Black => Self::White,
             Self::White => Self::Auto,
             Self::Auto => Self::Check,
             Self::Check => Self::CheckDark,
             Self::CheckDark => Self::Custom,
-            Self::Custom => Self::Themed,
         }
     }
 }
@@ -189,13 +188,24 @@ mod tests {
 
     #[test]
     fn toggle_visits_every_canvas_once_and_wraps() {
-        let mut seen = vec![BackgroundMode::Themed];
-        let mut mode = BackgroundMode::Themed.next();
-        while mode != BackgroundMode::Themed {
-            seen.push(mode);
+        let mut seen = Vec::new();
+        let mut mode = BackgroundMode::Themed;
+        for _ in 0..6 {
             mode = mode.next();
+            seen.push(mode);
         }
-        assert_eq!(seen, BackgroundMode::ALL);
+        assert_eq!(
+            seen,
+            [
+                BackgroundMode::Black,
+                BackgroundMode::White,
+                BackgroundMode::Auto,
+                BackgroundMode::Check,
+                BackgroundMode::CheckDark,
+                BackgroundMode::Custom,
+            ]
+        );
+        assert_eq!(mode.next(), BackgroundMode::Black);
         for mode in BackgroundMode::ALL {
             assert_eq!(
                 mode.checker().is_some(),
