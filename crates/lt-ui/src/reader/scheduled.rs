@@ -274,6 +274,9 @@ impl ReadState {
                 }
             }
             Command::ResetPageSettings(defaults) => {
+                if self.strip_window.is_none() {
+                    self.anchor = frame.restart();
+                }
                 self.sort(defaults.sort_mode.reader_mode(), book);
                 let mode = self.options.book.sort_mode;
                 self.options.book = *defaults;

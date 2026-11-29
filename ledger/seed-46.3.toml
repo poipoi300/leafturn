@@ -2667,7 +2667,7 @@ tests = [
 ]
 input_accepted = true
 behaviour_matches = false
-note = "Copies the configured BookSettingDefault values. The open reader reapplies the layout, base scale, effect profile and supported order around the current occurrence. Folder recursion takes effect on reopen. Additional sort modes are pending."
+note = "Copies the configured BookSettingDefault values. The open reader reapplies the layout, base scale, effect profile and supported order around the current occurrence. It copies recursive_folder into the book setting; open/reload folder-recursion wiring and additional sort modes are pending."
 
 [[rules]]
 ids = ["cmd.ToggleStretchModeReverse"]

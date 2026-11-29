@@ -4192,7 +4192,7 @@ source = "NeeView/Command/Commands/SetDefaultPageSettingCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Reset page setting: Restore the default page setting. Copies the configured BookSettingDefault values. The open reader reapplies the layout, base scale, effect profile and supported order around the current occurrence. Folder recursion takes effect on reopen. Additional sort modes are pending."
+expected = "Reset page setting: Restore the default page setting. Copies the configured BookSettingDefault values. The open reader reapplies the layout, base scale, effect profile and supported order around the current occurrence. It copies recursive_folder into the book setting; open/reload folder-recursion wiring and additional sort modes are pending."
 tests = ["test:lt-ui::default_page_settings_copy_the_live_template_and_keep_the_visible_occurrence"]
 
 [rows.defaults]

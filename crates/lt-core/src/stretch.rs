@@ -239,6 +239,18 @@ impl StretchFrame {
         self.canvas
     }
 
+    /// Stretch policy this frame was measured with.
+    #[must_use]
+    pub const fn policy(self) -> StretchPolicy {
+        self.policy
+    }
+
+    /// Automatic quarter-turn rotation applied to the frame, in degrees.
+    #[must_use]
+    pub const fn automatic_angle(self) -> f64 {
+        self.automatic_angle
+    }
+
     /// Size of the equal-height spread before stretch and auto-rotation.
     #[must_use]
     pub fn content_bounds(self) -> Rect {

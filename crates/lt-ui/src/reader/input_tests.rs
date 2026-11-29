@@ -704,30 +704,42 @@ fn canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom() {
 #[test]
 fn left_wheel_up_cycles_stretch_backward_and_spends_the_click() {
     use lt_core::stretch::{StretchCycle, StretchMode};
-    let mut app = TestApp::new();
-    let mut options = ReaderOptions::default();
-    options.stretch.policy.mode = StretchMode::FitHeight;
-    options.stretch.cycle = StretchCycle {
-        wrap: false,
-        enabled: [false, true, false, false, true, false],
-    };
-    let mut window = open(&mut app, options);
-    let before = shown(&window);
-    for expected in [StretchMode::Fit, StretchMode::Fit, StretchMode::FitHeight] {
-        window.simulate_mouse_down(at_canvas(), MouseButton::Left);
-        wheel(
-            &mut window,
-            if expected == StretchMode::Fit {
-                1.0
-            } else {
-                -1.0
-            },
-            0.0,
-        );
-        window.simulate_mouse_up(at_canvas(), MouseButton::Left);
-        settle(&mut app, &mut window);
-        window.read(|view, _| assert_eq!(view.sizing.selection.mode(), expected));
-        assert_eq!(shown(&window), before);
+    let steps = [
+        (
+            false,
+            [
+                (1.0, StretchMode::Fit),
+                (1.0, StretchMode::Fit),
+                (-1.0, StretchMode::FitHeight),
+            ],
+        ),
+        (
+            true,
+            [
+                (1.0, StretchMode::Fit),
+                (1.0, StretchMode::FitHeight),
+                (1.0, StretchMode::Fit),
+            ],
+        ),
+    ];
+    for (wrap, sequence) in steps {
+        let mut app = TestApp::new();
+        let mut options = ReaderOptions::default();
+        options.stretch.policy.mode = StretchMode::FitHeight;
+        options.stretch.cycle = StretchCycle {
+            wrap,
+            enabled: [false, true, false, false, true, false],
+        };
+        let mut window = open(&mut app, options);
+        let before = shown(&window);
+        for (delta, expected) in sequence {
+            window.simulate_mouse_down(at_canvas(), MouseButton::Left);
+            wheel(&mut window, delta, 0.0);
+            window.simulate_mouse_up(at_canvas(), MouseButton::Left);
+            settle(&mut app, &mut window);
+            window.read(|view, _| assert_eq!(view.sizing.selection.mode(), expected));
+            assert_eq!(shown(&window), before);
+        }
     }
 }
 

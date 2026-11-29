@@ -212,7 +212,8 @@ impl Default for ReaderStretch {
 struct FitKey {
     canvas: Rect,
     content: Rect,
-    mode: StretchMode,
+    policy: StretchPolicy,
+    automatic_angle: f64,
     revision: u64,
 }
 
@@ -304,7 +305,8 @@ impl ReaderSizing {
         let key = FitKey {
             canvas: frame.canvas(),
             content: frame.content_bounds(),
-            mode: self.selection.mode(),
+            policy: frame.policy(),
+            automatic_angle: frame.automatic_angle(),
             revision,
         };
         let refit = frame.refit_scale_at(angle);
@@ -738,6 +740,7 @@ impl<F: PageLoader> FrameLoader<F> {
         &mut self,
         frame: PageFrame,
         anchor: FrameAnchor,
+        in_strip: bool,
         command: &Command,
     ) -> Option<FrameAnchor> {
         match *command {
@@ -745,8 +748,11 @@ impl<F: PageLoader> FrameLoader<F> {
             Command::Jump(index, occurrence) => {
                 jump_anchor(self.count, self.listing.as_deref(), index, occurrence)
             }
-            Command::Book(edit) => edit.apply(&mut self.options.book).then(|| frame.restart()),
+            Command::Book(edit) => edit
+                .apply(&mut self.options.book)
+                .then(|| if in_strip { anchor } else { frame.restart() }),
             Command::ResetPageSettings(ref defaults) => {
+                let anchor = if in_strip { anchor } else { frame.restart() };
                 let sorted = self.sort(defaults.sort_mode.reader_mode(), anchor);
                 let mode = self.options.book.sort_mode;
                 self.options.book.clone_from(defaults);
@@ -1175,7 +1181,7 @@ impl ReaderView {
                         if let Command::Profile(_) | Command::BaseScale(_) = command {
                             // A setting the reader already shows: no frame
                             // answers it.
-                            loader.command(frame, anchor, &command);
+                            loader.command(frame, anchor, in_strip, &command);
                             continue;
                         }
                         answers = Some(intent);
@@ -1206,16 +1212,21 @@ impl ReaderView {
                         let was_strip = std::mem::take(&mut in_strip);
                         // Every step uses the result of the previous command. This
                         // matters when a shift or a direction change regroups a spread.
-                        if moved && matches!(command, Command::Turn(..) | Command::Book(_)) {
+                        if moved
+                            && matches!(
+                                command,
+                                Command::Turn(..)
+                                    | Command::Book(_)
+                                    | Command::ResetPageSettings(_)
+                            )
+                        {
                             last = loader.load(anchor);
                             frame = last.frame;
                             moved = false;
                         }
-                        match (loader.command(frame, anchor, &command), &command) {
+                        match (loader.command(frame, anchor, was_strip, &command), &command) {
                             (Some(next), _) => {
-                                if !was_strip || !matches!(command, Command::Book(_)) {
-                                    anchor = next;
-                                }
+                                anchor = next;
                                 moved = true;
                                 edge = None;
                             }
@@ -1751,7 +1762,14 @@ impl ReaderView {
             } else {
                 &mut policy.allow_down
             };
-            *allowed = toggle.apply(*allowed);
+            let next = toggle.apply(*allowed);
+            if next != *allowed {
+                *allowed = next;
+                self.sizing.refit_requested = false;
+                self.transforms.manual.set_scale(1.0);
+                self.transforms.glide.cancel();
+                self.transforms.pan_zoom.reanchor();
+            }
             cx.notify();
             return true;
         }
@@ -1889,6 +1907,8 @@ impl ReaderView {
         }
         self.spread_shift_dirty |= shifts_spread;
         self.transforms.book.base_scale = base_scale;
+        self.transforms
+            .rebase(self.sizing.base_scale(&self.transforms.book));
         cx.emit(BaseScaleChanged(base_scale));
         self.select_effect_profile(effect_profile, cx);
         true

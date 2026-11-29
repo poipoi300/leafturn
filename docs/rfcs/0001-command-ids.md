@@ -362,8 +362,9 @@ current reader's stretch policy. Base-scale up and down share a relative
 step (20% by default) and optional 100% snap. They use the same limits and
 book memory as the base-scale drag. Page settings reset copies the
 configured defaults into the open book, preserving the visible occurrence
-when the supported sort order changes. Folder recursion takes effect on
-reopen.
+when the supported sort order changes. It copies the folder recursion flag into
+the book setting; open and reload do not yet scan folders recursively from that
+flag.
 
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |

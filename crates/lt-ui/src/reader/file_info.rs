@@ -435,16 +435,33 @@ mod tests {
             [100, 120, 140, 255].repeat(4),
         );
 
-        let legacy_toggle = lt_command::resolve_neeview("ToggleVisibleFileInfo")
-            .unwrap()
-            .invocation(None)
-            .unwrap()
-            .unwrap();
+        let legacy = |arg| {
+            lt_command::resolve_neeview("ToggleVisibleFileInfo")
+                .unwrap()
+                .invocation(arg)
+                .unwrap()
+                .unwrap()
+        };
+        let legacy_toggle = legacy(None);
+        let legacy_on = legacy(Some(lt_command::Argument::Toggle(
+            lt_command::ToggleMode::On,
+        )));
+        let legacy_off = legacy(Some(lt_command::Argument::Toggle(
+            lt_command::ToggleMode::Off,
+        )));
         assert_eq!(legacy_toggle.id(), CommandId::ToggleFileInfo);
 
         view.update_in(vcx, |view, window, cx| {
             assert!(!view.file_info_open());
             assert!(!view.window_state().file_info_visible);
+            assert!(view.dispatch_registered(legacy_on, window, cx));
+            assert!(view.file_info_open());
+            assert!(view.dispatch_registered(legacy_on, window, cx));
+            assert!(view.file_info_open());
+            assert!(view.dispatch_registered(legacy_off, window, cx));
+            assert!(!view.file_info_open());
+            assert!(view.dispatch_registered(legacy_off, window, cx));
+            assert!(!view.file_info_open());
             assert!(view.dispatch_registered(legacy_toggle, window, cx));
             assert!(view.file_info_open());
             assert!(view.window_state().file_info_visible);
