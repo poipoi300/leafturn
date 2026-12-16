@@ -28,6 +28,7 @@ png = "=0.18.1"
 # resvg and tiny-skia allocate, and `svg::css` how this simplecss parses;
 # re-check them before moving a pin. Mapped fonts stay out of the heap.
 resvg = { version = "=0.46.0", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts", "text"] }
+usvg = { version = "=0.46.0", default-features = false }
 simplecss = "=0.2.2"
 svgtypes = "=0.16.2"
 # The arcs usvg's shapes become (through svgtypes) and the glyphs its text
@@ -36,4 +37,5 @@ kurbo = "=0.13.1"
 ttf-parser = "=0.25.1"
 
 [dev-dependencies]
+crc32fast = { workspace = true }
 image = { workspace = true, features = ["webp"] }

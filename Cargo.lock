@@ -5470,6 +5470,7 @@ dependencies = [
 name = "lt-image"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "gif 0.14.2",
  "image",
  "image-webp",
@@ -5483,6 +5484,7 @@ dependencies = [
  "svgtypes 0.16.2",
  "tiff",
  "ttf-parser",
+ "usvg 0.46.0",
 ]
 
 [[package]]

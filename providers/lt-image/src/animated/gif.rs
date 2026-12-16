@@ -193,7 +193,7 @@ impl Plane {
 /// How many images, in stream order, reach the terminator of their data:
 /// the frames a stream that broke still holds whole. A block that is neither
 /// an extension nor an image, such as the trailer, ends the count.
-fn whole_images(reader: &mut BufReader<impl Read + Seek>) -> usize {
+fn whole_images(reader: &mut BufReader<impl Read + Seek>) -> Result<usize, ProviderError> {
     let mut whole = 0;
     let mut walk = || -> io::Result<()> {
         let mut screen = [0; 13];
@@ -209,8 +209,16 @@ fn whole_images(reader: &mut BufReader<impl Read + Seek>) -> usize {
                     let mut descriptor = [0; 9];
                     reader.read_exact(&mut descriptor)?;
                     skip_palette(reader, descriptor[8])?;
-                    // The LZW minimum code size, then the data.
+                    // The LZW minimum code size, then at least one sub-block.
+                    // The gif crate reads the byte after the code size as a
+                    // sub-block length even when it is zero, so an image
+                    // without data does not decode.
                     byte(reader)?;
+                    let first = byte(reader)?;
+                    if first == 0 {
+                        return Ok(());
+                    }
+                    reader.seek_relative(i64::from(first))?;
                     skip_sub_blocks(reader)?;
                     whole += 1;
                 }
@@ -218,9 +226,12 @@ fn whole_images(reader: &mut BufReader<impl Read + Seek>) -> usize {
             }
         }
     };
-    // A failure ends the count where it happened, as the end of the stream.
-    let _ = walk();
-    whole
+    match walk() {
+        Ok(()) => Ok(whole),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(whole),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Err(changed()),
+        Err(error) => Err(super::super::io_error(error)),
+    }
 }
 
 /// Skips the colour table a screen or image descriptor's `packed` field
@@ -297,20 +308,29 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
     let extensions = extensions.peak();
     let mut options = options();
     options.skip_frame_decoding(true);
-    let Ok(mut decoder) = options.read_info(pin.reader(source)) else {
-        return Ok(None);
+    let mut decoder = match options.read_info(pin.reader(source)) {
+        Ok(decoder) => decoder,
+        Err(DecodingError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
+            return Err(changed());
+        }
+        Err(DecodingError::Io(error)) if error.kind() != io::ErrorKind::UnexpectedEof => {
+            return Err(super::super::io_error(error));
+        }
+        Err(_) => return Ok(None),
     };
     let (width, height) = (u32::from(decoder.width()), u32::from(decoder.height()));
     if width == 0 || height == 0 {
         return Ok(None);
     }
     let mut frames = Vec::new();
+    let mut peaks = Vec::new();
     let mut plane = Plane::default();
     loop {
         match decoder.next_frame_info() {
-            Ok(Some(frame)) => frames.push({
+            Ok(Some(frame)) => {
                 plane.frame(frame.width, frame.height, frame.interlaced);
-                FrameInfo {
+                peaks.push(plane.peak());
+                frames.push(FrameInfo {
                     x: u32::from(frame.left),
                     y: u32::from(frame.top),
                     width: u32::from(frame.width),
@@ -324,14 +344,22 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
                         },
                         blend: Blend::Over,
                     },
-                }
-            }),
+                });
+            }
             Ok(None) => break,
+            Err(DecodingError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(changed());
+            }
+            Err(DecodingError::Io(error)) if error.kind() != io::ErrorKind::UnexpectedEof => {
+                return Err(super::super::io_error(error));
+            }
             // The stream broke while the decoder skipped the last frame's
             // data or read the blocks after it, which its error does not
             // tell apart: keep the frames whose data ended.
             Err(_) => {
-                frames.truncate(whole_images(&mut pin.reader(source)));
+                let whole = whole_images(&mut pin.reader(source))?;
+                frames.truncate(whole);
+                peaks.truncate(whole);
                 break;
             }
         }
@@ -339,8 +367,8 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
             break;
         }
     }
-    let staging = plane.peak().saturating_add(extensions);
-    let plane = plane.peak();
+    let plane = peaks.last().copied().unwrap_or(0);
+    let staging = plane.saturating_add(extensions);
     Ok(Some(Animation {
         width,
         height,

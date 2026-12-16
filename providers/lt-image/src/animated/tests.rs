@@ -403,19 +403,6 @@ fn apng_of(count: u32, declared: u32) -> Vec<u8> {
     out
 }
 
-/// The CRC-32 that ends a PNG chunk, over its type and payload.
-fn png_crc(bytes: &[u8]) -> u32 {
-    !bytes.iter().fold(u32::MAX, |crc, &byte| {
-        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
-            if crc & 1 == 1 {
-                crc >> 1 ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            }
-        })
-    })
-}
-
 #[test]
 fn an_actl_the_decoder_ignores_leaves_the_png_a_still() {
     let frames = disposal_frames();
@@ -428,7 +415,7 @@ fn an_actl_the_decoder_ignores_leaves_the_png_a_still() {
         let mut file = apng.clone();
         file[at + 4..at + 8].copy_from_slice(&count.to_be_bytes());
         file[at + 8..at + 12].copy_from_slice(&plays.to_be_bytes());
-        let crc = png_crc(&file[at..at + 12]);
+        let crc = crc32fast::hash(&file[at..at + 12]);
         file[at + 12..at + 16].copy_from_slice(&crc.to_be_bytes());
         file
     };
@@ -442,6 +429,32 @@ fn an_actl_the_decoder_ignores_leaves_the_png_a_still() {
             ),
             "{count} frames, {plays} plays"
         );
+    }
+    // A wrong-length `acTL` is also ignored by the decoder, leaving a still.
+    let mut short_actl = Vec::new();
+    short_actl.extend_from_slice(&4u32.to_be_bytes());
+    short_actl.extend_from_slice(b"acTL");
+    short_actl.extend_from_slice(&2u32.to_be_bytes());
+    let crc = crc32fast::hash(&short_actl[4..12]);
+    short_actl.extend_from_slice(&crc.to_be_bytes());
+    let wrong_len = [&apng[..at - 4], &short_actl, &apng[at + 16..]].concat();
+    assert!(matches!(open(wrong_len), Err(ProviderError::Unsupported)));
+    // An ignored `acTL` followed by a valid one before `IDAT` still animates,
+    // whether the ignored one had a zero count or the wrong length.
+    let mut zero_actl = Vec::new();
+    zero_actl.extend_from_slice(&8u32.to_be_bytes());
+    zero_actl.extend_from_slice(b"acTL");
+    zero_actl.extend_from_slice(&[0; 8]);
+    let crc = crc32fast::hash(&zero_actl[4..16]);
+    zero_actl.extend_from_slice(&crc.to_be_bytes());
+    for ignored in [&zero_actl[..], &short_actl[..]] {
+        let followed = [&apng[..at - 4], ignored, &apng[at - 4..]].concat();
+        let mut session = open(followed).unwrap();
+        assert_eq!(session.describe().unwrap().frames.len(), frames.len());
+        for (index, expected) in fixtures::expected(4, 2, &frames).iter().enumerate() {
+            let index = u32::try_from(index).unwrap();
+            assert_eq!(&frame(&mut *session, index).unwrap(), expected);
+        }
     }
     // A count within the cap but past the frames present plays those.
     let mut session = open(declaring(0x7FFF_FFFF, 0x7FFF_FFFF)).unwrap();
@@ -1141,4 +1154,122 @@ fn an_apng_stream_that_ends_reads_nothing_more_though_its_source_grows() {
     state.lock().unwrap().1 = file.len();
     let mut more = [0; 64];
     assert_eq!(chunks.read(&mut more).unwrap(), 0);
+}
+
+#[test]
+fn a_gif_empty_lzw_frame_is_not_counted_whole() {
+    let one = fixtures::gif(2, 2, &[Frame::solid(0, 0, 2, 2, RED, 10)], None);
+    let mut two = one[..one.len() - 1].to_vec();
+    // Image descriptor + 2-color local palette + LZW code size 2 + immediate
+    // zero sub-block length + trailer: gif 0.14.2 desyncs on this frame.
+    two.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x80]);
+    two.extend_from_slice(&[0, 0, 0, 255, 0, 0]);
+    two.extend_from_slice(&[2, 0x00, 0x3B]);
+    assert!(matches!(open(two), Err(ProviderError::Unsupported)));
+}
+
+#[test]
+fn a_dropped_truncated_gif_frame_leaves_the_plane_price() {
+    let two_frames = [
+        Frame::solid(0, 0, 4, 2, RED, 10),
+        Frame::solid(0, 0, 4, 2, BLUE, 10),
+    ];
+    let two = fixtures::gif(4, 2, &two_frames, None);
+    let plain_ws = working_set(two.clone());
+
+    // A truncated 3rd frame declaring 16,000 x 16,000 must not refuse the two
+    // whole frames before it.
+    let mut huge = two[..two.len() - 1].to_vec();
+    huge.extend_from_slice(&[0x2C, 0, 0, 0, 0, 0x80, 0x3E, 0x80, 0x3E, 0x80]);
+    huge.extend_from_slice(&[0, 0, 0, 255, 0, 0]);
+    huge.extend_from_slice(&[2, 10, 0x44]);
+    let mut session = open(huge).unwrap();
+    let desc = session.describe().unwrap();
+    assert_eq!(desc.frames.len(), 2);
+    assert_eq!(desc.peak_working_set, plain_ws);
+
+    // Nor may a smaller cut frame inflate the priced plane.
+    let mut medium = two[..two.len() - 1].to_vec();
+    medium.extend_from_slice(&[0x2C, 0, 0, 0, 0, 0xE8, 0x03, 0xE8, 0x03, 0x80]);
+    medium.extend_from_slice(&[0, 0, 0, 255, 0, 0]);
+    medium.extend_from_slice(&[2, 10, 0x44]);
+    let medium_desc = open(medium).unwrap().describe().unwrap();
+    assert_eq!(medium_desc.frames.len(), 2);
+    assert_eq!(medium_desc.peak_working_set, plain_ws);
+}
+
+#[test]
+fn a_gif_scan_propagates_io_errors_and_pinned_head_changes() {
+    struct FailPast {
+        bytes: Vec<u8>,
+        good: usize,
+    }
+    impl ByteSource for FailPast {
+        fn len(&self) -> Option<u64> {
+            None
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+            let off = usize::try_from(offset).unwrap();
+            if off >= self.good {
+                return Err(ReadError::Io("disk gone".into()));
+            }
+            let take = buf.len().min(self.good - off).min(self.bytes.len() - off);
+            buf[..take].copy_from_slice(&self.bytes[off..off + take]);
+            Ok(take)
+        }
+    }
+
+    let frames = disposal_frames();
+    let whole = fixtures::gif(4, 2, &frames, None);
+    let two = fixtures::gif(4, 2, &frames[..2], None);
+    let err = AnimatedProvider::default()
+        .open(Box::new(FailPast {
+            bytes: whole.clone(),
+            good: two.len() - 1,
+        }))
+        .err();
+    assert_eq!(err, Some(ProviderError::Truncated));
+
+    struct FlipAt {
+        zero_reads: Mutex<usize>,
+        before: Vec<u8>,
+        after: Vec<u8>,
+        flip_on: usize,
+    }
+    impl ByteSource for FlipAt {
+        fn len(&self) -> Option<u64> {
+            None
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+            let mut count = self.zero_reads.lock().unwrap();
+            if offset == 0 {
+                *count += 1;
+            }
+            let data = if *count >= self.flip_on {
+                &self.after
+            } else {
+                &self.before
+            };
+            Bytes(data.clone()).read_at(offset, buf)
+        }
+    }
+
+    let cut = whole[..whole.len() - 4].to_vec();
+    let mut mutated = cut.clone();
+    mutated[6] ^= 0xFF;
+    // Zero-read #5 is the decoder walk, #6 is `whole_images`.
+    for flip_on in [5, 6] {
+        let err = AnimatedProvider::default()
+            .open(Box::new(FlipAt {
+                zero_reads: Mutex::new(0),
+                before: cut.clone(),
+                after: mutated.clone(),
+                flip_on,
+            }))
+            .err();
+        assert!(
+            matches!(err, Some(ProviderError::Corrupt(_))),
+            "flip_on={flip_on}: {err:?}"
+        );
+    }
 }

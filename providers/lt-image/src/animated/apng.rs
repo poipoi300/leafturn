@@ -137,7 +137,7 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         let mut payload = [0; 26];
         let fixed = match &header[4..] {
             b"IHDR" => 13,
-            b"acTL" if !image_data => 8,
+            b"acTL" if !image_data && length == 8 => 8,
             b"fcTL" => 26,
             b"IEND" => {
                 complete = true;
@@ -177,11 +177,11 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
             b"IHDR" => canvas = Some((field(0), field(4))),
             // A second one could lower the frame count after the controls
             // it allowed were kept; the stream is not a valid APNG.
-            b"acTL" if !image_data && control.is_some() => return Ok(None),
-            // The decoder ignores a chunk the specification forbids, no
-            // frames or a count past 2^31 - 1, and reads the file as a
-            // still; a later one may then animate it.
-            b"acTL" if !image_data => {
+            b"acTL" if !image_data && length == 8 && control.is_some() => return Ok(None),
+            // The decoder ignores a chunk the specification forbids — no
+            // frames, a count past 2^31 - 1, or a length other than 8 — and
+            // reads the file as a still; a later one may then animate it.
+            b"acTL" if !image_data && length == 8 => {
                 let (declared, plays) = (field(0), field(4));
                 if (1..=0x7fff_ffff).contains(&declared) && plays <= 0x7fff_ffff {
                     control = Some((declared, plays));
