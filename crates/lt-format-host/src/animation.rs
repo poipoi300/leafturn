@@ -362,11 +362,11 @@ impl Timeline {
         }
     }
 
-    /// Plays when paused and pauses when playing.
+    /// Plays when paused or played out, and pauses when playing.
     pub fn toggle(&mut self, now: Duration) {
         match self.state {
-            State::Playing { .. } => self.pause(now),
-            State::Paused { .. } => self.play(now),
+            State::Playing { .. } if !self.is_finished(now) => self.pause(now),
+            State::Playing { .. } | State::Paused { .. } => self.play(now),
             State::Still => {}
         }
     }
@@ -582,13 +582,15 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
 
     /// The frame due now and its index, after decoding it and, while
     /// playing, the next frames the residency keeps ahead. Frames a ring
-    /// evicts wait in [`Self::take_released`].
+    /// evicts wait in [`Self::take_released`]. A frame ahead that fails to
+    /// decode stops the lookahead there without failing the call: the
+    /// frame due now still shows, and the failed one is tried again when
+    /// it is due.
     ///
     /// # Errors
     ///
-    /// The first failure of `decode`. The frames resident before the call
-    /// stay; those it decoded wait in [`Self::take_released`], so a failed
-    /// lookahead never grows a ring past its slots.
+    /// The failure of `decode` for the frame due now. The frames resident
+    /// before the call stay.
     pub fn frame<E>(
         &mut self,
         mut decode: impl FnMut(usize) -> Result<F, E>,
@@ -600,23 +602,25 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
             Residency::Indexed => 2,
             Residency::Ring => RING_SLOTS,
         };
-        let wanted = self.timeline.upcoming(current, now, ahead);
-        let mut decoded = Vec::new();
-        for &index in &wanted {
-            if self.store.get(index).is_none() {
-                match decode(index) {
-                    Ok(frame) => {
-                        self.store.insert(index, frame);
-                        decoded.push(index);
-                    }
-                    Err(error) => {
-                        self.failed = Some(current);
-                        let dropped = decoded
-                            .into_iter()
-                            .filter_map(|index| self.store.take(index));
-                        self.released.extend(dropped);
-                        return Err(error);
-                    }
+        let mut wanted = self.timeline.upcoming(current, now, ahead);
+        for position in 0..wanted.len() {
+            let index = wanted[position];
+            if self.store.get(index).is_some() {
+                continue;
+            }
+            match decode(index) {
+                Ok(frame) => {
+                    self.store.insert(index, frame);
+                }
+                Err(error) if position == 0 => {
+                    self.failed = Some(current);
+                    return Err(error);
+                }
+                // The ring keeps only what is wanted, so it never passes
+                // its slots.
+                Err(_) => {
+                    wanted.truncate(position);
+                    break;
                 }
             }
         }
@@ -659,7 +663,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
         self.timeline.pause(self.clock.now());
     }
 
-    /// Plays when paused and pauses when playing.
+    /// Plays when paused or played out, and pauses when playing.
     pub fn toggle(&mut self) {
         self.timeline.toggle(self.clock.now());
         if self.timeline.playback() == Playback::Playing {

@@ -362,7 +362,7 @@ fn still_and_reduced_motion_players_request_frame_zero_without_a_timer() {
 }
 
 #[test]
-fn a_failed_decode_keeps_the_frames_already_resident() {
+fn a_failed_lookahead_still_shows_the_frame_due_and_fails_only_when_due() {
     let clock = ManualClock::default();
     let description = description(&[50, 50, 50], PlayCount::Forever);
     let mut player = Player::new(&description, Playback::Paused, &clock);
@@ -370,22 +370,29 @@ fn a_failed_decode_keeps_the_frames_already_resident() {
         .frame(|index| Ok::<_, ProviderError>(solid(index)))
         .unwrap();
     player.play();
-    clock.advance(ms(50));
-    let failed = player.frame(|index| {
+    let truncated = |index| {
         if index == 2 {
             Err(ProviderError::Truncated)
         } else {
             Ok(solid(index))
         }
-    });
+    };
+    clock.advance(ms(50));
+    let (index, frame) = player.frame(truncated).unwrap();
+    assert_eq!((index, frame), (1, &solid(1)));
+    assert!(player.store().get(0).is_some() && player.store().get(2).is_none());
+    assert!(player.take_released().is_empty());
+    assert_eq!(player.next_change(), Some(ms(100)));
+    // Due, frame 2 fails; frame 1 stays on screen and nothing is owed
+    // until frame 0 comes round.
+    clock.advance(ms(50));
     assert_eq!(
-        failed.map(|(index, _)| index),
+        player.frame(truncated).map(|(index, _)| index),
         Err(ProviderError::Truncated)
     );
-    assert!(player.store().get(0).is_some());
-    // Frame 1, decoded by the failed call, is handed back.
-    assert!(player.store().get(1).is_none());
-    assert_eq!(player.take_released(), [solid(1)]);
+    assert_eq!(player.next_change(), Some(ms(150)));
+    clock.advance(ms(50));
+    assert_eq!(player.frame(truncated).unwrap().0, 0);
 }
 
 #[test]
@@ -401,15 +408,19 @@ fn a_failed_lookahead_never_grows_a_ring_past_its_slots() {
     assert_eq!(player.store().len(), RING_SLOTS);
     // Three frames on, none resident is wanted and the last lookahead fails.
     clock.advance(ms(60));
+    let mut decoded = Vec::new();
     for _ in 0..3 {
-        let failed = player.frame(|index| {
-            if index == 5 {
-                Err(ProviderError::Truncated)
-            } else {
-                Ok(solid(index))
-            }
-        });
-        assert!(failed.is_err());
+        let (index, _) = player
+            .frame(|index| {
+                decoded.push(index);
+                if index == 5 {
+                    Err(ProviderError::Truncated)
+                } else {
+                    Ok(solid(index))
+                }
+            })
+            .unwrap();
+        assert_eq!(index, 3);
         assert!(
             player.store().len() <= RING_SLOTS,
             "{} frames resident",
@@ -417,11 +428,23 @@ fn a_failed_lookahead_never_grows_a_ring_past_its_slots() {
         );
         assert!(player.store().resident_bytes() <= RING_SLOTS as u64 * 16);
     }
+    // Frames 3 and 4 decode once; only the failed one is tried again.
+    assert_eq!(decoded, [3, 4, 5, 5, 5]);
     let dropped: Vec<_> = player.take_released();
-    assert_eq!(
-        dropped,
-        [solid(3), solid(4), solid(3), solid(4), solid(3), solid(4)]
-    );
+    assert_eq!(dropped, [solid(0), solid(1), solid(2)]);
+}
+
+#[test]
+fn a_last_play_looks_ahead_to_its_end_and_not_round_to_frame_zero() {
+    let delays = [20; INDEXED_FRAMES + 6];
+    let frames: Vec<_> = delays.iter().map(|&delay| timing(delay)).collect();
+    let last = frames.len() - 1;
+    let once = Timeline::new(&frames, PlayCount::Times(1), Playback::Playing, ms(0));
+    let at = ms(20 * (last as u64 - 1));
+    assert_eq!(once.frame(at), last - 1);
+    assert_eq!(once.upcoming(last - 1, at, 3), [last - 1, last]);
+    let forever = Timeline::new(&frames, PlayCount::Forever, Playback::Playing, ms(0));
+    assert_eq!(forever.upcoming(last - 1, at, 3), [last - 1, last, 0]);
 }
 
 #[test]
@@ -600,4 +623,20 @@ fn a_play_tries_a_frame_whose_decode_failed_again_at_once() {
     });
     assert_eq!(shown.unwrap().0, 0);
     assert_eq!(asked.first(), Some(&0));
+}
+
+#[test]
+fn toggling_a_played_out_animation_plays_it_again() {
+    let frames = [timing(50), timing(50)];
+    let mut timeline = Timeline::new(&frames, PlayCount::Times(1), Playback::Playing, ms(0));
+    assert!(timeline.is_finished(ms(500)));
+    assert_eq!(timeline.frame(ms(500)), 1);
+    timeline.toggle(ms(500));
+    assert_eq!(timeline.playback(), Playback::Playing);
+    assert_eq!(timeline.frame(ms(500)), 0);
+    assert_eq!(timeline.next_change(ms(500)), Some(ms(550)));
+    // Mid-play, a toggle pauses as before.
+    timeline.toggle(ms(520));
+    assert_eq!(timeline.playback(), Playback::Paused);
+    assert_eq!(timeline.next_change(ms(600)), None);
 }
