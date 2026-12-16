@@ -1,6 +1,7 @@
 //! Window-local book replacement and native reader options.
 
 use std::{
+    ffi::OsStr,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -26,7 +27,8 @@ use lt_settings::{
     native::{LoadError, LoadOutcome, NativeSettings, SettingsFile},
 };
 use lt_ui::reader::{
-    BaseScaleChanged, PathsDropped, ReaderOptions, ReaderView, SpreadShiftChanged, ThemeSource,
+    BaseScaleChanged, PathsDropped, ReaderOptions, ReaderView, SpreadShiftChanged, StartPage,
+    ThemeSource,
     settings::{SettingEdited, SettingsModel},
 };
 
@@ -102,6 +104,17 @@ impl std::fmt::Display for LaunchError {
             Self::Keymap(error) => error.fmt(f),
         }
     }
+}
+
+/// A book as a window opens it.
+struct Loaded {
+    book: lt_format_host::book::Book,
+    /// The path the library keys the book by.
+    root: PathBuf,
+    /// The settings the book opens with.
+    opened: lt_core::book_setting::BookSetting,
+    /// The page it opens on, when not the first.
+    start: Option<StartPage>,
 }
 
 impl ReaderLaunch {
@@ -476,13 +489,13 @@ impl ReaderLaunch {
             })
             .detach();
         }
-        let title = if path.as_os_str().is_empty() {
+        let window_title = if path.as_os_str().is_empty() {
             "Leafturn".to_owned()
         } else {
             title(&path)
         };
         let mut reader = ReaderView::with_scheduled_loader(
-            title,
+            window_title,
             options,
             this.book.decode,
             move || {
@@ -492,46 +505,22 @@ impl ReaderLaunch {
                     None => (|| {
                         this.openable(&path).map_err(|error| error.to_string())?;
                         let provider = still_version(&this.still);
-                        let mut book = open(&path, &this.book, stills(this.still.clone()))?;
-                        let root = remember::root(&book).ok_or("The book has no first page")?;
-                        let remembered = this
-                            .library
-                            .as_ref()
-                            .and_then(|library| library.recall(&root));
-                        let policy = &this.settings.book_policy;
-                        let mut opened = this.settings.settings_for_open(
-                            remembered.as_ref().map(|memory| &memory.setting),
-                            false,
-                        );
-                        if matches!(
-                            policy.single_first_page,
-                            lt_core::book_setting::SelectMode::RestoreOrDefault
-                                | lt_core::book_setting::SelectMode::RestoreOrDefaultReset
-                                | lt_core::book_setting::SelectMode::RestoreOrContinue
-                        ) && let Some(shifted) = this
-                            .library
-                            .as_ref()
-                            .and_then(|library| library.spread_shift(&root))
-                        {
-                            opened.single_first_page = shifted;
-                        }
-                        let start = match (reload, focus) {
-                            (Some(reload), _) => {
-                                // The page was counted in the order of a
-                                // completed, sorted listing.
-                                remember::settle(&mut book, &opened)?;
-                                Some(reload)
-                            }
-                            (None, Some(name)) => remember::focus(&mut book, &name, &opened)?,
-                            (None, None) => {
-                                remember::start(&mut book, remembered.as_ref(), policy, &opened)?
-                            }
+                        let (loaded, folder) = match this.picture_folder(&path) {
+                            Some((folder, loaded)) => (loaded, Some(folder)),
+                            None => (this.load(&path, reload, focus.as_deref())?, None),
                         };
+                        let Loaded {
+                            book,
+                            root,
+                            opened,
+                            start,
+                        } = loaded;
                         let count = NonZeroUsize::new(book.count())
                             .ok_or("This folder has no supported image pages")?;
                         Ok((
                             count,
                             root,
+                            folder.clone(),
                             ReaderBook {
                                 book,
                                 policy: this.still,
@@ -541,22 +530,24 @@ impl ReaderLaunch {
                                 journal: reports,
                                 position,
                                 thumbnails: this.thumbnails.clone(),
+                                title: folder.as_deref().map(title),
                             },
                         ))
                     })()
                     .map_err(|error: String| (Status::Failed, error)),
                 };
                 // The window's commands act on a book only once it is open.
-                let mut status = progress
+                let mut report = progress
                     .lock()
                     .expect("status lock is never held across a panic");
                 match opened {
-                    Ok((count, root, book)) => {
-                        *status = Status::Open(root);
+                    Ok((count, root, folder, book)) => {
+                        report.status = Status::Open(root);
+                        report.folder = folder;
                         Ok((count, book))
                     }
                     Err((outcome, error)) => {
-                        *status = outcome;
+                        report.status = outcome;
                         Err(error)
                     }
                 }
@@ -566,6 +557,103 @@ impl ReaderLaunch {
         );
         reader.select_theme(theme, window, cx);
         reader
+    }
+
+    /// Opens the book at `path` with the settings the library remembers for
+    /// it, and decides its first page: `reload`'s, else the picture `focus`
+    /// names, else the one reading memory keeps.
+    fn load(
+        &self,
+        path: &Path,
+        reload: Option<StartPage>,
+        focus: Option<&OsStr>,
+    ) -> Result<Loaded, String> {
+        let mut book = open(path, &self.book, stills(self.still.clone()))?;
+        let root = remember::root(&book).ok_or("The book has no first page")?;
+        let remembered = self
+            .library
+            .as_ref()
+            .and_then(|library| library.recall(&root));
+        let policy = &self.settings.book_policy;
+        let mut opened = self
+            .settings
+            .settings_for_open(remembered.as_ref().map(|memory| &memory.setting), false);
+        if matches!(
+            policy.single_first_page,
+            lt_core::book_setting::SelectMode::RestoreOrDefault
+                | lt_core::book_setting::SelectMode::RestoreOrDefaultReset
+                | lt_core::book_setting::SelectMode::RestoreOrContinue
+        ) && let Some(shifted) = self
+            .library
+            .as_ref()
+            .and_then(|library| library.spread_shift(&root))
+        {
+            opened.single_first_page = shifted;
+        }
+        let start = match (reload, focus) {
+            (Some(reload), _) => {
+                // The page was counted in the order of a completed, sorted
+                // listing.
+                remember::settle(&mut book, &opened)?;
+                Some(reload)
+            }
+            (None, Some(name)) => remember::focus(&mut book, name, &opened)?,
+            (None, None) => remember::start(&mut book, remembered.as_ref(), policy, &opened)?,
+        };
+        Ok(Loaded {
+            book,
+            root,
+            opened,
+            start,
+        })
+    }
+
+    /// The folder that holds the picture or video at `path`, opened on it, as
+    /// NeeView's `BookAddress` takes a page's folder as the book and the page
+    /// as its entry. `None` for any other path, for a folder the sandbox keeps
+    /// closed until the user grants it, and for a folder that cannot be opened
+    /// or does not list the page: the page then opens alone.
+    fn picture_folder(&self, path: &Path) -> Option<(PathBuf, Loaded)> {
+        if path.is_dir() || self.is_archive(path) || !is_page(&stills(self.still.clone()), path) {
+            return None;
+        }
+        let folder = path.parent()?;
+        let granted = self
+            .platform
+            .grants
+            .lock()
+            .expect("the grants are never held across a panic")
+            .opens_folder(self.platform.sandbox, folder);
+        if !granted {
+            return None;
+        }
+        let opened = (|| {
+            // The folder lists the picture by its name on disk: its case, its
+            // long name, and the picture a link beside it leads to.
+            let picture = path.canonicalize().map_err(|error| error.to_string())?;
+            let root = folder.canonicalize().map_err(|error| error.to_string())?;
+            let name = picture
+                .file_name()
+                .filter(|_| picture.parent() == Some(root.as_path()))
+                .ok_or_else(|| "it leads to a picture in another folder".to_owned())?;
+            // A reload position belonged to the picture alone, so the
+            // folder opens on the picture.
+            let loaded = self.load(folder, None, Some(name))?;
+            if loaded.start.is_none() {
+                return Err("its folder does not list it".to_owned());
+            }
+            Ok(loaded)
+        })();
+        match opened {
+            // A folder spelled with `..` at its end has no name to show and
+            // no parent to step to, so the window takes the folder's own path.
+            Ok(loaded) if folder.file_name().is_none() => Some((loaded.root.clone(), loaded)),
+            Ok(loaded) => Some((folder.to_path_buf(), loaded)),
+            Err(error) => {
+                eprintln!("Opening {} on its own — {error}", path.display());
+                None
+            }
+        }
     }
 
     /// Whether `path` can be opened as a book, and if not, why. Reading its
