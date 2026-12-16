@@ -378,4 +378,23 @@ mod tests {
             limits
         ));
     }
+
+    #[test]
+    fn a_damaged_later_frame_fails_only_when_later_frames_are_walked() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../corpus/probe_animated");
+        for name in ["apng-second-frame-damaged", "webp-second-frame-damaged"] {
+            let bytes = std::fs::read(dir.join(name)).expect("seed present");
+            let mut provider = lt_image::AnimatedProvider::default();
+            assert_eq!(
+                run_frames(&mut provider, &bytes, 1),
+                Verdict::Accepted,
+                "{name}: frame 0 decodes"
+            );
+            assert_eq!(
+                run_frames(&mut provider, &bytes, 16),
+                Verdict::Rejected,
+                "{name}: frame 1 fails"
+            );
+        }
+    }
 }

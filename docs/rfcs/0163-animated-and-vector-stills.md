@@ -59,26 +59,32 @@ controls its `acTL` declares: a 1 by 1 file declaring 2 of 65,536 had
 held 2.8 MB against 1.05 MB. A second `acTL` before the image data could
 lower that count after the controls the first allowed were kept, so such a
 file is not a valid APNG and opens as a still. The png decoder ignores an
-`acTL` that declares no frames, or more than 2^31 − 1 frames or plays, and
-reads the file as a still, so the scan ignores it too: one declaring
-2^32 − 1 frames had opened as an animation whose second frame failed. Nor is one with two frame
-controls in a row: the decoder keeps only the second, so the scan's frames
-no longer matched its own, and an `eXIf` before the second frame's data
-went unpriced, 193.1 MiB held against 1.0 MiB declared. A frame control
-without data is no frame either: decoding it, the decoder read on to
-`IEND` through any `eXIf` on the way, 193.1 MiB again, so the scan drops
-it. The scan stops
-at the frame past the cap and answers `unsupported`, rather than reading
-the stop as a cut stream. A GIF cut short keeps the frames whose data
-reached its terminator, which a walk of its blocks counts: the gif crate's
-error does not say whether the frame it was skipping had ended, and
-dropping the last frame listed had cost a GIF without its trailer a whole
-frame, and one cut inside the next image's header two. A GIF frame may be larger
-than its screen, so its largest frame counts, with the plane of palette
-indices it decodes through; the frame decodes straight into the session's
-buffer. The gif crate grows that plane, a byte a pixel or a row for an
-interlaced frame, by doubling, holding the old one beside the new while it
-copies, so the scan follows its growth frame by frame and prices its peak.
+`acTL` that declares no frames, or more than 2^31 − 1 frames or plays, or
+that is not 8 bytes long, and reads the file as a still, so the scan
+ignores it too: one declaring 2^32 − 1 frames had opened as an animation
+whose second frame failed, and one of the wrong length had not opened at
+all. Nor is one with two frame controls in a row: the decoder keeps only
+the second, so the scan's frames no longer matched its own, and an `eXIf`
+before the second frame's data went unpriced, 193.1 MiB held against 1.0
+MiB declared. A frame control without data is no frame either: decoding
+it, the decoder read on to `IEND` through any `eXIf` on the way, 193.1 MiB
+again, so the scan drops it. The scan stops at the frame past the cap and
+answers `unsupported`, rather than reading the stop as a cut stream. A GIF
+cut short keeps the frames whose data reached its terminator, which a walk
+of its blocks counts: the gif crate's error does not say whether the frame
+it was skipping had ended, and dropping the last frame listed had cost a
+GIF without its trailer a whole frame, and one cut inside the next image's
+header two. Like the gif crate, the walk reads the byte after an image's
+code size as a sub-block length even when it is zero, so an image without
+data ends the count. A frame dropped this way leaves the price too: a cut
+frame declaring 16,000 by 16,000 had refused the whole frames before it. A
+read that fails, or finds the bytes pinned below changed, fails the open
+instead of cutting the stream there. A GIF frame may be larger than its
+screen, so its largest frame counts, with the plane of palette indices it
+decodes through; the frame decodes straight into the session's buffer. The
+gif crate grows that plane, a byte a pixel or a row for an interlaced
+frame, by doubling, holding the old one beside the new while it copies, so
+the scan follows its growth frame by frame and prices its peak.
 Frames that each needed a little more than the last had held 132.1 MiB
 against 109.0 MiB declared; such a file now opens as a still. Each decode
 follows the plane's growth again and refuses a frame that would outgrow
@@ -229,14 +235,15 @@ working set answers `unsupported`.
 - **Clock.** `Timeline` maps an instant on a `Clock` to the frame due then
   and to the next change. `SystemClock` is the monotonic clock, and
   `ManualClock` moves only when a test advances it, so no test sleeps. A
-  finite animation rests on its last frame once its plays are over, and
-  nothing is due after that.
+  finite animation comes to rest when its last play reaches its last frame.
+  Nothing is due after that, and a play or toggle then starts it over.
 - **Residency.** `FrameStore` keeps every frame of an animation with at most
   64 frames and 64 MiB of them. Anything larger keeps a ring of three slots:
   the frame on screen and the next ones due. Each frame the store evicts is
-  handed back, so its atlas copy can be released, and so is each frame a
-  failed lookahead decoded, so the ring never passes its slots. `release`
-  empties the store when the page is left or the book closes.
+  handed back, so its atlas copy can be released. A frame ahead that fails
+  to decode stops the lookahead without failing the call and is tried again
+  on the next one. `release` empties the store when the page is left or the
+  book closes.
 - **Late frames.** While playing, a frame other than the one on screen
   that is due makes `next_change` due at once: one that came due while
   `Player::frame` decoded, even a finite animation's last, the frame a play
@@ -286,12 +293,13 @@ simplecss 0.2.2, svgtypes 0.16.2, kurbo 0.13.1 and ttf-parser 0.25.1 in
 zune-jpeg 0.5 are not direct dependencies: `Cargo.lock` alone holds them, so
 an update that moves one of them re-checks the pricing below like a pin move.
 The animated decoders gif 0.14.2, png 0.18.1 and image-webp 0.2.4 are pinned
-in the manifest as well, and resvg shares that gif. The document is parsed
-once at open. Each decode renders
-the vector tree again at the requested size, so a larger target is a sharper
-raster and never an upscaled one. The intrinsic size is the document's width
-and height in CSS pixels, rounded up, then scaled down to fit 16,384 pixels
-per edge and 64 MiB. Every render obeys the same bounds.
+in the manifest as well; resvg's raster images decode through the same gif
+and image-webp, and `image` through the same gif. The document is parsed
+once at open. Each decode renders the vector tree again at the requested
+size, so a larger target is a sharper raster and never an upscaled one. The
+intrinsic size is the document's width and height in CSS pixels, rounded up,
+then scaled down to fit 16,384 pixels per edge and 64 MiB. Every render
+obeys the same bounds.
 
 ### Nothing is fetched
 

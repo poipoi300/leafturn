@@ -474,10 +474,24 @@ pub(crate) fn animations(seeds: &mut Seeds<'_>) {
     let mut canvas = fixtures::webp(4, 4, &frames[..2], 0);
     patch(&mut canvas, 24, &[0xFF; 6]);
     seeds.rejected("webp-canvas-16m-square", canvas);
-    // Cut inside the last frame's data: the two frames before it play.
+    // Cut after the last frame's code-size byte: the two frames before it play.
     let mut cut = fixtures::gif(4, 4, &frames, Some(0));
     cut.truncate(cut.len() - 6);
     seeds.accepted("gif-cut-in-its-last-frame", cut);
+    // Frame 0 decodes, but frame 1's `fdAT` payload is damaged: the harness
+    // must reject because it walks later frames as well as frame 0.
+    let mut bad_apng = fixtures::apng(4, 4, &frames[..2], 0, None);
+    let fdat = find(&bad_apng, b"fdAT", 0);
+    let len = u32::from_be_bytes(bad_apng[fdat - 4..fdat].try_into().unwrap()) as usize;
+    bad_apng[fdat + 8] ^= 0xFF;
+    let crc = crc32fast::hash(&bad_apng[fdat..fdat + 4 + len]);
+    patch(&mut bad_apng, fdat + 4 + len, &crc.to_be_bytes());
+    seeds.rejected("apng-second-frame-damaged", bad_apng);
+    // Same check on WebP: frame 0 decodes, frame 1's VP8L payload is damaged.
+    let mut bad_webp = fixtures::webp(4, 4, &sourced[..2], 0);
+    let vp8l = find(&bad_webp, b"VP8L", 1);
+    bad_webp[vp8l + 8] ^= 0xFF;
+    seeds.rejected("webp-second-frame-damaged", bad_webp);
 }
 
 pub(crate) fn thumbnails(seeds: &mut Seeds<'_>) {
