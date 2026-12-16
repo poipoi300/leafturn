@@ -87,8 +87,12 @@ fn a_finite_animation_plays_its_count_then_rests_on_its_last_frame() {
     );
     assert_eq!(timeline.frame(ms(1099)), 0);
     assert_eq!(timeline.frame(ms(1349)), 2);
-    assert!(!timeline.is_finished(ms(1699)));
-    assert!(timeline.is_finished(ms(1700)));
+    // At rest once the last play reaches its last frame, not when that
+    // frame's delay ends: nothing changes in between.
+    assert!(!timeline.is_finished(ms(1499)));
+    assert_eq!(timeline.next_change(ms(1499)), Some(ms(1500)));
+    assert!(timeline.is_finished(ms(1500)));
+    assert_eq!(timeline.next_change(ms(1500)), None);
     assert_eq!(
         (timeline.frame(ms(99_999)), timeline.next_change(ms(99_999))),
         (2, None)
@@ -143,12 +147,12 @@ fn pausing_holds_the_frame_and_playing_resumes_where_it_paused() {
     timeline.play(ms(10_000));
     assert_eq!(timeline.next_change(ms(10_000)), Some(ms(10_030)));
     assert_eq!(timeline.frame(ms(10_030)), 2);
-    timeline.toggle(ms(10_100));
+    timeline.toggle(ms(10_010));
     assert_eq!(timeline.playback(), Playback::Paused);
     timeline.pause(ms(10_200));
     assert_eq!(
         timeline.frame(ms(20_000)),
-        2,
+        1,
         "pausing twice holds the first pause"
     );
     timeline.toggle(ms(20_000));
@@ -390,6 +394,8 @@ fn a_failed_lookahead_still_shows_the_frame_due_and_fails_only_when_due() {
         player.frame(truncated).map(|(index, _)| index),
         Err(ProviderError::Truncated)
     );
+    assert!(player.store().get(0).is_some() && player.store().get(1).is_some());
+    assert!(player.take_released().is_empty());
     assert_eq!(player.next_change(), Some(ms(150)));
     clock.advance(ms(50));
     assert_eq!(player.frame(truncated).unwrap().0, 0);
@@ -623,6 +629,18 @@ fn a_play_tries_a_frame_whose_decode_failed_again_at_once() {
     });
     assert_eq!(shown.unwrap().0, 0);
     assert_eq!(asked.first(), Some(&0));
+}
+
+#[test]
+fn toggling_an_animation_resting_on_its_last_frame_plays_it_again() {
+    // The last frame shows for five seconds, with nothing due after it.
+    let frames = [timing(50), timing(5000)];
+    let mut timeline = Timeline::new(&frames, PlayCount::Times(1), Playback::Playing, ms(0));
+    assert_eq!(timeline.next_change(ms(100)), None);
+    timeline.toggle(ms(100));
+    assert_eq!(timeline.playback(), Playback::Playing);
+    assert_eq!(timeline.frame(ms(100)), 0);
+    assert_eq!(timeline.next_change(ms(100)), Some(ms(150)));
 }
 
 #[test]

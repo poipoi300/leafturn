@@ -213,8 +213,9 @@ enum State {
 
 /// Which frame is due when.
 ///
-/// Times are milliseconds on the caller's clock. A finite animation rests
-/// on its last frame once its plays are over; nothing is due after that.
+/// Times are milliseconds on the caller's clock. A finite animation comes
+/// to rest when its last play reaches its last frame: nothing is due after
+/// that, and playing it starts over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Timeline {
     /// When each frame stops showing, from the start of a play.
@@ -292,8 +293,12 @@ impl Timeline {
         }
     }
 
+    /// Whether a finite animation has come to rest by `elapsed`: its last
+    /// play has reached its last frame, after which nothing changes.
     fn finished_at(&self, elapsed: u64) -> bool {
-        self.total().is_some_and(|total| elapsed >= total)
+        let before_last = self.ends.iter().rev().nth(1).copied().unwrap_or(0);
+        let last = self.period() - before_last;
+        self.total().is_some_and(|total| elapsed >= total - last)
     }
 
     /// The frame due at `now`, and how far into the play it is.
@@ -312,7 +317,8 @@ impl Timeline {
             .map_or(0, |elapsed| self.position(elapsed).0)
     }
 
-    /// Whether a finite animation has played out by `now`.
+    /// Whether a finite animation has come to rest on its last frame by
+    /// `now`.
     #[must_use]
     pub fn is_finished(&self, now: Duration) -> bool {
         self.elapsed(now)
@@ -327,13 +333,10 @@ impl Timeline {
             return None;
         };
         let elapsed = self.elapsed(now)?;
-        let (frame, within) = self.position(elapsed);
-        let last_play = self
-            .total()
-            .is_some_and(|total| (elapsed - within).saturating_add(self.period()) >= total);
-        if self.finished_at(elapsed) || (last_play && frame == self.ends.len() - 1) {
+        if self.finished_at(elapsed) {
             return None;
         }
+        let (frame, within) = self.position(elapsed);
         Some(Duration::from_millis(
             millis(now).saturating_add(self.ends[frame] - within),
         ))
@@ -362,7 +365,7 @@ impl Timeline {
         }
     }
 
-    /// Plays when paused or played out, and pauses when playing.
+    /// Plays when paused or at rest, and pauses when playing.
     pub fn toggle(&mut self, now: Duration) {
         match self.state {
             State::Playing { .. } if !self.is_finished(now) => self.pause(now),
@@ -584,8 +587,8 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
     /// playing, the next frames the residency keeps ahead. Frames a ring
     /// evicts wait in [`Self::take_released`]. A frame ahead that fails to
     /// decode stops the lookahead there without failing the call: the
-    /// frame due now still shows, and the failed one is tried again when
-    /// it is due.
+    /// frame due now still shows, and the failed one is tried again on the
+    /// next call.
     ///
     /// # Errors
     ///
@@ -602,9 +605,8 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
             Residency::Indexed => 2,
             Residency::Ring => RING_SLOTS,
         };
-        let mut wanted = self.timeline.upcoming(current, now, ahead);
-        for position in 0..wanted.len() {
-            let index = wanted[position];
+        let wanted = self.timeline.upcoming(current, now, ahead);
+        for (position, &index) in wanted.iter().enumerate() {
             if self.store.get(index).is_some() {
                 continue;
             }
@@ -616,12 +618,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
                     self.failed = Some(current);
                     return Err(error);
                 }
-                // The ring keeps only what is wanted, so it never passes
-                // its slots.
-                Err(_) => {
-                    wanted.truncate(position);
-                    break;
-                }
+                Err(_) => break,
             }
         }
         self.released.extend(self.store.retain(&wanted));
@@ -663,7 +660,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
         self.timeline.pause(self.clock.now());
     }
 
-    /// Plays when paused or played out, and pauses when playing.
+    /// Plays when paused or at rest, and pauses when playing.
     pub fn toggle(&mut self) {
         self.timeline.toggle(self.clock.now());
         if self.timeline.playback() == Playback::Playing {
@@ -671,8 +668,7 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
         }
     }
 
-    /// Frames a ring evicted, or a failed [`Self::frame`] dropped, since
-    /// the last call.
+    /// Frames a ring evicted since the last call.
     pub fn take_released(&mut self) -> Vec<F> {
         std::mem::take(&mut self.released)
     }
