@@ -13,7 +13,7 @@ use lt_catalog::{
 };
 use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, PageSortMode},
-    locator::{PageLocator, Resolution},
+    locator::{PageLocator, PageSelector, Resolution},
 };
 use lt_format_host::book::{Book, PageOrdering};
 use lt_ui::reader::{Shown, StartPage};
@@ -271,17 +271,26 @@ pub(super) fn settle(book: &mut Book, opened: &BookSetting) -> Result<(), String
 }
 
 /// Where a folder opens when it was opened for one of its own pictures: on
-/// that picture, in the order the reader will show. A name the folder does not
-/// list leaves the book on its first page.
+/// that picture, in the order the reader will show. The picture is the file
+/// `name` directly in the folder, matched by its exact name, so a picture of
+/// the same name in a subfolder is not it. `None` when the folder does not
+/// list it, which leaves the book on its first page.
 pub(super) fn focus(
     book: &mut Book,
     name: &std::ffi::OsStr,
     opened: &BookSetting,
 ) -> Result<Option<StartPage>, String> {
     settle(book, opened)?;
-    let name = name.to_string_lossy();
+    let entry = Path::new(name);
     Ok((0..book.count())
-        .find(|&index| book.name(index).is_some_and(|page| page == name))
+        .find(|&index| {
+            book.order()
+                .request(index)
+                .and_then(|request| book.locator(request.handle()))
+                .is_some_and(|locator| {
+                    matches!(&locator.occurrence.selector, PageSelector::File(file) if file == entry)
+                })
+        })
         .map(|index| StartPage { index, half: None }))
 }
 

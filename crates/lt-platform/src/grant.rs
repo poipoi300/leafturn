@@ -118,6 +118,15 @@ impl Grants {
             .any(|granted| directory.starts_with(granted))
     }
 
+    /// Whether `directory`, the folder of a picture opened on its own, opens
+    /// as the book with it without asking. With no sandbox the file system
+    /// decides. Under a sandbox only a folder the user granted during this run
+    /// opens: a portal hands over a picture alone, in a folder of the
+    /// portal's own that is not the user's.
+    pub fn opens_folder(&self, sandbox: Sandbox, directory: &Path) -> bool {
+        sandbox == Sandbox::None || self.covers(directory)
+    }
+
     /// The first half of finding the folder that holds the picture `image`.
     ///
     /// A folder that lists is simply read. One that does not, and was granted
@@ -403,6 +412,17 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("input/output error"));
         assert!(portal.requests().is_empty());
+    }
+
+    #[test]
+    fn under_a_sandbox_only_a_granted_folder_opens_with_its_picture() {
+        let mut grants = Grants::default();
+        let folder = Path::new("/home/reader/shots");
+        assert!(grants.opens_folder(Sandbox::None, folder));
+        assert!(!grants.opens_folder(Sandbox::Flatpak, folder));
+        grants.granted.insert(PathBuf::from("/home/reader"));
+        assert!(grants.opens_folder(Sandbox::Flatpak, folder));
+        assert!(!grants.opens_folder(Sandbox::Flatpak, Path::new("/run/user/1000/doc/1a2b")));
     }
 
     #[test]

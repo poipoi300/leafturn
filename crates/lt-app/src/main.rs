@@ -838,6 +838,9 @@ struct ReaderBook {
     position: adjacent::Position,
     /// The profile's thumbnail cache, if it opened.
     thumbnails: Option<Arc<lt_catalog::thumbnails::ThumbnailCache>>,
+    /// The window title, when the book is not the one the window was asked
+    /// for: the folder opened for one of its pictures.
+    title: Option<String>,
 }
 
 impl ScheduledBook for ReaderBook {
@@ -847,6 +850,10 @@ impl ScheduledBook for ReaderBook {
 
     fn start(&self) -> Option<StartPage> {
         self.start
+    }
+
+    fn title(&self) -> Option<String> {
+        self.title.clone()
     }
 
     fn shown(&mut self, shown: Shown<'_>) {
@@ -1478,6 +1485,7 @@ mod tests {
             journal: None,
             position: adjacent::Position::default(),
             thumbnails: None,
+            title: None,
         }
     }
 

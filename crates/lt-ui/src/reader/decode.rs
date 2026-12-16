@@ -252,6 +252,13 @@ pub trait ScheduledBook: Send + 'static {
         None
     }
 
+    /// The window title for the book that opened, when it is not the one the
+    /// reader was made with, such as the folder opened for one of its
+    /// pictures. `None` keeps the title.
+    fn title(&self) -> Option<String> {
+        None
+    }
+
     /// Called off the foreground thread whenever the frame on screen or the
     /// book's settings change, so the book can be remembered.
     fn shown(&mut self, _shown: Shown<'_>) {}

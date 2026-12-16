@@ -35,7 +35,17 @@ pub(super) enum Status {
 }
 
 /// Where the loader reports how opening the window's book ended.
-pub(super) type Progress = Arc<Mutex<Status>>;
+pub(super) type Progress = Arc<Mutex<Report>>;
+
+/// How opening a window's book ended, as its loader reports it.
+#[derive(Debug)]
+pub(super) struct Report {
+    /// Whether the book is ready to act on.
+    pub status: Status,
+    /// The folder the book opened as, when the window was asked for one of
+    /// its pictures.
+    pub folder: Option<PathBuf>,
+}
 
 /// Where the window's reader last settled, reported while it is read, so a
 /// reload returns to it with or without a library.
@@ -43,6 +53,7 @@ pub(super) type Position = Arc<Mutex<Option<StartPage>>>;
 
 /// What a reader window shows, and which book command may still act for it.
 struct Shown {
+    /// What the window was asked to open.
     path: PathBuf,
     progress: Progress,
     position: Position,
@@ -52,7 +63,20 @@ struct Shown {
     generation: u64,
 }
 
-/// The book each reader window shows, as the path it was opened from.
+impl Shown {
+    /// What a reload opens again and the book commands step from: the folder
+    /// a picture opened as, or else what the window was asked to open.
+    fn address(&self) -> PathBuf {
+        self.progress
+            .lock()
+            .expect("status lock is never held across a panic")
+            .folder
+            .clone()
+            .unwrap_or_else(|| self.path.clone())
+    }
+}
+
+/// The book each reader window shows, as the address it opened from.
 #[derive(Default)]
 pub(super) struct ActiveBooks(HashMap<WindowId, Shown>);
 
@@ -72,7 +96,10 @@ impl ActiveBooks {
         let books = cx.default_global::<Self>();
         books.0.retain(|id, _| open.contains(id));
         let generation = books.0.get(&window).map_or(0, |shown| shown.generation + 1);
-        let progress = Progress::new(Mutex::new(Status::Loading));
+        let progress = Progress::new(Mutex::new(Report {
+            status: Status::Loading,
+            folder: None,
+        }));
         let position = Position::default();
         books.0.insert(
             window,
@@ -129,11 +156,12 @@ impl ActiveBooks {
         }
     }
 
-    /// What `window` was asked to open, which a reload opens again. A window
-    /// opened without a book has nothing to reopen.
+    /// What a reload of `window` opens again: what it was asked to open, or
+    /// the folder a picture opened as. A window opened without a book has
+    /// nothing to reopen.
     pub fn address(window: WindowId, cx: &App) -> Option<PathBuf> {
         let shown = cx.try_global::<Self>()?.0.get(&window)?;
-        (!shown.path.as_os_str().is_empty()).then(|| shown.path.clone())
+        (!shown.path.as_os_str().is_empty()).then(|| shown.address())
     }
 
     /// Where the reader of `window` last settled.
@@ -154,12 +182,15 @@ impl ActiveBooks {
                 .progress
                 .lock()
                 .expect("status lock is never held across a panic")
+                .status
                 .clone(),
         )
     }
 
     /// Starts a move from the book `window` shows, which supersedes any move
-    /// still listing, and returns that book with the move's ticket.
+    /// still listing, and returns that book with the move's ticket. A book
+    /// still loading has no place to move from yet, as the registry's book
+    /// commands say: a picture's folder is known only once it has opened.
     pub fn begin_move(window: WindowId, cx: &mut App) -> Option<(PathBuf, u64)> {
         if !cx.has_global::<Self>() {
             return None;
@@ -168,8 +199,18 @@ impl ActiveBooks {
         if shown.path.as_os_str().is_empty() {
             return None;
         }
+        let address = {
+            let report = shown
+                .progress
+                .lock()
+                .expect("status lock is never held across a panic");
+            if report.status == Status::Loading {
+                return None;
+            }
+            report.folder.clone().unwrap_or_else(|| shown.path.clone())
+        };
         shown.generation += 1;
-        Some((shown.path.clone(), shown.generation))
+        Some((address, shown.generation))
     }
 
     /// Whether the move that took `ticket` is still the latest for `window`.
