@@ -87,20 +87,24 @@ names nothing and is refused before it is copied, and an error quotes at
 most 64 bytes of the value it rejects.
 
 The interrupt runs between instructions. Compilation and individual native
-calls can run without a safepoint. `Script::new` and `ScriptHost::dispatch`
-provide the in-process headless API. The caller must keep them off the UI
-thread. The blocking supervised headless API keeps compilation and execution
-in a disposable process.
+calls can run without a safepoint. `Script::new`, `ScriptHost::dispatch`
+and `Ready::run` provide the in-process headless API. The caller must keep
+them off the UI thread. The blocking supervised headless API keeps
+compilation and execution in a disposable process. The steps of a dispatch
+that only check, record and queue (`ScriptHost::begin`, `Dispatch::next`,
+`Dispatch::finish` and `Dispatch::raise`) do not run scripts, so a reader
+may call them on its UI thread.
 
 ### Headless worker protocol
 
 With the `lt-script/worker` feature on Unix, the coordinator supplies an
 absolute path to a trusted local `lt-script-worker` executable.
 `ScriptWorker::load` checks syntax in a child and returns source that can be
-reviewed. `ScriptHost::dispatch_supervised` checks the review before taking a
-snapshot, then launches one child for each runnable callback with private
-standard input and output pipes, discarded standard error, and a cleared
-environment. The worker processes one request and exits.
+reviewed. Every dispatch checks the review before taking a snapshot and again
+before the commit. A supervised dispatch launches one child for each runnable
+callback, through `ScriptHost::dispatch_supervised` or `Ready::run_supervised`,
+with private standard input and output pipes, discarded standard error, and a
+cleared environment. The worker processes one request and exits.
 
 The internal protocol sends one UTF-8 JSON document per pipe, terminated by
 EOF, with a `version` of 1 and a typed `body`. Requests are capped at 8 MiB,
@@ -175,6 +179,33 @@ scripts in the reader.
    so one dispatch runs at most `Limits::runs` scripts and reports the
    triggers after that as `Skipped`.
 
+`ScriptHost::dispatch` holds the coordinator for the whole chain and blocks
+until it ends. A reader whose state lives on its UI thread drives the same
+dispatch a step at a time instead:
+
+- `ScriptHost::begin` starts it with the call and a `CancelToken`.
+- `Dispatch::next` records each queued trigger that ends without running
+  and returns the next approved run as a `Ready`. A `Ready` owns its
+  script, grants, arguments and limits, so it can move to another thread.
+- The reader builds the snapshot and executes the run with `Ready::run` or
+  `Ready::run_supervised`.
+- `Dispatch::finish` checks the token again, then the host's review.
+  Nothing commits when the review was withdrawn or no longer allows the
+  text and grants that ran; the run is then refused. Otherwise `finish`
+  returns the batch with its `Cause`.
+- The reader applies the batch and passes what it raised to
+  `Dispatch::raise` with that cause, whenever it arrives. A page change,
+  for instance, arrives once the page has loaded. The raised triggers keep
+  the chain the cause carries, so suppression holds. `Dispatch::take_runs`
+  drains recorded outcomes without ending the dispatch.
+
+Within one dispatch, one run is in flight at a time, and `Dispatch::next`
+refuses until the previous commit's `Dispatch::raise` arrives. Each snapshot
+in that dispatch therefore sees every earlier commit, and batches commit in
+event order. Keeping only one dispatch active across concurrent reader events
+is the caller's responsibility. The checks, the budget and the record of runs
+match `dispatch`, which is this loop on one thread.
+
 Commands are deferred. `Execute` queues a command and returns nothing; the
 command runs after the script, so reads in the same run do not see its
 effect. NeeView runs a command at once and returns whether it ran. A
@@ -190,7 +221,8 @@ follow the same rule and run from the first start after their review.
 A review approves one exact text, identified by its SHA-256, and allows
 some or all of the grants that text declares. Changing the text refuses
 the script (`Changed`), or `GrantsExpanded` when the new text also asks for
-more grants. Withdrawing the review disables it.
+more grants. A review narrowed while a run is in flight also refuses its
+batch (`GrantsExpanded`). Withdrawing the review disables it.
 
 | Grant | Allows |
 | --- | --- |
