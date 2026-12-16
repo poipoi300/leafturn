@@ -1265,14 +1265,21 @@ rendered in 0.07 s and was priced at 15 s.
 
 ## Ledger rows
 
-`ledger/` belongs to the parity ledger work in PR #193, which records these
-rows:
+The rows stay as they are until the reader plays animations and keeps SVG
+pages sharp when zoomed, which is the rest of #163:
 
-| Row | Evidence |
+| Row | Now |
 | --- | --- |
-| `mode.PageContent.AnimatedStill` | `lt-image` `animated::tests::*`; `lt-format-host` `tests/animation.rs` |
-| `cfg.Image.Standard.IsAnimatedGifEnabled`, `IsAnimatedPngEnabled`, `IsAnimatedWebpEnabled` | `lt-settings` `animation_switches_are_native_and_import_as_neeview_wrote_them`, `native_animation_switches_are_sparse_and_nest_under_image`; `lt-format-host` `tests/animation.rs` |
-| `cfg.Image.Svg.IsEnabled`, `cfg.Image.Svg.SupportFileTypes` | `lt-image` `svg::tests::*`; `lt-app` `an_svg_page_is_charged_its_open_credit_and_renders_at_its_size` |
+| `mode.PageContent.AnimatedStill` | P0 and passing: the reader still shows the first frame |
+| `cfg.Image.Standard.IsAnimatedGifEnabled`, `IsAnimatedPngEnabled`, `IsAnimatedWebpEnabled` | P1, pending: the keys exist and import, but nothing plays |
+| `cfg.Image.Svg.IsEnabled`, `cfg.Image.Svg.SupportFileTypes` | P1, pending: SVG pages open, with no setting for them |
+
+The evidence that will back them is `lt-image` `animated::tests::*` and
+`svg::tests::*`, `lt-format-host` `tests/animation.rs`, `lt-settings`
+`animation_switches_are_native_and_import_as_neeview_wrote_them` and
+`native_animation_switches_are_sparse_and_nest_under_image`, and `lt-app`
+`an_svg_page_is_charged_its_open_credit_and_renders_at_its_size`, with the
+reader's own tests once it plays.
 
 ## Follow-ups
 
