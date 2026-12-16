@@ -172,3 +172,32 @@ fn file_moves_programs_dialogs_and_engine_globals_have_no_replacement() {
         "line 6: nv.Command.NextBook.Execute -> nv.Command.NextBook:Execute() [command]"
     ));
 }
+
+#[test]
+fn saving_settings_other_programs_and_the_bookshelf_have_no_replacement_yet() {
+    let report = report("Elsewhere", include_str!("../fixtures/nvjs/Elsewhere.nvjs"));
+    assert_eq!(
+        lines(&report),
+        [
+            (4, "nv.Command.SaveSetting.Execute", None),
+            (10, "nv.Command.OpenExternalApp.Patch", None),
+            (11, "nv.ShowToast", Some("nv.ShowToast")),
+            (11, "nv.Book.Path", Some("nv.Book.Path")),
+            (12, "nv.Bookshelf", None),
+            (13, "nv.Bookshelf", None),
+            (
+                13,
+                "nv.Config.Bookshelf.Home",
+                Some("nv.Config.Bookshelf.Home")
+            ),
+        ]
+    );
+    assert_eq!(report.grants(), [Grant::Message].into());
+    assert!(!report.portable());
+    let text = report.to_string();
+    assert!(text.contains(
+        "line 10: nv.Command.OpenExternalApp.Patch -> no replacement \
+         (`OpenExternalApp` has no Leafturn action until the library beta)"
+    ));
+    assert!(text.contains("line 12: nv.Bookshelf -> no replacement (panel and collection accessors arrive with their panels)"));
+}

@@ -307,8 +307,8 @@ resolver and parameter bindings, and the NeeView schema in `lt-settings`.
 - `nv.Config` describes only the paths exercised by typed snapshots in the
   headless facade and port tests. For example, `ImageCustomSize.Size` is
   comma-separated text in those snapshots and an opaque `Size` in the
-  importer schema. `View.BaseScale` is in the importer schema and has no
-  declaration because the snapshots omit it. Access raises an error if the
+  importer schema. `View.BaseScale`, which NeeView 40 retired, has no
+  declaration; ports write `BookSetting.BaseScale`. Access raises an error if the
   coordinator leaves a path out. The reader has yet to supply a production
   script snapshot.
 - `Book.Page` and `Book.ViewPage` always raise their obsolete-member errors
@@ -401,11 +401,16 @@ is discarded, and the page-change fixture from #56 checks event suppression.
 A port writes the replacement NeeView names for a retired member: `Startup`
 sets `ImageCustomSize.AspectRatio`, which the setter of the retired
 `IsUniformed` wrote, because NeeView 46.3 raises for `IsUniformed` at its
-default script error level.
+default script error level, and the base-scale ports write
+`BookSetting.BaseScale` for `View.BaseScale`. A callback cannot wait for a
+dialog, so `HelloWorld` and `DumpArgs` show a message instead, and
+`DumpArgs` drops the console log Leafturn does not have.
 
 The [sample dispositions on #9](https://github.com/poipoi300/leafturn/issues/9#issuecomment-7046844912)
-group the 22 samples by porting effort; #256 tracks the ports still to
-write. Some samples need a capability the facade does not offer yet:
+group the 22 samples by porting effort. Some samples need a capability the
+facade does not offer yet, and the report fixtures in
+`crates/lt-script/tests/fixtures/nvjs/` pin the guidance the importer gives
+for each pattern they use:
 
 - a scoped file-existence check, for the `File.Exists` guard the
   `OnPageChanged` fixture omits;
@@ -413,15 +418,17 @@ write. Some samples need a capability the facade does not offer yet:
 - book settings and edits to command parameters and bindings, for
   `OnBookLoaded`;
 - a chosen destination and a file move, for `MoveBookFile`;
-- an approved external-program action, for `OpenMsPaint` and `OpenNeeView`,
-  which also saves the settings and starts another instance.
+- an approved external-program action, for `OpenMsPaint` and `OpenNeeView`.
+  `OpenNeeView` also saves the settings first, then starts another instance
+  with the archive's path rather than the page's (`ArchivePolicy`
+  `SendArchivePath`), once for a two-page spread (`MultiPagePolicy` `Once`).
 
 The overlay keeps the number a script writes. NeeView's setters round
 `Archive.Media.Volume`, `BookSetting.BaseScale` and
 `SlideShow.SlideShowInterval` to five decimal places and keep the interval
 at 0.1 seconds or more. A read after such a write can differ from NeeView's,
 as can the interval `SlideshowSpeedUp` reports once a step takes it below
-0.1 seconds.
+0.1 seconds. #284 tracks applying these rules to the overlay.
 
 ## Ledger
 

@@ -1,0 +1,13 @@
+// @name Look elsewhere
+// @description Saves the settings, shows the page in another program and goes back to the bookshelf home.
+
+nv.Command.SaveSetting.Execute()
+var param = {
+    "Command": "$NeeView",
+    "Parameter": "-n \"$File\"",
+    "ArchivePolicy": "SendArchivePath"
+}
+nv.Command.OpenExternalApp.Patch(param).Execute()
+nv.ShowToast("opened " + nv.Book.Path)
+nv.Bookshelf.Open()
+nv.Bookshelf.Path = nv.Config.Bookshelf.Home
