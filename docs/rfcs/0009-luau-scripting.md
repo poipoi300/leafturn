@@ -363,7 +363,8 @@ run lists the script files as unsupported and shows line-level porting guidance
 in the CLI text and JSON reports and the wizard's Review step. Applying the
 import leaves the scripts in the source directory or backup, unchanged.
 
-The importer shares its decoded text with `lt_script::nvjs_report::Report`.
+The importer shares its decoded text with `lt_script::nvjs_report::Report`
+and replaces each retired setting with the successor its schema names.
 `lt-settings` uses `lt-script` with its default `runtime` feature disabled.
 The analysis takes the profile path and decoded source text. Each listed
 script includes the following details.
@@ -403,6 +404,7 @@ it is not a proof. Nothing is evaluated.
 | `nv.Book.ViewPages[0]`, `nv.Args[0]` | `nv.Book.ViewPages[1]`, `nv.Args[1]`: lists start at 1 |
 | `nv.Args.length` | `#nv.Args` |
 | `nv.Book.Page(i)`, `nv.Book.PageSize` | `nv.Book.Pages[i + 1]`, `#nv.Book.Pages` |
+| `nv.Config.View.BaseScale` and other retired settings | `nv.Config.BookSetting.BaseScale`, the setting NeeView 46.3 names instead; none when it names no single setting |
 | `!=`, `!`, `&&`, `\|\|`, `+` on strings, `var` | `~=`, `not`, `and`, `or`, `..`, `local` |
 | `path.match(/\(A\)/)` | `string.find(path, "%(A%)")` |
 | `nv.Command.X.Patch({...}).Execute()` | `nv.Command.X:Execute(parameter)` with a scalar or a complete parameter table as documented above |

@@ -55,7 +55,8 @@ pub enum NullForward {
 /// A property 46.3 keeps only for old files or scripts.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Obsolete {
-    /// The sibling property that replaced it, when upstream names one.
+    /// Upstream's `[Alternative]` text, when recorded: a sibling property
+    /// name, an `nv.Config.` path, or prose.
     pub alternative: Option<String>,
     /// The major version that retired it, when upstream records one.
     pub since: Option<u32>,
