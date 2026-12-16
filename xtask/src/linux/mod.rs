@@ -24,9 +24,11 @@ pub const INVENTORY_PATH: &str = "packaging/linux/release.toml";
 const KINDS: [&str; 3] = ["flatpak", "tarball", "appimage"];
 
 /// Permissions no Leafturn Flatpak may hold: the portals grant files and
-/// folders, and nothing needs the host's buses or devices.
-const FORBIDDEN: [&str; 8] = [
+/// folders, warm activation uses the app runtime Unix socket, and nothing needs
+/// the host's network, buses or devices.
+const FORBIDDEN: [&str; 9] = [
     "--filesystem=",
+    "--share=network",
     "--socket=x11",
     "--socket=session-bus",
     "--socket=system-bus",

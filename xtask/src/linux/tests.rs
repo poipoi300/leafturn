@@ -511,6 +511,12 @@ fn metadata_drift_is_reported() {
         ),
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--share=network\",",
+            "`--share=network` is forbidden",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
             "\"command\": \"lt-app\"",
             "\"command\": \"viewer\"",
             "Flatpak manifest command must be `lt-app`",
