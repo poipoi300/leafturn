@@ -569,8 +569,6 @@ fn embedded_image(data: Arc<Vec<u8>>, seen: &Mutex<Seen>) -> Option<ImageKind> {
         .clone()
 }
 
-/// Whether the first element after the prolog is an `svg` root, prefixed
-/// or not. Text that ends before the root element shows is not SVG.
 /// The probe score of a document whose root is `svg`.
 const ROOT_SCORE: u8 = 100;
 
@@ -596,6 +594,8 @@ fn has_svg_extension(name: &str) -> bool {
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("svg"))
 }
 
+/// Whether the first element after the prolog is an `svg` root, prefixed
+/// or not. Text that ends before the root element shows is not SVG.
 fn root_is_svg(head: &[u8]) -> bool {
     prolog(head).is_some_and(|prolog| {
         let after = &prolog.root[1..];

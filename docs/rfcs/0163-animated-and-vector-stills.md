@@ -280,9 +280,14 @@ claims a `.svg` file at score 20, and
 `open` reads the whole document and refuses any other root as
 `unsupported`.
 
-The provider renders SVG through resvg and usvg, pinned at 0.46.0
-with tiny-skia 0.11.4, simplecss 0.2.2, svgtypes 0.16.2, kurbo 0.13.1 and
-ttf-parser 0.25.1. The document is parsed once at open. Each decode renders
+The provider renders SVG through resvg and usvg, pinned at 0.46.0 with
+simplecss 0.2.2, svgtypes 0.16.2, kurbo 0.13.1 and ttf-parser 0.25.1 in
+`lt-image`'s manifest. tiny-skia 0.11.4, the png 0.17 it decodes with and
+zune-jpeg 0.5 are not direct dependencies: `Cargo.lock` alone holds them, so
+an update that moves one of them re-checks the pricing below like a pin move.
+The animated decoders gif 0.14.2, png 0.18.1 and image-webp 0.2.4 are pinned
+in the manifest as well, and resvg shares that gif. The document is parsed
+once at open. Each decode renders
 the vector tree again at the requested size, so a larger target is a sharper
 raster and never an upscaled one. The intrinsic size is the document's width
 and height in CSS pixels, rounded up, then scaled down to fit 16,384 pixels

@@ -13,14 +13,17 @@ workspace = true
 fixtures = []
 
 [dependencies]
-gif = "0.14.2"
+# `animated` prices the buffers these exact gif, png and image-webp decoders
+# allocate for a frame and the metadata they keep; re-check it before moving
+# a pin.
+gif = "=0.14.2"
 image = { workspace = true, features = ["bmp", "dds", "gif", "ico", "jpeg", "qoi", "tiff"] }
 imagesize = "0.14.0"
 tiff = { version = "0.11.3", default-features = false }
-image-webp = "0.2.4"
+image-webp = "=0.2.4"
 oxiarc-jpeg = { version = "0.4.2", default-features = false }
 lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
-png = "0.18.1"
+png = "=0.18.1"
 # `svg::survey`, `svg::plan` and `svg::stroke` mirror what this exact usvg,
 # resvg and tiny-skia allocate, and `svg::css` how this simplecss parses;
 # re-check them before moving a pin. Mapped fonts stay out of the heap.
