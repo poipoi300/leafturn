@@ -534,6 +534,7 @@ fn map_settings(
 
     let canvas = visual_settings::canvas(staged, &base.canvas, report);
     let effect_profiles = visual_settings::profiles(staged, &base.effect_profiles, report);
+    let pdf = read_pdf_archive(staged, report);
     NativeSettings {
         current_book,
         default_book,
@@ -554,8 +555,94 @@ fn map_settings(
         loupe: staged.loupe(),
         mouse: staged.mouse(),
         image_standard: staged.image_standard(),
+        pdf,
         ..base.clone()
     }
+}
+
+fn read_pdf_archive(
+    staged: &StagedSettings,
+    report: &mut Report,
+) -> crate::native::PdfArchiveSettings {
+    use crate::native::{MIN_PDF_RENDER_SIZE, PdfArchiveSettings};
+
+    let mut pdf = PdfArchiveSettings::default();
+    if let Some(enabled) = staged
+        .values
+        .get("Archive.Pdf.IsEnabled")
+        .and_then(Value::as_bool)
+    {
+        pdf.is_enabled = enabled;
+    }
+    if let Some(raw) = staged.values.get("Archive.Pdf.SupportFileTypes") {
+        match raw.as_str().and_then(parse_pdf_file_types) {
+            Some(types) => pdf.support_file_types = types,
+            None => report.decline(
+                USER_SETTING,
+                "Config.Archive.Pdf.SupportFileTypes",
+                DeclineCategory::UnsupportedFeature,
+                "Could not parse NeeView PDF file-type list; kept default .pdf",
+            ),
+        }
+    }
+    if let Some(raw) = staged.values.get("Archive.Pdf.RenderSize") {
+        match raw.as_str().and_then(parse_pdf_render_size) {
+            Some((width, height)) => {
+                pdf.render_size = (
+                    width.max(MIN_PDF_RENDER_SIZE),
+                    height.max(MIN_PDF_RENDER_SIZE),
+                );
+            }
+            None => report.decline(
+                USER_SETTING,
+                "Config.Archive.Pdf.RenderSize",
+                DeclineCategory::UnsupportedFeature,
+                "Could not parse NeeView PDF render size; kept default 1920x1080",
+            ),
+        }
+    }
+    pdf
+}
+
+fn parse_pdf_file_types(raw: &str) -> Option<Vec<String>> {
+    use crate::native::PdfArchiveSettings;
+
+    let mut result = Vec::new();
+    for entry in raw.split(';') {
+        let trimmed = entry.trim().trim_start_matches('.');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canonical = format!(".{}", trimmed.to_lowercase());
+        if !PdfArchiveSettings::is_canonical_extension(&canonical) {
+            return None;
+        }
+        if !result.contains(&canonical) {
+            result.push(canonical);
+        }
+    }
+    Some(result)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "finite values are rounded and clamped into u32 range before casting"
+)]
+fn parse_pdf_render_size(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.split(',');
+    let width = parts.next()?.trim().parse::<f64>().ok()?;
+    let height = parts.next()?.trim().parse::<f64>().ok()?;
+    if parts.next().is_some()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width < 0.0
+        || height < 0.0
+    {
+        return None;
+    }
+    let to_u32 = |value: f64| value.round().clamp(0.0, f64::from(u32::MAX)) as u32;
+    Some((to_u32(width), to_u32(height)))
 }
 
 fn read_view_transforms(staged: &StagedSettings) -> TransformPreferences {
@@ -843,6 +930,10 @@ fn mapped_setting(path: &str) -> bool {
                 | "Standard.IsAnimatedWebpEnabled"
         ),
         "Command" => matches!(field, "PresetInputScheme" | "PresetPageReadOrder"),
+        "Archive" => matches!(
+            field,
+            "Pdf.IsEnabled" | "Pdf.SupportFileTypes" | "Pdf.RenderSize"
+        ),
         _ => false,
     }
 }
@@ -1529,5 +1620,88 @@ mod tests {
             ..ProfileApplyReport::default()
         };
         assert!(!report.is_noop());
+    }
+
+    #[test]
+    fn pdf_archive_settings_import_from_neeview_and_decline_invalid_opaque_values() {
+        use serde_json::json;
+
+        use super::apply_settings_to_native;
+        use crate::native::{DEFAULT_PDF_RENDER_SIZE, NativeSettings};
+        use crate::neeview::{
+            dry_run,
+            paths::{PathMap, PathStyle},
+            schema::Schema,
+            source::Profile,
+        };
+
+        let make_plan = |pdf_json: serde_json::Value| {
+            let user_setting = json!({
+                "Format": "NeeView/46.3.0",
+                "Config": { "Archive": { "Pdf": pdf_json } }
+            });
+            let files = std::collections::BTreeMap::from([(
+                "UserSetting.json".to_owned(),
+                serde_json::to_vec(&user_setting).unwrap(),
+            )]);
+            dry_run(
+                &Profile::from_files(files),
+                Schema::neeview_46_3(),
+                &PathMap::new(PathStyle::Posix),
+                None,
+            )
+            .unwrap()
+        };
+
+        // Valid import: bool, semicolon-separated FileTypeCollection, floating-point Size + clamping.
+        let plan = make_plan(json!({
+            "IsEnabled": false,
+            "SupportFileTypes": ".PDF; xpdf ; .pdf; ;",
+            "RenderSize": "120, 2560.6"
+        }));
+        assert!(
+            plan.report
+                .declined
+                .iter()
+                .all(|d| !d.at.starts_with("Config.Archive.Pdf")),
+            "mapped PDF settings should not be declined: {:?}",
+            plan.report.declined
+        );
+        let (native, declined) =
+            apply_settings_to_native(&plan.settings, true, &NativeSettings::default());
+        assert!(declined.is_empty(), "{declined:?}");
+        assert!(!native.pdf.is_enabled);
+        assert_eq!(native.pdf.support_file_types, [".pdf", ".xpdf"]);
+        assert_eq!(native.pdf.render_size, (256, 2561));
+
+        // Invalid opaque values are declined cleanly and keep NeeView defaults.
+        let bad = make_plan(json!({
+            "SupportFileTypes": ".pdf;bad/ext",
+            "RenderSize": "Empty"
+        }));
+        let (native, declined) =
+            apply_settings_to_native(&bad.settings, true, &NativeSettings::default());
+        assert_eq!(native.pdf.support_file_types, [".pdf"]);
+        assert_eq!(native.pdf.render_size, DEFAULT_PDF_RENDER_SIZE);
+        assert!(
+            declined
+                .iter()
+                .any(|d| d.at == "Config.Archive.Pdf.SupportFileTypes")
+        );
+        assert!(
+            declined
+                .iter()
+                .any(|d| d.at == "Config.Archive.Pdf.RenderSize")
+        );
+
+        let non_string = make_plan(json!({
+            "SupportFileTypes": 42,
+            "RenderSize": "Infinity, 1080"
+        }));
+        let (native, declined) =
+            apply_settings_to_native(&non_string.settings, true, &NativeSettings::default());
+        assert_eq!(native.pdf.support_file_types, [".pdf"]);
+        assert_eq!(native.pdf.render_size, DEFAULT_PDF_RENDER_SIZE);
+        assert_eq!(declined.len(), 2);
     }
 }

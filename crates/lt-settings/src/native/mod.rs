@@ -20,7 +20,7 @@ use lt_core::{
     strip::{DEFAULT_GAP, StripOrientation},
     view_transform::TransformPreferences,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lt_theme::{BackgroundMode, CanvasColors, Density, OptIn, ThemeType};
 
@@ -80,6 +80,8 @@ pub struct NativeSettings {
     pub slide_show: SlideShowSettings,
     /// Which animated image containers play.
     pub image_standard: ImageStandardSettings,
+    /// PDF document archive settings (`[Archive.Pdf]`).
+    pub pdf: PdfArchiveSettings,
 }
 
 /// Leafturn's `Look` table: the density preset and the look pack.
@@ -369,6 +371,70 @@ impl Default for HistorySettings {
     }
 }
 
+/// NeeView's `Config.Archive.Pdf.RenderSize` default.
+pub const DEFAULT_PDF_RENDER_SIZE: (u32, u32) = (1920, 1080);
+
+/// NeeView's minimum side length for `Config.Archive.Pdf.RenderSize`.
+pub const MIN_PDF_RENDER_SIZE: u32 = 256;
+
+/// NeeView's `Config.Archive.Pdf`, persisted under `[Archive.Pdf]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfArchiveSettings {
+    /// `Archive.Pdf.IsEnabled`: whether PDF files open as document books.
+    pub is_enabled: bool,
+    /// `Archive.Pdf.SupportFileTypes`: canonical lowercase leading-dot file
+    /// extensions opened through the PDF document provider.
+    pub support_file_types: Vec<String>,
+    /// `Archive.Pdf.RenderSize`: baseline render floor `(width, height)`, each
+    /// side at least [`MIN_PDF_RENDER_SIZE`].
+    pub render_size: (u32, u32),
+}
+
+impl Default for PdfArchiveSettings {
+    /// NeeView 46.3's `PdfArchiveConfig` initialiser.
+    fn default() -> Self {
+        Self {
+            is_enabled: true,
+            support_file_types: vec![".pdf".into()],
+            render_size: DEFAULT_PDF_RENDER_SIZE,
+        }
+    }
+}
+
+impl PdfArchiveSettings {
+    /// Whether `extension` is a canonical lowercase leading-dot single
+    /// extension accepted in `settings.toml` (for example `".pdf"`).
+    #[must_use]
+    pub fn is_canonical_extension(extension: &str) -> bool {
+        let Some(rest) = extension.strip_prefix('.') else {
+            return false;
+        };
+        !rest.is_empty()
+            && rest.chars().all(|c| {
+                !c.is_whitespace()
+                    && !c.is_control()
+                    && !c.is_uppercase()
+                    && !matches!(c, '.' | '/' | '\\' | ';')
+            })
+    }
+
+    /// Whether `path` matches an enabled PDF file extension.
+    #[must_use]
+    pub fn matches(&self, path: &Path) -> bool {
+        if !self.is_enabled {
+            return false;
+        }
+        let Some(extension) = path.extension().and_then(std::ffi::OsStr::to_str) else {
+            return false;
+        };
+        let lower = extension.to_lowercase();
+        self.support_file_types.iter().any(|candidate| {
+            let candidate = candidate.strip_prefix('.').unwrap_or(candidate);
+            candidate == lower || candidate.to_lowercase() == lower
+        })
+    }
+}
+
 impl Default for NativeSettings {
     fn default() -> Self {
         Self {
@@ -394,6 +460,7 @@ impl Default for NativeSettings {
             scroll_overlap_cue: true,
             slide_show: SlideShowSettings::default(),
             image_standard: ImageStandardSettings::default(),
+            pdf: PdfArchiveSettings::default(),
         }
     }
 }
