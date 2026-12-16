@@ -1,11 +1,12 @@
 //! A recording coordinator and the reading state the script tests share.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use lt_command::{CommandId, ScriptEvent};
 use lt_script::{
-    Batch, Book, Call, CancelToken, Config, Coordinator, Limits, Operation, Outcome, Page, Scalar,
-    Script, ScriptHost, Setting, Snapshot, Trigger, ViewPage,
+    Batch, Book, Call, CancelToken, Config, Coordinator, Grant, Limits, Operation, Outcome, Page,
+    Scalar, Script, ScriptHost, Setting, Snapshot, Trigger, ViewPage,
 };
 
 pub const BACKGROUND_TYPES: &[&str] = &["Black", "White", "Auto", "Check", "CheckDark", "Custom"];
@@ -42,6 +43,7 @@ pub fn config_with(changes: &[(&str, Setting)]) -> Config {
                 members: PAGE_END_ACTIONS,
             },
         ),
+        ("BookSetting.BaseScale", Setting::Number(1.0)),
         (
             "ImageCustomSize.AspectRatio",
             Setting::Enum {
@@ -51,6 +53,11 @@ pub fn config_with(changes: &[(&str, Setting)]) -> Config {
         ),
         ("ImageCustomSize.IsEnabled", Setting::Bool(false)),
         ("ImageCustomSize.Size", Setting::Text("256,256".to_owned())),
+        ("ImageResizeFilter.IsEnabled", Setting::Bool(false)),
+        (
+            "ImageResizeFilter.IsUnsharpMaskEnabled",
+            Setting::Bool(false),
+        ),
         ("SlideShow.SlideShowInterval", Setting::Number(5.0)),
         ("System.SearchHistorySize", Setting::Integer(8)),
         ("View.IsBaseScaleEnabled", Setting::Bool(true)),
@@ -185,8 +192,23 @@ pub fn probe_in(
     args: Vec<Scalar>,
     limits: Limits,
 ) -> (Outcome, Vec<Operation>) {
+    let grants = Script::new("Probe", source)
+        .unwrap()
+        .header()
+        .grants
+        .clone();
+    probe_approved(snapshot, source, args, limits, grants)
+}
+
+/// [`probe_in`] with a review that allows only `grants`.
+pub fn probe_approved(
+    snapshot: Snapshot,
+    source: &str,
+    args: Vec<Scalar>,
+    limits: Limits,
+    grants: BTreeSet<Grant>,
+) -> (Outcome, Vec<Operation>) {
     let script = Script::new("Probe", source).unwrap();
-    let grants = script.header().grants.clone();
     let mut host = ScriptHost::new(limits);
     host.insert(script);
     host.approve("Probe", grants).unwrap();

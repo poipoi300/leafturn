@@ -86,7 +86,7 @@ impl OwnedSetting {
 }
 
 /// The settings a script reads under `nv.Config`, keyed by dotted path such
-/// as `View.BaseScale`. A path's leading segments are its sections.
+/// as `BookSetting.BaseScale`. A path's leading segments are its sections.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config(pub(crate) BTreeMap<String, Setting>);
 

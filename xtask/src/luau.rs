@@ -21,9 +21,12 @@ const CONFIG_PATHS: &[&str] = &[
     "Archive.Media.Volume",
     "Background.BackgroundType",
     "Book.PageEndAction",
+    "BookSetting.BaseScale",
     "ImageCustomSize.AspectRatio",
     "ImageCustomSize.IsEnabled",
     "ImageCustomSize.Size",
+    "ImageResizeFilter.IsEnabled",
+    "ImageResizeFilter.IsUnsharpMaskEnabled",
     "SlideShow.SlideShowInterval",
     "System.SearchHistorySize",
     "View.IsBaseScaleEnabled",
@@ -292,9 +295,16 @@ mod tests {
             "NextPage:2",
             "Script_Startup",
             "[\"view.strip.orientation.set\"]",
-            "\n    BaseScale:",
         ] {
             assert!(!generated.contains(omitted), "{omitted}");
+        }
+        // Ports write the base scale where NeeView 40 moved it.
+        for section in [
+            "declare extern type LeafturnConfig_View with\n    IsBaseScaleEnabled: boolean\nend\n",
+            "declare extern type LeafturnConfig_BookSetting with\n    BaseScale: number\nend\n",
+            "declare extern type LeafturnConfig_ImageResizeFilter with\n    IsEnabled: boolean\n    IsUnsharpMaskEnabled: boolean\nend\n",
+        ] {
+            assert!(generated.contains(section), "{section}");
         }
         fs::write(&path, generated.replace('\n', "\r\n")).unwrap();
         task(root, &["luau-definitions", "--check"]).unwrap();
