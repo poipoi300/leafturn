@@ -349,6 +349,7 @@ declare extern type LeafturnConfig_SlideShow with
 end
 
 declare extern type LeafturnConfig_ImageCustomSize with
+    AspectRatio: "None" | "Origin" | "Ratio_1_1" | "Ratio_2_3" | "Ratio_4_3" | "Ratio_8_9" | "Ratio_16_9" | "HalfView" | "View"
     IsEnabled: boolean
     Size: string
 end

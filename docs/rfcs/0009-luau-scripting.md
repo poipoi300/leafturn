@@ -392,15 +392,36 @@ it is not a proof. Nothing is evaluated.
 
 ## Conformance
 
-NeeView's 22 `SampleScripts/` are no longer a suite to run. Luau ports of
-their patterns live in `crates/lt-script/tests/fixtures/luau/` and are
-compared on the operations they commit, the values they read back and the
-grants they need: the page-change fixture of #56, `MediaVolumeUp`,
-`TogglePageEndAction`, `SlideshowSpeedUp`, `IncreaseCustomWidth`,
-`ToggleFullScreenAndMediaPlay` and `Startup`. Phase 3 completes the set
-against the dispositions on #9: 14 samples port directly, 4 need the
-extended facade, and 4 need a decision (a scoped file check, a chosen
-destination, or an approved external program).
+Each Luau fixture in `crates/lt-script/tests/fixtures/luau/` is named after
+the NeeView 46.3 `SampleScripts/` file it ports. Tests run it through a
+recording coordinator and compare its ordered operations, read-after-write
+values and declared grants with what the upstream script does. A fixture
+that queues a command without a Leafturn action checks that the whole batch
+is discarded, and the page-change fixture from #56 checks event suppression.
+A port writes the replacement NeeView names for a retired member: `Startup`
+sets `ImageCustomSize.AspectRatio`, which the setter of the retired
+`IsUniformed` wrote, because NeeView 46.3 raises for `IsUniformed` at its
+default script error level.
+
+The [sample dispositions on #9](https://github.com/poipoi300/leafturn/issues/9#issuecomment-7046844912)
+group the 22 samples by porting effort; #256 tracks the ports still to
+write. Some samples need a capability the facade does not offer yet:
+
+- a scoped file-existence check, for the `File.Exists` guard the
+  `OnPageChanged` fixture omits;
+- bookshelf navigation, for `GoHome`;
+- book settings and edits to command parameters and bindings, for
+  `OnBookLoaded`;
+- a chosen destination and a file move, for `MoveBookFile`;
+- an approved external-program action, for `OpenMsPaint` and `OpenNeeView`,
+  which also saves the settings and starts another instance.
+
+The overlay keeps the number a script writes. NeeView's setters round
+`Archive.Media.Volume`, `BookSetting.BaseScale` and
+`SlideShow.SlideShowInterval` to five decimal places and keep the interval
+at 0.1 seconds or more. A read after such a write can differ from NeeView's,
+as can the interval `SlideshowSpeedUp` reports once a step takes it below
+0.1 seconds.
 
 ## Ledger
 
