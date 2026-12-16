@@ -1,8 +1,10 @@
-//! Still-image providers through the host's output contract.
+//! Still-image and animation providers through the host's output contract.
 //!
 //! The pipeline is the reader's: probe the head, open the source, describe
 //! it, then decode each mode the description offers into a [`FrameBuf`]
-//! whose contract the host derives from that description. Like the reader,
+//! whose contract the host derives from that description. An animation's
+//! later frames are then decoded the way the player asks for them: in
+//! order, whole. Like the reader,
 //! it starts a decode only when the provider's working set for it fits the
 //! host's workspace, and a full decode only when the native frame fits the
 //! output budget; a decompression bomb that passes both has to be stopped by
@@ -29,8 +31,17 @@ const SCALED_EDGE: u32 = 256;
 const REGION_EDGE: u32 = 64;
 /// Samples per axis of a sampled region decode.
 const SAMPLES: u32 = 9;
+/// Frames of an animation one input decodes, the first included.
+pub(crate) const FRAMES: usize = 16;
 
 pub(crate) fn run(provider: &mut dyn FormatProvider, data: &[u8]) -> Verdict {
+    run_frames(provider, data, 1)
+}
+
+/// [`run`], then the frames after the first, up to `frames` in all. The
+/// input is accepted when the first frame decoded and every later frame the
+/// host would start did.
+pub(crate) fn run_frames(provider: &mut dyn FormatProvider, data: &[u8], frames: usize) -> Verdict {
     let head = &data[..data.len().min(MAX_PROBE_HEAD)];
     let probe = provider.probe(head, None);
     // `probe` is pure: the registry may ask twice and must get one answer.
@@ -56,17 +67,15 @@ pub(crate) fn run(provider: &mut dyn FormatProvider, data: &[u8]) -> Verdict {
         decoded |= sample(session.as_mut(), &description, limits);
     }
     let _ = session.pixel_aspect();
-    Verdict::of(decoded)
+    let later = decode_later_frames(session.as_mut(), &description, frames);
+    Verdict::of(decoded && later)
 }
 
 /// The decodes the reader would ask of this description.
 fn targets(description: &Description) -> Vec<DecodeTarget> {
     let (width, height) = (description.width, description.height);
-    let native = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(u64::from(description.format.bytes_per_pixel()));
     let mut targets = Vec::new();
-    if description.modes.full && native <= OUTPUT_BYTES {
+    if full_fits(description) {
         targets.push(DecodeTarget::Full);
     }
     if description.modes.scaled {
@@ -86,13 +95,43 @@ fn targets(description: &Description) -> Vec<DecodeTarget> {
     targets
 }
 
+/// Whether the description offers a full decode whose native frame fits the
+/// output budget.
+fn full_fits(description: &Description) -> bool {
+    let native = u64::from(description.width)
+        .saturating_mul(u64::from(description.height))
+        .saturating_mul(u64::from(description.format.bytes_per_pixel()));
+    description.modes.full && native <= OUTPUT_BYTES
+}
+
 /// Decodes each target the host would start, and says whether one succeeded.
 fn decode_targets(session: &mut dyn Session, description: &Description) -> bool {
     let mut decoded = false;
     for target in targets(description) {
         if fits_workspace(session, description, target) {
-            decoded |= decode(session, description, target);
+            decoded |= decode(session, description, 0, target);
         }
+    }
+    decoded
+}
+
+/// Decodes the frames after the first, up to `frames` in all, whole and in
+/// order as the player does, and says whether every one the host would start
+/// succeeded. A failed frame does not stop the walk: the next one exercises
+/// the provider's recovery.
+fn decode_later_frames(
+    session: &mut dyn Session,
+    description: &Description,
+    frames: usize,
+) -> bool {
+    let target = DecodeTarget::Full;
+    if !full_fits(description) || !fits_workspace(session, description, target) {
+        return true;
+    }
+    let mut decoded = true;
+    for index in 1..description.frames.len().min(frames) {
+        let index = u32::try_from(index).expect("FRAMES fits u32");
+        decoded &= decode(session, description, index, target);
     }
     decoded
 }
@@ -106,12 +145,17 @@ fn fits_workspace(session: &dyn Session, description: &Description, target: Deco
         <= WORKING_BYTES
 }
 
-fn decode(session: &mut dyn Session, description: &Description, target: DecodeTarget) -> bool {
-    let Ok(contract) = OutputContract::for_request(description, 0, target, OUTPUT_BYTES) else {
+fn decode(
+    session: &mut dyn Session,
+    description: &Description,
+    index: u32,
+    target: DecodeTarget,
+) -> bool {
+    let Ok(contract) = OutputContract::for_request(description, index, target, OUTPUT_BYTES) else {
         return false;
     };
     let mut sink = FrameBuf::new(contract);
-    let result = session.decode(&DecodeRequest { index: 0, target }, &mut sink);
+    let result = session.decode(&DecodeRequest { index, target }, &mut sink);
     finish(result.is_ok(), sink)
 }
 

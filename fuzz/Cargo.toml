@@ -44,6 +44,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "probe_svg"
+path = "fuzz_targets/probe_svg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "probe_animated"
+path = "fuzz_targets/probe_animated.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "zip_archive"
 path = "fuzz_targets/zip_archive.rs"
 test = false

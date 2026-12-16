@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="32" height="24">
+<defs>
+<linearGradient id="g" x2="1"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+<radialGradient id="r"><stop offset="0.5" stop-color="#0f0" stop-opacity="0.5"/></radialGradient>
+<pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.5" fill="url(#g)"/></pattern>
+<clipPath id="c"><ellipse cx="16" cy="12" rx="14" ry="10"/></clipPath>
+<mask id="m"><rect width="32" height="24" fill="white" opacity="0.75"/></mask>
+<marker id="k" markerWidth="4" markerHeight="4" refX="2" refY="2"><rect width="4" height="4"/></marker>
+</defs>
+<g clip-path="url(#c)" mask="url(#m)" transform="rotate(10 16 12)">
+<rect width="32" height="24" fill="url(#p)"/>
+<rect x="4" y="4" width="24" height="16" fill="url(#r)"/>
+</g>
+<path d="M2 22 Q16 2 30 22" fill="none" stroke="black" stroke-width="1.5" stroke-dasharray="3 1" marker-mid="url(#k)"/>
+<polyline points="2,2 8,6 14,2" fill="none" stroke="url(#g)" stroke-linejoin="round"/>
+</svg>
