@@ -58,7 +58,10 @@ description and the copy `describe` returns: at the 65,536-frame cap, 1 by
 controls its `acTL` declares: a 1 by 1 file declaring 2 of 65,536 had
 held 2.8 MB against 1.05 MB. A second `acTL` before the image data could
 lower that count after the controls the first allowed were kept, so such a
-file is not a valid APNG and opens as a still. Nor is one with two frame
+file is not a valid APNG and opens as a still. The png decoder ignores an
+`acTL` that declares no frames, or more than 2^31 − 1 frames or plays, and
+reads the file as a still, so the scan ignores it too: one declaring
+2^32 − 1 frames had opened as an animation whose second frame failed. Nor is one with two frame
 controls in a row: the decoder keeps only the second, so the scan's frames
 no longer matched its own, and an `eXIf` before the second frame's data
 went unpriced, 193.1 MiB held against 1.0 MiB declared. A frame control
@@ -66,7 +69,11 @@ without data is no frame either: decoding it, the decoder read on to
 `IEND` through any `eXIf` on the way, 193.1 MiB again, so the scan drops
 it. The scan stops
 at the frame past the cap and answers `unsupported`, rather than reading
-the stop as a cut stream. A GIF frame may be larger
+the stop as a cut stream. A GIF cut short keeps the frames whose data
+reached its terminator, which a walk of its blocks counts: the gif crate's
+error does not say whether the frame it was skipping had ended, and
+dropping the last frame listed had cost a GIF without its trailer a whole
+frame, and one cut inside the next image's header two. A GIF frame may be larger
 than its screen, so its largest frame counts, with the plane of palette
 indices it decodes through; the frame decodes straight into the session's
 buffer. The gif crate grows that plane, a byte a pixel or a row for an

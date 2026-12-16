@@ -193,6 +193,38 @@ fn gif_transparency_blends_and_frames_past_the_screen_are_cut() {
 }
 
 #[test]
+fn a_gif_cut_short_keeps_every_frame_whose_data_ended() {
+    let frames = disposal_frames();
+    let expected = fixtures::expected(4, 2, &frames);
+    let whole = fixtures::gif(4, 2, &frames, None);
+    // Every image carries its own palette, so the first three frames' GIF,
+    // less its trailer, ends where the fourth image's blocks begin: its
+    // control extension (8 bytes), descriptor (10), palette (6), LZW code
+    // size (1), then its data's sub-blocks.
+    let three = fixtures::gif(4, 2, &frames[..3], None);
+    let fourth = three.len() - 1;
+    assert_eq!(whole[..fourth], three[..fourth]);
+    let mut ends: Vec<(usize, usize)> = [0, 1, 8, 12, 20, 24, 25, 26]
+        .map(|into| (fourth + into, 3))
+        .into();
+    // Without its data's terminator, three; without only the trailer, four.
+    ends.extend([(whole.len() - 2, 3), (whole.len() - 1, 4)]);
+    for (end, whole_frames) in ends {
+        let mut session = open(whole[..end].to_vec()).unwrap();
+        let kept = session.describe().unwrap().frames.len();
+        assert_eq!(kept, whole_frames, "cut at {end} of {}", whole.len());
+        for (index, expected) in expected.iter().enumerate().take(kept) {
+            let index = u32::try_from(index).unwrap();
+            assert_eq!(&frame(&mut *session, index).unwrap(), expected);
+        }
+    }
+    // A block the decoder does not know ends the stream as the trailer does.
+    let mut unknown = three;
+    unknown[fourth] = 0x99;
+    assert_eq!(open(unknown).unwrap().describe().unwrap().frames.len(), 3);
+}
+
+#[test]
 fn single_frame_damaged_or_oversized_gifs_open_as_stills() {
     let one = fixtures::gif(2, 2, &[Frame::solid(0, 0, 2, 2, RED, 0)], None);
     assert!(matches!(open(one), Err(ProviderError::Unsupported)));
@@ -369,6 +401,57 @@ fn apng_of(count: u32, declared: u32) -> Vec<u8> {
     }
     out.extend(chunk(b"IEND", &[]));
     out
+}
+
+/// The CRC-32 that ends a PNG chunk, over its type and payload.
+fn png_crc(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(u32::MAX, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            if crc & 1 == 1 {
+                crc >> 1 ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            }
+        })
+    })
+}
+
+#[test]
+fn an_actl_the_decoder_ignores_leaves_the_png_a_still() {
+    let frames = disposal_frames();
+    let apng = fixtures::apng(4, 2, &frames, 0, None);
+    let at = apng
+        .windows(4)
+        .position(|window| window == b"acTL")
+        .unwrap();
+    let declaring = |count: u32, plays: u32| {
+        let mut file = apng.clone();
+        file[at + 4..at + 8].copy_from_slice(&count.to_be_bytes());
+        file[at + 8..at + 12].copy_from_slice(&plays.to_be_bytes());
+        let crc = png_crc(&file[at..at + 12]);
+        file[at + 12..at + 16].copy_from_slice(&crc.to_be_bytes());
+        file
+    };
+    // The specification caps both counts at 2^31 - 1 and forbids no frames;
+    // the decoder ignores such a chunk and reads the file as a still.
+    for (count, plays) in [(0, 0), (0x8000_0000, 0), (u32::MAX, 0), (4, 0x8000_0000)] {
+        assert!(
+            matches!(
+                open(declaring(count, plays)),
+                Err(ProviderError::Unsupported)
+            ),
+            "{count} frames, {plays} plays"
+        );
+    }
+    // A count within the cap but past the frames present plays those.
+    let mut session = open(declaring(0x7FFF_FFFF, 0x7FFF_FFFF)).unwrap();
+    let description = session.describe().unwrap();
+    assert_eq!(description.plays, PlayCount::Times(0x7FFF_FFFF));
+    assert_eq!(description.frames.len(), frames.len());
+    for (index, expected) in fixtures::expected(4, 2, &frames).iter().enumerate() {
+        let index = u32::try_from(index).unwrap();
+        assert_eq!(&frame(&mut *session, index).unwrap(), expected);
+    }
 }
 
 #[test]

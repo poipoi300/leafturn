@@ -90,10 +90,7 @@ impl Extensions {
     fn header(&mut self, reader: &mut BufReader<impl Read + Seek>) -> io::Result<()> {
         let mut screen = [0; 13];
         reader.read_exact(&mut screen)?;
-        if screen[10] & 0x80 != 0 {
-            let colors = 2i64 << (screen[10] & 7);
-            reader.seek_relative(3 * colors)?;
-        }
+        skip_palette(reader, screen[10])?;
         while byte(reader)? == 0x21 {
             let label = byte(reader)?;
             self.extension(reader, label == 0xff)?;
@@ -193,6 +190,59 @@ impl Plane {
     }
 }
 
+/// How many images, in stream order, reach the terminator of their data:
+/// the frames a stream that broke still holds whole. A block that is neither
+/// an extension nor an image, such as the trailer, ends the count.
+fn whole_images(reader: &mut BufReader<impl Read + Seek>) -> usize {
+    let mut whole = 0;
+    let mut walk = || -> io::Result<()> {
+        let mut screen = [0; 13];
+        reader.read_exact(&mut screen)?;
+        skip_palette(reader, screen[10])?;
+        loop {
+            match byte(reader)? {
+                0x21 => {
+                    byte(reader)?;
+                    skip_sub_blocks(reader)?;
+                }
+                0x2C => {
+                    let mut descriptor = [0; 9];
+                    reader.read_exact(&mut descriptor)?;
+                    skip_palette(reader, descriptor[8])?;
+                    // The LZW minimum code size, then the data.
+                    byte(reader)?;
+                    skip_sub_blocks(reader)?;
+                    whole += 1;
+                }
+                _ => return Ok(()),
+            }
+        }
+    };
+    // A failure ends the count where it happened, as the end of the stream.
+    let _ = walk();
+    whole
+}
+
+/// Skips the colour table a screen or image descriptor's `packed` field
+/// declares.
+fn skip_palette(reader: &mut BufReader<impl Read + Seek>, packed: u8) -> io::Result<()> {
+    if packed & 0x80 != 0 {
+        let colors = 2i64 << (packed & 7);
+        reader.seek_relative(3 * colors)?;
+    }
+    Ok(())
+}
+
+/// Skips sub-blocks up to and including their terminator.
+fn skip_sub_blocks(reader: &mut BufReader<impl Read + Seek>) -> io::Result<()> {
+    loop {
+        match byte(reader)? {
+            0 => return Ok(()),
+            len => reader.seek_relative(i64::from(len))?,
+        }
+    }
+}
+
 fn byte(reader: &mut impl Read) -> io::Result<u8> {
     let mut byte = [0];
     reader.read_exact(&mut byte)?;
@@ -277,9 +327,11 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
                 }
             }),
             Ok(None) => break,
-            // The frame being skipped when the stream broke is incomplete.
+            // The stream broke while the decoder skipped the last frame's
+            // data or read the blocks after it, which its error does not
+            // tell apart: keep the frames whose data ended.
             Err(_) => {
-                frames.pop();
+                frames.truncate(whole_images(&mut pin.reader(source)));
                 break;
             }
         }

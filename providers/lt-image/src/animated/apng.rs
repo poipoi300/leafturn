@@ -178,7 +178,15 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
             // A second one could lower the frame count after the controls
             // it allowed were kept; the stream is not a valid APNG.
             b"acTL" if !image_data && control.is_some() => return Ok(None),
-            b"acTL" if !image_data => control = Some((field(0), field(4))),
+            // The decoder ignores a chunk the specification forbids, no
+            // frames or a count past 2^31 - 1, and reads the file as a
+            // still; a later one may then animate it.
+            b"acTL" if !image_data => {
+                let (declared, plays) = (field(0), field(4));
+                if (1..=0x7fff_ffff).contains(&declared) && plays <= 0x7fff_ffff {
+                    control = Some((declared, plays));
+                }
+            }
             // The decoder replaces the first, so the frames would no longer
             // match its own; the stream is not a valid APNG.
             b"fcTL" if awaiting => return Ok(None),
