@@ -1,7 +1,9 @@
 //! The searchable settings window. Its pages, rows and controls come from the
 //! settings catalogue alone, and its colours from the reader that opened it.
-//! A last page, Shortcuts, lists and edits the keymap.
+//! Shortcuts lists and edits the keymap, and a last page, Scripts, reviews
+//! the profile's scripts.
 
+mod scripts;
 mod shortcuts;
 
 pub use shortcuts::SubTab;
@@ -36,24 +38,28 @@ const SHADE_MENU_WIDTH: f32 = 248.0;
 const RING: f32 = 2.0;
 const CHEVRON: &[u8] = include_bytes!("../../../data/icons/chevron-down.svg");
 
-/// The pages of the window: the catalogue's, then Shortcuts.
+/// The pages of the window: the catalogue's, then Shortcuts and Scripts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     /// A page of catalogued settings.
     Settings(Page),
     /// The keymap editor.
     Shortcuts,
+    /// The profile's scripts and their reviews.
+    Scripts,
 }
 
 impl Section {
     /// Every section, in tab order.
-    pub const ALL: [Self; Page::ALL.len() + 1] = {
-        let mut all = [Self::Shortcuts; Page::ALL.len() + 1];
+    pub const ALL: [Self; Page::ALL.len() + 2] = {
+        let mut all = [Self::Shortcuts; Page::ALL.len() + 2];
         let mut position = 0;
         while position < Page::ALL.len() {
             all[position] = Self::Settings(Page::ALL[position]);
             position += 1;
         }
+        all[Page::ALL.len()] = Self::Shortcuts;
+        all[Page::ALL.len() + 1] = Self::Scripts;
         all
     };
 
@@ -63,6 +69,7 @@ impl Section {
         match self {
             Self::Settings(page) => page.title(),
             Self::Shortcuts => "Shortcuts",
+            Self::Scripts => "Scripts",
         }
     }
 
@@ -128,6 +135,10 @@ pub struct SettingsWindow {
     reader: Option<Subscription>,
     /// The Shortcuts page's controls and the binding being recorded.
     shortcuts: shortcuts::State,
+    /// The Scripts page's selection and controls.
+    scripts: scripts::State,
+    /// Redraws the Scripts page as the profile's registry changes.
+    _scripts_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -367,6 +378,8 @@ impl SettingsWindow {
             opener: reader.downgrade(),
             reader: None,
             shortcuts: shortcuts::State::new(cx),
+            scripts: scripts::State::new(cx),
+            _scripts_subscription: None,
             _subscriptions: subscriptions,
         };
         view.follow(reader, cx);
@@ -561,6 +574,9 @@ impl SettingsWindow {
         self.leave_shade(window, cx);
         if section != Section::Shortcuts {
             self.shortcuts.drop_recording();
+        }
+        if section == Section::Scripts && self.section != Section::Scripts {
+            self.scripts_opened(cx);
         }
         self.section = section;
         self.scroll.scroll_to_item(0);
@@ -1044,6 +1060,9 @@ impl Render for SettingsWindow {
                         Section::Shortcuts => {
                             self.shortcuts_page(palette, window, cx).into_any_element()
                         }
+                        Section::Scripts => {
+                            self.scripts_page(palette, window, cx).into_any_element()
+                        }
                     }),
             )
             .child(self.footer(palette, cx))
@@ -1142,12 +1161,14 @@ impl SettingsWindow {
         let count = (!self.query.is_empty()).then(|| match section {
             Section::Settings(page) => self.visible(page).len(),
             Section::Shortcuts => self.shortcut_match_count(cx),
+            // The search covers settings and shortcuts.
+            Section::Scripts => 0,
         });
         let focus = &self.tabs[position];
         let rows = palette.rows;
         let title = match section {
             Section::Settings(page) => SharedString::from(page.localized_title().into_owned()),
-            Section::Shortcuts => section.title().into(),
+            Section::Shortcuts | Section::Scripts => section.title().into(),
         };
         let tab = mirror_row(div().flex())
             .id(("settings-page", position))
@@ -1965,6 +1986,7 @@ impl SettingsWindow {
         let file = match self.section {
             Section::Settings(_) => model.file(),
             Section::Shortcuts => model.keymap_file(),
+            Section::Scripts => return Self::scripts_saved_line(cx),
         };
         match file {
             Some(path) if self.save_failure(cx).is_some() => {
@@ -1984,6 +2006,7 @@ impl SettingsWindow {
             Section::Shortcuts => self.model.read(cx).keymap_save_error().map(|failure| {
                 format!("Could not save the shortcuts: {failure}. Choose again to retry.")
             }),
+            Section::Scripts => Self::scripts_save_failure(cx),
             Section::Settings(_) => None,
         }
     }

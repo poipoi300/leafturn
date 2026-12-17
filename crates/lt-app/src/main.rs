@@ -67,6 +67,8 @@ mod reader_window;
 mod remember;
 mod routing;
 mod scene;
+#[cfg(target_os = "linux")]
+mod scripts;
 mod session;
 #[cfg(target_os = "linux")]
 mod svg;
@@ -1723,9 +1725,10 @@ fn video_pages() -> Option<lt_format_host::worker::WorkerProvider> {
 
 #[cfg(target_os = "linux")]
 fn video_page_program() -> Option<PathBuf> {
-    media_program(
+    sidecar_program(
         std::env::var_os("LEAFTURN_MEDIA_WORKER"),
         std::env::current_exe(),
+        "lt-media-format",
     )
 }
 
@@ -1795,16 +1798,17 @@ fn start_video_pages(program: PathBuf) -> Option<lt_format_host::worker::WorkerP
         .ok()
 }
 
-/// The page worker's executable: `LEAFTURN_MEDIA_WORKER`, or
-/// `lt-media-format` beside this one, when the file exists.
+/// A helper program: the one `configured` names (from its environment
+/// variable), or `name` beside this one, when the file exists.
 #[cfg(target_os = "linux")]
-fn media_program(
+fn sidecar_program(
     configured: Option<std::ffi::OsString>,
     current_exe: std::io::Result<PathBuf>,
+    name: &str,
 ) -> Option<PathBuf> {
     let program = match configured {
         Some(path) => PathBuf::from(path),
-        None => current_exe.ok()?.with_file_name("lt-media-format"),
+        None => current_exe.ok()?.with_file_name(name),
     };
     std::fs::canonicalize(program)
         .ok()
@@ -3312,19 +3316,38 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_media_pack_is_optional_and_a_broken_one_leaves_videos_out() {
+        const MEDIA: &str = "lt-media-format";
         let path = std::env::current_exe().unwrap();
         assert_eq!(
-            media_program(Some(path.clone().into_os_string()), Ok(PathBuf::new())),
+            sidecar_program(
+                Some(path.clone().into_os_string()),
+                Ok(PathBuf::new()),
+                MEDIA
+            ),
             Some(path.canonicalize().unwrap())
         );
-        assert_eq!(media_program(None, Ok(fixture("lt-app"))), None);
+        assert_eq!(sidecar_program(None, Ok(fixture("lt-app")), MEDIA), None);
         assert_eq!(
-            media_program(None, Err(std::io::Error::other("no executable path"))),
+            sidecar_program(
+                None,
+                Err(std::io::Error::other("no executable path")),
+                MEDIA
+            ),
             None
+        );
+        // Without a variable, the program beside this one.
+        let beside = path.with_file_name("lt-app-sibling");
+        assert_eq!(
+            sidecar_program(
+                None,
+                Ok(beside),
+                path.file_name().unwrap().to_str().unwrap()
+            ),
+            Some(path.canonicalize().unwrap())
         );
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
         assert_eq!(
-            media_program(Some(directory.into_os_string()), Ok(PathBuf::new())),
+            sidecar_program(Some(directory.into_os_string()), Ok(PathBuf::new()), MEDIA),
             None
         );
         // A program that is not a worker never says hello.

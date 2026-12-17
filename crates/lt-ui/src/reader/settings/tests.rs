@@ -382,8 +382,10 @@ fn settings_window_is_keyboard_navigable_with_accessible_names() {
     });
     window.simulate_keystrokes("end up home");
     window.read(|view, _| assert_eq!(view.page(), Section::Settings(Page::Appearance)));
-    // Shortcuts is the last page, after Loupe, Slider and View.
+    // Scripts is the last page, after Shortcuts, Loupe, Slider and View.
     window.simulate_keystroke("end");
+    window.read(|view, _| assert_eq!(view.page(), Section::Scripts));
+    window.simulate_keystrokes("up");
     window.read(|view, _| assert_eq!(view.page(), Section::Shortcuts));
     window.simulate_keystrokes("up");
     window.read(|view, _| assert_eq!(view.page(), Section::Settings(Page::Loupe)));
@@ -1192,8 +1194,9 @@ fn shortcut_editor_rebinds_a_command_and_reports_conflicts() {
     let refit = first_slot(CommandId::RefitView);
     let next = first_slot(CommandId::NextPage);
 
-    // The last page lists every command's slots with their shortcuts.
-    window.simulate_keystrokes("tab end");
+    // Shortcuts, before the last page, lists every command's slots with
+    // their shortcuts.
+    window.simulate_keystrokes("tab end up");
     window.draw();
     window.read(|view, cx| {
         assert_eq!(view.page(), Section::Shortcuts);
