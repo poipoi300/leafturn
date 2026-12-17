@@ -27,7 +27,10 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- ledger registered <nextest list>
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
        cargo run -p xtask -- oracle-fixtures [output directory]
+       cargo run -p xtask -- oracle-verify-fixtures <fixtures directory>
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
+       cargo run -p xtask -- oracle-check
+       cargo run -p xtask -- oracle-compare <trace-a directory> <trace-b directory> <manifest.json>
        cargo run -p xtask -- restext2ftl [--check] [--ref <NeeView checkout>]
        cargo run -p xtask -- luau-definitions [--check]
        cargo run -p xtask -- plugin validate <dir> [--key <minisign.pub>]...
@@ -50,7 +53,10 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   ledger registered    check the ledger's test IDs against `cargo nextest list --message-format json`
   import-dry-run       stage a NeeView profile or backup and print what an import would do
   oracle-fixtures      generate the synthetic books and their manifest (default: fixtures/oracle)
+  oracle-verify-fixtures  verify every fixture archive and folder tree against manifest.json
   oracle-decode        check capture fingerprints and decode the visible pages to decoded.json
+  oracle-check         validate all oracle cases against NeeView 46.3 schema, trace coverage and ledger claims
+  oracle-compare       verify two command-layer capture runs match across steps, pixels, History.json and UserSetting.json
   restext2ftl          convert NeeView's nine .restext languages into crates/lt-i18n/locales;
                        --check regenerates in memory and fails if the checked-in bundles differ
   luau-definitions     generate the SDK's Luau editor definitions; --check checks for drift
@@ -214,6 +220,11 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
         return Ok(repro::run(task, rest, root, out)?);
     }
     if let Some((task, rest)) = args.split_first()
+        && task.starts_with("oracle-")
+    {
+        return Ok(oracle::run(task, rest, root, out)?);
+    }
+    if let Some((task, rest)) = args.split_first()
         && task.starts_with("linux-")
     {
         let done = linux::run(task, rest, root, out)?;
@@ -236,25 +247,6 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
         writeln!(out, "{line}").map_err(io(Path::new("<output>")))
     };
     match words.as_slice() {
-        ["oracle-fixtures"] | ["oracle-fixtures", _] => {
-            let dest = root.join(words.get(1).copied().unwrap_or("fixtures/oracle"));
-            oracle::fixtures::generate(&dest, &oracle::fixtures::revision(root)?)?;
-            report(
-                out,
-                format!("wrote {}", dest.join("manifest.json").display()),
-            )
-        }
-        ["oracle-decode", dir, manifest] => {
-            let dir = root.join(dir);
-            let count = oracle::trace::decode_directory(&dir, &root.join(manifest))?;
-            report(
-                out,
-                format!(
-                    "decoded {count} shot(s) to {}",
-                    dir.join("decoded.json").display()
-                ),
-            )
-        }
         ["ledger", "generate"] => {
             let outputs = regenerate(root, &reference)?;
             for (path, text) in [
