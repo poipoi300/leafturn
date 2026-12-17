@@ -72,7 +72,7 @@ pub fn config_with(changes: &[(&str, Setting)]) -> Config {
         ("ImageResizeFilter.IsEnabled", Setting::Bool(false)),
         (
             "ImageResizeFilter.IsUnsharpMaskEnabled",
-            Setting::Bool(false),
+            Setting::Bool(true),
         ),
         (
             "SlideShow.SlideShowInterval",
