@@ -459,7 +459,8 @@ impl ReaderView {
         let here = match id {
             CommandId::TogglePageSort
             | CommandId::SortPagesByEntry
-            | CommandId::SortPagesByName => self.sort_mode.is_some(),
+            | CommandId::SortPagesByName
+            | CommandId::SortPagesByNameDescending => self.sort_mode.is_some(),
             CommandId::BaseScaleUp | CommandId::BaseScaleDown => !self.strip.enabled,
             CommandId::TogglePageList => self.page_list.listing.is_some(),
             CommandId::ToggleHistory => super::history::HistoryPanel::available(cx),

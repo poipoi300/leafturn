@@ -1090,6 +1090,7 @@ fn sort_commands_keep_the_occurrence_and_decode_in_the_new_order() {
             self.0 = match mode {
                 PageSortMode::Entry => [0, 1, 2],
                 PageSortMode::FileName => [1, 2, 0],
+                PageSortMode::FileNameDescending => [0, 2, 1],
                 _ => panic!("reader sent an unsupported order"),
             };
             self.0.iter().position(|&slot| slot == selected)
@@ -1149,6 +1150,10 @@ fn sort_commands_keep_the_occurrence_and_decode_in_the_new_order() {
     window.read(|view, cx| check(view, cx, PageSortMode::Entry, 1, 410));
     window.simulate_keystrokes("o pagedown");
     window.read(|view, cx| check(view, cx, PageSortMode::FileName, 1, 420));
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_registered(background("SetSortModeFileNameDescending"), window, cx));
+    });
+    window.read(|view, cx| check(view, cx, PageSortMode::FileNameDescending, 1, 420));
 
     window.update(|view, window, cx| view.sort_focus.focus(window, cx));
     activate_focused(&mut window);
@@ -1211,6 +1216,7 @@ impl ScheduledBook for SortableTestBook {
         let rank = |slot| match mode {
             PageSortMode::Entry => slot,
             PageSortMode::FileName => (slot + 2) % 3,
+            PageSortMode::FileNameDescending => 2 - (slot + 2) % 3,
             _ => panic!("reader sent an unsupported order"),
         };
         order.reorder(|&left, &right| rank(left).cmp(&rank(right)));
@@ -1444,6 +1450,23 @@ fn scheduled_sort_remaps_the_occurrence_and_ignores_the_old_frame() {
         assert!(view.dispatch_sort(sort_invocation(CommandId::SortPagesByName), window, cx));
     });
     window.read(|view, _| check(view, PageSortMode::FileName, 2, 0));
+    let descending = background("SetSortModeFileNameDescending");
+    window.update(|view, window, cx| {
+        assert_eq!(
+            descending.checked(&view.command_state(window, cx)),
+            Some(false)
+        );
+    });
+    window.simulate_keystroke("ctrl-shift-p");
+    window.simulate_input("SetSortModeFileNameDescending");
+    window.simulate_keystroke("enter");
+    window.update(|view, window, cx| {
+        check(view, PageSortMode::FileNameDescending, 0, 0);
+        assert_eq!(
+            descending.checked(&view.command_state(window, cx)),
+            Some(true)
+        );
+    });
 }
 
 #[test]
@@ -1872,7 +1895,7 @@ fn default_page_settings_copy_the_live_template_and_keep_the_visible_occurrence(
         page_mode: PageMode::SinglePage,
         read_order: ReadOrder::LeftToRight,
         divide_page: true,
-        sort_mode: PageSortMode::FileName,
+        sort_mode: PageSortMode::FileNameDescending,
         auto_rotate: AutoRotate::ForcedRight,
         base_scale: 1.0,
         ..BookSetting::default()
@@ -1888,29 +1911,23 @@ fn default_page_settings_copy_the_live_template_and_keep_the_visible_occurrence(
         )
     });
 
-    // Scheduled loader: Entry facing spread [0, 1] -> [2] -> backward to [0, 1].
-    // Sorting around frame.first() (slot 0) lands on FileName ordinal 2 (not slot 1 -> 0).
+    // The ascending facing spread [0, 1] returns after a backward turn.
+    // Its first occurrence moves to the last ordinal in descending order.
     let mut scheduled = open_sortable_reader(
         &mut app,
         BookSetting {
             page_mode: PageMode::WidePage,
             single_first_page: false,
             single_last_page: false,
-            sort_mode: PageSortMode::Entry,
+            sort_mode: PageSortMode::FileName,
             ..BookSetting::default()
         },
         Arc::default(),
     );
     scheduled.draw();
-    let slot0 = scheduled.read(|view, _| {
-        view.page_list
-            .listing
-            .as_ref()
-            .unwrap()
-            .order()
-            .request(0)
-            .unwrap()
-            .handle()
+    let slots = scheduled.read(|view, _| {
+        let order = view.page_list.listing.as_ref().unwrap().order();
+        [0, 1, 2].map(|index| order.request(index).unwrap().handle())
     });
     scheduled.simulate_keystroke("pagedown");
     scheduled.read(|view, _| assert_eq!(indices(view), [2]));
@@ -1922,8 +1939,15 @@ fn default_page_settings_copy_the_live_template_and_keep_the_visible_occurrence(
     scheduled.draw();
     scheduled.read(|view, _| {
         assert_eq!(indices(view), [2]);
+        assert_eq!(
+            view.book_setting().sort_mode,
+            PageSortMode::FileNameDescending
+        );
         let order = view.page_list.listing.as_ref().unwrap().order();
-        assert_eq!(order.ordinal(slot0), Some(2));
+        assert_eq!(
+            slots.map(|slot| order.ordinal(slot)),
+            [Some(2), Some(1), Some(0)]
+        );
     });
 
     // Closure-backed FrameLoader: 4 wide pages in facing mode with single_first_page

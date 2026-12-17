@@ -16,7 +16,7 @@ use lt_core::{
     locator::{PageEvidence, PageLocator, PageSelector, Resolution},
     spread::Half,
 };
-use lt_format_host::book::{PageDecode, PageOrdering};
+use lt_format_host::book::PageDecode;
 use lt_ui::reader::{Shown, StartPage};
 
 use crate::OpenedBook;
@@ -284,11 +284,12 @@ pub(super) fn resolve_resume(
 
 /// Decides where `book` opens, in the order the reader will show it.
 ///
-/// A book with nothing to resume keeps its fast preview. An unfinished
-/// built-in ZIP with a saved physical member identity in the same archive
-/// revision can paint a provisionally resumed page before
-/// [`lt_format_host::book::Book::finish_listing`] runs. Older records, `RestoreOrDefaultReset`,
-/// changed files and unverified seeks resolve in the completed listing.
+/// Fresh books in descending order need the complete listing to find the
+/// first page. An unfinished built-in ZIP with a saved physical member
+/// identity in the same archive revision can paint the resumed page before
+/// [`lt_format_host::book::Book::finish_listing`] runs. Older records,
+/// `RestoreOrDefaultReset`, changed files and unverified seeks resolve in the
+/// completed listing.
 pub(super) fn start(
     book: &mut OpenedBook,
     memory: Option<&ReadingMemory>,
@@ -296,6 +297,9 @@ pub(super) fn start(
     opened: &BookSetting,
 ) -> Result<StartOutcome, String> {
     let Some(memory) = memory.filter(|_| policy.page != PageSelectMode::Default) else {
+        if opened.sort_mode == PageSortMode::FileNameDescending {
+            settle(book, opened)?;
+        }
         return Ok(StartOutcome::Settled(None));
     };
     if policy.page == PageSelectMode::RestoreOrDefault
@@ -333,14 +337,9 @@ pub(super) fn start(
 /// Completes the listing and sorts as the opened settings ask, so ordinals
 /// count in the order the reader will show.
 pub(super) fn settle(book: &mut OpenedBook, opened: &BookSetting) -> Result<(), String> {
-    let ordering = if opened.sort_mode.reader_mode() == PageSortMode::FileName {
-        PageOrdering::FileName
-    } else {
-        PageOrdering::Entry
-    };
     // Setting the target order before finishing the listing lets a large ZIP
     // build its full PageOrder in one pass.
-    book.sort(ordering);
+    book.sort(crate::page_ordering(opened.sort_mode));
     book.finish_listing()
         .map_err(|error| format!("Could not list the book — {error}"))?;
     Ok(())
@@ -394,6 +393,7 @@ pub(super) fn reading(book: &OpenedBook, shown: &Shown<'_>) -> Option<Reading> {
 mod tests {
     use lt_catalog::store::SavedOccurrence;
     use lt_core::book_setting::PageSelectMode;
+    use lt_settings::native::{NativeSettings, SettingsFile};
 
     use super::*;
     use crate::{OpenOptions, open, stills};
@@ -449,7 +449,7 @@ mod tests {
         );
         // Entry ordinal 0 is a resumed page too, not a fresh open.
         let mut opened = book();
-        let first = remembering(&opened, 0);
+        let mut first = remembering(&opened, 0);
         assert_eq!(
             settled(start(&mut opened, Some(&first), &policy, &by_name).unwrap()),
             Some(StartPage {
@@ -463,6 +463,40 @@ mod tests {
             settled(start(&mut opened, Some(&memory), &policy, &BookSetting::default()).unwrap())
                 .map(|page| page.index),
             Some(2)
+        );
+
+        first.setting.sort_mode = PageSortMode::FileNameDescending;
+        let directory = tempfile::tempdir().unwrap();
+        let library_path = directory.path().join("library.sqlite");
+        let path = root(&opened).unwrap();
+        Catalog::open(&library_path)
+            .unwrap()
+            .write(|writer| {
+                let id = writer.native_book(&path)?;
+                writer.set_memory(id, &first, None)
+            })
+            .unwrap();
+        let library = Library::open(&library_path, true).unwrap();
+        let remembered = library.recall(&path).unwrap();
+        let settings = NativeSettings::default();
+        let restored = settings.settings_for_open(Some(&remembered.setting), false);
+        assert_eq!(restored.sort_mode, PageSortMode::FileNameDescending);
+        let page = settled(
+            start(
+                &mut opened,
+                Some(&remembered),
+                &settings.book_policy,
+                &restored,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page.index, 1);
+        assert_eq!(opened.name(0).as_deref(), Some("chapter/page 2.PNG"));
+        let handle = opened.order().request(page.index).unwrap().handle();
+        assert_eq!(
+            opened.locator(handle).map(SavedOccurrence::Exact),
+            first.occurrence
         );
     }
 
@@ -510,9 +544,10 @@ mod tests {
         let mut zip = ZipBuilder::new(std::io::BufWriter::new(
             std::fs::File::create(&path).unwrap(),
         ));
+        let png = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
         for page in 1..=150 {
             let name = format!("{page:03}.png");
-            zip.add(MemberSpec::stored(name.as_bytes()), b"").unwrap();
+            zip.add(MemberSpec::stored(name.as_bytes()), png).unwrap();
         }
         zip.finish(b"", Zip64::Auto).unwrap().into_inner().unwrap();
         path
@@ -527,6 +562,51 @@ mod tests {
             )
             .unwrap(),
         ))
+    }
+
+    #[test]
+    fn fresh_descending_open_finds_the_first_page_beyond_the_zip_preview() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = long_book(directory.path());
+        let mut book = open_long(&path);
+        assert!(book.count() < 150);
+        let descending = BookSetting {
+            sort_mode: PageSortMode::FileNameDescending,
+            ..BookSetting::default()
+        };
+        assert_eq!(
+            settled(start(&mut book, None, &BookSettingPolicy::default(), &descending).unwrap()),
+            None
+        );
+        assert_eq!(book.count(), 150);
+        assert_eq!(book.name(0).as_deref(), Some("150.png"));
+
+        let settings_path = directory.path().join("settings.toml");
+        SettingsFile::new(&settings_path)
+            .save(&NativeSettings {
+                default_book: descending,
+                ..NativeSettings::default()
+            })
+            .unwrap();
+        let args = crate::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--settings".as_ref(),
+                settings_path.as_os_str(),
+            ])
+            .unwrap();
+        let launch = crate::ReaderLaunch::from_args(&args).unwrap();
+        let app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            crate::open_window(path, launch, cx).unwrap()
+        });
+        app.run_until_parked();
+        let title = gpui_kit::VisualTestContext::from_window(window.into(), &app)
+            .window_title()
+            .unwrap();
+        assert!(title.ends_with(" — 1/150 — 150.png"), "{title}");
+        app.update(|cx| cx.shutdown());
     }
 
     #[test]

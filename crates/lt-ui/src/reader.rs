@@ -1979,7 +1979,7 @@ impl ReaderView {
         })
     }
 
-    /// Queues an MVP page order command for the active book.
+    /// Queues a page order command for the active book.
     pub fn dispatch_sort(
         &mut self,
         command: Invocation,
@@ -1993,6 +1993,9 @@ impl ReaderView {
             CommandId::TogglePageSort => SortCommand::Toggle,
             CommandId::SortPagesByEntry => SortCommand::Set(PageSortMode::Entry),
             CommandId::SortPagesByName => SortCommand::Set(PageSortMode::FileName),
+            CommandId::SortPagesByNameDescending => {
+                SortCommand::Set(PageSortMode::FileNameDescending)
+            }
             _ => return false,
         };
         // A listing error can clear the loading indicator while a sort is still pending.
@@ -2072,10 +2075,12 @@ impl ReaderView {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let mode = self.sort_mode?;
-        let (label, accessible_label) = if mode == PageSortMode::Entry {
-            ("Entry", "Entry order. Switch to Filename.")
-        } else {
-            ("Filename", "Filename order. Switch to Entry.")
+        let (label, accessible_label) = match mode {
+            PageSortMode::FileName => ("Filename", "Filename order. Switch to Entry."),
+            PageSortMode::FileNameDescending => {
+                ("Filename ↓", "Descending filename order. Switch to Entry.")
+            }
+            _ => ("Entry", "Entry order. Switch to Filename."),
         };
         Some(
             div()

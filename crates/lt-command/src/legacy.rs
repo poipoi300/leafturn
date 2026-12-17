@@ -397,7 +397,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "SetBookOrderByTimeStampA"
         | "SetBookOrderByTimeStampD"
         | "SetSortModeEntryDescending"
-        | "SetSortModeFileNameDescending"
         | "SetSortModeRandom"
         | "SetSortModeSize"
         | "SetSortModeSizeDescending"

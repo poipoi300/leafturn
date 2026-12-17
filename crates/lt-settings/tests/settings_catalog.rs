@@ -16,6 +16,27 @@ fn text(value: &str) -> SettingValue {
 }
 
 #[test]
+fn default_page_order_offers_and_saves_descending_filename_order() {
+    let setting = catalog::find("BookSettingDefault.SortMode").unwrap();
+    let Control::Choice(choices) = setting.control else {
+        panic!("page order is a choice");
+    };
+    let descending = choices
+        .iter()
+        .find(|choice| choice.value == "FileNameDescending")
+        .unwrap();
+    let mut settings = NativeSettings::default();
+    setting.set(&mut settings, &text(descending.value)).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let file = SettingsFile::new(directory.path().join("settings.toml"));
+    file.save(&settings).unwrap();
+    assert_eq!(
+        file.load().unwrap().settings().default_book.sort_mode,
+        lt_core::book_setting::PageSortMode::FileNameDescending
+    );
+}
+
+#[test]
 fn every_catalogued_value_round_trips_through_the_file() {
     let directory = tempfile::tempdir().unwrap();
     let file = SettingsFile::new(directory.path().join("settings.toml"));

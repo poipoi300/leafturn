@@ -606,8 +606,11 @@ const READ_ORDER: &[Choice] = &[
     choice("RightToLeft", "Right to left"),
     choice("LeftToRight", "Left to right"),
 ];
-// The reader sorts by these two. The other upstream orders still load.
-const SORT: &[Choice] = &[choice("Entry", "Entry"), choice("FileName", "Filename")];
+const SORT: &[Choice] = &[
+    choice("Entry", "Entry"),
+    choice("FileName", "Filename"),
+    choice("FileNameDescending", "Filename descending"),
+];
 const AUTO_ROTATE: &[Choice] = &[
     choice("None", "Off"),
     choice("Left", "Left"),
@@ -866,7 +869,7 @@ static SETTINGS: &[Setting] = &[
         Page::Book,
         "BookSettingDefault.SortMode",
         "Page order",
-        "Entry keeps the archive's order. Filename sorts by name.",
+        "Entry keeps the book's order. Filename sorts by name in either direction.",
         Control::Choice(SORT),
     ),
     setting(

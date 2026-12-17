@@ -35,11 +35,15 @@ fn command_rows(ledger: &Table) -> BTreeMap<&str, &Table> {
 }
 
 #[test]
-fn mvp_sort_commands_expose_only_entry_filename_and_toggle() {
+fn page_sort_commands_expose_entry_and_both_filename_directions() {
     for (name, command) in [
         ("ToggleSortMode", CommandId::TogglePageSort),
         ("SetSortModeEntry", CommandId::SortPagesByEntry),
         ("SetSortModeFileName", CommandId::SortPagesByName),
+        (
+            "SetSortModeFileNameDescending",
+            CommandId::SortPagesByNameDescending,
+        ),
     ] {
         assert!(matches!(
             resolve_neeview(name).unwrap(),
@@ -48,7 +52,6 @@ fn mvp_sort_commands_expose_only_entry_filename_and_toggle() {
         ));
     }
     for name in [
-        "SetSortModeFileNameDescending",
         "SetSortModeTimeStamp",
         "SetSortModeTimeStampDescending",
         "SetSortModeSize",
@@ -389,7 +392,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 98);
+    assert_eq!(published.len(), 99);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -554,7 +557,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 91);
+    assert_eq!(aliases.len(), 92);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [

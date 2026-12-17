@@ -81,21 +81,21 @@ pub enum PageSortMode {
 }
 
 impl PageSortMode {
-    /// The effective reading MVP order. Legacy modes still round-trip in
-    /// settings and book memory.
+    /// The effective reader order. Unsupported legacy modes still round-trip
+    /// in settings and book memory.
     #[must_use]
     pub const fn reader_mode(self) -> Self {
         match self {
-            Self::FileName => Self::FileName,
+            Self::FileName | Self::FileNameDescending => self,
             _ => Self::Entry,
         }
     }
 
-    /// Advances the reading MVP cycle between Entry and FileName.
+    /// Switches between Entry and ascending FileName. Descending exits to Entry.
     #[must_use]
     pub const fn toggle_reader_mode(self) -> Self {
         match self.reader_mode() {
-            Self::FileName => Self::Entry,
+            Self::FileName | Self::FileNameDescending => Self::Entry,
             _ => Self::FileName,
         }
     }

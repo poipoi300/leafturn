@@ -366,6 +366,12 @@ when the supported sort order changes. It copies the folder recursion flag into
 the book setting; open and reload do not yet scan folders recursively from that
 flag.
 
+`page.sort.filename-descending` (`SetSortModeFileNameDescending`) reverses
+natural filename order for the open book while retaining the visible occurrence.
+It is available on sortable books and has no preset shortcut. Filename
+descending is also a default page-order choice. The quick toggle switches
+between Entry and ascending Filename and switches from descending to Entry.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -398,6 +404,7 @@ flag.
 | `page.sort.toggle` | `ToggleSortMode` |
 | `page.sort.entry` | `SetSortModeEntry` |
 | `page.sort.filename` | `SetSortModeFileName` |
+| `page.sort.filename-descending` | `SetSortModeFileNameDescending` |
 | `view.stretch.toggle` | `ToggleStretchMode` |
 | `view.stretch.toggle-reverse` | `ToggleStretchModeReverse` |
 | `view.stretch.enlarge-toggle` | `ToggleStretchAllowScaleUp` |
