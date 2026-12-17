@@ -939,18 +939,14 @@ impl ReaderView {
         if self.page_slider.held.is_none() {
             self.filmstrip.follow(index, false);
         }
-        let name = self
-            .strip
-            .pages
-            .get(&index)
-            .map(|page| page.name.clone())
-            .or_else(|| {
-                let listing = listing.as_deref()?;
-                let request = listing.order().request(index)?;
-                listing
-                    .label(request.handle())
-                    .map(|name| name.into_owned())
-            });
+        let resident = self.strip.pages.get(&index);
+        let name = resident.map(|page| page.name.clone()).or_else(|| {
+            let listing = listing.as_deref()?;
+            let request = listing.order().request(index)?;
+            listing
+                .label(request.handle())
+                .map(|name| name.into_owned())
+        });
         self.progress = format!("{}/{}", index + 1, count);
         let mut title = format!("{} — {}", self.title, self.progress);
         if let Some(name) = &name {
@@ -958,6 +954,15 @@ impl ReaderView {
             title.push_str(&name.replace(char::is_control, "�"));
         }
         window.set_window_title(&title);
+        let shown_name = if resident.is_some() {
+            name
+        } else if self.strip.page_errors.contains_key(&index) {
+            None
+        } else {
+            // Keep the last completed page accessible while this one loads.
+            self.announcer.wait_for_page();
+            return;
+        };
         self.name_frame(
             count,
             listing.as_deref(),
@@ -966,7 +971,7 @@ impl ReaderView {
                     index,
                     portion: PagePortion::Whole,
                 },
-                name,
+                shown_name,
             )],
         );
     }

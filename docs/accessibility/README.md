@@ -126,3 +126,35 @@ object:property-change:accessible-name status bar 'Page 3 of 3, page 10.png'
 object:announcement status bar 'Page 3 of 3, page 10.png'
 object:property-change:accessible-name image 'Page 3 of 3, page 10.png'
 ```
+
+## Orca on Wayland
+
+Orca 51.2 opened the synthetic three-page CBZ in headless sway, with private
+Wayland, D-Bus, AT-SPI and Speech Dispatcher 0.12.1 sockets. Speech Dispatcher
+sent synthesis to files in the isolated runtime. The speech trace records
+requests accepted by the private server and synthesis completion.
+
+| Action | AT-SPI tree | Orca |
+| --- | --- | --- |
+| Open the book | Image named `Page 1 of 3, page 10.png` has focus. | Reads the first page name. |
+| Type in the command palette | The search field keeps focus, the command results change, and the image and named reader controls stay in the tree. | Continues to read the palette. |
+| Close the palette and turn to page 2 | The image has focus. One polite announcement names page 2. | Submits the page name twice during the turn. |
+| Press F6, then Escape | F6 focuses the named page slider. Escape restores focus to the same page image. | Reads the slider, then reads the page image when focus returns. |
+| Turn to page 3 | The image keeps focus. One polite announcement names page 3. | Submits the page name twice during the turn. |
+
+Orca handles both the polite AT-SPI announcement and the focused image's
+accessible-name change. The first turn generated two accepted requests for
+`Page 2 of 3, chapter/page 2.PNG`, 22 ms and 37 ms after Page Down. The second
+generated two for `Page 3 of 3, page 10.png`, 19 ms and 32 ms after Page Down.
+Escape's separate reading of the focused image occurred between the two turns.
+The first turn's trace excerpt uses times relative to the synthetic keypress
+and strips the SSML word markers:
+
+```text
++14 ms  Orca receives object:announcement from status bar
++22 ms  SPEAK Page 2 of 3, chapter/page 2.PNG → 225 OK MESSAGE QUEUED
++26 ms  Orca processes object:property-change:accessible-name from focused image
++37 ms  SPEAK Page 2 of 3, chapter/page 2.PNG → 225 OK MESSAGE QUEUED
+```
+
+The two speech paths leave the once-per-turn speech criterion open in #20.

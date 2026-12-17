@@ -147,6 +147,11 @@ impl Announcer {
         }
     }
 
+    /// Discards a scrubbed frame when its destination is still loading.
+    pub fn wait_for_page(&mut self) {
+        self.shown = None;
+    }
+
     /// Settles on the frame on screen, announcing it if it is a change.
     pub fn settle(&mut self) {
         let Some((pages, description)) = &self.shown else {
