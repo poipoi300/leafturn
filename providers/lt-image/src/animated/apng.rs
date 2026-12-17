@@ -134,63 +134,85 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
                 "PNG chunk length above 2^31 - 1".into(),
             ));
         }
-        let mut payload = [0; 26];
-        let fixed = match &header[4..] {
-            b"IHDR" => 13,
-            b"acTL" if !image_data && length == 8 => 8,
-            b"fcTL" => 26,
+        let (kind, fixed): (Control, u8) = match &header[4..] {
+            b"IHDR" => (Control::Ihdr, 13),
+            b"acTL" if !image_data && length == 8 => (Control::Actl, 8),
+            b"fcTL" => (Control::Fctl, 26),
             b"IEND" => {
                 complete = true;
                 break;
             }
-            b"eXIf" => {
-                passed.chunk(length);
-                0
-            }
             kind => {
-                image_data |= kind == b"IDAT";
-                if kind == b"IDAT" || kind == b"fdAT" {
-                    exif = passed;
-                    awaiting = false;
+                if kind == b"eXIf" {
+                    passed.chunk(length);
+                } else {
+                    image_data |= kind == b"IDAT";
+                    if kind == b"IDAT" || kind == b"fdAT" {
+                        exif = passed;
+                        awaiting = false;
+                    }
                 }
-                0
+                if reader.seek_relative(i64::from(length) + 4).is_err() {
+                    break;
+                }
+                continue;
             }
         };
-        if fixed > 0 {
-            if length != fixed {
-                return Err(ProviderError::Corrupt(
-                    "PNG control chunk of the wrong length".into(),
-                ));
-            }
-            if reader.read_exact(&mut payload[..fixed as usize]).is_err() {
-                break;
-            }
+        if length != u32::from(fixed) {
+            return Err(ProviderError::Corrupt(
+                "PNG control chunk of the wrong length".into(),
+            ));
+        }
+        let mut payload = [0; 26];
+        let mut crc = [0; 4];
+        if reader
+            .read_exact(&mut payload[..usize::from(fixed)])
+            .is_err()
+        {
+            break;
+        }
+        if reader.read_exact(&mut crc).is_err() {
+            // The fcTL header already ended the preceding frame's data.
+            complete = matches!(kind, Control::Fctl);
+            break;
         }
         let field =
             |at: usize| u32::from_be_bytes(payload[at..at + 4].try_into().expect("four bytes"));
-        match &header[4..] {
+        match kind {
             // The decoder sizes its rows from the first; pricing a later one
             // would undercount them.
-            b"IHDR" if canvas.is_some() => {
+            Control::Ihdr if canvas.is_some() => {
                 return Err(ProviderError::Corrupt("a second PNG IHDR".into()));
             }
-            b"IHDR" => canvas = Some((field(0), field(4))),
+            Control::Ihdr => canvas = Some((field(0), field(4))),
+            // The decoder skips an ancillary chunk whose CRC fails, so a
+            // bad `acTL` counts as absent and a later valid one may still
+            // animate the file.
+            Control::Actl if !crc_ok(&header[4..], &payload[..8], crc) => {}
             // A second one could lower the frame count after the controls
             // it allowed were kept; the stream is not a valid APNG.
-            b"acTL" if !image_data && length == 8 && control.is_some() => return Ok(None),
+            Control::Actl if control.is_some() => return Ok(None),
             // The decoder ignores a chunk the specification forbids — no
             // frames, a count past 2^31 - 1, or a length other than 8 — and
             // reads the file as a still; a later one may then animate it.
-            b"acTL" if !image_data && length == 8 => {
+            Control::Actl => {
                 let (declared, plays) = (field(0), field(4));
                 if (1..=0x7fff_ffff).contains(&declared) && plays <= 0x7fff_ffff {
                     control = Some((declared, plays));
                 }
             }
+            // The decoder skips a bad-CRC `fcTL`, then fails on the `fdAT`
+            // after it (or on a later `fcTL`'s sequence number). Earlier
+            // frames already ended at this chunk's header, so stop here
+            // and keep them whole.
+            Control::Fctl if !crc_ok(&header[4..], &payload[..26], crc) => {
+                complete = true;
+                break;
+            }
             // The decoder replaces the first, so the frames would no longer
             // match its own; the stream is not a valid APNG.
-            b"fcTL" if awaiting => return Ok(None),
-            b"fcTL" => {
+            Control::Fctl if awaiting => return Ok(None),
+            Control::Fctl => {
                 awaiting = true;
                 let frame = frame_control(&payload)?;
                 seen += 1;
@@ -205,10 +227,6 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
                 }
                 kept = wanted;
             }
-            _ => {}
-        }
-        if reader.seek_relative(i64::from(length - fixed) + 4).is_err() {
-            break;
         }
     }
     let (Some((width, height)), Some((declared, plays))) = (canvas, control) else {
@@ -264,6 +282,22 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         staging: super::rgba_bytes(width, height).saturating_add(exif.peak()),
         layout: Layout::Png(exif.peak()),
     }))
+}
+
+/// Fixed-length control chunks whose payload [`scan`] reads.
+#[derive(Clone, Copy)]
+enum Control {
+    Ihdr,
+    Actl,
+    Fctl,
+}
+
+/// Whether `crc` matches the PNG CRC-32 of `kind` followed by `payload`.
+fn crc_ok(kind: &[u8], payload: &[u8], crc: [u8; 4]) -> bool {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(kind);
+    hasher.update(payload);
+    hasher.finalize() == u32::from_be_bytes(crc)
 }
 
 /// One `fcTL` payload, past its sequence number.
