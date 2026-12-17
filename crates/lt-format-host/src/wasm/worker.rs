@@ -14,7 +14,7 @@ use crate::plugins::MAX_PAYLOAD_BYTES;
 use crate::source::MemorySource;
 use crate::worker::{StartError, WorkerProvider, WorkerSpec, spool};
 
-use super::{GuestLimits, WasmConfig, WasmRuntime};
+use super::{GuestLimits, WasmConfig, WasmProvider, WasmRuntime};
 
 /// Guest linear memory and the entire Wasmtime process have separate caps.
 #[derive(Clone, Copy, Debug)]
@@ -157,20 +157,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let (memory, deadlines) = parse_args(&args)?;
     memory.verify(std::process::id())?;
-    lt_codec_worker::run_confined_payload(|payload| {
-        let bytes = read_payload(&File::from(payload))?;
-        // Initialize guest memory by copying so Wasmtime does not need to
-        // create a memfd under the worker's seccomp filter.
-        let runtime = WasmRuntime::configured(None, false)?;
-        let config = WasmConfig {
-            limits: GuestLimits {
-                memory_bytes: memory.guest.get(),
-                ..GuestLimits::default()
-            },
-            deadlines,
-        };
-        Ok(runtime.load(&bytes, config)?)
-    })
+    lt_codec_worker::run_confined_payload(|payload| load(&File::from(payload), memory, deadlines))
+}
+
+/// Compiles the payload's component under the launch's guest memory cap
+/// and deadlines.
+fn load(
+    payload: &File,
+    memory: MemoryLimits,
+    deadlines: CallDeadlines,
+) -> Result<WasmProvider, Box<dyn std::error::Error>> {
+    let bytes = read_payload(payload)?;
+    // Initialize guest memory by copying so Wasmtime does not need to
+    // create a memfd under the worker's seccomp filter.
+    let runtime = WasmRuntime::configured(None, false)?;
+    let config = WasmConfig {
+        limits: GuestLimits {
+            memory_bytes: memory.guest.get(),
+            ..GuestLimits::default()
+        },
+        deadlines,
+    };
+    Ok(runtime.load(&bytes, config)?)
 }
 
 /// Entry point for the bundled Linux Wasmtime helper.
@@ -188,6 +196,7 @@ pub fn main() -> ExitCode {
 mod tests {
     use std::io::{Seek, SeekFrom, Write};
 
+    use super::super::LoadError;
     use super::*;
 
     const MEMORY: MemoryLimits = MemoryLimits {
@@ -284,6 +293,27 @@ mod tests {
         file.seek(SeekFrom::Start(5)).unwrap();
         assert_eq!(read_payload(&file).unwrap(), b"\0asm component");
         assert_eq!(read_payload(&file).unwrap(), b"\0asm component");
+    }
+
+    #[test]
+    fn the_loader_compiles_the_whole_payload_from_its_start() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"(component)").unwrap();
+        let Err(error) = load(&file, MEMORY, CallDeadlines::default()) else {
+            panic!("a component without exports is no provider");
+        };
+        assert!(
+            matches!(error.downcast_ref(), Some(LoadError::MissingExport)),
+            "{error}"
+        );
+        file.set_len(0).unwrap();
+        let Err(error) = load(&file, MEMORY, CallDeadlines::default()) else {
+            panic!("an empty payload is no component");
+        };
+        assert!(
+            matches!(error.downcast_ref(), Some(LoadError::Compile(_))),
+            "{error}"
+        );
     }
 
     #[test]
