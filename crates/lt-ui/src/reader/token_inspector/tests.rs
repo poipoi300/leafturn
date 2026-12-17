@@ -202,6 +202,86 @@ fn paper() -> ThemeOrigin {
     }
 }
 
+#[test]
+fn hovering_the_toolbar_reports_the_icon_colours_it_paints() {
+    let folder = tempfile::tempdir().unwrap();
+    let icons = folder.path().join("icons");
+    std::fs::create_dir(&icons).unwrap();
+    std::fs::write(folder.path().join("theme.json"), PAPER).unwrap();
+    std::fs::write(
+        icons.join("icons.json"),
+        r#"{"icons": {
+            "system": {"file": "dot.svg", "tint": "list.focus.border"},
+            "light": {"file": "dot.svg", "tint": "list.current.indicator"},
+            "dark": {"file": "dot.svg", "tint": "list.focus.border"},
+            "settings": {"file": "dot.svg", "tint": "list.hover.background"}
+        }}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        icons.join("dot.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#,
+    )
+    .unwrap();
+    let pack = Arc::new(LookPack::open(folder.path()).unwrap());
+    assert!(pack.diagnostics().is_empty());
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    window.update(|view, window, cx| {
+        view.appearance.adopt_look(Some(pack), window, cx);
+        assert_eq!(view.appearance.choice, Choice::Dark);
+    });
+    toggle(&mut window);
+
+    let bounds = probe(&mut window, Region::ThemeToggle);
+    window.simulate_mouse_move(bounds.center());
+    window.read(|view, _| {
+        assert_eq!(view.inspector.region, Region::ThemeToggle);
+        let inputs = Inputs::of(&view.appearance);
+        let swatches = describe(view.inspector.region, &inputs);
+        let theme = inputs.origin.theme();
+        let surface = theme.osd_over(inputs.canvas);
+        let checked_tile = over(theme.color(ColorToken::OsdForeground), surface);
+        for (role, token) in [
+            ("System theme", ColorToken::ListFocusBorder),
+            ("Light theme", ColorToken::ListCurrentIndicator),
+            ("Dark theme", ColorToken::OsdBackground),
+        ] {
+            let swatch = swatches.iter().find(|swatch| swatch.role == role).unwrap();
+            let color = theme.color(token);
+            let (painted, base) = if token == ColorToken::OsdBackground {
+                (surface, checked_tile)
+            } else {
+                (over(color, surface), surface)
+            };
+            assert_eq!(swatch.token, Some(token), "{role}");
+            assert_eq!(swatch.source, source(token, inputs.origin), "{role}");
+            assert_eq!(swatch.color, color, "{role}");
+            assert_eq!(swatch.painted, painted, "{role}");
+            assert_eq!(
+                swatch.contrast,
+                Some((contrast(painted, base), 3.0)),
+                "{role}"
+            );
+        }
+        assert!(swatches.iter().all(|swatch| swatch.role != "Theme file"));
+    });
+
+    let bounds = probe(&mut window, Region::Toolbar);
+    window.simulate_mouse_move(point(bounds.left() + px(12.0), bounds.center().y));
+    window.read(|view, _| {
+        assert_eq!(view.inspector.region, Region::Toolbar);
+        let swatches = describe(view.inspector.region, &Inputs::of(&view.appearance));
+        let settings = swatches
+            .iter()
+            .find(|swatch| swatch.role == "Settings icon");
+        assert_eq!(
+            settings.and_then(|swatch| swatch.token),
+            Some(ColorToken::ListHoverBackground)
+        );
+    });
+}
+
 fn inputs<'a>(
     origin: &'a ThemeOrigin,
     mode: BackgroundMode,
@@ -217,7 +297,12 @@ fn inputs<'a>(
         mode,
         canvas: origin.theme().canvas(mode, &colors),
         custom: (custom, failure),
-        tint: ColorToken::OsdForeground,
+        theme_icons: [Choice::System, Choice::Light, Choice::Dark]
+            .into_iter()
+            .map(|choice| (choice, ColorToken::OsdForeground))
+            .collect(),
+        theme_choice: Choice::Dark,
+        settings_tint: ColorToken::OsdForeground,
     }
 }
 

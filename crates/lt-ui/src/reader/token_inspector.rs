@@ -23,7 +23,7 @@ use lt_theme::{
 
 use super::{
     ReaderView,
-    theme::{Appearance, ThemeOrigin, alpha, paint},
+    theme::{Appearance, Choice, ThemeOrigin, alpha, paint},
 };
 
 /// A part of the reader the inspector describes. Where parts overlap, the
@@ -225,8 +225,10 @@ pub(super) struct Inputs<'a> {
     pub canvas: [u8; 4],
     /// The custom canvas's settings and why its image failed, if it did.
     pub custom: (&'a lt_theme::CustomBackground, Option<&'a str>),
-    /// The token that tints the theme toggle's icons.
-    pub tint: ColorToken,
+    /// The visible theme choices and their unchecked icon tints.
+    theme_icons: Vec<(Choice, ColorToken)>,
+    theme_choice: Choice,
+    settings_tint: ColorToken,
 }
 
 impl<'a> Inputs<'a> {
@@ -236,7 +238,12 @@ impl<'a> Inputs<'a> {
             mode: appearance.background,
             canvas: appearance.canvas(),
             custom: (&appearance.colors.custom, appearance.canvas_note.as_deref()),
-            tint: appearance.icon(Icon::System, &[]).1,
+            theme_icons: appearance
+                .theme_segments()
+                .map(|(_, choice, icon)| (choice, appearance.icon(icon, &[]).1))
+                .collect(),
+            theme_choice: appearance.choice,
+            settings_tint: appearance.icon(Icon::Settings, &[]).1,
         }
     }
 }
@@ -346,6 +353,13 @@ pub(super) fn describe(region: Region, inputs: &Inputs) -> Vec<Swatch> {
                 Pair::Base(4.5),
             ),
             swatch(
+                "Settings icon",
+                inputs.settings_tint,
+                1.0,
+                surface,
+                Pair::Base(3.0),
+            ),
+            swatch(
                 "Hover border",
                 ColorToken::OsdForeground,
                 alpha::HOVER_BORDER,
@@ -362,24 +376,33 @@ pub(super) fn describe(region: Region, inputs: &Inputs) -> Vec<Swatch> {
         ],
         Region::ThemeToggle => {
             let tile = over(ink, surface);
-            vec![
-                swatch("Icon", inputs.tint, 1.0, surface, Pair::Base(3.0)),
-                swatch(
-                    "Checked tile and focus ring",
-                    ColorToken::OsdForeground,
-                    1.0,
-                    surface,
-                    Pair::Base(3.0),
-                ),
-                Swatch {
-                    role: "Checked icon",
-                    token: Some(ColorToken::OsdBackground),
-                    color: surface,
-                    painted: surface,
-                    contrast: Some((contrast(surface, tile), 3.0)),
-                    source: source(ColorToken::OsdBackground, inputs.origin),
-                },
-            ]
+            let outline = swatch(
+                "Checked tile and focus ring",
+                ColorToken::OsdForeground,
+                1.0,
+                surface,
+                Pair::Base(3.0),
+            );
+            inputs
+                .theme_icons
+                .iter()
+                .map(|&(choice, tint)| {
+                    if choice == inputs.theme_choice {
+                        let token = ColorToken::OsdBackground;
+                        Swatch {
+                            role: choice.name(),
+                            token: Some(token),
+                            color: theme.color(token),
+                            painted: surface,
+                            contrast: Some((contrast(surface, tile), 3.0)),
+                            source: source(token, inputs.origin),
+                        }
+                    } else {
+                        swatch(choice.name(), tint, 1.0, surface, Pair::Base(3.0))
+                    }
+                })
+                .chain([outline])
+                .collect()
         }
         Region::PageList | Region::History | Region::Filmstrip => {
             let mut swatches = vec![
