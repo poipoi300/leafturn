@@ -32,7 +32,7 @@ use lt_format_host::{
 };
 use lt_platform::{
     ActivationQueue, OpenRequest, OpenSource,
-    instance::{Claim, Handoff, Primary, claim},
+    instance::{Claim, Handoff, InstanceError, Primary, ProfileLock, claim, claim_alone},
     profile::{Environment, Profile, ProfileMode},
 };
 use lt_provider_zip::{Encoding, NamePolicy};
@@ -484,40 +484,81 @@ fn launch_refusal(
     (!reasons.is_empty()).then(|| reasons.join("\n"))
 }
 
+/// What a launch holds once it knows which program runs its profile. At
+/// most one field is set: a running program already holds the profile.
+#[derive(Debug, Default)]
+struct Session {
+    /// This launch is the running program: it receives later launches'
+    /// requests, and holds the profile while it does.
+    primary: Option<Primary>,
+    /// The profile, held by a launch that runs without the hand-off.
+    profile: Option<ProfileLock>,
+}
+
 /// Becomes the running program for the profile, or hands the request to the
-/// one that is. `Ok(None)` means there is nothing to start: the running
-/// program has the request. A hand-off that could not be set up is reported
-/// and the launch runs alone.
-fn single_instance(
-    launch: &ReaderLaunch,
+/// one that is. `Err` carries the exit code of a launch with nothing to
+/// start: success when the running program has the request, failure when
+/// the profile cannot be taken or its program does not answer. A hand-off
+/// that could not be set up is reported, and the launch runs alone.
+fn start_session(
     args: &clap::ArgMatches,
     request: &OpenRequest,
     blank: bool,
     base: &Path,
-) -> Option<Option<Primary>> {
+    probing: bool,
+    target: Option<&lt_settings::neeview::apply::ProfileTarget>,
+) -> Result<Session, ExitCode> {
     // Without a profile there is nowhere to publish an address, so the launch
     // runs alone.
-    let Some(profile) = launch.profile() else {
-        return Some(None);
+    let Some(target) = target else {
+        return Ok(Session::default());
     };
-    let directory = profile.instance_directory();
-    let handoff = Handoff {
-        directory: base.to_path_buf(),
-        arguments: args
-            .get_many::<OsString>("path")
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect(),
-        // `--blank` with no book asks the running program for an empty window.
-        new_window: request.new_window() || (blank && request.is_empty()),
+    let alone = || match import::session_lock(target) {
+        Ok(profile) => Ok(Session {
+            primary: None,
+            profile: Some(profile),
+        }),
+        Err(error) => {
+            eprintln!("{error}");
+            Err(ExitCode::FAILURE)
+        }
     };
-    match claim(directory, &handoff) {
-        Ok(Claim::Delivered) => None,
-        Ok(Claim::Primary(primary)) => Some(Some(primary)),
+    if probing {
+        return alone();
+    }
+    let directory = &target.config_dir;
+    let claimed = if never_hands_off(args) {
+        claim_alone(directory).map(Claim::Primary)
+    } else {
+        let handoff = Handoff {
+            directory: base.to_path_buf(),
+            arguments: args
+                .get_many::<OsString>("path")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            // `--blank` with no book asks the running program for an empty
+            // window.
+            new_window: request.new_window() || (blank && request.is_empty()),
+        };
+        claim(directory, &handoff)
+    };
+    match claimed {
+        Ok(Claim::Delivered) => Err(ExitCode::SUCCESS),
+        Ok(Claim::Primary(primary)) => Ok(Session {
+            primary: Some(primary),
+            profile: None,
+        }),
+        // The profile belongs to another session, so the launch cannot run
+        // alone either.
+        Err(error @ (InstanceError::Profile(_) | InstanceError::Unresponsive(_))) => {
+            eprintln!("{error}");
+            Err(ExitCode::FAILURE)
+        }
         Err(error) => {
             eprintln!("Starting without the single-instance hand-off — {error}");
-            Some(None)
+            alone()
         }
     }
 }
@@ -592,39 +633,22 @@ fn main() -> ExitCode {
         eprintln!("{reasons}\n{}", arguments().render_usage());
         return ExitCode::from(2);
     }
-    // Such a launch keeps the hand-off available to later launches once the
-    // reader opens.
-    let mut _profile_lock = None;
-    if locks_before_hand_off(&args)
-        && let Some(target) = &target
-    {
-        match import::session_lock(target) {
-            Ok(lock) => _profile_lock = Some(lock),
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-    let primary = if probe.is_some() {
-        None
-    } else {
-        match single_instance(&launch, &args, &request, blank, &base) {
-            Some(primary) => primary,
-            None => return ExitCode::SUCCESS,
-        }
+    // The running program holds the profile for as long as it listens; a
+    // launch that runs alone holds it until it ends.
+    let Session {
+        primary,
+        profile: _profile,
+    } = match start_session(
+        &args,
+        &request,
+        blank,
+        &base,
+        probe.is_some(),
+        target.as_ref(),
+    ) {
+        Ok(session) => session,
+        Err(code) => return code,
     };
-    if _profile_lock.is_none()
-        && let Some(target) = &target
-    {
-        match import::session_lock(target) {
-            Ok(lock) => _profile_lock = Some(lock),
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
     let reload_profile = target.is_some();
     let wizard = target.filter(|target| {
         explicit_import
@@ -645,13 +669,13 @@ fn main() -> ExitCode {
     run(request, load, wizard, probe, primary)
 }
 
-/// Whether a launch takes its profile before it would hand its books to a
-/// running program, and so never does: it fails while another holds the
-/// profile, and otherwise becomes the program later launches hand theirs
-/// to. An explicit import needs the profile first. A launch with its own
-/// plugin directories must not hand its books over, as the running program
-/// would open them without its plugins.
-fn locks_before_hand_off(args: &clap::ArgMatches) -> bool {
+/// Whether a launch never hands its books to a running program: it fails
+/// while another session holds the profile, and otherwise becomes the
+/// program later launches hand theirs to. An explicit import needs the
+/// profile to itself. A launch with its own plugin directories must not hand
+/// its books over, as the running program would open them without its
+/// plugins.
+fn never_hands_off(args: &clap::ArgMatches) -> bool {
     args.get_flag("import-wizard") || args.contains_id("plugin-dir")
 }
 
@@ -3383,7 +3407,12 @@ mod tests {
         );
     }
 
-    fn portable_launch(program: &Path) -> (ReaderLaunch, clap::ArgMatches) {
+    /// The portable profile beside `program`, and a launch of it with
+    /// `extra` arguments.
+    fn portable_launch(
+        program: &Path,
+        extra: &[&str],
+    ) -> (lt_settings::neeview::apply::ProfileTarget, clap::ArgMatches) {
         let environment = Environment {
             os: lt_platform::profile::Os::current(),
             home: None,
@@ -3394,30 +3423,97 @@ mod tests {
         };
         let profile = Profile::resolve(ProfileMode::Portable, &environment).unwrap();
         let args = arguments()
-            .try_get_matches_from(["lt-app", "--portable", "--blank"])
+            .try_get_matches_from(["lt-app", "--portable", "--blank"].iter().chain(extra))
             .unwrap();
-        (
-            ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap(),
-            args,
-        )
+        (import::profile_target(&profile), args)
+    }
+
+    /// Starts a launch of `target` with `args` from `base`, as `main` does.
+    fn start(
+        target: &lt_settings::neeview::apply::ProfileTarget,
+        args: &clap::ArgMatches,
+        base: &Path,
+        probing: bool,
+    ) -> Result<Session, ExitCode> {
+        let request = command_line_request(args, base);
+        start_session(args, &request, true, base, probing, Some(target))
     }
 
     #[test]
     fn a_second_launch_hands_over_and_a_blank_one_asks_for_an_empty_window() {
         let directory = tempfile::tempdir().unwrap();
-        let (launch, args) = portable_launch(directory.path());
-        let request = command_line_request(&args, directory.path());
-        assert!(request.is_empty());
-        let Some(Some(primary)) = single_instance(&launch, &args, &request, true, directory.path())
+        let (target, args) = portable_launch(directory.path(), &[]);
+        let Ok(Session {
+            primary: Some(Primary { server, lock }),
+            profile: None,
+        }) = start(&target, &args, directory.path(), false)
         else {
             panic!("nothing was running");
         };
-        let Primary { server, lock } = primary;
+        // The running program holds the profile.
+        assert!(import::session_lock(&target).is_err());
         let waiting = std::thread::spawn(move || server.wait().unwrap());
-        assert!(single_instance(&launch, &args, &request, true, directory.path()).is_none());
+        assert_eq!(
+            start(&target, &args, directory.path(), false).unwrap_err(),
+            ExitCode::SUCCESS
+        );
         let handoff = waiting.join().unwrap();
         assert!(handoff.arguments.is_empty() && handoff.new_window);
         drop(lock);
+        assert!(import::session_lock(&target).is_ok());
+    }
+
+    #[test]
+    fn a_launch_with_its_own_plugins_runs_the_profile_and_takes_later_launches() {
+        let directory = tempfile::tempdir().unwrap();
+        let plugins = directory.path().to_str().unwrap();
+        let (target, own) = portable_launch(directory.path(), &["--plugin-dir", plugins]);
+        let (_, plain) = portable_launch(directory.path(), &[]);
+        let Ok(Session {
+            primary: Some(Primary { server, lock }),
+            profile: None,
+        }) = start(&target, &own, directory.path(), false)
+        else {
+            panic!("nothing was running");
+        };
+        // Another launch with its own plugins does not hand its books over.
+        assert_eq!(
+            start(&target, &own, directory.path(), false).unwrap_err(),
+            ExitCode::FAILURE
+        );
+        // A plain launch does.
+        let waiting = std::thread::spawn(move || server.wait().unwrap());
+        assert_eq!(
+            start(&target, &plain, directory.path(), false).unwrap_err(),
+            ExitCode::SUCCESS
+        );
+        waiting.join().unwrap();
+        drop(lock);
+    }
+
+    #[test]
+    fn a_launch_fails_while_another_session_holds_the_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let (target, args) = portable_launch(directory.path(), &[]);
+        let command = import::session_lock(&target).unwrap();
+        assert_eq!(
+            start(&target, &args, directory.path(), false).unwrap_err(),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            start(&target, &args, directory.path(), true).unwrap_err(),
+            ExitCode::FAILURE
+        );
+        drop(command);
+        // A probe takes the profile, but publishes nothing.
+        let Ok(Session {
+            primary: None,
+            profile: Some(_profile),
+        }) = start(&target, &args, directory.path(), true)
+        else {
+            panic!("the probe did not take the profile");
+        };
+        assert!(!target.config_dir.join("instance.lock").exists());
     }
 
     #[test]
@@ -3427,24 +3523,30 @@ mod tests {
         let args = arguments()
             .try_get_matches_from(["lt-app", "--blank"])
             .unwrap();
-        let alone = ReaderLaunch::from_args_with(&args, None).unwrap();
         let request = command_line_request(&args, directory.path());
         assert!(matches!(
-            single_instance(&alone, &args, &request, true, directory.path()),
-            Some(None)
+            start_session(&args, &request, true, directory.path(), false, None),
+            Ok(Session {
+                primary: None,
+                profile: None,
+            })
         ));
-        // An instance directory that cannot be used is reported, not fatal.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let locked = directory.path().join("locked");
-            std::fs::create_dir(&locked).unwrap();
-            let (launch, args) = portable_launch(&locked);
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-            let outcome = single_instance(&launch, &args, &request, true, directory.path());
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(matches!(outcome, Some(None)));
-        }
+        // An instance directory that cannot be used is reported, not fatal:
+        // the launch runs alone, holding the profile.
+        let (target, args) = portable_launch(directory.path(), &[]);
+        std::fs::create_dir_all(target.config_dir.join("instance.guard")).unwrap();
+        let alone = start(&target, &args, directory.path(), false);
+        assert!(
+            matches!(
+                alone,
+                Ok(Session {
+                    primary: None,
+                    profile: Some(_),
+                })
+            ),
+            "{alone:?}"
+        );
+        assert!(import::session_lock(&target).is_err());
     }
 }
 

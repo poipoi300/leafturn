@@ -491,8 +491,8 @@ mod tests {
 
     use super::{
         super::{
-            Claim, GUARD_NAME, Handoff, InstanceError, LOCK_MAGIC, LOCK_NAME, Primary, TOKEN_BYTES,
-            claim_with, hex,
+            Claim, GUARD_NAME, Handoff, InstanceError, LOCK_MAGIC, LOCK_NAME, Primary,
+            ProfileLockError, TOKEN_BYTES, claim_with, hex,
         },
         *,
     };
@@ -774,8 +774,7 @@ mod tests {
         assert_eq!(hand_off(&running, &profile, &sandbox, &sent), sent);
 
         // Stale recovery after an ungraceful exit still rebinds there.
-        std::mem::forget(running.lock);
-        drop(running.server);
+        running.kill();
         assert!(socket.exists());
         let recovered = primary(&profile, &sandbox);
         assert_eq!(socket_of(&recovered), socket);
@@ -928,8 +927,7 @@ mod tests {
         // The program dies without withdrawing: its lock and socket stay.
         let lock = running.lock.path.clone();
         let contents = running.lock.contents.clone();
-        std::mem::forget(running.lock);
-        drop(running.server);
+        running.kill();
         assert!(path.exists());
         let again = primary(profile.path(), &runtime);
         assert_ne!(fs::read_to_string(&lock).unwrap(), contents);
@@ -968,10 +966,12 @@ mod tests {
         let session = short();
         let profile = short();
         let runtime = runtime(session.path());
-        let running = primary(profile.path(), &runtime);
+        let mut running = primary(profile.path(), &runtime);
         let socket = socket_of(&running);
-        // Someone removed the lock, but the program still listens.
-        fs::remove_file(profile.path().join(LOCK_NAME)).unwrap();
+        // A launch that still listens but never took the profile, as an
+        // older build's did for a moment: the next launch takes the profile
+        // and leaves the live socket alone.
+        drop(running.lock.profile.take());
         let next = primary(profile.path(), &runtime);
         assert!(socket.exists());
         assert_eq!(socket_of(&next), fallback_socket(profile.path()));
@@ -1241,7 +1241,7 @@ mod tests {
         ));
         // A live program's lock with a line too many, or padded far past
         // any lock's size, is not that program's lock: nothing is handed
-        // to it, and the launch runs as a program of its own.
+        // to it, and the launch cannot take the profile from it.
         let live = primary(profile.path(), &runtime);
         let real = live.lock.contents.clone();
         for planted in [
@@ -1251,7 +1251,7 @@ mod tests {
             fs::write(&lock, &planted).unwrap();
             assert!(matches!(
                 claim_in_time(profile.path(), &runtime),
-                Ok(Claim::Primary(_))
+                Err(InstanceError::Profile(ProfileLockError::Busy { .. }))
             ));
         }
         drop(live);
