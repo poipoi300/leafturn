@@ -775,6 +775,31 @@ fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
     sum as f64 / a.len() as f64
 }
 
+fn check_long_gop_seek(dir: &Path, policy: lt_media_worker::HwPolicy) {
+    use lt_media_worker::{HwPolicy, HwStatus};
+
+    // Seek beyond the 64-packet replay window to the final frame. No later
+    // frame can change the observed decode status before the worker exits.
+    let path = sparse_keyframes(dir, 4, 250);
+    let seek_us = 3_966_667;
+    let expected_status = if matches!(policy, HwPolicy::Vaapi { device: Some(_) }) {
+        HwStatus::Vaapi
+    } else {
+        let (_, _, status) = capture_frame_at(&path, policy.clone(), 0);
+        status
+    };
+    let (index, pixels, status) = capture_frame_at(&path, policy, seek_us);
+    let (software_index, software_pixels, _) = capture_frame_at(&path, HwPolicy::Software, seek_us);
+    assert_eq!(index, 119);
+    assert_eq!(index, software_index);
+    assert_eq!(
+        status, expected_status,
+        "decode path at the long GOP seek target"
+    );
+    let diff = mean_abs_diff(&pixels, &software_pixels);
+    assert!(diff < 2.5, "seek target differed by {diff} from software");
+}
+
 #[test]
 fn hw_policy_software_is_default_and_missing_vaapi_device_falls_back_identically() {
     use lt_media_worker::{HwFallback, HwPolicy, HwStatus};
@@ -823,6 +848,16 @@ fn hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames
     use lt_media_worker::{HwFallback, HwPolicy, HwStatus};
 
     let dir = tempfile::tempdir().unwrap();
+    if let Some(device) = std::env::var_os("LEAFTURN_TEST_VAAPI_DEVICE") {
+        let device = device.into_string().expect("DRM render node must be UTF-8");
+        check_long_gop_seek(
+            dir.path(),
+            HwPolicy::Vaapi {
+                device: Some(device),
+            },
+        );
+        return;
+    }
     let h264_clip = clip(dir.path(), Container::Mkv, |clip| {
         clip.seconds = 4;
         clip.audio_tracks = 0;
@@ -862,23 +897,7 @@ fn hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames
         assert!(observed.lock().unwrap().is_some());
     }
 
-    // Exact seek >64 packets past a distant keyframe (`gop = 250`, seeking to
-    // frame 150 at 5.0 s): once VA-API is proven on pre-target frame 0, hitting
-    // the 64-packet replay cap retires the buffer and keeps `HwStatus::Vaapi`
-    // rather than falling back to CPU.
-    let long_gop = sparse_keyframes(dir.path(), 8, 250);
-    let (_, _, gop_status_0) = capture_frame_at(&long_gop, HwPolicy::Auto, 0);
-    let (gop_idx_150, gop_frame_150, gop_status_150) =
-        capture_frame_at(&long_gop, HwPolicy::Auto, 5_000_000);
-    let (sw_gop_idx_150, sw_gop_frame_150, _) =
-        capture_frame_at(&long_gop, HwPolicy::Software, 5_000_000);
-    assert_eq!(gop_idx_150, 150);
-    assert_eq!(gop_idx_150, sw_gop_idx_150);
-    assert_eq!(
-        gop_status_150, gop_status_0,
-        "exact seek >64 packets past keyframe must not lose VA-API status"
-    );
-    assert!(mean_abs_diff(&gop_frame_150, &sw_gop_frame_150) < 2.5);
+    check_long_gop_seek(dir.path(), HwPolicy::Auto);
 
     // `HwPolicy::Auto` on a software-only codec (`ffv1`) deterministically
     // falls back to software on every machine, even when VA-API hardware is present.

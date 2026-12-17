@@ -106,6 +106,31 @@ The intended timed-stream parity, per the spike D design:
 | macOS | A socket pair and shared memory (`shm_open`, or Mach memory entries over XPC) | A sandbox profile denying file, network and process access after start, or an XPC service with an App Sandbox entitlement set of nothing |
 | Windows | A named pipe with handle duplication, and section objects for the arena and ring | An AppContainer or less-privileged AppContainer token, a job object (kill on close, no UI, one process), and only the inherited handles |
 
+## Checking VA-API on Linux
+
+The media worker defaults to CPU decoding. FFmpeg callers can opt in through `HwPolicy::Auto` or select
+a render node with `HwPolicy::Vaapi`. VA-API surfaces are downloaded to system memory for BGRA output.
+The worker falls back to CPU when the hardware path is unavailable, including when confinement denies
+access to the render node.
+
+To require hardware in the long-GOP seek test, select a DRM render node accessible to the test process.
+The worker must link against FFmpeg with H.264 VA-API support, and the fixture generator uses an
+`ffmpeg` executable with `libx264`. Substitute the node you want to verify in this command.
+
+```sh
+LEAFTURN_TEST_VAAPI_DEVICE=/dev/dri/renderD129 \
+  cargo test --locked -p lt-media-worker --no-default-features --features ffmpeg --test ffmpeg \
+  hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames -- --exact
+```
+
+This mode uses the selected node for an exact seek to the last frame of a synthetic, silent H.264 clip.
+The test checks the frame counter and BGRA pixels against CPU decode and requires VA-API at the seek
+target. With the variable unset, the test also exercises automatic selection and CPU fallback.
+
+The check covers the unconfined Linux FFmpeg backend for that build, codec and driver. The checked-in
+LGPL recipe builds for CPU decode. VideoToolbox on macOS, D3D11VA/DXVA on Windows, and native platform
+measurements remain open in #15.
+
 ## Measured
 
 On the spike E machine (Ryzen 9 9950X3D, Arch Linux, FFmpeg 9.0.2), release builds, other agents sharing
@@ -161,5 +186,5 @@ fixture's 440 Hz tone keeps its pitch.
 - A 2160p HDR poster reports a 166 MiB working set, above the 128 MiB a book allows one decode, so books
   refuse it. Converting the 16-bit intermediate in bands would bring it under.
 - AV1 has no software decoder in the LGPL build (dav1d is the follow-up).
-- macOS and Windows transport and confinement: #175. Hardware decode: #15. Cross-platform audio output
+- macOS and Windows transport and confinement: #175. Cross-platform audio output
   (`cpal`) and display-latency runs remain open.
