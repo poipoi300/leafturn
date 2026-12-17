@@ -350,7 +350,6 @@ fn oracle_check_validates_all_25_cases_coverage_and_repeatable_fingerprint() {
     let report = cases::check_workspace(root()).unwrap();
     assert_eq!(report.required_total, 25);
     assert_eq!(report.authored_required, 25);
-    assert_eq!(report.captured_required, 0);
     assert_eq!(report.seed_cases, 6);
     assert_eq!(report.smoke_cases, 1);
     assert_eq!(report.catalog_sha256.len(), 64);
@@ -361,9 +360,10 @@ fn oracle_check_validates_all_25_cases_coverage_and_repeatable_fingerprint() {
     let mut out = Vec::new();
     xtask::run(&["oracle-check".into()], root(), &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(
-        text.contains("25/25 required cases authored (6 seeds, 1 smoke), 0/25 captured traces")
-    );
+    assert!(text.contains(&format!(
+        "25/25 required cases authored (6 seeds, 1 smoke), {}/25 captured traces",
+        report.captured_required
+    )));
     assert!(text.contains(&report.catalog_sha256));
     assert!(
         xtask::run(&["oracle-unknown".into()], root(), &mut Vec::new())
@@ -371,6 +371,39 @@ fn oracle_check_validates_all_25_cases_coverage_and_repeatable_fingerprint() {
             .to_string()
             .contains("unknown or invalid arguments")
     );
+}
+
+#[test]
+fn oracle_sort_cases_walk_entry_order_in_folders() {
+    for (case, book, turns) in [
+        ("sort-natural-corpus", "sort-corpus-16", 14), // 15 files on case-insensitive NTFS.
+        ("sort-jp-names", "jp-names-8", 7),
+    ] {
+        let data = fs::read(root().join(format!("oracle/cases/{case}.json"))).unwrap();
+        let case_data: Value = serde_json::from_slice(&data).unwrap();
+        let steps = case_data["steps"].as_array().unwrap();
+        let folder = json!([format!("{{fixtures}}\\folder\\{book}")]);
+        let load = steps
+            .iter()
+            .position(|step| step["name"] == "LoadAs" && step["args"] == folder)
+            .unwrap_or_else(|| panic!("{case} must open the folder fixture"));
+        let folder_steps = steps[load + 1..]
+            .split(|step| step["name"] == "LoadAs")
+            .next()
+            .unwrap();
+        let entry = folder_steps.windows(3 + turns).any(|walk| {
+            walk[0]["name"] == "SetSortModeEntry"
+                && walk[1]["do"] == "book_config"
+                && walk[1]["key"] == "SortMode"
+                && walk[1]["value"] == "Entry"
+                && walk[2]["name"] == "FirstPage"
+                && walk[3..].iter().all(|step| step["name"] == "NextPage")
+        });
+        assert!(
+            entry,
+            "{case} must walk the full folder order in Entry mode"
+        );
+    }
 }
 
 #[test]
@@ -908,9 +941,23 @@ fn clone_oracle_workspace(tmp: &Path) {
     )
     .unwrap();
     fs::create_dir_all(tmp.join("ledger")).unwrap();
-    fs::copy(
-        root().join("ledger/neeview-46.3.toml"),
+    fs::write(
         tmp.join("ledger/neeview-46.3.toml"),
+        r#"[[rows]]
+id = "cfg.BookSetting.IsSupportedDividePage"
+source = "NeeView/Config/BookSettingConfig.cs"
+tier = "P1"
+owner = "lt-core"
+platforms = ["windows"]
+expected = "Wide pages are shown in halves"
+tests = []
+defaults = {}
+
+[rows.status]
+input_accepted = false
+behaviour_matches = false
+verified_on_platform = []
+"#,
     )
     .unwrap();
 }

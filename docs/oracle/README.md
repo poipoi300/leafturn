@@ -447,8 +447,8 @@ state (copied by paired restarts), while `backup.nvzip` reflects the state saved
 `PageSortModeClass.WithEntry`; both `ZipArchive` and `FolderArchive` receive
 `PageSortModeClass.Normal` (`NeeView/Book/BookSourceFactory.cs:45-51`), so `SetSortModeEntry`
 returns `executed: false` on ZIP and folder books. `sort-natural-corpus` and `sort-jp-names`
-record that command refusal explicitly and then set `book_config` `SortMode = "Entry"` to
-observe archive entry order.
+record that command refusal for each book, set `book_config` `SortMode = "Entry"`, then walk the
+pages to observe the Entry order for both the ZIP and the folder.
 
 ## 7. Capture scripts
 

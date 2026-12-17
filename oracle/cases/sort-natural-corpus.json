@@ -93,6 +93,22 @@
     { "do": "command", "name": "NextPage" },
     { "do": "command", "name": "NextPage" },
     { "do": "command", "name": "NextPage" },
-    { "do": "command", "name": "SetSortModeEntry" }
+    { "do": "command", "name": "SetSortModeEntry" },
+    { "do": "book_config", "key": "SortMode", "value": "Entry", "settle_ms": 400 },
+    { "do": "command", "name": "FirstPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" }
   ]
 }
