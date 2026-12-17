@@ -108,7 +108,7 @@ pub fn spool(
     })
 }
 
-fn spool_reader(
+pub(crate) fn spool_reader(
     mut reader: impl Read,
     name_hint: Option<String>,
     limit: u64,

@@ -48,6 +48,7 @@ pub(super) fn page(index: usize) -> LoadedPage {
 pub(crate) fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
     LoadedPage {
         animation: None,
+        video: None,
         vector: None,
         pixel_aspect: 1.0,
         name: format!("page {index}"),
@@ -2406,6 +2407,7 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
                         Ok((NonZeroUsize::MIN, move |_| {
                             Ok(LoadedPage {
                                 animation: None,
+                                video: None,
                                 vector: None,
                                 pixel_aspect: 1.3,
                                 name: "Grid".into(),
@@ -3378,6 +3380,7 @@ fn reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi() {
                                 .collect();
                             Ok(LoadedPage {
                                 animation: None,
+                                video: None,
                                 vector: None,
                                 pixel_aspect: 1.0,
                                 name: "Orientation chart".into(),
@@ -4694,6 +4697,7 @@ impl ScheduledBook for TiledBook {
                     Ok(DecodeOutput {
                         page: LoadedPage {
                             animation: None,
+                            video: None,
                             vector: None,
                             pixel_aspect: 1.0,
                             name: format!("tiled {index}"),
@@ -6821,6 +6825,7 @@ mod auto_canvas {
     fn bordered_page(index: usize, margin: [u8; 4]) -> LoadedPage {
         LoadedPage {
             animation: None,
+            video: None,
             vector: None,
             pixel_aspect: 1.0,
             name: format!("page {index}"),
@@ -7064,6 +7069,7 @@ mod auto_canvas {
                         Ok(DecodeOutput {
                             page: LoadedPage {
                                 animation: None,
+                                video: None,
                                 vector: None,
                                 pixel_aspect: 1.0,
                                 name: format!("page {index}"),
@@ -7198,6 +7204,7 @@ mod auto_canvas {
                     Ok((pages.len().try_into().unwrap(), move |index: usize| {
                         Ok(LoadedPage {
                             animation: None,
+                            video: None,
                             vector: None,
                             pixel_aspect: 1.0,
                             name: format!("page {index}"),

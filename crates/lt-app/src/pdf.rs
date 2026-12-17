@@ -289,6 +289,7 @@ impl PdfBook {
                     pixel_aspect: 1.0,
                     sprites: Arc::new(sprites),
                     animation: None,
+                    video: None,
                     vector: None,
                 },
                 bytes,

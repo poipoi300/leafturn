@@ -1685,14 +1685,65 @@ fn video_pages() -> Option<lt_format_host::worker::WorkerProvider> {
     static WORKER: std::sync::OnceLock<Option<lt_format_host::worker::WorkerProvider>> =
         std::sync::OnceLock::new();
     WORKER
-        .get_or_init(|| {
-            media_program(
-                std::env::var_os("LEAFTURN_MEDIA_WORKER"),
-                std::env::current_exe(),
-            )
-            .and_then(start_video_pages)
-        })
+        .get_or_init(|| video_page_program().and_then(start_video_pages))
         .clone()
+}
+
+#[cfg(target_os = "linux")]
+fn video_page_program() -> Option<PathBuf> {
+    media_program(
+        std::env::var_os("LEAFTURN_MEDIA_WORKER"),
+        std::env::current_exe(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn video_stream_program() -> Option<PathBuf> {
+    static PROGRAM: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PROGRAM
+        .get_or_init(|| stream_program(&video_page_program()?))
+        .clone()
+}
+
+/// The media pack's stream worker: `lt-media-worker` beside its page
+/// worker, when it is there.
+#[cfg(target_os = "linux")]
+fn stream_program(page_program: &Path) -> Option<PathBuf> {
+    let program = page_program.with_file_name("lt-media-worker");
+    program.is_file().then_some(program)
+}
+
+/// A video page's player: the media pack's stream worker over the page's
+/// file or archive member, playing to the default audio output.
+#[cfg(target_os = "linux")]
+struct AppPageVideo {
+    page: Arc<lt_format_host::book::PageDecode>,
+    worker: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl lt_ui::reader::video::PageVideo for AppPageVideo {
+    fn prepare(
+        &self,
+        cancel: &lt_format_host::stream::StreamCancel,
+    ) -> Result<lt_format_host::stream::PreparedStream, String> {
+        self.page
+            .prepare_video(self.worker.clone(), cancel)
+            .map_err(|error| error.to_string())
+    }
+
+    fn sink(
+        &self,
+        format: lt_format_api::stream::AudioFormat,
+    ) -> Option<Box<dyn lt_format_host::stream::PcmSink>> {
+        lt_format_host::stream::pulse::PulseSink::open_default(
+            "Leafturn video",
+            format,
+            std::time::Duration::from_millis(100),
+        )
+        .ok()
+        .map(|sink| Box::new(sink) as Box<dyn lt_format_host::stream::PcmSink>)
+    }
 }
 
 /// Starts the page worker at `program`, reading videos in place.
@@ -1808,6 +1859,7 @@ fn region_page(
     Ok(DecodeOutput {
         page: LoadedPage {
             animation: None,
+            video: None,
             vector: None,
             name,
             pixel_aspect: decoded.pixel_aspect,
@@ -1870,6 +1922,18 @@ fn display_page(
     )?;
     let bytes = pyramid_bytes(sprites.pyramid());
     let final_pyramid = detail.is_none();
+    #[cfg(target_os = "linux")]
+    let video = (final_pyramid && page.video)
+        .then(|| {
+            let (decode, _, _) = source?;
+            Some(Arc::new(AppPageVideo {
+                page: Arc::clone(decode),
+                worker: video_stream_program()?,
+            }) as Arc<dyn lt_ui::reader::video::PageVideo>)
+        })
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    let video = None;
     let animation = final_pyramid
         .then(|| {
             let anim = page.animation?;
@@ -1909,6 +1973,7 @@ fn display_page(
     Ok(DecodeOutput {
         page: LoadedPage {
             animation,
+            video,
             vector,
             name,
             pixel_aspect: page.pixel_aspect,
@@ -3232,6 +3297,16 @@ mod tests {
         );
         // A program that is not a worker never says hello.
         assert!(start_video_pages(PathBuf::from("/bin/true")).is_none());
+        // Pages play through the stream worker beside the page worker.
+        let pack = tempfile::tempdir().unwrap();
+        let page_worker = pack.path().join("lt-media-format");
+        assert_eq!(stream_program(&page_worker), None);
+        std::fs::write(pack.path().join("lt-media-worker"), b"").unwrap();
+        assert_eq!(
+            stream_program(&page_worker),
+            Some(pack.path().join("lt-media-worker"))
+        );
+        assert_eq!(video_stream_program(), None, "no pack beside the tests");
         // Without a pack beside the test binary, stills have no video provider.
         assert!(
             !stills(StillPolicy::default())

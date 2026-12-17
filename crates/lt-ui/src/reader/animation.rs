@@ -917,6 +917,7 @@ mod tests {
                 Duration::ZERO,
             )),
             animation,
+            video: None,
             vector: None,
         }
     }
@@ -1368,6 +1369,7 @@ mod tests {
                                         Duration::ZERO,
                                     )),
                                     animation: anim.clone(),
+                                    video: None,
                                     vector: vector.clone(),
                                 },
                                 bytes: panel_bytes,

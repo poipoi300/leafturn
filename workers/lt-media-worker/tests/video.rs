@@ -23,10 +23,10 @@ use lt_format_api::{
     AlphaMode, DecodeRequest, DecodeTarget, Frame, FrameBuf, MediaClass, OutputContract,
     PixelFormat, ProviderError, Region, Session,
 };
-use lt_format_host::book::{Book, FolderOptions, ZipOptions};
+use lt_format_host::book::{Book, BookError, FolderOptions, ZipOptions};
 use lt_format_host::registry::{Executor, Registration, Registry};
 use lt_format_host::source::{FileSource, MemorySource};
-use lt_format_host::stream::{MediaSession, PreparedStream, StreamSource};
+use lt_format_host::stream::{MediaSession, PreparedStream, StreamCancel, StreamSource};
 use lt_format_host::worker::{WorkerProvider, WorkerSpec};
 use lt_media_worker::ffmpeg::{PROVIDER_ID, VideoProvider};
 use lt_provider_zip::builder::Storage;
@@ -1101,4 +1101,97 @@ fn a_stream_caps_its_pictures_at_the_box_the_host_asks_for() {
         assert_eq!((lease.width(), lease.height()), (51, 90), "upright, fitted");
         true
     });
+}
+
+/// Plays `page` through the reader's player: the poster's revision opened by
+/// the confined stream worker, a few pictures, an exact seek, then the
+/// worker gone with the session.
+fn play_page(page: &lt_format_host::book::PageDecode) {
+    let cancel = StreamCancel::default();
+    let prepared = page
+        .prepare_video(
+            PathBuf::from(env!("CARGO_BIN_EXE_lt-media-worker")),
+            &cancel,
+        )
+        .unwrap();
+    let session = prepared.bind(UNDER.caps(640, 360, false), None).unwrap();
+    let pid = session.worker_id().unwrap();
+    assert!(confined(pid), "{}", proc_status(pid));
+    session.play().unwrap();
+    present(&session, |lease| counter(lease) >= 2);
+    session.seek(2_000_000, SeekMode::Exact).unwrap();
+    present(&session, |lease| counter(lease) == 60);
+    assert!(
+        session.take_records().0.is_empty(),
+        "the player keeps no records"
+    );
+    drop(session);
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "the worker is reaped"
+    );
+}
+
+#[test]
+fn the_reader_player_plays_video_pages_alone_in_folders_and_in_both_zip_storages() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let path = clip(&folder, Container::Mp4, |_| {});
+    let bytes = std::fs::read(&path).unwrap();
+    let zip = write_zip(
+        dir.path(),
+        "book.zip",
+        &[
+            ("a/clip.mp4", &bytes, Storage::Stored),
+            ("b/clip.mp4", &bytes, Storage::Deflated),
+        ],
+    )
+    .unwrap();
+    let worker = page_worker(true);
+    let books = [
+        Book::open_folder(&folder, shown_by(&worker), &FolderOptions::default()).unwrap(),
+        Book::open(&path, &mut Registry::default(), shown_by(&worker)).unwrap(),
+        Book::open_zip(&zip, shown_by(&worker), &ZipOptions::default()).unwrap(),
+    ];
+    let mut played = 0;
+    for book in &books {
+        for index in 0..book.count() {
+            let request = book.order().request(index).unwrap();
+            play_page(&book.page_decode(request).unwrap());
+            played += 1;
+        }
+    }
+    assert_eq!(played, 4);
+}
+
+#[test]
+fn a_video_page_changed_since_its_poster_or_left_while_starting_does_not_play() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = clip(dir.path(), Container::Mp4, |_| {});
+    let worker = page_worker(true);
+    let book = Book::open(&path, &mut Registry::default(), shown_by(&worker)).unwrap();
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_lt-media-worker"));
+
+    let left = StreamCancel::default();
+    left.cancel();
+    assert!(page.prepare_video(program.clone(), &left).is_err());
+
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, b"edited").unwrap();
+    drop(file);
+    let changed = page
+        .prepare_video(program, &StreamCancel::default())
+        .unwrap_err();
+    assert!(
+        matches!(
+            changed,
+            lt_format_host::book::VideoStartError::Source(BookError::Changed)
+        ),
+        "{changed:?}"
+    );
 }

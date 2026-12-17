@@ -639,7 +639,12 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn set_strip_enabled(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_strip_enabled(
+        &mut self,
+        enable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.strip.enabled == enable {
             return;
         }

@@ -16,6 +16,34 @@
 
 use lt_format_api::stream::{MAX_RATE_MILLI, MIN_RATE_MILLI, TrackKind};
 
+/// A video page's playback, as the app provides it beside the poster.
+///
+/// The reader holds one per video page and calls it only when the viewer
+/// presses play, off the UI thread: until then no stream worker, audio
+/// output or timer exists for the page.
+pub trait PageVideo: Send + Sync {
+    /// Starts the page's stream worker, which opens and describes the media
+    /// and binds nothing. `cancel` interrupts the start when the page is
+    /// left.
+    ///
+    /// # Errors
+    ///
+    /// Why the video does not play, for the page to show.
+    #[cfg(target_os = "linux")]
+    fn prepare(
+        &self,
+        cancel: &lt_format_host::stream::StreamCancel,
+    ) -> Result<lt_format_host::stream::PreparedStream, String>;
+
+    /// The audio output for a stream with sound, or `None` to play
+    /// silently.
+    #[cfg(target_os = "linux")]
+    fn sink(
+        &self,
+        format: lt_format_api::stream::AudioFormat,
+    ) -> Option<Box<dyn lt_format_host::stream::PcmSink>>;
+}
+
 /// A started stream, as a page drives it. Failures are messages for the
 /// reader to show.
 pub trait Stream {
@@ -210,6 +238,9 @@ impl<S: Streams, T: Ticks> VideoPage<S, T> {
     /// stream starts.
     #[must_use]
     pub fn position_us(&self) -> i64 {
+        if self.phase == Phase::Ended {
+            return self.position_us;
+        }
         self.stream
             .as_ref()
             .map_or(self.position_us, Stream::clock_us)
@@ -314,18 +345,17 @@ impl<S: Streams, T: Ticks> VideoPage<S, T> {
     /// The periodic check while playing: a failed stream is torn down and
     /// an ended one stops ticking.
     pub fn tick(&mut self) {
-        if self.phase != Phase::Playing {
-            return;
-        }
         let Some(stream) = &self.stream else {
             return;
         };
         if let Some(reason) = stream.failure() {
             self.fail(reason);
-        } else if stream.ended() {
+        } else if self.phase == Phase::Playing && stream.ended() {
             self.position_us = stream.clock_us();
-            self.ticking = None;
-            self.phase = Phase::Ended;
+            if self.with_stream(Stream::pause) {
+                self.ticking = None;
+                self.phase = Phase::Ended;
+            }
         }
     }
 
@@ -404,7 +434,10 @@ fn apply(stream: &impl Stream, choices: Choices, position_us: i64) -> Result<(),
 }
 
 #[cfg(target_os = "linux")]
-pub use session::MediaStreams;
+pub use session::{MediaStreams, bind};
+
+#[cfg(target_os = "linux")]
+pub(super) mod playback;
 
 /// `lt:stream@1` sessions as page streams.
 #[cfg(target_os = "linux")]
@@ -468,11 +501,11 @@ mod session {
 
     /// Prepares a stream: starts or attaches its worker, which opens and
     /// describes the video and binds nothing.
-    pub type Prepare = Box<dyn FnMut() -> Result<PreparedStream, StreamError>>;
+    pub type Prepare = Box<dyn FnMut() -> Result<PreparedStream, StreamError> + Send>;
 
     /// Where a stream's audio goes, made afresh for each stream; `None`
     /// plays silently on the host's monotonic clock.
-    pub type Sinks = Box<dyn FnMut() -> Option<Box<dyn PcmSink>>>;
+    pub type Sinks = Box<dyn FnMut() -> Option<Box<dyn PcmSink>> + Send>;
 
     /// Streams of one video through the media worker.
     pub struct MediaStreams {
@@ -517,11 +550,31 @@ mod session {
 
         fn start(&mut self) -> Result<Arc<MediaSession>, String> {
             let prepared = (self.prepare)().map_err(message)?;
-            prepared
-                .bind(self.caps, (self.sinks)())
+            bind(prepared, self.caps, &mut self.sinks)
                 .map(Arc::new)
                 .map_err(message)
         }
+    }
+
+    /// Binds a prepared stream with `caps`, opening an audio output from
+    /// `sinks` only when the media has sound.
+    ///
+    /// # Errors
+    ///
+    /// The worker failed while binding; it is stopped.
+    pub fn bind(
+        prepared: PreparedStream,
+        caps: StreamCaps,
+        sinks: impl FnOnce() -> Option<Box<dyn PcmSink>>,
+    ) -> Result<MediaSession, StreamError> {
+        let sink = prepared
+            .info()
+            .tracks
+            .iter()
+            .any(|track| track.kind == TrackKind::Audio)
+            .then(sinks)
+            .flatten();
+        prepared.bind(caps, sink)
     }
 }
 

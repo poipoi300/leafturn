@@ -254,6 +254,7 @@ pub(super) fn fake_vector_job(
                 name: "SVG".into(),
                 sprites: render()?,
                 animation: None,
+                video: None,
                 vector: None,
             },
             bytes: frame * 2,
@@ -390,6 +391,7 @@ mod tests {
                             name: format!("svg {index}"),
                             sprites: card(64),
                             animation: None,
+                            video: None,
                             vector: Some(Arc::clone(&fake) as _),
                         })
                     }))

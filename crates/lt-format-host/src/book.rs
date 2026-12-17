@@ -47,6 +47,8 @@ mod zip;
 
 pub use solid_spool::DEFAULT_SOLID_SPOOL_BYTES;
 
+#[cfg(target_os = "linux")]
+pub use decode::VideoStartError;
 pub use decode::{
     AnimationSession, CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES, PageDecode,
     RegionDecode,
@@ -269,6 +271,8 @@ pub struct DecodedPage {
     /// Set when the page's first bytes indicate a possible animation; `frame` is then
     /// what a still provider shows of it.
     pub animation: Option<PageAnimation>,
+    /// The selected provider decoded this page as a video poster.
+    pub video: bool,
     /// Whether the page is drawn from vectors, so a larger target renders
     /// sharper rather than upscaled.
     pub vector: bool,
