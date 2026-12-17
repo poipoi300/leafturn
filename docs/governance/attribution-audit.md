@@ -75,10 +75,16 @@ against `deny.toml` (audited 2026-11-26):
     binary; source coordinates are recorded in the release SBOM.
 - **Dev/fuzz-only crates**: `libfuzzer-sys` (`(MIT OR Apache-2.0) AND NCSA`) is
   not linked into release binaries.
-- **Advisory policy (`deny.toml`)**: 9 unmaintained-crate notices transitive
-  via `gpui-kit =0.10.0` (`RUSTSEC-2024-0384` through `RUSTSEC-2026-0543`,
-  audited 2026-11-19) are ignored with documented reasons and verified by
-  `tests/test_advisories.py`. No vulnerability or unsound advisory is ignored.
+- **Advisory policy (`deny.toml`)**: audited with `cargo-deny 0.22.3`
+  (default workspace scope for unmaintained notices; vulnerabilities and yanked
+  crates enforced across the full dependency graph). One unmaintained-crate
+  notice (`RUSTSEC-2026-0192` for `ttf-parser` 0.25.1, direct in `lt-image` per
+  RFC 0163 and transitive via `lt-image`'s `usvg`/`resvg` 0.46.0 and
+  `gpui-kit =0.10.0`, audited 2026-12-16) is ignored with documented paths and
+  verified by `tests/test_advisories.py`. No vulnerability or unsound advisory
+  is ignored. The workspace-scope check no longer needs the `chrono` waiver
+  (`RUSTSEC-2026-0543`). `chrono` 0.4.45 remains transitive through
+  `gpui-kit =0.10.0` and through `lt-pdf` via `pdfium-render` 0.9.6.
 
 ## 4. Release SBOM Generation
 

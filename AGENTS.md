@@ -48,7 +48,7 @@ both lockfiles. See the README setup section for dependencies and hook installat
 | Lint | `cargo clippy --locked --workspace --all-targets -- -D warnings` |
 | Check crate boundaries | `uv run --locked pytest -q tests/test_dependencies.py` |
 | Run Rust tests | `cargo nextest run --locked --workspace` |
-| Audit dependencies | `cargo deny check` |
+| Audit dependencies | `uv run --locked python tools/cargo_deny_gate.py` |
 | Regenerate the ledger | `scripts/fetch-neeview-ref.sh && cargo run -p xtask -- ledger generate` |
 | Check ledger rules | `cargo run -p xtask -- ledger validate` |
 | Regenerate the language bundles | `scripts/fetch-neeview-ref.sh && cargo run -p xtask -- restext2ftl` |

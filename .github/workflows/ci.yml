@@ -25,7 +25,7 @@ jobs:
         gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
         pipewire wireplumber sway wl-clipboard xwayland
       rust: true
-      cargo-tools: cargo-nextest@0.9.151,cargo-deny@0.21.0,cargo-llvm-cov@0.9.1
+      cargo-tools: cargo-nextest@0.9.151,cargo-deny@0.22.3,cargo-llvm-cov@0.9.1
       uv-version: "0.13.8"
       free-disk-space: true
       prune-paths: target/debug
