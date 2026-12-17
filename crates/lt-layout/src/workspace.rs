@@ -29,8 +29,10 @@ use crate::window::{
 /// The identity of the reader window a preset opens.
 pub const MAIN_WINDOW: &str = "main";
 
-/// The size of a window a preset opens, before the monitor clamps it.
-pub const DEFAULT_WINDOW_SIZE: Size = Size::new(1280.0, 800.0);
+/// The size of a new reader window, in logical pixels, before the monitor
+/// clamps it: a window the application opens on its own, and the window of a
+/// preset no saved layout has resized.
+pub const DEFAULT_WINDOW_SIZE: Size = Size::new(900.0, 720.0);
 
 /// NeeView's `Panels.LeftPanelWidth` and `RightPanelWidth`.
 const NEEVIEW_PANEL_WIDTH: f32 = 300.0;

@@ -799,7 +799,10 @@ fn open_bare_reader(
     let display = probing
         .then(|| cx.displays().first().map(|display| display.bounds()))
         .flatten();
-    let bounds = display.unwrap_or_else(|| Bounds::centered(None, size(px(900.0), px(720.0)), cx));
+    let bounds = display.unwrap_or_else(|| {
+        let new = lt_layout::workspace::DEFAULT_WINDOW_SIZE;
+        Bounds::centered(None, size(px(new.width), px(new.height)), cx)
+    });
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
@@ -2713,6 +2716,37 @@ mod tests {
                     );
                 })
                 .expect("the profile reader has a docking root");
+        });
+    }
+
+    #[test]
+    fn a_new_workspace_opens_at_the_size_of_a_standalone_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(
+            ProfileMode::Portable,
+            &Environment {
+                executable_directory: Some(dir.path().to_owned()),
+                ..Environment::from_process()
+            },
+        )
+        .unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let mut app = gpui_kit::TestApp::new();
+        app.update(|cx| {
+            let docked = open_window(fixture("sample.cbz"), launch, cx).unwrap();
+            assert!(docked.dock_host(cx).is_some());
+            let standalone =
+                open_window(fixture("sample.cbz"), ReaderLaunch::default(), cx).unwrap();
+            assert!(standalone.direct().is_some());
+            let extent = |reader: reader_window::ReaderWindow, cx: &mut gpui_kit::App| {
+                gpui_kit::AnyWindowHandle::from(reader)
+                    .update(cx, |_, window, _| window.bounds().size)
+                    .unwrap()
+            };
+            let new = lt_layout::workspace::DEFAULT_WINDOW_SIZE;
+            assert_eq!(extent(standalone, cx), size(px(new.width), px(new.height)));
+            assert_eq!(extent(docked, cx), extent(standalone, cx));
         });
     }
 
