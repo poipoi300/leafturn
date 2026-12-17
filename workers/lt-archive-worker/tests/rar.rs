@@ -33,6 +33,64 @@ fn worker() -> WorkerProvider {
     WorkerProvider::start(spec).expect("confined archive worker starts")
 }
 
+#[test]
+fn compressed_rar4_and_solid_rar5_preserve_order_and_member_bytes() {
+    let mut worker = worker();
+    let mut rar4 = worker
+        .open(Box::new(rar_fixture(
+            "test_read_format_rar_compress_normal.rar",
+        )))
+        .unwrap();
+    let names: Vec<_> = rar4
+        .list(0, 10)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| (entry.token, String::from_utf8(entry.raw_name).unwrap()))
+        .collect();
+    assert_eq!(
+        names
+            .iter()
+            .map(|(token, name)| (*token, name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0, "LibarchiveAddingTest.html"),
+            (2, "testdir/test.txt"),
+            (3, "testdir/LibarchiveAddingTest.html"),
+            (4, "testdir"),
+            (5, "testemptydir"),
+        ]
+    );
+    for (token, size, crc) in [
+        (3, 20_111, 0x5e05_a663),
+        (0, 20_111, 0x5e05_a663),
+        (2, 20, 0xbec8_a242),
+    ] {
+        let bytes = rar4.read_member(token, size).unwrap();
+        assert_eq!(bytes.len(), size as usize);
+        assert_eq!(crc32fast::hash(&bytes), crc);
+    }
+    drop(rar4);
+
+    let mut rar5 = worker
+        .open(Box::new(rar_fixture(
+            "test_read_format_rar5_multiple_files_solid.rar",
+        )))
+        .unwrap();
+    let entries = rar5.list(0, 10).unwrap().entries;
+    assert_eq!(entries.len(), 4);
+    for (index, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.raw_name, format!("test{}.bin", index + 1).as_bytes());
+    }
+    let crcs = [0x7e13_b2c6, 0xf166_afcb, 0x9fb1_23d9, 0x10c4_3ed4];
+    for index in [3, 0, 1, 2, 3] {
+        let bytes = rar5.read_member(entries[index].token, 4096).unwrap();
+        assert_eq!(bytes.len(), 4096);
+        assert_eq!(crc32fast::hash(&bytes), crcs[index]);
+    }
+    assert_eq!(worker.stats().failures, 0);
+}
+
 fn archives() -> Registry {
     let mut registry = Registry::default();
     registry

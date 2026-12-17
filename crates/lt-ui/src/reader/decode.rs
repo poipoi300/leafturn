@@ -19,6 +19,7 @@ use lt_core::{
     read_guard::ReadGuard,
     spread::Half,
 };
+use lt_format_api::MemberProgress;
 use lt_raster::{
     image::Bgra8Image,
     source::{SpriteSource, TileRead},
@@ -187,7 +188,24 @@ pub struct DecodeOutput {
     pub detail: Option<DetailHint>,
 }
 
-type DecodeFn = Arc<dyn Fn(Arc<AtomicBool>) -> Result<DecodeOutput, DecodeFailure> + Send + Sync>;
+type DecodeFn = Arc<
+    dyn Fn(Arc<AtomicBool>, ArchiveProgress) -> Result<DecodeOutput, DecodeFailure> + Send + Sync,
+>;
+
+/// Reports actual packed reads for the scheduler's active archive attempt.
+#[derive(Default)]
+pub struct ArchiveProgress(Option<(Attempt, WeakSender<Message>)>);
+
+impl ArchiveProgress {
+    /// Publishes a worker sample, or ends the seek with `None`.
+    pub fn report(&self, sample: Option<MemberProgress>) {
+        if let Some((attempt, inbox)) = &self.0
+            && let Some(inbox) = inbox.upgrade()
+        {
+            let _ = inbox.try_send(Message::ArchiveProgress(*attempt, sample));
+        }
+    }
+}
 
 /// A thumbnail's identity in the shared scheduler: the page, named as its
 /// preview decode is (source revision, member, provider and name), and the
@@ -379,6 +397,31 @@ pub(super) struct Ready {
     pub epoch: u64,
     pub key: Arc<DecodeKey>,
     pub value: Result<PagePixels, DecodeFailure>,
+}
+
+pub(super) struct ArchiveUpdate {
+    pub epoch: u64,
+    pub key: Arc<DecodeKey>,
+    pub sample: Option<MemberProgress>,
+}
+
+struct ArchiveNotices {
+    sender: lt_sched::Latest<ArchiveUpdate>,
+    active: Option<(u64, Attempt)>,
+}
+
+impl ArchiveNotices {
+    fn report(&mut self, attempt: Attempt, update: ArchiveUpdate) {
+        let active = Some((update.epoch, attempt));
+        if update.sample.is_some() {
+            self.active = active;
+        } else if self.active == active {
+            self.active = None;
+        } else {
+            return;
+        }
+        self.sender.request(update);
+    }
 }
 
 pub(super) type SeedTile = (TileKey, Arc<RenderImage>);
@@ -695,7 +738,7 @@ impl SpriteSource for PinnedSprites {
 }
 
 enum Message {
-    Open(u64, Sender<Ready>),
+    Open(u64, Sender<Ready>, lt_sched::Latest<ArchiveUpdate>),
     Replace(Subscriber, Vec<Fetch>),
     Fetch(Subscriber, Vec<Fetch>),
     Tile {
@@ -727,6 +770,7 @@ enum Message {
     },
     CloseMotion(u64),
     Complete(Box<WorkerCompletion>),
+    ArchiveProgress(Attempt, Option<MemberProgress>),
     /// The user asked to retry: reopen the mounts `owner` reads from.
     Retry(u64),
     Close(u64),
@@ -757,6 +801,7 @@ pub(super) struct Client {
     service: DecodeService,
     pub owner: u64,
     pub ready: Receiver<Ready>,
+    pub archive_updates: Receiver<ArchiveUpdate>,
 }
 
 impl Drop for Client {
@@ -917,6 +962,7 @@ impl DecodeService {
             .spawn(async move {
                 let mut notices = Notices {
                     windows: HashMap::new(),
+                    archive_updates: HashMap::new(),
                     hints: CreditHints::default(),
                     tiles: HashMap::new(),
                     thumbnails: HashMap::new(),
@@ -938,11 +984,19 @@ impl DecodeService {
                         break;
                     };
                     match message {
-                        Message::Open(owner, reply) => {
+                        Message::Open(owner, reply, archive_updates) => {
                             notices.windows.insert(owner, reply);
+                            notices.archive_updates.insert(
+                                owner,
+                                ArchiveNotices {
+                                    sender: archive_updates,
+                                    active: None,
+                                },
+                            );
                         }
                         Message::Close(owner) => {
                             notices.windows.remove(&owner);
+                            notices.archive_updates.remove(&owner);
                             notices.reads.remove(&owner);
                             notices.hints.close(owner);
                             notices.tiles.retain(|(id, _), _| *id != owner);
@@ -1070,6 +1124,26 @@ impl DecodeService {
                             watched.remove(&completion.attempt);
                             complete(&mut scheduler, &mut notices, *completion, start.elapsed());
                         }
+                        Message::ArchiveProgress(attempt, sample) => {
+                            if let Some((ResourceKey::Page(key), subscribers)) =
+                                scheduler.visible_previews(attempt)
+                            {
+                                for subscriber in subscribers {
+                                    if let Some(window) =
+                                        notices.archive_updates.get_mut(&subscriber.owner)
+                                    {
+                                        window.report(
+                                            attempt,
+                                            ArchiveUpdate {
+                                                epoch: subscriber.epoch,
+                                                key: Arc::clone(key),
+                                                sample,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         Message::Retry(owner) => {
                             // A mount that is still stuck stays closed: its demand is
                             // refused with the notice again, so the result needs no report.
@@ -1125,11 +1199,12 @@ impl DecodeService {
                                 }
                             });
                         let refused = Arc::clone(&finish);
+                        let progress = ArchiveProgress(Some((attempt, replies.clone())));
                         let run = move || {
                             let result = if cancelled.load(Ordering::Acquire) {
                                 Err(DecodeFailure::Page("Decode cancelled".into()))
                             } else {
-                                (data.run)(cancelled)
+                                (data.run)(cancelled, progress)
                             };
                             // A frame worker can hold the session lease.
                             // Release its captures before ending its attempt.
@@ -1212,11 +1287,13 @@ impl DecodeService {
     pub(super) fn client(&self) -> Client {
         let owner = self.owner();
         let (reply, ready) = async_channel::unbounded();
-        let _ = self.inbox.try_send(Message::Open(owner, reply));
+        let (report, archive_updates) = lt_sched::Latest::channel();
+        let _ = self.inbox.try_send(Message::Open(owner, reply, report));
         Client {
             service: self.clone(),
             owner,
             ready,
+            archive_updates,
         }
     }
 }
@@ -1228,7 +1305,7 @@ type WorkerResult = Result<(Pixels, u64), DecodeFailure>;
 struct Worker {
     /// Reports the reads the work makes, if its mount can stop answering them.
     guard: Option<Arc<dyn ReadGuard>>,
-    run: Arc<dyn Fn(Arc<AtomicBool>) -> WorkerResult + Send + Sync>,
+    run: Arc<dyn Fn(Arc<AtomicBool>, ArchiveProgress) -> WorkerResult + Send + Sync>,
 }
 
 impl Worker {
@@ -1241,7 +1318,10 @@ impl Worker {
         run: Arc<dyn Fn(Arc<AtomicBool>) -> WorkerResult + Send + Sync>,
     ) -> Self {
         let guard = guard.filter(|_| matches!(device, Device::Serial(_)));
-        Self { guard, run }
+        Self {
+            guard,
+            run: Arc::new(move |cancelled, _| run(cancelled)),
+        }
     }
 }
 
@@ -1333,16 +1413,15 @@ fn subscribe(scheduler: &mut Table, notices: &mut Notices, id: Subscriber, jobs:
             bytes,
         } = work;
         let work = Work {
-            data: Worker::new(
-                device,
-                guard,
-                Arc::new(move |cancelled| {
-                    data(cancelled).map(|output| {
+            data: Worker {
+                guard: guard.filter(|_| matches!(device, Device::Serial(_))),
+                run: Arc::new(move |cancelled, progress| {
+                    data(cancelled, progress).map(|output| {
                         let (decoded, bytes) = Decoded::new(output);
                         (Pixels::Page(Box::new(decoded)), bytes)
                     })
                 }),
-            ),
+            },
             device,
             service,
             cpu,
@@ -1543,6 +1622,7 @@ impl CreditHints {
 struct Notices {
     hints: CreditHints,
     windows: HashMap<u64, Sender<Ready>>,
+    archive_updates: HashMap<u64, ArchiveNotices>,
     tiles: HashMap<(u64, ResourceKey), Sender<TilePixels>>,
     thumbnails: HashMap<(u64, ResourceKey), Sender<ThumbnailReply>>,
     motion: HashMap<u64, Sender<Result<Lease<Pixels>, DecodeFailure>>>,
@@ -1620,6 +1700,7 @@ mod tests {
         let mut notices = Notices {
             hints: CreditHints::default(),
             windows: HashMap::from([(a.owner, send_a), (b.owner, send_b)]),
+            archive_updates: HashMap::new(),
             tiles: HashMap::new(),
             thumbnails: HashMap::new(),
             motion: HashMap::new(),
@@ -1782,6 +1863,7 @@ mod tests {
         let mut notices = Notices {
             hints: CreditHints::default(),
             windows: HashMap::from([(b.owner, send)]),
+            archive_updates: HashMap::new(),
             tiles: HashMap::new(),
             thumbnails: HashMap::new(),
             motion: HashMap::new(),

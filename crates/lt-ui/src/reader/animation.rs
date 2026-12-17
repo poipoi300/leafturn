@@ -1321,7 +1321,7 @@ mod tests {
                                 panel_bytes + TileGrid::DEFAULT.sprite_bytes()
                             },
                         },
-                        data: Arc::new(move |_| {
+                        data: Arc::new(move |_, _| {
                             if let Some(gate) = &gate {
                                 gate.entered.send(()).unwrap();
                                 gate.release

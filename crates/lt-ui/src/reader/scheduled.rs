@@ -24,8 +24,8 @@ use super::{
     Command, FAILED_PAGE_SIZE, LoadedFrame, LoaderUpdate, Navigation, OpeningPreview, PageSeed,
     ReaderOptions,
     decode::{
-        Client, DecodeCredit, DecodeFailure, DecodeKey, DecodeUrgency, DetailHint, Fetch,
-        PagePixels, Quality, Ready, ScheduledBook, Shown, StartPage,
+        ArchiveUpdate, Client, DecodeCredit, DecodeFailure, DecodeKey, DecodeUrgency, DetailHint,
+        Fetch, PagePixels, Quality, Ready, ScheduledBook, Shown, StartPage,
     },
     jump_anchor,
     strip::StripDemand,
@@ -1017,6 +1017,7 @@ pub(super) fn carried_detail(
 enum Event {
     Input(Result<Navigation, async_channel::RecvError>),
     Ready(Result<Ready, async_channel::RecvError>),
+    Archive(Result<ArchiveUpdate, async_channel::RecvError>),
 }
 
 enum SettleEvent<B> {
@@ -1347,7 +1348,10 @@ pub(super) async fn run(
             }
         }
         let event = future::or(async { Event::Input(commands.recv().await) }, async {
-            Event::Ready(client.ready.recv().await)
+            future::or(async { Event::Ready(client.ready.recv().await) }, async {
+                Event::Archive(client.archive_updates.recv().await)
+            })
+            .await
         })
         .await;
         match event {
@@ -1367,6 +1371,23 @@ pub(super) async fn run(
                     {
                         return;
                     }
+                }
+            }
+            Event::Archive(Ok(update)) => {
+                if update.epoch == state.epoch
+                    && state.current.iter().chain(&state.strip_pages).any(|page| {
+                        (update.sample.is_none() || page.result.is_none())
+                            && state
+                                .strip_window
+                                .is_none_or(|strip| strip.visible(page.index))
+                            && page.key.as_ref() == Some(update.key.as_ref())
+                    })
+                    && completed
+                        .send(LoaderUpdate::ArchiveProgress(state.intent, update.sample))
+                        .await
+                        .is_err()
+                {
+                    return;
                 }
             }
             _ => return,

@@ -240,7 +240,7 @@ impl PdfBook {
 
         let document = Arc::downgrade(&self.document);
         let options = self.options;
-        let data = Arc::new(move |cancelled: Arc<AtomicBool>| {
+        let data = Arc::new(move |cancelled: Arc<AtomicBool>, _| {
             if cancelled.load(Ordering::Acquire) {
                 return Err(DecodeFailure::Page("cancelled".into()));
             }
@@ -1179,7 +1179,8 @@ mod tests {
                 Limits::default(),
             )
             .unwrap();
-        let preview = (preview_job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let preview =
+            (preview_job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
         assert_eq!(preview.display_size, (763.0, 1080.0));
         assert_eq!(preview.page.sprites.layout_size(), Some((763, 1080)));
         let hint = preview.detail.expect("preview asks for 2048px base detail");
@@ -1200,7 +1201,8 @@ mod tests {
                 Limits::low_memory(),
             )
             .unwrap();
-        let detail = (detail_job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let detail =
+            (detail_job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
         assert!(detail.detail.is_none());
         let pyramid = detail.page.sprites.pyramid();
         assert_eq!(pyramid.height(), 32_768);
@@ -1261,7 +1263,8 @@ mod tests {
                 Limits::default(),
             )
             .unwrap();
-        let narrow = (narrow_job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let narrow =
+            (narrow_job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
         let edge_key = TileKey {
             level: 3,
             col: narrow.page.sprites.pyramid().level(3).cols - 1,
@@ -1323,7 +1326,9 @@ mod tests {
                 Limits::default(),
             )
             .unwrap();
-        assert!((cancelled_job.work.data)(Arc::new(AtomicBool::new(true))).is_err());
+        assert!(
+            (cancelled_job.work.data)(Arc::new(AtomicBool::new(true)), Default::default()).is_err()
+        );
         let tight = Limits {
             scratch: 24 * MIB,
             ..Limits::default()

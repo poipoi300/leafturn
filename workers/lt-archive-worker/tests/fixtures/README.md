@@ -100,8 +100,18 @@ The worker integration test checks ordered names and member CRCs across
 restart groups. The cursor test compares expanded bytes, including skipped
 members, with a pass that requests only the last member of each group. It also
 times the first packed read and the cursor's acknowledgement of cancellation
-from a direct source. Reader-visible progress and cancellation across the
-worker transport are tracked in [#159](https://github.com/poipoi300/leafturn/issues/159).
+from a direct source. The ordinary worker tests also cancel after a positive
+packed-read sample, check the confined worker's acknowledgement, and retry a
+member on the same worker for direct and nested books.
+
+The ignored `cancels_between_confined_checkpoints_in_direct_and_nested_pages`
+test takes `LEAFTURN_LONG_SOLID_CB7`. Create a one-block LZMA2 archive with
+`01.png`, a 430 MiB zero-filled `02.pad`, and `03.png` in that order, using
+any two synthetic PNGs. For example, use `truncate -s 430M 02.pad` and
+`7z a -m0=LZMA2:d=256k -ms=on seek.cb7 01.png 02.pad 03.png` in a disposable
+directory. Run this test alone with `--ignored --nocapture`. It waits for a
+second positive checkpoint, then cancels from a separate thread while the
+worker is still draining the preceding data.
 
 ### libarchive fallback fixtures
 
@@ -276,3 +286,5 @@ See [libarchive's license](LICENSE-libarchive).
 | --- | --- | --- |
 | `rar4-encrypted-headers.rar` | [test_read_format_rar_encryption_header.rar.uu](https://github.com/libarchive/libarchive/blob/v3.8.1/libarchive/test/test_read_format_rar_encryption_header.rar.uu) | Two files with encrypted headers |
 | `rar4-encrypted-members.rar` | [test_read_format_rar4_encrypted.rar.uu](https://github.com/libarchive/libarchive/blob/v3.8.1/libarchive/test/test_read_format_rar4_encrypted.rar.uu) | Alternating clear and encrypted files |
+| `test_read_format_rar_compress_normal.rar` | [test_read_format_rar_compress_normal.rar.uu](https://github.com/libarchive/libarchive/blob/v3.8.1/libarchive/test/test_read_format_rar_compress_normal.rar.uu) | Clear RAR4, method m3, including a link and directories |
+| `test_read_format_rar5_multiple_files_solid.rar` | [test_read_format_rar5_multiple_files_solid.rar.uu](https://github.com/libarchive/libarchive/blob/v3.8.1/libarchive/test/test_read_format_rar5_multiple_files_solid.rar.uu) | Four RAR5 members in one solid sequence |

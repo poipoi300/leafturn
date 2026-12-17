@@ -114,7 +114,7 @@ fn page(mount: &Arc<Mount>, index: usize, device: Device) -> DecodeJob {
             quality: Quality::Preview,
         },
         work: Work {
-            data: Arc::new(move |_| {
+            data: Arc::new(move |_, _| {
                 read.read();
                 Ok(DecodeOutput {
                     page: picture(index, 24, 32),
@@ -400,7 +400,7 @@ fn a_page_pinned_for_the_reader_still_names_the_guard_of_its_tiles() {
     let mount = Mount::answering();
     let mut job = page(&mount, 0, MOUNT);
     let read = Arc::clone(&mount);
-    job.work.data = Arc::new(move |_| {
+    job.work.data = Arc::new(move |_, _| {
         Ok(DecodeOutput {
             page: LoadedPage {
                 animation: None,

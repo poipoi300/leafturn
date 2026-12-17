@@ -2450,7 +2450,7 @@ impl ScheduledBook for ScheduledTestBook {
                 quality,
             },
             work: Work {
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, _| {
                     requests.lock().unwrap().push((index, quality));
                     if let Some((required, attempts)) = &preview_credit {
                         attempts.lock().unwrap().push((index, urgency, input));
@@ -4491,7 +4491,7 @@ impl ScheduledBook for TiledBook {
                 quality,
             },
             work: Work {
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, _| {
                     Ok(DecodeOutput {
                         page: LoadedPage {
                             animation: None,
@@ -5460,6 +5460,68 @@ mod loading_placeholder {
         app.advance_clock(GRACE * 4);
         assert_eq!(appearances(&held.window), 0);
         assert!(!shown(&held.window));
+    }
+
+    #[test]
+    fn only_current_solid_seek_progress_uses_the_short_delay_over_retained_pixels() {
+        let mut app = TestApp::new();
+        let mut held = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook::default(),
+            false,
+        );
+        let sample = lt_format_api::MemberProgress {
+            packed: 3,
+            total: 4,
+        };
+        held.window.update(|view, _, cx| {
+            view.loading = true;
+            view.intent = 2;
+            view.report_archive_progress(1, sample, cx);
+        });
+        assert!(!timer(&held.window));
+        held.window.update(|view, _, cx| {
+            view.report_archive_progress(2, sample, cx);
+            view.finish_archive_progress(2, cx);
+        });
+        app.advance_clock(Duration::from_millis(100));
+        assert!(!shown(&held.window) && !timer(&held.window));
+
+        held.window
+            .update(|view, _, cx| view.report_archive_progress(2, sample, cx));
+        app.advance_clock(Duration::from_millis(99));
+        assert!(!shown(&held.window));
+        app.advance_clock(Duration::from_millis(1));
+        held.window.read(|view, _| {
+            assert_eq!(indices(view), [0]);
+            assert_eq!(view.placeholder_text(), Some("Loading archive page…"));
+            assert_eq!(view.archive_progress, Some(75));
+        });
+
+        held.window.update(|view, _, cx| {
+            view.finish_archive_progress(1, cx);
+            assert_eq!(view.archive_progress, Some(75));
+            view.finish_archive_progress(2, cx);
+            view.loading = false;
+            view.sync_placeholder(cx);
+            view.report_archive_progress(2, sample, cx);
+        });
+        assert!(!shown(&held.window) && !timer(&held.window));
+
+        held.window.update(|view, _, cx| {
+            view.strip.enabled = true;
+            view.report_archive_progress(2, sample, cx);
+            assert_eq!(view.archive_progress, Some(75));
+            view.finish_archive_progress(2, cx);
+            view.strip.enabled = false;
+            view.show_loading = false;
+            view.loading = true;
+            view.intent = 3;
+            view.report_archive_progress(3, sample, cx);
+        });
+        app.advance_clock(Duration::from_millis(250));
+        assert!(!shown(&held.window) && !timer(&held.window));
     }
 
     #[test]
@@ -6723,7 +6785,7 @@ mod auto_canvas {
                     quality,
                 },
                 work: Work {
-                    data: Arc::new(move |_| {
+                    data: Arc::new(move |_, _| {
                         requests.lock().unwrap().push((index, quality));
                         Ok(DecodeOutput {
                             page: LoadedPage {

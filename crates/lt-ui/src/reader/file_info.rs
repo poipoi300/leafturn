@@ -625,7 +625,7 @@ mod tests {
                         quality,
                     },
                     work: Work {
-                        data: Arc::new(move |_| {
+                        data: Arc::new(move |_, _| {
                             Ok(DecodeOutput {
                                 page: page.clone(),
                                 bytes: 0,

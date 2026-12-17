@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::document::{OutlinePage, PageGeometry, PageView};
+use crate::provider::MemberProgress;
 use crate::scene::SceneBounds;
 use crate::types::{
     DecodeRequest, Description, FrameShape, ListPage, ProbeResult, ProviderError, ProviderInfo,
@@ -130,6 +131,34 @@ pub enum HostMessage {
         /// Whether the host had already granted `uri`.
         ok: bool,
     },
+    /// Member read which may produce checkpoints before its terminal reply.
+    ReadMemberWith {
+        /// Target session.
+        session: u32,
+        /// Token from the listing.
+        token: u64,
+        /// Maximum bytes the worker may write.
+        max_bytes: u32,
+    },
+}
+
+// A NUL cannot appear in a source filename. A legacy archive provider sees
+// an empty head and answers NOT_MINE using the existing Probe encoding.
+const MEMBER_CHECKPOINT_PROBE: &str = "\0lt:format member checkpoints";
+
+/// Negotiates the optional member-read extension after the ordinary hello.
+#[must_use]
+pub fn member_checkpoint_probe() -> HostMessage {
+    HostMessage::Probe {
+        head: Vec::new(),
+        name_hint: Some(MEMBER_CHECKPOINT_PROBE.to_owned()),
+    }
+}
+
+/// Whether this is the reserved native handshake probe.
+#[must_use]
+pub fn is_member_checkpoint_probe(head: &[u8], name_hint: Option<&str>) -> bool {
+    head.is_empty() && name_hint == Some(MEMBER_CHECKPOINT_PROBE)
 }
 
 /// What the worker achieved when asked to confine itself.
@@ -192,6 +221,10 @@ pub enum WorkerMessage {
     },
     /// Bounds of the scene opened on this worker.
     SceneMeta(SceneBounds),
+    /// Positive answer to the reserved native extension probe.
+    MemberCheckpoints,
+    /// Progress during `ReadMemberWith`. The host answers with `SinkReply`.
+    MemberCheckpoint(MemberProgress),
 }
 
 /// Protocol failures. Any of these ends the connection.
@@ -366,6 +399,29 @@ mod tests {
         let meta = WorkerMessage::SceneMeta(SceneBounds::default());
         assert_eq!(encode(&meta).unwrap()[HEADER_BYTES], 13);
         round_trip(&meta);
+    }
+
+    #[test]
+    fn archive_checkpoint_messages_extend_the_legacy_member_exchange() {
+        let legacy = HostMessage::ReadMember {
+            session: 1,
+            token: 2,
+            max_bytes: 3,
+        };
+        assert_eq!(&encode(&legacy).unwrap()[HEADER_BYTES..], &[9, 1, 2, 3]);
+        let probe = member_checkpoint_probe();
+        assert_eq!(encode(&probe).unwrap()[HEADER_BYTES], 1);
+        round_trip(&probe);
+        round_trip(&HostMessage::ReadMemberWith {
+            session: 1,
+            token: 2,
+            max_bytes: 3,
+        });
+        round_trip(&WorkerMessage::MemberCheckpoints);
+        round_trip(&WorkerMessage::MemberCheckpoint(MemberProgress {
+            packed: 4096,
+            total: 8192,
+        }));
     }
 
     #[test]

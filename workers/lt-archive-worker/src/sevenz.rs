@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use lt_format_api::{
     AccessClass, ByteSource, DecodeRequest, Description, Entry, EntryKind, FormatProvider,
-    FrameSink, Limit, ListPage, MediaClass, ProbeResult, ProviderError, ProviderInfo, ReadError,
-    Session, SourceReader,
+    FrameSink, Limit, ListPage, MediaClass, MemberCheckpoint, MemberProgress, ProbeResult,
+    ProviderError, ProviderInfo, ReadError, Session, SourceReader,
 };
 use sevenz_rust2::{Archive, Block, BlockDecoder, EncoderMethod, Error, Password};
 
@@ -63,6 +63,10 @@ impl Default for SevenzProvider {
 impl FormatProvider for SevenzProvider {
     fn info(&self) -> &ProviderInfo {
         &self.0
+    }
+
+    fn member_checkpoints(&self) -> bool {
+        true
     }
 
     fn probe(&mut self, head: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
@@ -254,7 +258,17 @@ impl Session for SevenzSession {
     }
 
     fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
-        let result = self.read_indexed_member(token, max_bytes);
+        self.read_member_with(token, max_bytes, &mut |_| Ok(()))
+    }
+
+    fn read_member_with(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        checkpoint: &mut MemberCheckpoint<'_>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let result = checkpoint(MemberProgress::default())
+            .and_then(|()| self.read_indexed_member(token, max_bytes, checkpoint));
         if result.is_err() {
             self.cursor = None;
         }
@@ -267,6 +281,7 @@ impl SevenzSession {
         &mut self,
         token: u64,
         max_bytes: u32,
+        checkpoint: &mut MemberCheckpoint<'_>,
     ) -> Result<Vec<u8>, ProviderError> {
         let index = usize::try_from(token).map_err(|_| unknown_member())?;
         let file = self
@@ -294,8 +309,10 @@ impl SevenzSession {
         } else {
             (MAX_BLOCK_WORK_BYTES, MAX_MEMBER_READ_BYTES)
         };
-        self.read_block_member(block, index, size, work_bytes, read_bytes)
+        self.read_block_member_with(block, index, size, work_bytes, read_bytes, checkpoint)
     }
+
+    #[cfg(test)]
     fn read_block_member(
         &mut self,
         block: usize,
@@ -303,6 +320,18 @@ impl SevenzSession {
         size: usize,
         work_bytes: u64,
         read_bytes: u64,
+    ) -> Result<Vec<u8>, ProviderError> {
+        self.read_block_member_with(block, index, size, work_bytes, read_bytes, &mut |_| Ok(()))
+    }
+
+    fn read_block_member_with(
+        &mut self,
+        block: usize,
+        index: usize,
+        size: usize,
+        work_bytes: u64,
+        read_bytes: u64,
+        checkpoint: &mut MemberCheckpoint<'_>,
     ) -> Result<Vec<u8>, ProviderError> {
         let cursor = self.cursor.take();
         let folder = &self.archive.blocks[block];
@@ -321,7 +350,7 @@ impl SevenzSession {
             };
             #[cfg(test)]
             let before = cursor.remaining();
-            let output = cursor.read_member(&self.archive, index, size)?;
+            let output = cursor.read_member(&self.archive, index, size, checkpoint)?;
             #[cfg(test)]
             {
                 self.decoded_for_tests += before - cursor.remaining();
@@ -492,6 +521,12 @@ fn map_error(error: Error) -> ProviderError {
         }
         Error::MaxMemLimited { .. } => ProviderError::LimitExceeded(Limit::Memory),
         Error::Io(io, _) | Error::FileOpen(io, _) => {
+            if let Some(error) = io
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<ProviderError>())
+            {
+                return error.clone();
+            }
             if let Some(error) = source_error(&io) {
                 return error.clone().into();
             }

@@ -2,18 +2,26 @@
 #![cfg(target_os = "linux")]
 
 use std::{
+    fs::File,
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use lt_format_api::{AccessClass, EntryKind, FormatProvider, Limit, ProbeResult, ProviderError};
 use lt_format_host::{
-    book::{Book, MEMBER_BYTES},
+    book::{Book, BookError, DecodeBudget, DecodeQuality, MEMBER_BYTES, ZipOptions},
     registry::{Executor, Registration, Registry},
     source::FileSource,
     worker::{WorkerProvider, WorkerSpec},
 };
 use lt_png::PngProvider;
+use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -25,7 +33,183 @@ fn worker() -> WorkerProvider {
     let mut spec = WorkerSpec::new(env!("CARGO_BIN_EXE_lt-archive-worker").into());
     spec.args.push("--7z".into());
     spec.arena_bytes = u64::from(MEMBER_BYTES);
+    spec.archive_checkpoints = true;
     WorkerProvider::start(spec).expect("confined 7z worker starts")
+}
+
+#[test]
+fn a_worker_without_member_checkpoints_keeps_ordinary_reads() {
+    let mut spec = WorkerSpec::new(env!("CARGO_BIN_EXE_lt-archive-worker").into());
+    spec.archive_checkpoints = true;
+    let mut worker = WorkerProvider::start(spec).expect("legacy RAR capability response is valid");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbr");
+    let mut session = worker
+        .open(Box::new(FileSource::open(&path).unwrap()))
+        .unwrap();
+    let mut samples = Vec::new();
+    let bytes = session
+        .read_member_with(0, 8192, &mut |sample| {
+            samples.push(sample);
+            Ok(())
+        })
+        .unwrap();
+    assert!(bytes.starts_with(b"\x89PNG"));
+    assert!(!samples.is_empty() && samples.iter().all(|sample| sample.total == 0));
+    assert_eq!(worker.stats().failures, 0);
+}
+
+#[test]
+fn the_confined_worker_cancels_with_packed_input_still_buffered() {
+    let mut worker = worker();
+    let pid = worker.pid().unwrap();
+    let source = FileSource::open(&fixture("cursor-cancel.7z")).unwrap();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    let mut started = None;
+    let result = session.read_member_with(1, 2, &mut |progress| {
+        if progress.packed == 0 {
+            return Ok(());
+        }
+        assert_eq!((progress.packed, progress.total), (99, 99));
+        started = Some(Instant::now());
+        Err(ProviderError::Cancelled)
+    });
+    assert_eq!(result, Err(ProviderError::Cancelled));
+    eprintln!(
+        "confined buffered seek acknowledged in {:?}",
+        started.unwrap().elapsed()
+    );
+    assert_eq!(worker.stats().member_cancellations, 1);
+    assert_eq!(session.read_member(1, 2).unwrap(), b"BC");
+    assert_eq!(worker.pid(), Some(pid));
+    assert_eq!(worker.stats().failures, 0);
+}
+
+#[test]
+fn direct_and_nested_pages_cancel_the_confined_member_read() {
+    assert_reader_cancellation(&fixture("solid.cb7"), None);
+}
+
+#[test]
+#[ignore = "requires a generated CB7 with two images and a long solid predecessor"]
+fn cancels_between_confined_checkpoints_in_direct_and_nested_pages() {
+    let path = std::env::var_os("LEAFTURN_LONG_SOLID_CB7").expect("LEAFTURN_LONG_SOLID_CB7");
+    assert_reader_cancellation(Path::new(&path), Some(Duration::from_millis(15)));
+}
+
+fn assert_reader_cancellation(path: &Path, delay: Option<Duration>) {
+    fn stills() -> Registry {
+        let mut stills = Registry::default();
+        stills
+            .register(Registration {
+                provider: Box::new(PngProvider::default()),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+        stills
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("nested.cbz");
+    let mut zip = ZipBuilder::new(File::create(&nested).unwrap());
+    zip.add(
+        MemberSpec::stored(b"chapter.cb7"),
+        &std::fs::read(path).unwrap(),
+    )
+    .unwrap();
+    zip.finish(b"", Zip64::Auto).unwrap();
+
+    let worker = worker();
+    let pid = worker.pid().unwrap();
+    let mut archives = Registry::default();
+    archives
+        .register(Registration {
+            provider: Box::new(worker.clone()),
+            executor: Executor::Worker,
+            priority: 0,
+        })
+        .unwrap();
+    archives.register_zip(&ZipOptions::default()).unwrap();
+
+    for (test, path) in [path, nested.as_path()].into_iter().enumerate() {
+        let book = Book::open(path, &mut archives, stills()).unwrap();
+        let page = book.page_decode(book.order().request(1).unwrap()).unwrap();
+        let spool_files = book.spool_file_count();
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut sent = None;
+        let (result, finished) = std::thread::scope(|scope| {
+            let (start, received) = mpsc::sync_channel(1);
+            let mut start = Some(start);
+            let mut samples = 0;
+            let canceller = delay.map(|delay| {
+                let flag = Arc::clone(&flag);
+                scope.spawn(move || {
+                    received.recv().ok()?;
+                    std::thread::sleep(delay);
+                    let sent = Instant::now();
+                    flag.store(true, Ordering::Release);
+                    Some(sent)
+                })
+            });
+            let result = page.decode_with_member_progress(
+                &mut stills(),
+                DecodeQuality::Preview,
+                DecodeBudget::default(),
+                Arc::clone(&flag),
+                |progress| {
+                    if progress.is_some_and(|sample| sample.packed != 0) {
+                        if delay.is_some() {
+                            samples += 1;
+                            // The second sample proves the worker continued past the first.
+                            if samples == 2
+                                && let Some(start) = start.take()
+                            {
+                                start.send(()).unwrap();
+                            }
+                        } else {
+                            sent = Some(Instant::now());
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
+                },
+            );
+            let finished = Instant::now();
+            drop(start);
+            if let Some(canceller) = canceller {
+                sent = canceller.join().unwrap();
+            }
+            (result, finished)
+        });
+        assert!(matches!(
+            result,
+            Err(BookError::Provider(ProviderError::Cancelled))
+        ));
+        let elapsed = finished.checked_duration_since(sent.unwrap()).unwrap();
+        eprintln!(
+            "{}: worker acknowledged reader cancel in {elapsed:?}",
+            path.display()
+        );
+        assert!(elapsed <= Duration::from_millis(50), "{elapsed:?}");
+        assert_eq!(
+            worker.stats().member_cancellations,
+            u32::try_from(test + 1).unwrap()
+        );
+        assert_eq!(book.spool_file_count(), spool_files);
+        let frame = page
+            .decode(
+                &mut stills(),
+                DecodeQuality::Preview,
+                DecodeBudget::default(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap()
+            .frame;
+        if delay.is_none() {
+            assert_eq!((frame.shape.width, frame.shape.height), (41, 19));
+        }
+        assert_eq!(worker.pid(), Some(pid));
+    }
+    assert_eq!(worker.stats().failures, 0);
 }
 
 #[test]

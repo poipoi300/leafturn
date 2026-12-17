@@ -170,7 +170,9 @@ fn serve(channel: &Channel) -> Result<(), WireError> {
             HostMessage::Grant { .. } => {
                 return Err(WireError::Protocol("grant outside a buffer request"));
             }
-            HostMessage::Hello { .. } | HostMessage::SinkReply(_) => {
+            HostMessage::Hello { .. }
+            | HostMessage::SinkReply(_)
+            | HostMessage::ReadMemberWith { .. } => {
                 return Err(WireError::Protocol("unexpected host message"));
             }
         }

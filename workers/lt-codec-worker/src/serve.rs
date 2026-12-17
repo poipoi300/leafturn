@@ -16,16 +16,20 @@ use std::os::windows::{
     io::{AsHandle, FromRawHandle, OwnedHandle},
 };
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use lt_format_api::transport::Channel;
 #[cfg(windows)]
 use lt_format_api::transport::{OutputArena, WORKER_BOOTSTRAP_ENV};
-use lt_format_api::wire::{Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage};
+use lt_format_api::wire::{
+    Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage,
+    is_member_checkpoint_probe,
+};
 #[cfg(unix)]
 use lt_format_api::wire::{WORKER_FD, WORKER_FD_ENV};
 use lt_format_api::{
-    ByteSource, FormatProvider, FrameShape, FrameSink, Limit, MAX_READ_BYTES, ProviderError,
-    ReadError, Session,
+    ByteSource, FormatProvider, FrameShape, FrameSink, Limit, MAX_READ_BYTES, MemberCheckpoint,
+    MemberProgress, ProviderError, ReadError, Session,
 };
 #[cfg(unix)]
 use memmap2::MmapMut as OutputArena;
@@ -319,6 +323,7 @@ fn serve_calls(
     arena: &mut dyn ArenaOutput,
 ) -> Result<(), WireError> {
     let mut sessions: HashMap<u32, Box<dyn Session>> = HashMap::new();
+    let mut member_checkpoints = false;
     loop {
         let (message, mut fds) = match channel.recv::<HostMessage>(None) {
             Ok(received) => received,
@@ -331,6 +336,13 @@ fn serve_calls(
             ));
         }
         let reply = match message {
+            HostMessage::Probe { head, name_hint }
+                if provider.member_checkpoints()
+                    && is_member_checkpoint_probe(&head, name_hint.as_deref()) =>
+            {
+                member_checkpoints = true;
+                WorkerMessage::MemberCheckpoints
+            }
             HostMessage::Probe { head, name_hint } => {
                 WorkerMessage::Probed(provider.probe(&head, name_hint.as_deref()))
             }
@@ -401,20 +413,49 @@ fn serve_calls(
                 token,
                 max_bytes,
             } => {
-                let result = lookup(&mut sessions, session).and_then(|session| {
-                    if max_bytes as usize > arena.len() {
-                        return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+                let result = lookup(&mut sessions, session)
+                    .and_then(|session| read_member(&mut **session, token, max_bytes, arena, None));
+                WorkerMessage::MemberRead(result)
+            }
+            HostMessage::ReadMemberWith {
+                session,
+                token,
+                max_bytes,
+            } => {
+                if !member_checkpoints {
+                    return Err(WireError::Protocol(
+                        "member checkpoints were not negotiated",
+                    ));
+                }
+                let mut broken = None;
+                let mut last = None;
+                let mut reported_data = false;
+                let mut checkpoint = |progress: MemberProgress| {
+                    let first_data = progress.packed != 0 && !reported_data;
+                    if !first_data
+                        && last.is_some_and(|at: Instant| at.elapsed() < CHECKPOINT_INTERVAL)
+                    {
+                        return Ok(());
                     }
-                    let bytes = session.read_member(token, max_bytes)?;
-                    let count = u32::try_from(bytes.len())
-                        .ok()
-                        .filter(|&count| count <= max_bytes)
-                        .ok_or_else(|| {
-                            ProviderError::OutputRejected("member exceeded requested size".into())
-                        })?;
-                    arena.put(0, &bytes);
-                    Ok(count)
+                    last = Some(Instant::now());
+                    reported_data |= first_data;
+                    member_checkpoint(channel, progress).map_err(|error| {
+                        broken = Some(error);
+                        ProviderError::WorkerGone
+                    })?
+                };
+                let result = lookup(&mut sessions, session).and_then(|session| {
+                    read_member(
+                        &mut **session,
+                        token,
+                        max_bytes,
+                        arena,
+                        Some(&mut checkpoint),
+                    )
                 });
+                if let Some(error) = broken {
+                    return Err(error);
+                }
                 WorkerMessage::MemberRead(result)
             }
             HostMessage::Close { session } => {
@@ -430,6 +471,41 @@ fn serve_calls(
         };
         channel.send(&reply, &[])?;
     }
+}
+
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(10);
+
+fn member_checkpoint(
+    channel: &Channel,
+    progress: MemberProgress,
+) -> Result<Result<(), ProviderError>, WireError> {
+    channel.send(&WorkerMessage::MemberCheckpoint(progress), &[])?;
+    match channel.recv::<HostMessage>(None)? {
+        (HostMessage::SinkReply(result), attachments) if attachments.is_empty() => Ok(result),
+        _ => Err(WireError::Protocol("expected member checkpoint reply")),
+    }
+}
+
+fn read_member(
+    session: &mut dyn Session,
+    token: u64,
+    max_bytes: u32,
+    arena: &mut dyn ArenaOutput,
+    checkpoint: Option<&mut MemberCheckpoint<'_>>,
+) -> Result<u32, ProviderError> {
+    if max_bytes as usize > arena.len() {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+    }
+    let bytes = match checkpoint {
+        Some(checkpoint) => session.read_member_with(token, max_bytes, checkpoint)?,
+        None => session.read_member(token, max_bytes)?,
+    };
+    let count = u32::try_from(bytes.len())
+        .ok()
+        .filter(|&count| count <= max_bytes)
+        .ok_or_else(|| ProviderError::OutputRejected("member exceeded requested size".into()))?;
+    arena.put(0, &bytes);
+    Ok(count)
 }
 
 fn lookup(
