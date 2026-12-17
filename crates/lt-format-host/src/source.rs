@@ -72,9 +72,42 @@ pub struct FileSource {
     refused: Mutex<Vec<HeldMember>>,
 }
 
-/// A refused member and its place in the range pool.
+/// Central-directory identity of a held ZIP member.
+///
+/// Keying only by local header offset would let two central-directory entries
+/// aliasing the same offset (with different flags, methods, sizes, CRCs or
+/// names) reuse held bytes and skip validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldMemberKey {
+    pub(crate) header_offset: u64,
+    pub(crate) flags: u16,
+    pub(crate) method: u16,
+    pub(crate) crc32: u32,
+    pub(crate) compressed_size: u64,
+    pub(crate) uncompressed_size: u64,
+    pub(crate) raw_name: Arc<[u8]>,
+    pub(crate) local_name_verified: bool,
+}
+
+impl HeldMemberKey {
+    fn same_entry(&self, other: &Self) -> bool {
+        self.header_offset == other.header_offset
+            && self.flags == other.flags
+            && self.method == other.method
+            && self.crc32 == other.crc32
+            && self.compressed_size == other.compressed_size
+            && self.uncompressed_size == other.uncompressed_size
+            && self.raw_name == other.raw_name
+    }
+
+    fn satisfies(&self, need: &Self) -> bool {
+        self.same_entry(need) && (self.local_name_verified || !need.local_name_verified)
+    }
+}
+
+/// A refused member, named by its central-directory identity, and its place in the range pool.
 struct HeldMember {
-    slot: usize,
+    key: HeldMemberKey,
     bytes: Arc<[u8]>,
     _lease: lt_source::RangeLease,
 }
@@ -164,10 +197,10 @@ impl FileSource {
         self.remote_read
     }
 
-    /// Takes the member held for `slot`, if one is.
-    pub(crate) fn take_refused(&self, slot: usize) -> Option<Arc<[u8]>> {
+    /// Takes the member held for `key`, if one satisfies its validation contract.
+    pub(crate) fn take_refused(&self, key: &HeldMemberKey) -> Option<Arc<[u8]>> {
         let mut held = self.refused.lock().expect("refused member lock");
-        let at = held.iter().position(|member| member.slot == slot)?;
+        let at = held.iter().position(|member| member.key.satisfies(key))?;
         Some(held.remove(at).bytes)
     }
 
@@ -176,17 +209,22 @@ impl FileSource {
     /// fetched again; they are leased from the process-wide range pool, so
     /// all books together hold at most [`lt_source::RANGE_POOL_BYTES`], and
     /// a member the pool cannot spare is simply fetched again.
-    pub(crate) fn keep_refused(&self, slot: usize, bytes: Arc<[u8]>) {
-        self.keep_refused_in(&lt_source::RANGE_POOL, slot, bytes);
+    pub(crate) fn keep_refused(&self, key: HeldMemberKey, bytes: Arc<[u8]>) {
+        self.keep_refused_in(&lt_source::RANGE_POOL, key, bytes);
     }
 
-    fn keep_refused_in(&self, pool: &'static lt_source::RangePool, slot: usize, bytes: Arc<[u8]>) {
+    fn keep_refused_in(
+        &self,
+        pool: &'static lt_source::RangePool,
+        key: HeldMemberKey,
+        bytes: Arc<[u8]>,
+    ) {
         if bytes.len() > pool.capacity() {
             // No amount of rotation would make room; keep what is held.
             return;
         }
         let mut held = self.refused.lock().expect("refused member lock");
-        held.retain(|member| member.slot != slot);
+        held.retain(|member| member.key != key);
         // The book's own older members make room first: it may rotate its
         // oldest out for its newest, and never be pinned by them.
         while held.len() >= HELD_MEMBERS {
@@ -202,7 +240,7 @@ impl FileSource {
             }
         };
         held.push(HeldMember {
-            slot,
+            key,
             bytes,
             _lease: lease,
         });
@@ -468,18 +506,28 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let source = FileSource::open(file.path()).unwrap();
         let member = |byte: u8, len: usize| -> Arc<[u8]> { vec![byte; len].into() };
+        let key = |header_offset: u64| HeldMemberKey {
+            header_offset,
+            flags: 0,
+            method: 0,
+            crc32: 0,
+            compressed_size: 10,
+            uncompressed_size: 10,
+            raw_name: Arc::from(b"p.png".as_slice()),
+            local_name_verified: false,
+        };
         for slot in 0..4 {
-            source.keep_refused_in(pool, slot, member(1, 10));
+            source.keep_refused_in(pool, key(slot), member(1, 10));
         }
         assert_eq!(pool.used(), 40);
         // Four are held and the pool is full: the newest still gets in.
-        source.keep_refused_in(pool, 9, member(9, 10));
-        assert!(source.take_refused(0).is_none(), "the oldest went");
-        assert_eq!(source.take_refused(9).unwrap()[0], 9);
+        source.keep_refused_in(pool, key(9), member(9, 10));
+        assert!(source.take_refused(&key(0)).is_none(), "the oldest went");
+        assert_eq!(source.take_refused(&key(9)).unwrap()[0], 9);
         // Taking returns the lease; a member larger than the pool is not kept.
-        source.keep_refused_in(pool, 10, member(2, 41));
-        assert!(source.take_refused(10).is_none());
+        source.keep_refused_in(pool, key(10), member(2, 41));
+        assert!(source.take_refused(&key(10)).is_none());
         assert_eq!(pool.used(), 30, "an oversized member evicts nothing");
-        assert!(source.take_refused(1).is_some() && source.take_refused(3).is_some());
+        assert!(source.take_refused(&key(1)).is_some() && source.take_refused(&key(3)).is_some());
     }
 }
