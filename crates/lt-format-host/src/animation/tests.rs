@@ -658,3 +658,81 @@ fn toggling_a_played_out_animation_plays_it_again() {
     assert_eq!(timeline.playback(), Playback::Paused);
     assert_eq!(timeline.next_change(ms(600)), None);
 }
+
+fn png_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+    // The hint reads lengths and kinds only, so the CRC can be zero.
+    [&length[..], kind, payload, &[0; 4]].concat()
+}
+
+#[test]
+fn the_first_bytes_show_which_sources_animate() {
+    let png = b"\x89PNG\r\n\x1a\n";
+    let ihdr = png_chunk(b"IHDR", &[0; 13]);
+    let text = png_chunk(b"tEXt", b"comment\0hello");
+    let actl = png_chunk(b"acTL", &[0; 8]);
+    let idat = png_chunk(b"IDAT", &[0; 4]);
+    let apng = [&png[..], &ihdr, &text, &actl, &idat].concat();
+    assert_eq!(Container::animated(&apng), Some(Container::Png));
+    // acTL after IDAT is not an APNG, and a head cut inside a chunk says nothing.
+    let late = [&png[..], &ihdr, &idat, &actl].concat();
+    assert_eq!(Container::animated(&late), None);
+    assert_eq!(Container::animated(&apng[..30]), None);
+    // A chunk length that would overflow the offset ends the walk.
+    let huge = [&png[..], &[0xff; 4], b"tEXt"].concat();
+    assert_eq!(Container::animated(&huge), None);
+
+    let vp8x = |flags: u8| {
+        let mut head = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        head.extend([flags, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        head
+    };
+    assert_eq!(Container::animated(&vp8x(0x02)), Some(Container::Webp));
+    assert_eq!(Container::animated(&vp8x(0x10)), None);
+    assert_eq!(Container::animated(b"RIFF\0\0\0\0WEBPVP8L"), None);
+
+    // GIF: a header, a 2-entry global table, then blocks.
+    let gif = |blocks: &[u8]| {
+        let mut head = b"GIF89a\x04\0\x02\0\x80\0\0".to_vec();
+        head.extend([0; 6]);
+        head.extend(blocks);
+        head
+    };
+    let netscape = [&[0x21, 0xff, 11][..], b"NETSCAPE2.0", &[3, 1, 0, 0, 0]].concat();
+    assert_eq!(Container::animated(&gif(&netscape)), Some(Container::Gif));
+    let image = [0x2c, 0, 0, 0, 0, 4, 0, 2, 0, 0, 2, 1, 0, 0];
+    let comment = [0x21, 0xfe, 2, b'h', b'i', 0];
+    let two = [&comment[..], &image, &image].concat();
+    assert_eq!(Container::animated(&gif(&two)), Some(Container::Gif));
+    let one = [&image[..], &[0x3b]].concat();
+    assert_eq!(Container::animated(&gif(&one)), None);
+    // A head that stops inside the first image cannot tell.
+    assert_eq!(Container::animated(&gif(&image[..12])), None);
+    assert_eq!(Container::animated(b"GIF89a\x04\0"), None);
+    assert_eq!(Container::animated(b"\xff\xd8\xff\xe0"), None);
+}
+
+#[test]
+fn residency_within_an_allowance_falls_back_to_a_ring_then_to_none() {
+    let mib = 1 << 20;
+    assert_eq!(Residency::plan(64, mib), Residency::Indexed);
+    assert_eq!(Residency::plan(65, mib), Residency::Ring);
+    assert_eq!(
+        Residency::plan_within(10, mib, 10 * mib),
+        Some(Residency::Indexed)
+    );
+    assert_eq!(
+        Residency::plan_within(10, mib, 10 * mib - 1),
+        Some(Residency::Ring)
+    );
+    assert_eq!(
+        Residency::plan_within(10, mib, 3 * mib),
+        Some(Residency::Ring)
+    );
+    assert_eq!(Residency::plan_within(10, mib, 3 * mib - 1), None);
+    // The indexed cap holds whatever the allowance.
+    assert_eq!(
+        Residency::plan_within(64, 2 * mib, u64::MAX),
+        Some(Residency::Ring)
+    );
+}

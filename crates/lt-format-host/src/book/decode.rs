@@ -12,7 +12,7 @@ use lt_provider_zip::ZipIndex;
 
 use super::solid_spool::SolidSpool;
 use super::*;
-use crate::{registry::Candidate, source::MemorySource, still::StillPolicy};
+use crate::{animation::Container, registry::Candidate, source::MemorySource, still::StillPolicy};
 
 /// Positionally addressed local stills may exceed the archive expansion cap.
 pub const LOCAL_STILL_BYTES: u64 = 8 << 30;
@@ -28,6 +28,9 @@ pub enum DecodeQuality {
     Preview,
     /// Native pixels, subject to the reader's source size policy.
     Detail,
+    /// Vector render at the requested longest edge, capped by the host's edge
+    /// and frame-byte limits. Non-vector pages decode at [`Self::Detail`].
+    Scaled(u32),
 }
 
 /// Input credit for the admitted job, evaluated after a bounded signature
@@ -337,8 +340,8 @@ impl PageDecode {
         cancelled: Arc<AtomicBool>,
     ) -> Result<DecodedPage, BookError> {
         let policy = stills.still_policy.clone();
-        self.with_still(stills, budget, &cancelled, |candidate, still| {
-            decode_image(candidate, still, &policy, quality, budget, &cancelled)
+        self.with_still(stills, budget, &cancelled, |opened, mut still| {
+            decode_image(opened, &mut *still, &policy, quality, budget, &cancelled)
         })
     }
 
@@ -357,9 +360,11 @@ impl PageDecode {
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Frame, BookError> {
-        self.with_still(stills, budget, cancelled, |candidate, still| {
+        self.with_still(stills, budget, cancelled, |opened, mut still| {
             let description = still.describe()?.checked()?;
-            if RegionDecode::describe(candidate, still, &description).as_ref() != Some(descriptor) {
+            if RegionDecode::describe(&opened.candidate, &*still, &description).as_ref()
+                != Some(descriptor)
+            {
                 return Err(BookError::Changed);
             }
             check_workspace(descriptor.limits.workspace, budget)?;
@@ -383,12 +388,47 @@ impl PageDecode {
         })
     }
 
+    /// Opens the page as an animation for playback: frames then decode in
+    /// turn from the one session and its canvas, so frame `n + 1` costs one
+    /// frame after frame `n`. The session holds the page's source, or the
+    /// archive member read into memory, until it is dropped; `cancelled`
+    /// stops its reads.
+    ///
+    /// # Errors
+    ///
+    /// Source, cancellation, provider or budget failures, and
+    /// `Unsupported` when the page opens as anything but an animation of
+    /// two or more frames. A session whose working set passes the budget's
+    /// scratch is refused with [`BookError::ScratchRequired`].
+    pub fn open_animation(
+        &self,
+        animations: &mut Registry,
+        budget: DecodeBudget,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<AnimationSession, BookError> {
+        self.with_still(animations, budget, cancelled, |opened, mut session| {
+            if opened.candidate.probe.media != MediaClass::AnimatedRaster {
+                return Err(ProviderError::Unsupported.into());
+            }
+            let description = session.describe()?.checked()?;
+            if !description.is_animated() {
+                return Err(ProviderError::Unsupported.into());
+            }
+            check_workspace(description.peak_working_set, budget)?;
+            Ok(AnimationSession {
+                session,
+                description,
+                container: opened.container,
+            })
+        })
+    }
+
     fn with_still<T>(
         &self,
         stills: &mut Registry,
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
-        decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
+        decode: impl FnOnce(&Opened, Box<dyn Session>) -> Result<T, BookError>,
     ) -> Result<T, BookError> {
         check_cancel(cancelled)?;
         if self.size > u64::from(MEMBER_BYTES)
@@ -689,7 +729,7 @@ impl PageDecode {
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
         bytes: Arc<[u8]>,
-        decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
+        decode: impl FnOnce(&Opened, Box<dyn Session>) -> Result<T, BookError>,
     ) -> Result<T, BookError> {
         check_cancel(cancelled)?;
         let encoded = bytes.len() as u64;
@@ -710,9 +750,10 @@ impl PageDecode {
         cancelled: &Arc<AtomicBool>,
         encoded: u64,
         source: impl Fn() -> Box<dyn ByteSource>,
-        decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
+        decode: impl FnOnce(&Opened, Box<dyn Session>) -> Result<T, BookError>,
     ) -> Result<T, BookError> {
-        let (candidate, mut still) = stills.open_using(
+        let (mut container, mut animated) = (Container::Other, None);
+        let (candidate, still) = stills.open_using(
             Some(&self.name),
             || {
                 Box::new(CancelSource {
@@ -721,6 +762,7 @@ impl PageDecode {
                 })
             },
             |candidate, head, provider, source| {
+                (container, animated) = (Container::sniff(head), Container::animated(head));
                 if encoded > u64::from(MEMBER_BYTES) && !provider.supports_large_source(head) {
                     return Err(OpenAttempt::Terminal(
                         ProviderError::LimitExceeded(Limit::ReadBytes).into(),
@@ -736,8 +778,46 @@ impl PageDecode {
                 provider.open(source).map_err(OpenAttempt::Provider)
             },
         )?;
-        decode(&candidate, &mut *still)
+        decode(
+            &Opened {
+                candidate,
+                container,
+                animated,
+            },
+            still,
+        )
     }
+}
+
+/// A page opened for playback: its session, what the session describes,
+/// and the container its first bytes show.
+pub struct AnimationSession {
+    /// The provider's session, which decodes frames in turn.
+    pub session: Box<dyn Session>,
+    /// Its checked description: two or more frames, their timing and the
+    /// play count.
+    pub description: Description,
+    /// The container, for the settings that may forbid it.
+    pub container: Container,
+}
+
+impl std::fmt::Debug for AnimationSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AnimationSession")
+            .field("description", &self.description)
+            .field("container", &self.container)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The provider that opened a page, and what its first bytes show.
+struct Opened {
+    candidate: Candidate,
+    /// The container its signature shows.
+    container: Container,
+    /// The container, when the first bytes show it animates.
+    animated: Option<Container>,
 }
 
 pub(super) fn map_folder_open_error(error: std::io::Error) -> BookError {
@@ -759,7 +839,7 @@ fn check_workspace(scratch_bytes: u64, budget: DecodeBudget) -> Result<(), BookE
 }
 
 fn decode_image(
-    candidate: &Candidate,
+    opened: &Opened,
     still: &mut dyn Session,
     policy: &StillPolicy,
     quality: DecodeQuality,
@@ -777,8 +857,21 @@ fn decode_image(
     let maximum = policy.maximum_source_size;
     let detail_size = maximum.map_or(native, |size| crate::still::fitted_size(native, size));
     let preview = quality == DecodeQuality::Preview;
+    let vector_scaled = match quality {
+        DecodeQuality::Scaled(edge) if description.vector && description.modes.scaled => {
+            Some(clamp_vector_edge(
+                native,
+                edge,
+                u64::from(description.format.bytes_per_pixel()),
+                budget.frame.min(FRAME_BYTES),
+            ))
+        }
+        _ => None,
+    };
     let scaled = preview && native.0.max(native.1) > PREVIEW_EDGE && description.modes.scaled;
-    let target = if scaled {
+    let target = if let Some(edge) = vector_scaled {
+        DecodeTarget::Scaled(edge)
+    } else if scaled {
         DecodeTarget::Scaled(PREVIEW_EDGE)
     } else {
         DecodeTarget::Full
@@ -798,7 +891,7 @@ fn decode_image(
     let scratch_bytes = scratch(DecodeTarget::Full);
     check_workspace(scratch(target), budget)?;
     let regions = preview
-        .then(|| RegionDecode::describe(candidate, still, &description))
+        .then(|| RegionDecode::describe(&opened.candidate, still, &description))
         .flatten()
         .filter(|_| !description.modes.full || scratch_bytes > WORKING_BYTES);
     check_cancel(cancelled)?;
@@ -817,7 +910,8 @@ fn decode_image(
     still.decode(&request, &mut sink)?;
     check_cancel(cancelled)?;
     let mut frame = sink.frame.finish()?;
-    if (!preview || scaled)
+    if vector_scaled.is_none()
+        && (!preview || scaled)
         && let Some(maximum) = maximum
     {
         crate::still::fit_frame(&mut frame, maximum);
@@ -825,6 +919,9 @@ fn decode_image(
     if frame.pixels.len() as u64 > budget.frame {
         return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
     }
+    // A still provider decoded frame 0; whether the page plays is for the
+    // reader to find out by opening it as an animation.
+    let animation = opened.animated.map(|container| PageAnimation { container });
     let rotated = (5..=8).contains(&description.orientation);
     let mut pixel_aspect = 1.0;
     let (display_width, display_height) = if policy.use_pixel_aspect {
@@ -854,7 +951,40 @@ fn decode_image(
         display_size,
         scratch_bytes,
         regions,
+        animation,
+        vector: description.vector,
     })
+}
+
+/// Largest vector edge up to `requested` (and 16,384 px) whose rendered frame
+/// fits `max_bytes` at `bpp` bytes per pixel.
+pub(crate) fn clamp_vector_edge(
+    native: (u32, u32),
+    requested: u32,
+    bpp: u64,
+    max_bytes: u64,
+) -> u32 {
+    let fits = |edge: u32| {
+        let (w, h) = lt_format_api::vector_size(native.0, native.1, edge);
+        u64::from(w)
+            .saturating_mul(u64::from(h))
+            .saturating_mul(bpp)
+            <= max_bytes
+    };
+    let high = requested.clamp(1, 16_384);
+    if fits(high) {
+        return high;
+    }
+    let (mut lo, mut hi) = (1u32, high);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
 }
 
 pub(super) fn read_zip_fallback(

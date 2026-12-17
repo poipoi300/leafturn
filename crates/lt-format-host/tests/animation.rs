@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lt_format_api::{
-    Description, Disposal, FormatProvider as _, Frame as Decoded, MediaClass, PlayCount, Session,
+    Description, Disposal, FormatProvider as _, Frame as Decoded, MediaClass, PlayCount,
+    ProviderError, Session,
 };
 use lt_format_host::animation::{
     AnimationSettings, Clock as _, Container, ManualClock, Playback, Player, Residency,
@@ -198,4 +199,190 @@ fn a_long_animation_rings_and_releases_its_frames_on_navigation() {
     // Navigating away drops every resident frame.
     assert_eq!(player.release().len(), 3);
     assert_eq!(player.store().resident_bytes(), 0);
+}
+
+/// The reader's still registry, which shows frame 0 of an animation.
+fn stills() -> Registry {
+    let mut registry = Registry::default();
+    for provider in [
+        Box::new(ImageProvider::reader()) as Box<dyn lt_format_api::FormatProvider>,
+        Box::new(lt_png::PngProvider::reader()),
+    ] {
+        registry
+            .register(Registration {
+                provider,
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+    }
+    registry
+}
+
+#[test]
+fn a_book_page_shows_it_animates_and_opens_one_session_to_play() {
+    use std::sync::atomic::AtomicBool;
+
+    use lt_format_host::book::{Book, BookError, DecodeBudget, DecodeQuality, PageAnimation};
+
+    let folder = tempfile::tempdir().unwrap();
+    let pages = [
+        (
+            "1.gif",
+            fixtures::gif(4, 2, &frames(), Some(1)),
+            Some(Container::Gif),
+        ),
+        (
+            "2.png",
+            fixtures::apng(4, 2, &frames(), 2, None),
+            Some(Container::Png),
+        ),
+        (
+            "3.webp",
+            fixtures::webp(4, 2, &frames(), 2),
+            Some(Container::Webp),
+        ),
+        // One frame and no loop: a still, whichever provider reads it.
+        ("4.gif", fixtures::gif(4, 2, &frames()[..1], None), None),
+    ];
+    for (name, bytes, _) in &pages {
+        std::fs::write(folder.path().join(name), bytes).unwrap();
+    }
+    let book = Book::open(folder.path(), &mut Registry::default(), stills()).unwrap();
+    let expected = canvases(4, 2, &frames());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    for (index, (name, _, container)) in pages.iter().enumerate() {
+        let page = book
+            .page_decode(book.order().request(index).unwrap())
+            .unwrap();
+        assert_eq!(page.name(), *name);
+        let still = page
+            .decode(
+                &mut stills(),
+                DecodeQuality::Preview,
+                DecodeBudget::default(),
+                Arc::clone(&cancelled),
+            )
+            .unwrap();
+        assert_eq!(
+            still.animation,
+            container.map(|container| PageAnimation { container }),
+            "{name}"
+        );
+        assert!(!still.vector, "{name}");
+        let played = page
+            .open_animation(&mut registry(), DecodeBudget::default(), &cancelled)
+            .and_then(|mut opened| {
+                let description = &opened.description;
+                let frames = (0..description.frames.len())
+                    .map(|index| decode_frame(&mut *opened.session, description, index, 64 << 20))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((opened.container, frames))
+            });
+        match container {
+            Some(container) => {
+                let (sniffed, frames) = played.unwrap();
+                assert_eq!(sniffed, *container, "{name}");
+                let pixels: Vec<_> = frames.into_iter().map(|frame| frame.pixels).collect();
+                assert_eq!(pixels, expected, "{name}");
+            }
+            None => assert!(
+                matches!(played, Err(BookError::Provider(ProviderError::Unsupported))),
+                "{name}"
+            ),
+        }
+    }
+    // A session larger than the scratch it is lent is refused before it plays.
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let starved = DecodeBudget {
+        scratch: 0,
+        ..DecodeBudget::default()
+    };
+    let refused = page.open_animation(&mut registry(), starved, &cancelled);
+    assert!(
+        matches!(refused, Err(BookError::ScratchRequired(bytes)) if bytes > 0),
+        "{refused:?}"
+    );
+    // A cancelled page plays nothing.
+    let stopped = Arc::new(AtomicBool::new(true));
+    let cancel = page.open_animation(&mut registry(), DecodeBudget::default(), &stopped);
+    assert!(cancel.is_err());
+}
+
+#[test]
+fn a_vector_page_rerenders_sharply_at_larger_scale_and_keeps_intrinsic_size() {
+    use std::sync::atomic::AtomicBool;
+
+    use lt_format_host::book::{Book, DecodeBudget, DecodeQuality};
+
+    let folder = tempfile::tempdir().unwrap();
+    // Diagonal split: a zoomed raster re-renders cleanly at the requested edge.
+    let svg =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32" viewBox="0 0 64 32">
+        <rect width="32" height="32" fill="#ff0000"/>
+        <rect x="32" width="32" height="32" fill="#0000ff"/>
+    </svg>"##;
+    std::fs::write(folder.path().join("1.svg"), svg).unwrap();
+    let svg_registry = || {
+        let mut reg = Registry::default();
+        reg.register(Registration {
+            provider: Box::new(lt_image::SvgProvider::default()),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+        reg
+    };
+    let book = Book::open(folder.path(), &mut Registry::default(), svg_registry()).unwrap();
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut still_reg = svg_registry();
+    let native = page
+        .decode(
+            &mut still_reg,
+            DecodeQuality::Detail,
+            DecodeBudget::default(),
+            Arc::clone(&cancelled),
+        )
+        .unwrap();
+    assert!(native.vector);
+    assert_eq!(
+        (native.frame.shape.width, native.frame.shape.height),
+        (64, 32)
+    );
+    assert_eq!(native.detail_size, (64, 32));
+    assert_eq!(native.display_size, (64.0, 32.0));
+
+    let zoomed = page
+        .decode(
+            &mut still_reg,
+            DecodeQuality::Scaled(512),
+            DecodeBudget::default(),
+            Arc::clone(&cancelled),
+        )
+        .unwrap();
+    assert!(zoomed.vector);
+    assert_eq!(
+        (zoomed.frame.shape.width, zoomed.frame.shape.height),
+        (512, 256)
+    );
+    // Intrinsic layout stays 64x32 so zooming does not shift the page.
+    assert_eq!(zoomed.detail_size, (64, 32));
+    assert_eq!(zoomed.display_size, (64.0, 32.0));
+
+    // A request beyond the frame budget clamps cleanly rather than failing.
+    let capped = page
+        .decode(
+            &mut still_reg,
+            DecodeQuality::Scaled(32_000),
+            DecodeBudget {
+                frame: 1 << 20,
+                ..DecodeBudget::default()
+            },
+            cancelled,
+        )
+        .unwrap();
+    let cap_bytes = u64::from(capped.frame.shape.width) * u64::from(capped.frame.shape.height) * 4;
+    assert!(cap_bytes <= (1 << 20));
+    assert!(capped.frame.shape.width > 64);
 }

@@ -129,6 +129,118 @@ impl Container {
             Self::Other
         }
     }
+
+    /// The container of a source whose first bytes show it animates: a PNG
+    /// with `acTL` ahead of its first `IDAT`, a WebP whose `VP8X` header
+    /// sets the animation flag, or a GIF with a looping application
+    /// extension or a second image within `head`. `None` for anything else,
+    /// and for an animation whose evidence lies past `head`.
+    ///
+    /// The reader asks this of a page it already decoded, to learn whether
+    /// opening it as an animation is worth a second read of its source.
+    #[must_use]
+    pub fn animated(head: &[u8]) -> Option<Self> {
+        let animated = match Self::sniff(head) {
+            Self::Gif => gif_animates(head),
+            Self::Png => png_animates(head),
+            Self::Webp => {
+                head.get(12..16) == Some(b"VP8X") && head.get(20).is_some_and(|f| f & 2 != 0)
+            }
+            Self::Other => false,
+        };
+        animated.then(|| Self::sniff(head))
+    }
+}
+
+/// Whether a PNG's chunks show `acTL` before the first `IDAT`.
+fn png_animates(head: &[u8]) -> bool {
+    let mut at = 8_usize;
+    while let Some(header) = head.get(at..at + 8) {
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        match &header[4..8] {
+            b"acTL" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {}
+        }
+        let Some(next) = usize::try_from(length)
+            .ok()
+            .and_then(|length| at.checked_add(12)?.checked_add(length))
+        else {
+            return false;
+        };
+        at = next;
+    }
+    false
+}
+
+/// Whether a GIF's blocks show a `NETSCAPE2.0` or `ANIMEXTS1.0` loop, or a
+/// second image.
+fn gif_animates(head: &[u8]) -> bool {
+    let Some(&flags) = head.get(10) else {
+        return false;
+    };
+    let mut at = 13
+        + if flags & 0x80 != 0 {
+            3 << ((flags & 7) + 1)
+        } else {
+            0
+        };
+    let mut images = 0;
+    while let Some(&block) = head.get(at) {
+        match block {
+            0x21 => {
+                let Some(&label) = head.get(at + 1) else {
+                    return false;
+                };
+                if label == 0xff
+                    && head.get(at + 2) == Some(&11)
+                    && head
+                        .get(at + 3..at + 14)
+                        .is_some_and(|name| name == b"NETSCAPE2.0" || name == b"ANIMEXTS1.0")
+                {
+                    return true;
+                }
+                let Some(end) = skip_sub_blocks(head, at + 2) else {
+                    return false;
+                };
+                at = end;
+            }
+            0x2c => {
+                images += 1;
+                if images == 2 {
+                    return true;
+                }
+                let Some(&local) = head.get(at + 9) else {
+                    return false;
+                };
+                let table = if local & 0x80 != 0 {
+                    3 << ((local & 7) + 1)
+                } else {
+                    0
+                };
+                // The descriptor, its colour table, then the LZW code size.
+                let Some(end) = skip_sub_blocks(head, at + 10 + table + 1) else {
+                    return false;
+                };
+                at = end;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The offset past a chain of GIF sub-blocks starting at `at`, if `head`
+/// holds all of it.
+fn skip_sub_blocks(head: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let size = usize::from(*head.get(at)?);
+        at += 1;
+        if size == 0 {
+            return Some(at);
+        }
+        at += size;
+    }
 }
 
 /// Which containers may animate: NeeView's
@@ -433,11 +545,22 @@ impl Residency {
     /// in all, a ring otherwise.
     #[must_use]
     pub fn plan(frames: usize, frame_bytes: u64) -> Self {
+        Self::plan_within(frames, frame_bytes, u64::MAX).unwrap_or(Self::Ring)
+    }
+
+    /// As [`Self::plan`], with every resident frame held within
+    /// `allowance` bytes: indexed only when all the frames fit it too, a
+    /// ring when its [`RING_SLOTS`] frames do, and `None` when not even
+    /// those fit, so the animation cannot play there.
+    #[must_use]
+    pub fn plan_within(frames: usize, frame_bytes: u64, allowance: u64) -> Option<Self> {
         let total = (frames as u64).saturating_mul(frame_bytes);
-        if frames <= INDEXED_FRAMES && total <= INDEXED_BYTES {
-            Self::Indexed
+        if frames <= INDEXED_FRAMES && total <= INDEXED_BYTES.min(allowance) {
+            Some(Self::Indexed)
+        } else if (RING_SLOTS as u64).saturating_mul(frame_bytes) <= allowance {
+            Some(Self::Ring)
         } else {
-            Self::Ring
+            None
         }
     }
 }
@@ -553,13 +676,25 @@ impl<F: FrameBytes, C: Clock> Player<F, C> {
         let frame_bytes = u64::from(description.width)
             * u64::from(description.height)
             * u64::from(description.format.bytes_per_pixel());
+        let residency = Residency::plan(description.frames.len().max(1), frame_bytes);
+        Self::with_residency(description, playback, clock, residency)
+    }
+
+    /// A player for `description` that keeps its frames as `residency`
+    /// says, for a caller whose frames are not the description's pixels.
+    #[must_use]
+    pub fn with_residency(
+        description: &Description,
+        playback: Playback,
+        clock: C,
+        residency: Residency,
+    ) -> Self {
         let timeline = Timeline::new(
             &description.frames,
             description.plays,
             playback,
             clock.now(),
         );
-        let residency = Residency::plan(timeline.frame_count(), frame_bytes);
         Self {
             timeline,
             store: FrameStore::new(residency),
