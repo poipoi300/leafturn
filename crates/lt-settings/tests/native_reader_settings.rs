@@ -88,6 +88,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
             is_animated_png_enabled: false,
             ..lt_settings::native::ImageStandardSettings::default()
         },
+        image_svg: lt_settings::native::ImageSvgSettings::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -1336,7 +1337,15 @@ fn native_animation_switches_are_sparse_and_nest_under_image() {
             .collect::<Vec<_>>(),
         ["default_source"]
     );
-    assert_eq!(document["Image"].as_table().unwrap().len(), 1);
+    assert_eq!(
+        document["Image"]["Svg"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["default_source"]
+    );
+    assert_eq!(document["Image"].as_table().unwrap().len(), 2);
 
     // Each switch is written alone, under its NeeView spelling, when it is off.
     let off = |edit: fn(&mut ImageStandardSettings)| {
@@ -1405,7 +1414,10 @@ fn native_animation_switches_are_sparse_and_nest_under_image() {
         &format!("[Image.Standard]\n{SOURCE}IsAspectRatioEnabled = true\n"),
         "Image.Standard.IsAspectRatioEnabled",
     );
-    unknown("[Image.Svg]\nIsEnabled = false\n", "Image.Svg.IsEnabled");
+    unknown(
+        "[Image.Svg]\ndefault_source = 'neeview-46.3-image-svg-config'\nSupportFileTypes = '.svg'\n",
+        "Image.Svg.SupportFileTypes",
+    );
     unknown(
         &format!("[Image]\nIsMediaRepeat = false\n[Image.Standard]\n{SOURCE}"),
         "Image.IsMediaRepeat",

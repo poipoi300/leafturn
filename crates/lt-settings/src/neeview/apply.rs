@@ -554,6 +554,7 @@ fn map_settings(
         loupe: staged.loupe(),
         mouse: staged.mouse(),
         image_standard: staged.image_standard(),
+        image_svg: staged.image_svg(),
         ..base.clone()
     }
 }
@@ -841,6 +842,7 @@ fn mapped_setting(path: &str) -> bool {
             "Standard.IsAnimatedGifEnabled"
                 | "Standard.IsAnimatedPngEnabled"
                 | "Standard.IsAnimatedWebpEnabled"
+                | "Svg.IsEnabled"
         ),
         "Command" => matches!(field, "PresetInputScheme" | "PresetPageReadOrder"),
         _ => false,

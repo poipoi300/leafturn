@@ -481,10 +481,6 @@ pub const HIDDEN: &[(&str, &str)] = &[
         "NestedArchive.*",
         "Nested-archive safety limits are opt-in overrides in settings.toml.",
     ),
-    (
-        "Image.Standard.*",
-        "The reader shows the first frame of every animation until it plays them.",
-    ),
 ];
 
 const fn choice(value: &'static str, label: &'static str) -> Choice {
@@ -1098,6 +1094,34 @@ static SETTINGS: &[Setting] = &[
         "Performance.IsLoadingPageVisible",
         "Loading placeholder",
         "Show a placeholder when a page still has nothing to show after a short wait.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "Image.Standard.IsAnimatedGifEnabled",
+        "Animated GIF",
+        "Play animated GIF pages. Off shows only the first frame.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "Image.Standard.IsAnimatedPngEnabled",
+        "Animated PNG",
+        "Play animated PNG pages. Off shows only the first frame.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "Image.Standard.IsAnimatedWebpEnabled",
+        "Animated WebP",
+        "Play animated WebP pages. Off shows only the first frame.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "Image.Svg.IsEnabled",
+        "SVG images",
+        "Open SVG files as pages.",
         Control::Toggle,
     ),
     setting(

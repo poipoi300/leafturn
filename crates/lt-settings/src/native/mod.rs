@@ -80,6 +80,8 @@ pub struct NativeSettings {
     pub slide_show: SlideShowSettings,
     /// Which animated image containers play.
     pub image_standard: ImageStandardSettings,
+    /// Whether SVG files open as pages.
+    pub image_svg: ImageSvgSettings,
 }
 
 /// Leafturn's `Look` table: the density preset and the look pack.
@@ -285,6 +287,20 @@ impl Default for ImageStandardSettings {
     }
 }
 
+/// NeeView's `Config.Image.Svg`, narrowed to what the reader honours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageSvgSettings {
+    /// `Image.Svg.IsEnabled`: whether `.svg` files open as pages.
+    pub is_enabled: bool,
+}
+
+impl Default for ImageSvgSettings {
+    /// NeeView 46.3's `ImageSvgConfig` initialiser.
+    fn default() -> Self {
+        Self { is_enabled: true }
+    }
+}
+
 /// NeeView's `Config.Slider`, narrowed to what the reader honours.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SliderSettings {
@@ -394,6 +410,7 @@ impl Default for NativeSettings {
             scroll_overlap_cue: true,
             slide_show: SlideShowSettings::default(),
             image_standard: ImageStandardSettings::default(),
+            image_svg: ImageSvgSettings::default(),
         }
     }
 }
