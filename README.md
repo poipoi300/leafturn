@@ -122,7 +122,7 @@ CI, where they fail. Run these commands from the repository root.
 rustup component add llvm-tools-preview
 cargo install --locked cargo-nextest --version 0.9.151
 cargo install --locked cargo-llvm-cov --version 0.9.1
-cargo install --locked cargo-deny --version 0.21.0
+cargo install --locked cargo-deny --version 0.22.3
 uv sync --locked --group dev
 uv run --locked pre-commit install --install-hooks -t pre-commit
 hook=$(git rev-parse --git-path hooks/pre-push)
