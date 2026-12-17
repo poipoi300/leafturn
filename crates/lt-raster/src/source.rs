@@ -20,6 +20,12 @@ pub trait SpriteSource: Send + Sync {
     /// The pyramid the sprites belong to.
     fn pyramid(&self) -> &Pyramid;
 
+    /// Logical 100% display size when the pyramid extends beyond it for crisp
+    /// vector/document zoom rendering. `None` for fixed-resolution bitmaps.
+    fn layout_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Renders the sprite of `key`: the interior plus the gutter, edge pixels
     /// replicated beyond the level. A source-backed pyramid returns its
     /// in-memory preview here, including the coarse tile used at first paint.

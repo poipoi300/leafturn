@@ -1,5 +1,14 @@
 schema_version = 1
 
+[Archive]
+default_source = "neeview-46.3-archive-config"
+
+[Archive.Pdf]
+RenderSize = [
+    2560,
+    1440,
+]
+
 [Background]
 BackgroundType = "Auto"
 default_source = "leafturn-1-background-config"

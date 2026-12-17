@@ -3,7 +3,7 @@
 //! state, page navigation, zoom and outline.
 #![cfg(target_os = "linux")]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lt_format_api::{
     ByteSource, DecodeRequest, DecodeTarget, FormatProvider, Limit, ProviderError, Region,
@@ -172,11 +172,14 @@ fn a_killed_worker_is_replaced_and_the_open_document_keeps_working() {
         .status()
         .unwrap();
     std::thread::sleep(Duration::from_millis(30));
+    let failed_call = Instant::now();
     assert_eq!(
         document.render(2, PageTarget::Fit(300)).err(),
         Some(ProviderError::WorkerGone)
     );
-    std::thread::sleep(BACKOFF + Duration::from_millis(50));
+    let restart_at = remote.restart_eligible_at().unwrap();
+    assert!(restart_at >= failed_call + BACKOFF);
+    std::thread::sleep(restart_at.saturating_duration_since(Instant::now()));
     assert_eq!(
         frame_hash(&document.render(2, PageTarget::Fit(300)).unwrap()),
         frame_hash(&before)

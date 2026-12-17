@@ -214,6 +214,8 @@ pub(crate) struct Accessible {
     pub description: Option<String>,
     pub live: Live,
     pub focused: bool,
+    pub selected: Option<bool>,
+    pub clickable: bool,
     /// Where it is, in window pixels: the recording window's scale is 1.
     pub bounds: Option<Rect>,
 }
@@ -298,6 +300,8 @@ impl WindowState {
                 description: node.description().map(str::to_owned),
                 live: node.live().unwrap_or(Live::Off),
                 focused: update.focus == id,
+                selected: node.is_selected(),
+                clickable: node.supports_action(gpui_kit::accesskit::Action::Click),
                 bounds: node.bounds(),
             });
             pending.extend(node.children().iter().rev());

@@ -57,6 +57,7 @@ mod archive;
 mod book_open;
 mod bookmark;
 mod import;
+mod pdf;
 #[cfg(test)]
 mod reader_benchmark_tests;
 mod remember;
@@ -68,7 +69,7 @@ use book_open::{Opening, ReaderLaunch};
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7|file.tar|file.cbt|file.lha|file.lzh>...")
+        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7|file.tar|file.cbt|file.lha|file.lzh|file.pdf>...")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, V flips vertically, = and - zoom, Shift+R resets the view, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
@@ -76,7 +77,7 @@ fn arguments() -> clap::Command {
                 .value_parser(value_parser!(OsString))
                 .help("Books to open. Put -- before one whose name starts with -")
                 .long_help(
-                    "Books to open: folders, images, ZIP, CBZ, RAR, CBR, 7z, CB7, TAR, CBT, LHA or LZH files, or file:// URIs. \
+                    "Books to open: folders, images, ZIP, CBZ, RAR, CBR, 7z, CB7, TAR, CBT, LHA, LZH or PDF files, or file:// URIs. \
                      The first opens in the running program's selected window, or in a new one \
                      with --new-window, and each other opens in a window of its own. Put -- \
                      before a name that starts with -.",
@@ -455,7 +456,7 @@ fn launch_refusal(
     for path in request.paths() {
         if !launch.supports(path) {
             reasons.push(format!(
-                "Expected a folder, supported still image, or supported archive: {}",
+                "Expected a folder, supported still image, supported archive, or PDF: {}",
                 path.display()
             ));
         }
@@ -824,8 +825,87 @@ fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, St
     })
 }
 
+/// Either a still-image/archive book or a paged document book (PDF).
+pub(crate) enum OpenedBook {
+    Standard(Box<Book>),
+    Pdf(Box<pdf::PdfBook>),
+}
+
+impl OpenedBook {
+    pub(crate) fn count(&self) -> usize {
+        match self {
+            Self::Standard(book) => book.count(),
+            Self::Pdf(book) => book.count(),
+        }
+    }
+
+    pub(crate) fn order(&self) -> &lt_core::page_order::PageOrder {
+        match self {
+            Self::Standard(book) => book.order(),
+            Self::Pdf(book) => book.order(),
+        }
+    }
+
+    pub(crate) fn listing(&self) -> Arc<dyn PageListing> {
+        match self {
+            Self::Standard(book) => Arc::new(book.listing()),
+            Self::Pdf(book) => Arc::new(book.listing()),
+        }
+    }
+
+    pub(crate) fn name(&self, index: usize) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::Standard(book) => book.name(index),
+            Self::Pdf(book) => book.name(index).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    pub(crate) fn label(
+        &self,
+        handle: lt_core::page_order::PageHandle,
+    ) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::Standard(book) => book.label(handle),
+            Self::Pdf(book) => book.label(handle).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    pub(crate) fn locator(
+        &self,
+        handle: lt_core::page_order::PageHandle,
+    ) -> Option<lt_core::locator::PageLocator> {
+        match self {
+            Self::Standard(book) => book.locator(handle),
+            Self::Pdf(book) => book.locator(handle),
+        }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        locator: &lt_core::locator::PageLocator,
+    ) -> lt_core::locator::Resolution<lt_core::page_order::PageHandle> {
+        match self {
+            Self::Standard(book) => book.resolve(locator),
+            Self::Pdf(book) => book.resolve(locator),
+        }
+    }
+
+    pub(crate) fn finish_listing(&mut self) -> Result<bool, BookError> {
+        match self {
+            Self::Standard(book) => book.finish_listing(),
+            Self::Pdf(_) => Ok(false),
+        }
+    }
+
+    pub(crate) fn sort(&mut self, ordering: PageOrdering) {
+        if let Self::Standard(book) = self {
+            book.sort(ordering);
+        }
+    }
+}
+
 struct ReaderBook {
-    book: Book,
+    book: OpenedBook,
     policy: StillPolicy,
     svg_enabled: bool,
     provider: Arc<str>,
@@ -873,17 +953,20 @@ impl ScheduledBook for ReaderBook {
     }
 
     fn listing(&self) -> Option<Arc<dyn PageListing>> {
-        Some(Arc::new(self.book.listing()))
+        Some(self.book.listing())
     }
 
     fn thumbnails(&self) -> Option<Arc<dyn lt_ui::reader::ThumbnailSource>> {
-        Some(Arc::new(thumbnails::BookThumbnails {
-            reader: self.book.page_reader(),
-            policy: self.policy.clone(),
-            svg_enabled: self.svg_enabled,
-            provider: Arc::clone(&self.provider),
-            cache: self.thumbnails.clone(),
-        }))
+        match &self.book {
+            OpenedBook::Standard(book) => Some(Arc::new(thumbnails::BookThumbnails {
+                reader: book.page_reader(),
+                policy: self.policy.clone(),
+                svg_enabled: self.svg_enabled,
+                provider: Arc::clone(&self.provider),
+                cache: self.thumbnails.clone(),
+            })),
+            OpenedBook::Pdf(book) => Some(book.thumbnails(self.thumbnails.clone())),
+        }
     }
 
     fn job(
@@ -894,14 +977,16 @@ impl ScheduledBook for ReaderBook {
         urgency: DecodeUrgency,
         limits: Limits,
     ) -> Result<DecodeJob, String> {
-        let request = self
-            .book
+        let book = match &self.book {
+            OpenedBook::Pdf(book) => return book.job(index, quality, detail, urgency, limits),
+            OpenedBook::Standard(book) => book,
+        };
+        let request = book
             .order()
             .request(index)
             .ok_or("Page outside the current order")?;
         let page = Arc::new(
-            self.book
-                .page_decode(request)
+            book.page_decode(request)
                 .map_err(|error| error.to_string())?,
         );
         let encoded = page.encoded_bytes();
@@ -1039,7 +1124,9 @@ impl ScheduledBook for ReaderBook {
     }
 
     fn sort(&mut self, mode: PageSortMode, anchor: usize) -> Option<usize> {
-        let book = &mut self.book;
+        let OpenedBook::Standard(book) = &mut self.book else {
+            return None;
+        };
         if !book.select(anchor) {
             return None;
         }
@@ -1052,7 +1139,9 @@ impl ScheduledBook for ReaderBook {
     }
 
     fn finish_listing(&mut self, anchor: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
-        let book = &mut self.book;
+        let OpenedBook::Standard(book) = &mut self.book else {
+            return Ok(None);
+        };
         book.select(anchor);
         if !book.finish_listing().map_err(|error| error.to_string())? {
             return Ok(None);
@@ -1751,8 +1840,11 @@ mod tests {
         let sorted = reader.book.order().request(index).unwrap();
         assert_eq!(sorted.handle(), selected);
         assert_eq!(reader.book.locator(selected), Some(locator));
+        let OpenedBook::Standard(book) = &mut reader.book else {
+            panic!("expected standard book");
+        };
         assert_eq!(
-            reader.book.decode_request(sorted).unwrap().frame.pixels[..4],
+            book.decode_request(sorted).unwrap().frame.pixels[..4],
             [0xed, 0xdc, 0xcf, 0xff]
         );
         assert_eq!(reader.sort(PageSortMode::Entry, index), Some(2));
@@ -1808,7 +1900,9 @@ mod tests {
     pub(super) fn scheduled_book(path: &Path) -> ReaderBook {
         let policy = StillPolicy::default();
         let provider = still_version(&policy);
-        let book = open(path, &OpenOptions::default(), stills(policy.clone())).unwrap();
+        let book = OpenedBook::Standard(Box::new(
+            open(path, &OpenOptions::default(), stills(policy.clone())).unwrap(),
+        ));
         ReaderBook {
             book,
             policy,

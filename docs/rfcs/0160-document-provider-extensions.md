@@ -91,6 +91,22 @@ A provider never follows an outline target: a launch action, a URI or a remote
 `lt_format_host::document::MAX_BOOKMARKS` entries. A document without an
 outline answers with an empty page.
 
+## Native settings
+
+`settings.toml` persists NeeView's `Config.Archive.Pdf` under `[Archive]`
+(`default_source = "neeview-46.3-archive-config"`) with nested `[Archive.Pdf]`,
+serialized sparsely when values differ from NeeView 46.3 defaults:
+
+| Key | Type | Default | Rule |
+| --- | --- | --- | --- |
+| `Archive.Pdf.IsEnabled` | `bool` | `true` | Enables PDF document dispatch; exposed as a toggle in Settings -> Opening books. |
+| `Archive.Pdf.SupportFileTypes` | `Vec<String>` | `[".pdf"]` | Canonical lowercase leading-dot single extensions (no duplicates or path separators); empty list matches no files. |
+| `Archive.Pdf.RenderSize` | `[u32; 2]` | `[1920, 1080]` | Baseline layout/render floor `(width, height)`, each side `>= 256`. |
+
+The NeeView `UserSetting.json` importer maps all three keys (`FileTypeCollection`
+semicolon-separated strings and WPF `Size` `"W,H"` pairs, clamping imported
+`RenderSize` sides to `>= 256` and declining malformed opaque values).
+
 ## Version and compatibility
 
 Protocol version 3 is a breaking change to the worker wire only. Workers ship

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use lt_core::archive_budget::NestedArchiveLimits;
 use lt_core::book_setting::{
     AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
@@ -17,8 +19,8 @@ use toml::{Table, Value};
 
 use super::{
     FilmStripSettings, HistorySettings, ImageStandardSettings, ImageSvgSettings, LookSettings,
-    LoupeSettings, MouseSettings, NativeSettings, NestedArchiveSettings, SlideShowSettings,
-    SliderSettings, StripSettings, effects,
+    LoupeSettings, MIN_PDF_RENDER_SIZE, MouseSettings, NativeSettings, NestedArchiveSettings,
+    PdfArchiveSettings, SlideShowSettings, SliderSettings, StripSettings, effects,
 };
 use crate::neeview::schema::Schema;
 
@@ -67,8 +69,10 @@ const STANDARD: &str = "Standard";
 const SVG: &str = "Svg";
 const IMAGE_STANDARD_SOURCE: &str = "neeview-46.3-image-standard-config";
 const IMAGE_SVG_SOURCE: &str = "neeview-46.3-image-svg-config";
+const ARCHIVE: &str = "Archive";
+const ARCHIVE_SOURCE: &str = "neeview-46.3-archive-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 20] = [
+pub(super) const TABLES: [&str; 21] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -89,6 +93,7 @@ pub(super) const TABLES: [&str; 20] = [
     SLIDE_SHOW,
     IMAGE_STANDARD,
     IMAGE_SVG,
+    ARCHIVE,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
@@ -219,6 +224,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         IMAGE_SVG_SOURCE,
         &mut issues,
     );
+    let archive: ArchiveValues = read_table(
+        document.remove(ARCHIVE),
+        ARCHIVE,
+        ARCHIVE_SOURCE,
+        &mut issues,
+    );
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -254,6 +265,9 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     if let Err(issue) = validate_slide_show(&slide_show) {
         issues.push(issue);
     }
+    if let Err(issue) = validate_archive(&archive) {
+        issues.push(issue);
+    }
     if !issues.is_empty() {
         return Err(DecodeError::Validation(issues));
     }
@@ -285,6 +299,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         slide_show: slide_show.settings(),
         image_standard: image_standard.0,
         image_svg: image_svg.0,
+        pdf: archive.pdf.settings(),
     })
 }
 
@@ -311,6 +326,8 @@ pub(crate) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     effects::parse(&effects::full(&settings.effect_profiles))?;
     let slide_show = SlideShowValues::of(settings);
     validate_slide_show(&slide_show)?;
+    let archive = ArchiveValues::of(settings);
+    validate_archive(&archive)?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
         (
@@ -433,6 +450,10 @@ pub(crate) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
                 ),
             ])),
         ),
+        (
+            ARCHIVE.into(),
+            Value::Table(write_table(archive, ARCHIVE_SOURCE)?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -471,6 +492,7 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         SLIDE_SHOW => Table::try_from(SlideShowValues::of(settings)),
         IMAGE_STANDARD => Table::try_from(ImageStandardValues(settings.image_standard)),
         IMAGE_SVG => Table::try_from(ImageSvgValues(settings.image_svg)),
+        ARCHIVE => Table::try_from(ArchiveValues::of(settings)),
         _ => return None,
     };
     Some(full.expect("native settings serialize to a TOML table"))
@@ -597,6 +619,11 @@ pub(super) fn assign(
             let history: HistoryValues = full.try_into().map_err(invalid)?;
             settings.history.is_save_history = history.is_save_history;
         }
+        ARCHIVE => {
+            let archive: ArchiveValues = full.try_into().map_err(invalid)?;
+            validate_archive(&archive)?;
+            settings.pdf = archive.pdf.settings();
+        }
         _ => unreachable!("TABLES matches every native table"),
     }
     Ok(())
@@ -669,6 +696,36 @@ fn validate_slider(values: &SliderValues) -> Result<(), SettingIssue> {
         table: SLIDER,
         reason: reason.into(),
     })
+}
+
+fn validate_archive(values: &ArchiveValues) -> Result<(), SettingIssue> {
+    let [width, height] = values.pdf.render_size;
+    if width < MIN_PDF_RENDER_SIZE || height < MIN_PDF_RENDER_SIZE {
+        return Err(SettingIssue::InvalidValue {
+            table: ARCHIVE,
+            reason: format!(
+                "Pdf.RenderSize dimensions must each be at least {MIN_PDF_RENDER_SIZE}"
+            ),
+        });
+    }
+    let mut seen = BTreeSet::new();
+    for ext in &values.pdf.support_file_types {
+        if !PdfArchiveSettings::is_canonical_extension(ext) {
+            return Err(SettingIssue::InvalidValue {
+                table: ARCHIVE,
+                reason: format!(
+                    "Pdf.SupportFileTypes entry {ext:?} must be a lowercase extension starting with '.'"
+                ),
+            });
+        }
+        if !seen.insert(ext.as_str()) {
+            return Err(SettingIssue::InvalidValue {
+                table: ARCHIVE,
+                reason: format!("Pdf.SupportFileTypes contains duplicate entry {ext:?}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_loupe(values: &LoupeValues) -> Result<(), SettingIssue> {
@@ -1779,4 +1836,48 @@ impl Default for MouseValues {
 enum LongButtonDownModeDef {
     None,
     Loupe,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArchiveValues {
+    #[serde(rename = "Pdf")]
+    pdf: PdfArchiveValues,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PdfArchiveValues {
+    #[serde(rename = "IsEnabled")]
+    is_enabled: bool,
+    #[serde(rename = "SupportFileTypes")]
+    support_file_types: Vec<String>,
+    #[serde(rename = "RenderSize")]
+    render_size: [u32; 2],
+}
+
+impl ArchiveValues {
+    fn of(settings: &NativeSettings) -> Self {
+        Self {
+            pdf: PdfArchiveValues {
+                is_enabled: settings.pdf.is_enabled,
+                support_file_types: settings.pdf.support_file_types.clone(),
+                render_size: [settings.pdf.render_size.0, settings.pdf.render_size.1],
+            },
+        }
+    }
+}
+
+impl Default for ArchiveValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
+
+impl PdfArchiveValues {
+    fn settings(&self) -> PdfArchiveSettings {
+        PdfArchiveSettings {
+            is_enabled: self.is_enabled,
+            support_file_types: self.support_file_types.clone(),
+            render_size: (self.render_size[0], self.render_size[1]),
+        }
+    }
 }

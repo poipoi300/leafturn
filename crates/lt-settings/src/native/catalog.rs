@@ -481,6 +481,14 @@ pub const HIDDEN: &[(&str, &str)] = &[
         "NestedArchive.*",
         "Nested-archive safety limits are opt-in overrides in settings.toml.",
     ),
+    (
+        "Archive.Pdf.SupportFileTypes",
+        "The settings window has no file-extension list control yet; settings.toml sets PDF extensions.",
+    ),
+    (
+        "Archive.Pdf.RenderSize",
+        "The settings window has no size control yet; settings.toml sets the PDF render floor.",
+    ),
 ];
 
 const fn choice(value: &'static str, label: &'static str) -> Choice {
@@ -930,6 +938,13 @@ static SETTINGS: &[Setting] = &[
         "Base scale",
         "",
         Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "Archive.Pdf.IsEnabled",
+        "Open PDF files",
+        "Open PDF files as document books through the PDF provider.",
+        Control::Toggle,
     ),
     // View
     setting(

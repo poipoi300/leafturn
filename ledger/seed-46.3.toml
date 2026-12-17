@@ -2792,3 +2792,56 @@ tests = [
 input_accepted = true
 behaviour_matches = true
 note = "Toggle, On and Off change the Effects panel’s visibility. The E shortcut opens or closes the panel."
+
+[[rules]]
+ids = ["archive.PdfArchive"]
+tests = [
+    "test:lt-pdf::every_page_reports_its_own_rotated_size_and_a_ceiling",
+    "test:lt-pdf::views_render_a_window_of_the_page_at_the_zoom_asked_for",
+    "test:lt-pdf::the_outline_arrives_flattened_with_depth_titles_and_pages",
+    "test:lt-pdf::bookmarks_to_other_files_or_programs_have_no_page_and_are_not_followed",
+    "test:lt-format-host::document_book_exposes_listing_outline_and_resolves_page_locators",
+    "test:lt-ui::page_list_outline_lists_bookmarks_jumps_to_pages_and_ignores_unlinked_headers",
+    "test:lt-app::pdf_book_zoom_tiles_edge_clamping_worker_gone_retry_and_thumbnails_work",
+    "test:lt-app::pdf_book_opens_in_reader_with_navigation_zoom_tiles_outline_and_settings",
+]
+input_accepted = true
+behaviour_matches = false
+note = "PDF books open through the confined native worker (lt-pdf-worker, pdfium-render with hayro fallback) with page navigation, zoom-responsive crisp tile re-rendering, reading memory resume, private thumbnails and outline entries in the page list. Linux native worker confinement is proven by providers/conformance; macOS/Windows worker sandboxes and nested PDFs inside folders or archives remain pending."
+
+[[rules]]
+ids = ["cfg.Archive.Pdf.IsEnabled"]
+tests = [
+    "test:lt-settings::native_pdf_archive_settings_are_sparse_validated_and_match_extensions",
+    "test:lt-settings::pdf_archive_settings_import_from_neeview_and_decline_invalid_opaque_values",
+    "test:lt-app::pdf_book_opens_in_reader_with_navigation_zoom_tiles_outline_and_settings",
+]
+input_accepted = true
+behaviour_matches = false
+note = "Native settings.toml persists Archive.Pdf.IsEnabled sparsely (default true), Settings -> Opening books edits it live, UserSetting.json import maps it, and the reader honours it for direct opens and adjacent-book navigation. Script nv.Config access (#9) remains."
+
+[[rules]]
+ids = ["cfg.Archive.Pdf.SupportFileTypes"]
+tests = [
+    "test:lt-settings::native_pdf_archive_settings_are_sparse_validated_and_match_extensions",
+    "test:lt-settings::pdf_archive_settings_import_from_neeview_and_decline_invalid_opaque_values",
+    "test:lt-app::pdf_book_opens_in_reader_with_navigation_zoom_tiles_outline_and_settings",
+]
+input_accepted = true
+behaviour_matches = false
+note = "Native settings.toml persists Archive.Pdf.SupportFileTypes sparsely (default [\".pdf\"]), UserSetting.json import parses semicolon-separated FileTypeCollection values, and the reader matches extensions case-insensitively. A settings UI extension-list widget and script nv.Config access (#9) remain."
+
+[[rules]]
+ids = ["cfg.Archive.Pdf.RenderSize"]
+tests = [
+    "test:lt-settings::native_pdf_archive_settings_are_sparse_validated_and_match_extensions",
+    "test:lt-settings::pdf_archive_settings_import_from_neeview_and_decline_invalid_opaque_values",
+    "test:lt-format-host::small_pages_are_raised_to_the_render_size_and_large_ones_left_alone",
+    "test:lt-format-host::settings_keep_neeviews_lower_bounds_and_edges_stay_under_the_ceiling",
+    "test:lt-pdf::scaled_requests_follow_the_viewport_beyond_source_size_up_to_the_ceiling",
+    "test:lt-app::pdf_book_zoom_tiles_edge_clamping_worker_gone_retry_and_thumbnails_work",
+    "test:lt-app::pdf_book_opens_in_reader_with_navigation_zoom_tiles_outline_and_settings",
+]
+input_accepted = true
+behaviour_matches = false
+note = "Native settings.toml persists Archive.Pdf.RenderSize sparsely (default [1920, 1080], minimum 256 per side), UserSetting.json import parses WPF Size values and clamps to >= 256, and the reader uses RenderSize as the layout floor while raising zoom tile rendering to follow the viewport up to the provider DPI ceiling. A settings UI size widget and script nv.Config access (#9) remain."

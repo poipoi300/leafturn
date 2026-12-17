@@ -67,6 +67,8 @@ pub const SETTINGS: Text = Text::neeview("Settings", "Word.Settings");
 pub const PAGE_LIST: Text = Text::neeview("Page list", "Word.PageList");
 /// The page list's toolbar button.
 pub const PAGES: Text = Text::neeview("Pages", "Word.PageList");
+/// The page list's outline/bookmarks view.
+pub const OUTLINE: Text = Text::new("Outline");
 /// The recent books panel, NeeView's history panel.
 pub const RECENT_BOOKS: Text = Text::neeview("Recent books", "Word.History");
 /// The filmstrip.

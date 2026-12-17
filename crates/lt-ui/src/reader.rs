@@ -678,10 +678,11 @@ impl<F: PageLoader> FrameLoader<F> {
                 let dimensions = match cached_page(cache, &mut decode, index) {
                     Ok(page) => {
                         let pyramid = page.sprites.pyramid();
-                        (
-                            f64::from(pyramid.width()) * page.pixel_aspect,
-                            f64::from(pyramid.height()),
-                        )
+                        let (width, height) = page
+                            .sprites
+                            .layout_size()
+                            .unwrap_or((pyramid.width(), pyramid.height()));
+                        (f64::from(width) * page.pixel_aspect, f64::from(height))
                     }
                     Err(_) => (f64::from(FAILED_PAGE_SIZE.0), f64::from(FAILED_PAGE_SIZE.1)),
                 };
@@ -906,9 +907,13 @@ impl VisiblePage {
         cx: &gpui_kit::App,
     ) -> PageGeometry {
         let model = self.model.read(cx);
-        let pyramid = model.source().pyramid();
+        let source_sprites = model.source();
+        let pyramid = source_sprites.pyramid();
         let sample = (pyramid.width(), pyramid.height());
-        let detail = self.detail_size.unwrap_or(sample);
+        let detail = self
+            .detail_size
+            .or_else(|| source_sprites.layout_size())
+            .unwrap_or(sample);
         let sample_scale = (
             f64::from(detail.0) / f64::from(sample.0),
             f64::from(detail.1) / f64::from(sample.1),
@@ -2376,13 +2381,16 @@ impl ReaderView {
                     vector_render: None,
                 }
             };
-            let native_edge = visible.detail_size.map_or_else(
-                || {
-                    let pyramid = visible.model.read(cx).source().pyramid();
-                    pyramid.width().max(pyramid.height())
-                },
-                |(width, height)| width.max(height),
-            );
+            let native_edge = visible
+                .detail_size
+                .or_else(|| visible.model.read(cx).source().layout_size())
+                .map_or_else(
+                    || {
+                        let pyramid = visible.model.read(cx).source().pyramid();
+                        pyramid.width().max(pyramid.height())
+                    },
+                    |(width, height)| width.max(height),
+                );
             visible.atlas.borrow_mut().tag(PageTag {
                 generation,
                 slot,
@@ -3233,7 +3241,7 @@ impl Render for ReaderView {
                         .or_else(|| right.zip(right_fit)),
                 };
                 let base_display_scale = main_page.map_or(left_fit.scale, |(geometry, fitted)| {
-                    geometry.placed(fitted, false).source_to_device.mean_scale()
+                    Affine::scale(fitted.scale * geometry.aspect, fitted.scale).mean_scale()
                 });
                 self.loupe.record_layout(canvas);
                 let loupe = self.loupe.transform(canvas, base_display_scale);
@@ -3252,7 +3260,9 @@ impl Render for ReaderView {
                     if let (Some(page), Some(geometry), Some(mut fitted)) =
                         (self.visible_page(slot), geometry, fitted)
                     {
-                        let pixel_exact = pixel_exact && page.detail_size.is_none();
+                        let pixel_exact = pixel_exact
+                            && page.detail_size.is_none()
+                            && page.model.read(cx).source().layout_size().is_none();
                         if !composited {
                             fitted.destination = fitted.destination.translate(map.e, map.f);
                             if let Some(loupe) = loupe {

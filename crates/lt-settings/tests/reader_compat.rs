@@ -100,7 +100,9 @@ fn reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts() {
     );
     assert!(write.obsolete.is_none());
     assert_eq!(
-        refused("[Archive.Zip]\nIsFileWriteAccessEnabled = true\n"),
+        refused(
+            "[Archive]\ndefault_source = \"neeview-46.3-archive-config\"\n[Archive.Zip]\nIsFileWriteAccessEnabled = true\n"
+        ),
         [unknown("Archive.Zip.IsFileWriteAccessEnabled")]
     );
     let path = "Archive.Zip.IsFileWriteAccessEnabled";
@@ -111,7 +113,12 @@ fn reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts() {
     let mut changed = NativeSettings::default();
     changed.view_transforms.keep_scale = true;
     for settings in [NativeSettings::default(), changed] {
-        assert!(!saved(&settings).contains_key("Archive"));
+        let file = saved(&settings);
+        let archive = file.get("Archive").and_then(toml::Value::as_table);
+        assert!(
+            archive.is_none_or(|table| !table.contains_key("Zip")),
+            "Archive.Zip must never be written"
+        );
     }
 
     // Contract 2, read from old files and never written, with a setter that

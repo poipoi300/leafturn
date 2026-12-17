@@ -584,6 +584,16 @@ impl SpriteSource for PinnedSprites {
         self.lease.as_ref().unwrap().output.page.sprites.pyramid()
     }
 
+    fn layout_size(&self) -> Option<(u32, u32)> {
+        self.lease
+            .as_ref()
+            .unwrap()
+            .output
+            .page
+            .sprites
+            .layout_size()
+    }
+
     fn sprite(&self, key: TileKey) -> Bgra8Image {
         self.lease.as_ref().unwrap().output.page.sprites.sprite(key)
     }
