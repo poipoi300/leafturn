@@ -114,7 +114,7 @@ async fn render(
             let cancel = Arc::clone(stopped);
             executor
                 .spawn(async move {
-                    let sprites = (job.work.data)(cancel)?.page.sprites;
+                    let sprites = (job.work.data)(cancel, Default::default())?.page.sprites;
                     let top = render_top_sprite(sprites.as_ref());
                     Ok(RenderedVector {
                         sprites,
@@ -247,7 +247,7 @@ pub(super) fn fake_vector_job(
     use super::{DecodeKey, DecodeOutput, LoadedPage, Quality};
 
     let frame = u64::from(edge) * u64::from(edge) * 4;
-    let data = Arc::new(move |_| {
+    let data = Arc::new(move |_, _| {
         Ok(DecodeOutput {
             page: LoadedPage {
                 pixel_aspect: 1.0,

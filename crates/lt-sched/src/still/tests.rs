@@ -1825,3 +1825,38 @@ fn a_forecast_detail_yields_before_its_preview() {
     assert!(!table.is_resident(&2));
     assert!(table.is_resident(&1));
 }
+
+#[test]
+fn visible_previews_name_only_preview_subscribers_of_a_live_execution() {
+    let mut clock = Clock::default();
+    let mut table = Table::new(Limits::default());
+    let viewer = subscriber(1, 3);
+    let neighbour = subscriber(2, 7);
+    table.advance(viewer);
+    table.advance(neighbour);
+    request(&mut table, viewer, 10, Group::VisiblePreview, vec![]);
+    request(&mut table, neighbour, 10, Group::Imminent, vec![]);
+    let work = table.dispatch(clock.0).unwrap();
+    assert_eq!(work.key, 10);
+
+    let (key, previews) = table.visible_previews(work.attempt).unwrap();
+    assert_eq!(*key, 10);
+    assert_eq!(previews.collect::<Vec<_>>(), [viewer]);
+
+    let attempt = work.attempt;
+    finish(&mut table, &mut clock, work);
+    assert!(
+        table.visible_previews(attempt).is_none(),
+        "finished execution"
+    );
+
+    request(&mut table, viewer, 20, Group::VisiblePreview, vec![]);
+    let stuck = table.dispatch(clock.0).unwrap();
+    assert_eq!(stuck.key, 20);
+    assert!(table.visible_previews(stuck.attempt).is_some());
+    table.quarantine(stuck.attempt).unwrap();
+    assert!(
+        table.visible_previews(stuck.attempt).is_none(),
+        "a quarantined execution is detached from its job"
+    );
+}

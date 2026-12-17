@@ -44,13 +44,15 @@ use lt_format_api::scene::{
 #[cfg(windows)]
 use lt_format_api::transport::Arena;
 use lt_format_api::transport::Channel;
-use lt_format_api::wire::{Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage};
+use lt_format_api::wire::{
+    Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage, member_checkpoint_probe,
+};
 #[cfg(target_os = "linux")]
 use lt_format_api::wire::{WORKER_FD, WORKER_FD_ENV};
 use lt_format_api::{
     ByteSource, DecodeRequest, Description, FormatProvider, FrameShape, FrameSink, Limit, ListPage,
-    MAX_READ_BYTES, OutlinePage, PageGeometry, PageView, ProbeResult, ProviderError, ProviderInfo,
-    Session,
+    MAX_READ_BYTES, MemberCheckpoint, MemberProgress, OutlinePage, PageGeometry, PageView,
+    ProbeResult, ProviderError, ProviderInfo, Session,
 };
 #[cfg(unix)]
 use memmap2::Mmap as Arena;
@@ -109,6 +111,8 @@ pub struct WorkerSpec {
     /// through its descriptor does; an image codec that buffers its input
     /// does not.
     pub large_sources: bool,
+    /// Negotiate request-scoped member cancellation for a bundled archive worker.
+    pub archive_checkpoints: bool,
     /// Environment variables set for the worker, on top of what it inherits:
     /// how a host selects a provider's backend or names its library.
     pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
@@ -137,6 +141,7 @@ impl WorkerSpec {
             ],
             spool_bytes: 512 << 20,
             large_sources: false,
+            archive_checkpoints: false,
             env: Vec::new(),
         }
     }
@@ -210,6 +215,8 @@ pub struct WorkerStats {
     pub failures: u32,
     /// Of those, kills for a missed deadline.
     pub deadline_kills: u32,
+    /// Controlled reads ended with a cancellation acknowledged by the worker.
+    pub member_cancellations: u32,
     /// The last exchange timeout that led to a kill request, retained across restarts.
     pub last_deadline_kill: Option<DeadlineKill>,
     /// Whether the worker is disabled for the session.
@@ -237,6 +244,7 @@ struct Process {
     arena: Arena,
     #[cfg(target_os = "linux")]
     arena_backing: Option<File>,
+    member_checkpoints: bool,
 }
 
 /// How long a worker may take to exit after its connection closes.
@@ -521,6 +529,22 @@ impl Process {
         Ok(())
     }
 
+    fn negotiate_member_checkpoints(&self, deadline: Instant) -> Result<bool, WireError> {
+        self.channel
+            .send_until(&member_checkpoint_probe(), &[], Some(deadline))?;
+        match self.channel.recv::<WorkerMessage>(Some(deadline))? {
+            (WorkerMessage::MemberCheckpoints, attachments) if attachments.is_empty() => Ok(true),
+            (WorkerMessage::Probed(Ok(ProbeResult::NOT_MINE)), attachments)
+                if attachments.is_empty() =>
+            {
+                Ok(false)
+            }
+            _ => Err(WireError::Protocol(
+                "invalid member checkpoint capability reply",
+            )),
+        }
+    }
+
     fn arena_capacity(&self) -> usize {
         #[cfg(unix)]
         {
@@ -745,12 +769,13 @@ impl Supervisor {
         let (child, channel, backing, arena) = macos::start(spec)?;
         #[cfg(windows)]
         let (child, channel, backing, arena) = windows::start(spec)?;
-        let process = Process {
+        let mut process = Process {
             process: child,
             channel,
             arena,
             #[cfg(target_os = "linux")]
             arena_backing: None,
+            member_checkpoints: false,
         };
         *spawns += 1;
         #[cfg(target_os = "linux")]
@@ -842,6 +867,12 @@ impl Supervisor {
         {
             process.stop();
             return Err(error.into());
+        }
+        if spec.archive_checkpoints {
+            match process.negotiate_member_checkpoints(deadline) {
+                Ok(supported) => process.member_checkpoints = supported,
+                Err(error) => return Err(StartError::Hello(error, process.stop())),
+            }
         }
         #[cfg(target_os = "linux")]
         let process = Process {
@@ -941,7 +972,7 @@ impl Supervisor {
         deadline: Duration,
         sink: Option<&mut dyn FrameSink>,
     ) -> Result<WorkerMessage, ProviderError> {
-        self.exchange_inner(request, fd, deadline, sink, None)
+        self.exchange_inner(request, fd, deadline, sink, None, None)
             .map(|(message, _)| message)
     }
 
@@ -952,10 +983,11 @@ impl Supervisor {
         deadline: Duration,
         mut sink: Option<&mut dyn FrameSink>,
         grants: Option<&BTreeMap<String, OwnedAttachment>>,
+        mut checkpoint: Option<&mut MemberCheckpoint<'_>>,
     ) -> Result<(WorkerMessage, Option<SceneBounds>), ProviderError> {
         self.ensure_running()?;
         let started_at = Instant::now();
-        let deadline = started_at + deadline;
+        let mut deadline = started_at + deadline;
         let mut output = Output::default();
         let process = self.process.as_ref().expect("running");
         let fds: &[BorrowedAttachment<'_>] = match &fd {
@@ -965,6 +997,7 @@ impl Supervisor {
         let sent = process.channel.send_until(request, fds, Some(deadline));
         let mut grant_requests = 0_usize;
         let mut seen_bounds = None;
+        let mut checkpoint_rejection = None;
         let result = sent.and_then(|()| {
             loop {
                 let message = match process.channel.recv::<WorkerMessage>(Some(deadline)) {
@@ -972,6 +1005,17 @@ impl Supervisor {
                     Ok(_) => break Err(WireError::Protocol("worker sent a descriptor")),
                     Err(error) => break Err(error),
                 };
+                if let Some(expected) = &checkpoint_rejection {
+                    match &message {
+                        WorkerMessage::MemberRead(Err(error)) if error == expected => {
+                            if *error == ProviderError::Cancelled {
+                                self.stats.member_cancellations += 1;
+                            }
+                            break Ok(message);
+                        }
+                        _ => break Err(WireError::Protocol("member ignored checkpoint rejection")),
+                    }
+                }
                 if let WorkerMessage::GrantRequest { uri } = &message {
                     let Some(grants) = grants else {
                         break Err(WireError::Protocol("grant request outside open"));
@@ -1006,6 +1050,26 @@ impl Supervisor {
                         break Err(WireError::Protocol("unexpected scene metadata"));
                     }
                     seen_bounds = Some(bounds);
+                    continue;
+                }
+                if let WorkerMessage::MemberCheckpoint(progress) = message {
+                    let Some(checkpoint) = checkpoint.as_deref_mut() else {
+                        break Err(WireError::Protocol(
+                            "checkpoint outside controlled member read",
+                        ));
+                    };
+                    if progress.total != 0 && progress.packed > progress.total {
+                        break Err(WireError::Protocol("invalid packed progress"));
+                    }
+                    let decision = checkpoint(progress);
+                    if let Err(error) = &decision {
+                        checkpoint_rejection = Some(error.clone());
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(50));
+                    }
+                    let reply = HostMessage::SinkReply(decision);
+                    if let Err(error) = process.channel.send_until(&reply, &[], Some(deadline)) {
+                        break Err(error);
+                    }
                     continue;
                 }
                 let reply = match message {
@@ -1557,6 +1621,7 @@ impl WorkerSession {
             deadline,
             None,
             Some(&self.grants),
+            None,
         )?;
         match reply {
             WorkerMessage::Opened(result) => result?,
@@ -1685,9 +1750,32 @@ impl Session for WorkerSession {
     }
 
     fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        self.member(token, max_bytes, None)
+    }
+
+    fn read_member_with(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        checkpoint: &mut MemberCheckpoint<'_>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        self.member(token, max_bytes, Some(checkpoint))
+    }
+}
+
+impl WorkerSession {
+    fn member(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        mut checkpoint: Option<&mut MemberCheckpoint<'_>>,
+    ) -> Result<Vec<u8>, ProviderError> {
         let shared = Arc::clone(&self.shared);
         let mut supervisor = lock(&shared);
         let component = supervisor.hosts_component();
+        if let Some(checkpoint) = checkpoint.as_deref_mut() {
+            checkpoint(MemberProgress::default())?;
+        }
         let max_bytes = if u64::from(max_bytes) <= supervisor.spec.arena_bytes {
             max_bytes
         } else if component {
@@ -1702,16 +1790,47 @@ impl Session for WorkerSession {
         } else {
             supervisor.spec.deadlines.decode
         };
-        let request = HostMessage::ReadMember {
-            session,
-            token,
-            max_bytes,
+        let controlled = checkpoint.is_some()
+            && supervisor
+                .process
+                .as_ref()
+                .expect("running")
+                .member_checkpoints;
+        if let Some(checkpoint) = checkpoint.as_deref_mut() {
+            checkpoint(MemberProgress::default())?;
+        }
+        let reply = if controlled {
+            let request = HostMessage::ReadMemberWith {
+                session,
+                token,
+                max_bytes,
+            };
+            supervisor
+                .exchange_inner(
+                    &request,
+                    None,
+                    deadline,
+                    None,
+                    None,
+                    checkpoint.as_deref_mut(),
+                )?
+                .0
+        } else {
+            let request = HostMessage::ReadMember {
+                session,
+                token,
+                max_bytes,
+            };
+            supervisor.exchange(&request, None, deadline, None)?
         };
-        match supervisor.exchange(&request, None, deadline, None)? {
+        match reply {
             WorkerMessage::MemberRead(result) => {
                 let count = result?;
                 if count > max_bytes {
                     return Err(supervisor.violation("member exceeded requested size"));
+                }
+                if let Some(checkpoint) = checkpoint {
+                    checkpoint(MemberProgress::default())?;
                 }
                 supervisor
                     .process

@@ -274,7 +274,7 @@ impl ScheduledBook for ProvisionalBook {
             guard: None,
             work: Work {
                 device: Device::Local(1),
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, _| {
                     if blocked {
                         return Err(DecodeFailure::Blocked);
                     }

@@ -4,6 +4,11 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use lt_format_api::{ByteSource, FormatProvider, Limit, ProviderError};
@@ -30,7 +35,128 @@ fn rar_fixture(name: &str) -> FileSource {
 fn worker() -> WorkerProvider {
     let mut spec = WorkerSpec::new(env!("CARGO_BIN_EXE_lt-archive-worker").into());
     spec.arena_bytes = u64::from(MEMBER_BYTES);
+    spec.archive_checkpoints = true;
     WorkerProvider::start(spec).expect("confined archive worker starts")
+}
+
+#[test]
+fn solid_rar5_cancels_a_cold_seek_between_predecessors() {
+    const FOUR_MEMBERS: &[u8] =
+        include_bytes!("fixtures/test_read_format_rar5_multiple_files_solid.rar");
+    const RECORDS: std::ops::Range<usize> = 24..669;
+    const REPEATS: usize = 16_384;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("many-solid-members.rar");
+    let mut bytes = FOUR_MEMBERS[..RECORDS.start].to_vec();
+    bytes.extend_from_slice(&FOUR_MEMBERS[RECORDS].repeat(REPEATS));
+    bytes.extend_from_slice(&FOUR_MEMBERS[669..]);
+    fs::write(&path, bytes).unwrap();
+
+    let mut worker = worker();
+    let pid = worker.pid();
+    let mut session = worker
+        .open(Box::new(FileSource::open(&path).unwrap()))
+        .unwrap();
+    let last = (REPEATS * 4 - 1) as u64;
+    let cancelled = &AtomicBool::new(false);
+    let (result, elapsed) = std::thread::scope(|scope| {
+        let (started, received) = mpsc::sync_channel(1);
+        let mut started = Some(started);
+        let trigger = scope.spawn(move || {
+            received.recv().ok()?;
+            std::thread::sleep(Duration::from_millis(15));
+            let now = Instant::now();
+            cancelled.store(true, Ordering::Release);
+            Some(now)
+        });
+        let mut checkpoints = 0;
+        let result = session.read_member_with(last, 4096, &mut |_| {
+            checkpoints += 1;
+            // The host polls twice before dispatch. The worker's second poll
+            // follows seek work and confirms its first poll was accepted.
+            if checkpoints == 4
+                && let Some(started) = started.take()
+            {
+                started.send(()).unwrap();
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err(ProviderError::Cancelled);
+            }
+            Ok(())
+        });
+        let finished = Instant::now();
+        drop(started);
+        let requested = trigger.join().unwrap().expect("the seek was active");
+        (result, finished.checked_duration_since(requested).unwrap())
+    });
+    assert_eq!(result, Err(ProviderError::Cancelled));
+    eprintln!("solid RAR5 cold seek acknowledged in {elapsed:?}");
+    assert!(elapsed <= Duration::from_millis(50), "{elapsed:?}");
+    assert_eq!(worker.stats().member_cancellations, 1);
+    assert_eq!(
+        crc32fast::hash(&session.read_member(last, 4096).unwrap()),
+        0x10c4_3ed4
+    );
+    assert_eq!(worker.pid(), pid);
+    assert_eq!(worker.stats().failures, 0);
+}
+
+#[test]
+fn compressed_rar4_and_solid_rar5_preserve_order_and_member_bytes() {
+    let mut worker = worker();
+    let mut rar4 = worker
+        .open(Box::new(rar_fixture(
+            "test_read_format_rar_compress_normal.rar",
+        )))
+        .unwrap();
+    let names: Vec<_> = rar4
+        .list(0, 10)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| (entry.token, String::from_utf8(entry.raw_name).unwrap()))
+        .collect();
+    assert_eq!(
+        names
+            .iter()
+            .map(|(token, name)| (*token, name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0, "LibarchiveAddingTest.html"),
+            (2, "testdir/test.txt"),
+            (3, "testdir/LibarchiveAddingTest.html"),
+            (4, "testdir"),
+            (5, "testemptydir"),
+        ]
+    );
+    for (token, size, crc) in [
+        (3, 20_111, 0x5e05_a663),
+        (0, 20_111, 0x5e05_a663),
+        (2, 20, 0xbec8_a242),
+    ] {
+        let bytes = rar4.read_member(token, size).unwrap();
+        assert_eq!(bytes.len(), size as usize);
+        assert_eq!(crc32fast::hash(&bytes), crc);
+    }
+    drop(rar4);
+
+    let mut rar5 = worker
+        .open(Box::new(rar_fixture(
+            "test_read_format_rar5_multiple_files_solid.rar",
+        )))
+        .unwrap();
+    let entries = rar5.list(0, 10).unwrap().entries;
+    assert_eq!(entries.len(), 4);
+    for (index, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.raw_name, format!("test{}.bin", index + 1).as_bytes());
+    }
+    let crcs = [0x7e13_b2c6, 0xf166_afcb, 0x9fb1_23d9, 0x10c4_3ed4];
+    for index in [3, 0, 1, 2, 3] {
+        let bytes = rar5.read_member(entries[index].token, 4096).unwrap();
+        assert_eq!(bytes.len(), 4096);
+        assert_eq!(crc32fast::hash(&bytes), crcs[index]);
+    }
+    assert_eq!(worker.stats().failures, 0);
 }
 
 fn archives() -> Registry {

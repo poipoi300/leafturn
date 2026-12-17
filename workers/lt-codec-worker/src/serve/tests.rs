@@ -612,3 +612,144 @@ fn an_invocation_without_a_channel_does_not_call_the_provider() {
     assert!(std::env::var_os(WORKER_FD_ENV).is_none());
     assert_eq!(run(UnreachableProvider), ExitCode::FAILURE);
 }
+
+/// An archive whose members report packed progress while they are read.
+struct Seeker {
+    info: lt_format_api::ProviderInfo,
+}
+
+impl Seeker {
+    fn new() -> Self {
+        Self {
+            info: lt_format_api::ProviderInfo {
+                id: "test.seeker".into(),
+                version: "1".into(),
+                media: vec![lt_format_api::MediaClass::Archive],
+                extensions: Vec::new(),
+            },
+        }
+    }
+}
+
+struct SeekerSession;
+
+impl FormatProvider for Seeker {
+    fn info(&self) -> &lt_format_api::ProviderInfo {
+        &self.info
+    }
+
+    fn member_checkpoints(&self) -> bool {
+        true
+    }
+
+    fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+        Ok(ProbeResult::NOT_MINE)
+    }
+
+    fn open(&mut self, _: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+        Ok(Box::new(SeekerSession))
+    }
+}
+
+impl Session for SeekerSession {
+    fn describe(&mut self) -> Result<lt_format_api::Description, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    fn decode(&mut self, _: &DecodeRequest, _: &mut dyn FrameSink) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    /// Member `token` holds `token + 1` bytes, whatever the host asks for.
+    fn read_member(&mut self, token: u64, _: u32) -> Result<Vec<u8>, ProviderError> {
+        let len = usize::try_from(token)
+            .map_err(|_| ProviderError::OutputRejected("no such member".into()))?;
+        Ok(vec![7; len + 1])
+    }
+
+    fn read_member_with(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        checkpoint: &mut lt_format_api::MemberCheckpoint<'_>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        for packed in [0, 4] {
+            checkpoint(lt_format_api::MemberProgress { packed, total: 8 })?;
+        }
+        self.read_member(token, max_bytes)
+    }
+}
+
+const SEEK: HostMessage = HostMessage::ReadMemberWith {
+    session: 1,
+    token: 3,
+    max_bytes: 16,
+};
+
+#[test]
+fn checkpointed_member_reads_need_the_capability_first() {
+    let host = Host::start_provider(4096, Seeker::new());
+    assert_eq!(host.open(1, Mode::Tile), WorkerMessage::Opened(Ok(())));
+    host.channel.send(&SEEK, &[]).unwrap();
+    assert!(matches!(
+        host.finish(),
+        Err(WireError::Protocol(
+            "member checkpoints were not negotiated"
+        ))
+    ));
+}
+
+#[test]
+fn checkpointed_member_reads_wait_for_each_reply_and_stay_bounded() {
+    let host = Host::start_provider(4096, Seeker::new());
+    assert_eq!(
+        host.ask(&lt_format_api::wire::member_checkpoint_probe()),
+        WorkerMessage::MemberCheckpoints
+    );
+    assert_eq!(host.open(1, Mode::Tile), WorkerMessage::Opened(Ok(())));
+    assert!(matches!(
+        host.ask(&HostMessage::ReadMember {
+            session: 1,
+            token: 1,
+            max_bytes: 1,
+        }),
+        WorkerMessage::MemberRead(Err(ProviderError::OutputRejected(_)))
+    ));
+
+    assert_eq!(
+        host.ask(&SEEK),
+        WorkerMessage::MemberCheckpoint(lt_format_api::MemberProgress {
+            packed: 0,
+            total: 8
+        })
+    );
+    // The first packed bytes always reach the host, however soon they come.
+    assert_eq!(
+        host.ask(&HostMessage::SinkReply(Ok(()))),
+        WorkerMessage::MemberCheckpoint(lt_format_api::MemberProgress {
+            packed: 4,
+            total: 8
+        })
+    );
+    assert_eq!(
+        host.ask(&HostMessage::SinkReply(Ok(()))),
+        WorkerMessage::MemberRead(Ok(4))
+    );
+    let mut bytes = [0; 4];
+    host.arena.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(bytes, [7; 4]);
+
+    // A host that answers a checkpoint with anything but its reply has
+    // broken the protocol: the worker stops instead of reading on.
+    assert!(matches!(
+        host.ask(&SEEK),
+        WorkerMessage::MemberCheckpoint(_)
+    ));
+    host.channel
+        .send(&HostMessage::Close { session: 1 }, &[])
+        .unwrap();
+    assert!(matches!(
+        host.finish(),
+        Err(WireError::Protocol("expected member checkpoint reply"))
+    ));
+}

@@ -465,6 +465,27 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         self.epochs.get(&subscriber.owner) == Some(&subscriber.epoch)
     }
 
+    /// The visible previews still waiting for progress from this execution.
+    pub fn visible_previews(
+        &self,
+        attempt: Attempt,
+    ) -> Option<(&K, impl Iterator<Item = Subscriber> + '_)> {
+        let running = self
+            .active
+            .get(&attempt)
+            .filter(|running| !running.blocked)?;
+        let job = &self.jobs[*self.job_index.get(&running.key)?];
+        (job.attempt == Some(attempt)).then(|| {
+            (
+                &running.key,
+                job.subscribers
+                    .iter()
+                    .filter(|interest| interest.demand.group == Group::VisiblePreview)
+                    .map(|interest| interest.id),
+            )
+        })
+    }
+
     /// Whether this content can satisfy demand without a new execution.
     pub fn is_resident(&self, key: &K) -> bool {
         self.cache_index

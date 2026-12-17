@@ -142,7 +142,7 @@ impl ScheduledBook for SpreadBook {
                 } else {
                     Device::Local(1)
                 },
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, _| {
                     if let Some(gate) = &gate {
                         gate.pass();
                     }

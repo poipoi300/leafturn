@@ -311,7 +311,7 @@ impl ScheduledBook for StubStripBook {
                 quality,
             },
             work: Work {
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, _| {
                     if quality == Quality::Detail {
                         detail.lock().unwrap().push(index);
                     }

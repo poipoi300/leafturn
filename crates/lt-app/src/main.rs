@@ -44,9 +44,9 @@ use lt_sched::still::{Bytes, Device, Limits, Work};
 use lt_ui::import_wizard::{ImportWizardEvent, ImportWizardView};
 use lt_ui::pacing::{WindowRole, inactive_frame_interval};
 use lt_ui::reader::{
-    DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    LoadedPage, MOUNT_BLOCKED_NOTICE, Quality, ReaderOptions, ReaderView, ScheduledBook,
-    SettledListing, Shown, StartPage, ThemeSource,
+    ArchiveProgress, DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput,
+    DecodeUrgency, DetailHint, LoadedPage, MOUNT_BLOCKED_NOTICE, Quality, ReaderOptions,
+    ReaderView, ScheduledBook, SettledListing, Shown, StartPage, ThemeSource,
     probe::{ReaderProbe, ReaderProbeConfig},
 };
 
@@ -1161,18 +1161,19 @@ impl ScheduledBook for ReaderBook {
         let policy = self.policy.clone();
         let svg_enabled = self.svg_enabled;
         let guard = page.read_guard();
-        let data = Arc::new(move |cancelled| {
+        let data = Arc::new(move |cancelled, progress: ArchiveProgress| {
             let quality = match quality {
                 Quality::Preview => DecodeQuality::Preview,
                 Quality::Detail => DecodeQuality::Detail,
                 Quality::Scaled(edge) => DecodeQuality::Scaled(edge),
             };
             let mut decoded = page
-                .decode(
+                .decode_with_member_progress(
                     &mut stills_with_svg(policy.clone(), svg_enabled),
                     quality,
                     budget,
                     cancelled,
+                    |sample| progress.report(sample),
                 )
                 .map_err(|error| page_decode_failure(error, input))?;
             if let Some(regions) = decoded.regions.take() {
@@ -1622,7 +1623,7 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
         let page = Arc::clone(&self.page);
         let policy = self.policy.clone();
         let svg_enabled = self.svg_enabled;
-        let data = Arc::new(move |cancelled| {
+        let data = Arc::new(move |cancelled, _| {
             let quality = DecodeQuality::Scaled(edge);
             let decoded = page
                 .decode(
@@ -2083,7 +2084,7 @@ mod tests {
         let prefetch = book
             .job(0, Quality::Preview, None, DecodeUrgency::Prefetch, limits)
             .unwrap();
-        assert!((prefetch.work.data)(Arc::new(AtomicBool::new(false))).is_ok());
+        assert!((prefetch.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).is_ok());
 
         std::fs::write(&path, "changed archive").unwrap();
         let result = book.job(0, Quality::Preview, None, DecodeUrgency::Visible, limits);
@@ -2108,7 +2109,8 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let smaller_tiff =
             codec_input_credit(lt_image::ImageProvider::ID, b"II*\0", 20 * MIB, false);
         assert!(smaller_tiff < limits.input);
@@ -2163,7 +2165,8 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let probe = make(DecodeUrgency::Visible, limits);
         assert!(probe.work.bytes.input < limits.input);
         let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(probe) else {
@@ -2227,7 +2230,7 @@ mod tests {
             ) > limits.input
         );
         assert!(job.work.bytes.input <= limits.input);
-        let output = (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let output = (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
         assert_eq!(output.display_size, (2048.0, 2048.0));
     }
 
@@ -2248,7 +2251,8 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let first = job(DecodeUrgency::Visible);
         let input = first.work.bytes.input;
         let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(first) else {
@@ -2285,7 +2289,8 @@ mod tests {
 
         let book = scheduled_book(&path);
         let limits = Limits::low_memory();
-        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         // Learn the preview's input and scratch credit the way the reader does.
         let mut urgency = DecodeUrgency::Visible;
         let preview = loop {
@@ -2316,7 +2321,7 @@ mod tests {
         );
         assert!(matches!(subscription, Subscription::Waiting));
         let work = scheduler.dispatch(Duration::ZERO).unwrap();
-        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false)), Default::default()) else {
             panic!("the preview decodes");
         };
         let hint = output.detail.expect("a scaled preview offers detail");
@@ -2350,7 +2355,7 @@ mod tests {
         // within the decode share of the 192 MiB host profile.
         assert!(scheduler.charged_bytes() <= limits.bytes);
         assert!(limits.bytes < 192 * MIB);
-        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false)), Default::default()) else {
             panic!("the detail decodes");
         };
         let pyramid = output.page.sprites.pyramid();
@@ -2377,7 +2382,8 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(job(DecodeUrgency::Prefetch))
         else {
             panic!("JPEG needs more input credit");
@@ -2435,7 +2441,7 @@ mod tests {
             let index = jobs.iter().position(|key| *key == attempt.key).unwrap();
             attempts[index] += 1;
             assert!(attempts[index] <= 3);
-            match (attempt.data)(attempt.cancelled) {
+            match (attempt.data)(attempt.cancelled, Default::default()) {
                 Ok(output) => {
                     let pyramid = output.page.sprites.pyramid();
                     assert_eq!((pyramid.width(), pyramid.height()), (1024, 1024));
@@ -2513,7 +2519,9 @@ mod tests {
                 .unwrap()
         };
         let preview = job(Quality::Preview, None);
-        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let run = |job: &DecodeJob| {
+            (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap()
+        };
         let frame = run(&preview);
         assert_eq!(frame.display_size, (1200.0, 600.0));
         let pyramid = frame.page.sprites.pyramid();
@@ -2564,7 +2572,8 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let Err(DecodeFailure::Credit {
             bytes: page_credit, ..
         }) = run(make(DecodeUrgency::Visible))
@@ -2627,7 +2636,8 @@ mod tests {
         let preview = book
             .job(0, Quality::Preview, None, DecodeUrgency::Visible, limits)
             .unwrap();
-        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let Err(DecodeFailure::Credit { bytes, .. }) = run(&preview) else {
             panic!("the SVG preview must request its provider input");
         };
@@ -3128,7 +3138,9 @@ mod profile_routing_tests {
         let job = book
             .job(0, Quality::Preview, None, DecodeUrgency::Visible, limits)
             .unwrap();
-        let page = (job.work.data)(Arc::clone(&cancelled)).unwrap().page;
+        let page = (job.work.data)(Arc::clone(&cancelled), Default::default())
+            .unwrap()
+            .page;
         let still = page.sprites.sprite(TileKey {
             level: 0,
             col: 0,
@@ -3213,7 +3225,7 @@ mod profile_routing_tests {
                 let job = book
                     .job(index, Quality::Preview, None, urgency, limits)
                     .unwrap();
-                match (job.work.data)(Arc::clone(&cancelled)) {
+                match (job.work.data)(Arc::clone(&cancelled), Default::default()) {
                     Ok(output) => return output,
                     Err(DecodeFailure::Credit { bytes, .. }) => {
                         urgency = DecodeUrgency::Retry(bytes);
@@ -3273,7 +3285,7 @@ mod profile_routing_tests {
             let mut credit = None;
             for _ in 0..3 {
                 let job = vector.job(edge, credit, limits).unwrap();
-                match (job.work.data)(Arc::clone(&cancelled)) {
+                match (job.work.data)(Arc::clone(&cancelled), Default::default()) {
                     Ok(output) => return output.page.sprites,
                     Err(DecodeFailure::Credit { bytes, .. }) => credit = Some(bytes),
                     Err(other) => panic!("SVG failed: {other:?}"),

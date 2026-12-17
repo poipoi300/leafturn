@@ -3,7 +3,7 @@
 
 use lt_format_api::{
     AccessClass, DecodeRequest, Description, Entry, EntryKind, FrameSink, Limit, ListPage,
-    ProviderError, Session,
+    MemberCheckpoint, MemberProgress, ProviderError, Session,
 };
 
 use super::libarchive::{Header, Reader};
@@ -35,11 +35,15 @@ impl StreamSession {
             recovering,
             end: None,
         };
-        session.position(0)?;
+        session.position(0, &mut || Ok(()))?;
         Ok(Box::new(session))
     }
 
-    fn position(&mut self, target: u64) -> Result<(), ProviderError> {
+    fn position(
+        &mut self,
+        target: u64,
+        poll: &mut dyn FnMut() -> Result<(), ProviderError>,
+    ) -> Result<(), ProviderError> {
         if target > MAX_HEADERS {
             return Err(ProviderError::LimitExceeded(Limit::Entries));
         }
@@ -49,7 +53,10 @@ impl StreamSession {
             self.next = Some(0);
         }
         while self.next.is_some_and(|next| next < target) {
+            poll()?;
             self.next_header()?.ok_or_else(unknown_member)?;
+            // Keep the vendor's solid skip semantics, including its checksum
+            // policy. One skip can run inside libarchive until the next poll.
             self.skip()?;
         }
         Ok(())
@@ -101,7 +108,7 @@ impl Session for StreamSession {
         if limit == 0 || self.end.is_some_and(|end| cursor >= end) {
             return Ok(ListPage::default());
         }
-        self.position(cursor)?;
+        self.position(cursor, &mut || Ok(()))?;
         let mut entries = Vec::new();
         let mut names = 0;
         while let Some((token, header)) = self.next_header()? {
@@ -138,10 +145,38 @@ impl Session for StreamSession {
     }
 
     fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        self.member(token, max_bytes, &mut || Ok(()))
+    }
+
+    fn read_member_with(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        checkpoint: &mut MemberCheckpoint<'_>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let mut rejected = false;
+        let mut poll = || checkpoint(MemberProgress::default()).inspect_err(|_| rejected = true);
+        poll()?;
+        let result = self.member(token, max_bytes, &mut poll);
+        if rejected {
+            self.next = None;
+        }
+        result
+    }
+}
+
+impl StreamSession {
+    fn member(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        poll: &mut dyn FnMut() -> Result<(), ProviderError>,
+    ) -> Result<Vec<u8>, ProviderError> {
         if self.end.is_some_and(|end| token >= end) {
             return Err(unknown_member());
         }
-        self.position(token)?;
+        self.position(token, poll)?;
+        poll()?;
         let (_, header) = self.next_header()?.ok_or_else(unknown_member)?;
         if header.kind != Some(EntryKind::File) {
             self.next = None;
@@ -156,7 +191,7 @@ impl Session for StreamSession {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
         }
         self.reader
-            .member(max_bytes)
+            .member(max_bytes, poll)
             .inspect_err(|_| self.next = None)
     }
 }

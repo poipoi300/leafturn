@@ -78,9 +78,9 @@ mod which_key;
 mod window_commands;
 
 pub use decode::{
-    DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    MOUNT_BLOCKED_NOTICE, MountPolicy, Quality, ScheduledBook, SettledListing, Shown, StartPage,
-    ThumbnailJob, ThumbnailKey, ThumbnailWork,
+    ArchiveProgress, DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput,
+    DecodeUrgency, DetailHint, MOUNT_BLOCKED_NOTICE, MountPolicy, Quality, ScheduledBook,
+    SettledListing, Shown, StartPage, ThumbnailJob, ThumbnailKey, ThumbnailWork,
 };
 pub use thumbnails::ThumbnailSource;
 
@@ -655,6 +655,7 @@ enum LoaderUpdate {
     Frame(Box<LoadedFrame>),
     Error(String),
     StripPositionRecorded(u64),
+    ArchiveProgress(u64, Option<lt_format_api::MemberProgress>),
 }
 
 impl LoaderUpdate {
@@ -1015,6 +1016,8 @@ pub struct ReaderView {
     provisional: bool,
     show_loading: bool,
     loading_style: ShowMessageStyle,
+    /// Packed input consumed by the current foreground solid seek.
+    archive_progress: Option<u8>,
     /// Whether the loading placeholder is on screen.
     placeholder_shown: bool,
     /// Counts the placeholder's appearances, so each fades in on its own.
@@ -1514,6 +1517,12 @@ impl ReaderView {
                         LoaderUpdate::Title(title) => view.retitle(title, window, cx),
                         LoaderUpdate::Frame(frame) => view.apply(Ok(*frame), window, cx),
                         LoaderUpdate::Error(error) => view.apply(Err(error), window, cx),
+                        LoaderUpdate::ArchiveProgress(intent, Some(sample)) => {
+                            view.report_archive_progress(intent, sample, cx);
+                        }
+                        LoaderUpdate::ArchiveProgress(intent, None) => {
+                            view.finish_archive_progress(intent, cx);
+                        }
                         LoaderUpdate::StripPositionRecorded(revision) => {
                             if view.pending_strip_position == Some(revision) {
                                 view.pending_strip_position = None;
@@ -1564,6 +1573,7 @@ impl ReaderView {
             provisional: false,
             show_loading: options.show_loading,
             loading_style: options.loading_style,
+            archive_progress: None,
             placeholder_shown: false,
             placeholder_serial: 0,
             grace: None,
@@ -2140,6 +2150,7 @@ impl ReaderView {
                 self.stop_slideshow_for_close();
                 self.strip.navigation_pending = false;
                 self.loading = false;
+                self.clear_archive_progress();
                 self.transforms.awaiting_turn = false;
                 self.page_slider.abandon();
                 self.status = Some(error);
@@ -2170,6 +2181,10 @@ impl ReaderView {
             }
         }
         if !loaded.refinement {
+            // A strip can publish another page while its visible seek runs.
+            if loaded.strip_window.is_none() {
+                self.clear_archive_progress();
+            }
             self.transforms.awaiting_turn = false;
             self.strip.navigation_pending = false;
         }
@@ -2979,6 +2994,7 @@ impl ReaderView {
             return false;
         }
         self.intent = intent;
+        self.clear_archive_progress();
         if self.strip.enabled && !strip_window {
             self.strip.navigation_pending = true;
         }

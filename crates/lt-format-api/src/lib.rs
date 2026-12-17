@@ -25,8 +25,8 @@ pub use document::{
 };
 pub use frame::{ExpectedSize, Frame, FrameBuf, OutputContract, vector_size};
 pub use provider::{
-    ByteSource, FormatProvider, FrameSink, MAX_PROBE_HEAD, MAX_READ_BYTES, RegionChunks,
-    SampledRegionLimits, Session,
+    ByteSource, FormatProvider, FrameSink, MAX_PROBE_HEAD, MAX_READ_BYTES, MemberCheckpoint,
+    MemberProgress, RegionChunks, SampledRegionLimits, Session,
 };
 pub use reader::SourceReader;
 pub use scene::{ExternalBuffer, SceneBounds, SceneTick, classify_buffer_uri};

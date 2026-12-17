@@ -2355,6 +2355,19 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
     }
 }
 
+/// A mount that always answers. Work behind its guard runs on a thread of
+/// its own, so it can wait for a test without holding up the executor.
+#[derive(Debug)]
+pub(super) struct AnsweringMount;
+
+impl lt_core::read_guard::ReadGuard for AnsweringMount {
+    fn stalled_for(&self, _: std::time::Instant) -> Option<Duration> {
+        None
+    }
+
+    fn abandon(&self) {}
+}
+
 type PreviewAttempts = Arc<Mutex<Vec<(usize, DecodeUrgency, u64)>>>;
 
 #[derive(Default)]
@@ -2372,6 +2385,12 @@ pub(super) struct ScheduledTestBook {
     listing_update: Option<(NonZeroUsize, usize)>,
     preview_credit: Option<(u64, PreviewAttempts)>,
     missing_page: Option<usize>,
+    /// Page 1's preview seeks a solid archive: it reports each sample, then
+    /// the seek's end, and then decodes, each after the test sends a step.
+    solid_seek: Option<(
+        Vec<lt_format_api::MemberProgress>,
+        async_channel::Receiver<()>,
+    )>,
 }
 
 impl ScheduledTestBook {
@@ -2407,6 +2426,10 @@ impl ScheduledBook for ScheduledTestBook {
         }
         let requests = Arc::clone(&self.requests);
         let bad_page = self.bad_page;
+        let solid_seek = self
+            .solid_seek
+            .clone()
+            .filter(|_| index == 1 && quality == Quality::Preview);
         let preview_credit = self
             .preview_credit
             .clone()
@@ -2431,8 +2454,12 @@ impl ScheduledBook for ScheduledTestBook {
         };
         let detail =
             (index > 0 || self.listing_error || self.refuse_detail) && quality == Quality::Preview;
+        // A seek waits for the test on a thread of its own, as a guarded read
+        // does, and not on the executor the test runs.
+        let seeks = solid_seek.is_some();
         Ok(DecodeJob {
-            guard: None,
+            guard: seeks
+                .then(|| Arc::new(AnsweringMount) as Arc<dyn lt_core::read_guard::ReadGuard>),
             key: DecodeKey {
                 source: lt_core::locator::RootLocator {
                     path: "virtual book".into(),
@@ -2450,8 +2477,20 @@ impl ScheduledBook for ScheduledTestBook {
                 quality,
             },
             work: Work {
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, progress: decode::ArchiveProgress| {
                     requests.lock().unwrap().push((index, quality));
+                    if let Some((samples, steps)) = &solid_seek {
+                        let samples = samples.iter().copied().map(Some);
+                        for sample in samples.chain([None]) {
+                            if steps.recv_blocking().is_err() {
+                                return Err(DecodeFailure::Page("seek abandoned".into()));
+                            }
+                            progress.report(sample);
+                        }
+                        if steps.recv_blocking().is_err() {
+                            return Err(DecodeFailure::Page("decode abandoned".into()));
+                        }
+                    }
                     if let Some((required, attempts)) = &preview_credit {
                         attempts.lock().unwrap().push((index, urgency, input));
                         if *required > input {
@@ -2480,7 +2519,11 @@ impl ScheduledBook for ScheduledTestBook {
                         }),
                     })
                 }),
-                device: Device::Local(0),
+                device: if seeks {
+                    Device::Serial(9)
+                } else {
+                    Device::Local(0)
+                },
                 service: 0,
                 cpu: 1,
                 bytes: Bytes {
@@ -4491,7 +4534,7 @@ impl ScheduledBook for TiledBook {
                 quality,
             },
             work: Work {
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, _| {
                     Ok(DecodeOutput {
                         page: LoadedPage {
                             animation: None,
@@ -5459,6 +5502,143 @@ mod loading_placeholder {
         assert!(!timer(&held.window), "a retained page started a timer");
         app.advance_clock(GRACE * 4);
         assert_eq!(appearances(&held.window), 0);
+        assert!(!shown(&held.window));
+    }
+
+    #[test]
+    fn only_current_solid_seek_progress_uses_the_short_delay_over_retained_pixels() {
+        let mut app = TestApp::new();
+        let mut held = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook::default(),
+            false,
+        );
+        let sample = lt_format_api::MemberProgress {
+            packed: 3,
+            total: 4,
+        };
+        held.window.update(|view, _, cx| {
+            view.loading = true;
+            view.intent = 2;
+            view.report_archive_progress(1, sample, cx);
+        });
+        assert!(!timer(&held.window));
+        held.window.update(|view, _, cx| {
+            view.report_archive_progress(2, sample, cx);
+            view.finish_archive_progress(2, cx);
+        });
+        app.advance_clock(Duration::from_millis(100));
+        assert!(!shown(&held.window) && !timer(&held.window));
+
+        held.window
+            .update(|view, _, cx| view.report_archive_progress(2, sample, cx));
+        app.advance_clock(Duration::from_millis(50));
+        // The same share again keeps the delay already running.
+        held.window
+            .update(|view, _, cx| view.report_archive_progress(2, sample, cx));
+        app.advance_clock(Duration::from_millis(49));
+        assert!(!shown(&held.window));
+        app.advance_clock(Duration::from_millis(1));
+        held.window.read(|view, _| {
+            assert_eq!(indices(view), [0]);
+            assert_eq!(view.placeholder_text(), Some("Loading archive page…"));
+            assert_eq!(view.archive_progress, Some(75));
+        });
+
+        held.window.update(|view, _, cx| {
+            view.finish_archive_progress(1, cx);
+            assert_eq!(view.archive_progress, Some(75));
+            view.finish_archive_progress(2, cx);
+            view.loading = false;
+            view.sync_placeholder(cx);
+            view.report_archive_progress(2, sample, cx);
+        });
+        assert!(!shown(&held.window) && !timer(&held.window));
+
+        held.window.update(|view, _, cx| {
+            view.strip.enabled = true;
+            view.report_archive_progress(2, sample, cx);
+            assert_eq!(view.archive_progress, Some(75));
+            view.finish_archive_progress(2, cx);
+            view.strip.enabled = false;
+            view.show_loading = false;
+            view.loading = true;
+            view.intent = 3;
+            view.report_archive_progress(3, sample, cx);
+        });
+        app.advance_clock(Duration::from_millis(250));
+        assert!(!shown(&held.window) && !timer(&held.window));
+    }
+
+    /// Runs the reader until `done`, while decode workers run on their own
+    /// threads, without moving the test clock.
+    fn until(
+        app: &mut TestApp,
+        window: &TestAppWindow<ReaderView>,
+        done: impl Fn(&ReaderView) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !window.read(|view, _| done(view)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader did not settle"
+            );
+            app.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_solid_seek_reports_progress_over_the_retained_page_until_it_ends() {
+        let mut app = TestApp::new();
+        let (step, steps) = async_channel::unbounded();
+        let sample = |packed| lt_format_api::MemberProgress { packed, total: 8 };
+        let book = ScheduledTestBook {
+            solid_seek: Some((vec![sample(2), sample(6)], steps)),
+            ..ScheduledTestBook::default()
+        };
+        let mut held = open(&mut app, ReaderOptions::default(), book, false);
+        assert_eq!(held.window.read(|view, _| indices(view)), [0]);
+
+        held.window.simulate_keystroke("pagedown");
+        step.try_send(()).unwrap();
+        until(&mut app, &held.window, |view| {
+            view.archive_progress == Some(25)
+        });
+        assert_eq!(held.window.read(|view, _| indices(view)), [0], "page kept");
+        assert!(!shown(&held.window));
+        app.advance_clock(Duration::from_millis(100));
+        assert!(
+            shown(&held.window),
+            "seek progress shows after its short delay"
+        );
+        assert_eq!(
+            held.window.read(|view, _| view.placeholder_text()),
+            Some("Loading archive page…")
+        );
+        let serial = appearances(&held.window);
+
+        step.try_send(()).unwrap();
+        until(&mut app, &held.window, |view| {
+            view.archive_progress == Some(75)
+        });
+        assert!(shown(&held.window));
+        assert_eq!(appearances(&held.window), serial, "progress kept its place");
+
+        // The seek's end takes the notice down while the page still decodes,
+        // and the retained page stays without a placeholder over it.
+        step.try_send(()).unwrap();
+        until(&mut app, &held.window, |view| {
+            view.archive_progress.is_none()
+        });
+        assert_eq!(held.window.read(|view, _| indices(view)), [0]);
+        assert!(!shown(&held.window), "the ended seek left its notice up");
+        app.advance_clock(GRACE * 2);
+        assert!(!shown(&held.window));
+
+        step.try_send(()).unwrap();
+        until(&mut app, &held.window, |view| indices(view) == [1]);
         assert!(!shown(&held.window));
     }
 
@@ -6723,7 +6903,7 @@ mod auto_canvas {
                     quality,
                 },
                 work: Work {
-                    data: Arc::new(move |_| {
+                    data: Arc::new(move |_, _| {
                         requests.lock().unwrap().push((index, quality));
                         Ok(DecodeOutput {
                             page: LoadedPage {
