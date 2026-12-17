@@ -5600,6 +5600,7 @@ dependencies = [
  "crc32fast",
  "encoding_rs",
  "flate2",
+ "libc",
  "lt-format-api",
  "lt-source",
  "memmap2",

@@ -20,3 +20,6 @@ lt-source.workspace = true
 lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
 memmap2 = "0.9.12"
 tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
