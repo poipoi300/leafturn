@@ -156,14 +156,17 @@ impl ThumbnailSource for BookThumbnails {
             scratch,
             output: PREVIEW_OUTPUT,
         });
-        let stored = self.cache.clone().map(|cache| (cache, self.reader.clone()));
+        let stored = self
+            .cache
+            .clone()
+            .map(|cache| (cache, self.reader.clone(), Arc::clone(&self.provider)));
         let still = self.policy.clone();
         let providers = self.providers.clone();
         let guard = decode.read_guard();
         let data: ThumbnailWork = Arc::new(move |cancelled: Arc<AtomicBool>| {
-            let stored = stored.as_ref().and_then(|(cache, reader)| {
+            let stored = stored.as_ref().and_then(|(cache, reader, provider)| {
                 let locator = reader.locator(page)?;
-                Some((cache, ThumbnailId::of(&locator, generation)))
+                Some((cache, ThumbnailId::of(&locator, generation, provider)))
             });
             if let Some((cache, id)) = &stored
                 && let Some(image) = recall(cache, id)

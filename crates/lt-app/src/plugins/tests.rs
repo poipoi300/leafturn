@@ -637,3 +637,74 @@ fn without_a_usable_worker_wasm_plugins_run_inside_leafturn() {
         "no engine"
     );
 }
+
+#[test]
+fn a_plugin_thumbnail_is_made_again_after_the_plugin_payload_changes() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    use lt_raster::thumbnail::ThumbnailPolicy;
+    use lt_sched::still::Limits;
+    use lt_ui::reader::ThumbnailSource as _;
+
+    use crate::thumbnails::{BookThumbnails, open_cache};
+
+    let home = Home::new();
+    home.drop_starter(STARTER_GUEST, "");
+    home.enable();
+    let folder = home.dir.path().join("book");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("gray.pgm"), fixtures::pgm(64, 48, 255)).unwrap();
+    let cache = open_cache(&home.dir.path().join("thumbnails"), Limits::default()).unwrap();
+    // The folder's one page as the reader thumbnails it with `plugins`. A
+    // cancelled job cannot make a thumbnail, so it succeeds only by
+    // recalling a kept one.
+    let thumbnail = |plugins: &AppPlugins, cancelled: bool| {
+        let providers = StillProviders {
+            svg: false,
+            plugins: plugins.clone(),
+        };
+        let policy = StillPolicy::default();
+        let book = open(
+            &folder,
+            &OpenOptions::default(),
+            stills_with(policy.clone(), &providers),
+        )
+        .unwrap();
+        let source = BookThumbnails {
+            reader: book.page_reader(),
+            provider: still_version_with(&policy, &providers),
+            policy,
+            providers,
+            cache: Some(Arc::clone(&cache)),
+        };
+        let page = book.order().request(0).unwrap().handle();
+        let job = source
+            .job(page, ThumbnailPolicy::default(), None, Limits::default())
+            .unwrap();
+        (job.work.data)(Arc::new(AtomicBool::new(cancelled)))
+            .map(|image| image.width())
+            .map_err(|failure| format!("{failure:?}"))
+    };
+
+    let approved = home.started();
+    assert_eq!(thumbnail(&approved, false), Ok(64));
+    assert_eq!(cache.stats().unwrap().entries, 1);
+    assert_eq!(thumbnail(&approved, true), Ok(64));
+
+    let update = rebuilt(STARTER_GUEST);
+    home.drop_starter(&update, "");
+    home.enable();
+    let updated = home.started();
+    assert_eq!(
+        updated.fingerprint(),
+        format!("{STARTER}@{}", PayloadHash::of(&update))
+    );
+    assert!(
+        thumbnail(&updated, true).is_err(),
+        "the previous payload's thumbnail was served"
+    );
+    assert_eq!(thumbnail(&updated, false), Ok(64));
+    assert_eq!(thumbnail(&updated, true), Ok(64));
+    // The new payload's thumbnail replaced the old one.
+    assert_eq!(cache.stats().unwrap().entries, 1);
+}

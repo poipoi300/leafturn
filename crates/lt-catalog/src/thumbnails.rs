@@ -9,8 +9,9 @@
 //! thumbnail store: [`OsThumbnailLocations`] refuses to open the cache in one.
 //!
 //! Identity is durable and exact. A thumbnail belongs to a page occurrence of
-//! a source path at one revision, under one scale-and-encoding generation.
-//! A changed revision never serves the old thumbnail, and
+//! a source path at one revision, decoded by one set of providers, under one
+//! scale-and-encoding generation. A changed revision or provider set never
+//! serves the old thumbnail, and
 //! [`ThumbnailCache::invalidate_source`] deletes what an older revision left.
 
 use std::{
@@ -258,8 +259,9 @@ fn resolve_existing(path: &Path) -> PathBuf {
 /// A thumbnail's durable identity.
 ///
 /// `source` and `page` name the occurrence; `revision` is the evidence that the
-/// bytes are the ones that were thumbnailed; `generation` is the scale and
-/// encoding that made it (`ThumbnailPolicy::generation` in `lt-raster`).
+/// bytes are the ones that were thumbnailed, by the providers that decoded
+/// them; `generation` is the scale and encoding that made it
+/// (`ThumbnailPolicy::generation` in `lt-raster`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ThumbnailId {
     /// The source's path, whatever its revision.
@@ -268,25 +270,35 @@ pub struct ThumbnailId {
     pub page: [u8; 32],
     /// The stamp of the source alone: it changes for every page at once.
     pub source_revision: [u8; 32],
-    /// The stamp of the source and of the occurrence's own evidence.
+    /// The stamp of the source, of the occurrence's own evidence and of the
+    /// providers that decoded it.
     pub revision: [u8; 32],
     /// Scale and encoding that make the pixels.
     pub generation: u32,
 }
 
 impl ThumbnailId {
-    /// Identity of one page occurrence under one generation. Paths are hashed
-    /// as the platform stores them, so a different build may miss; the cache
-    /// is disposable and a miss only costs a regeneration.
+    /// Identity of one page occurrence under one generation, decoded by
+    /// `providers`: a stamp naming the providers, and their versions, that
+    /// make the pixels. Any other stamp is another revision, so a provider's
+    /// update or removal never serves what it made. Paths are hashed as the
+    /// platform stores them, so a different build may miss; the cache is
+    /// disposable and a miss only costs a regeneration.
     #[must_use]
-    pub fn of(locator: &PageLocator, generation: u32) -> Self {
+    pub fn of(locator: &PageLocator, generation: u32, providers: &str) -> Self {
         let root = &locator.root;
         let mut source_revision = Sha256::new();
         source_revision.update(b"lt-thumbnail-source-revision-v1");
         hash_stamp(&mut source_revision, &root.stamp);
         let mut revision = source_revision.clone();
-        revision.update(b"lt-thumbnail-revision-v1");
+        revision.update(b"lt-thumbnail-revision-v2");
         hash_evidence(&mut revision, &locator.occurrence);
+        revision.update(
+            u64::try_from(providers.len())
+                .expect("fits u64")
+                .to_le_bytes(),
+        );
+        revision.update(providers.as_bytes());
         Self {
             source: Sha256::digest(
                 [

@@ -352,7 +352,7 @@ fn reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder() {
     let cache_directory = directory.path().join("cache");
     let cache =
         ThumbnailCache::open(&cache_directory, 1 << 30, &OsThumbnailLocations::default()).unwrap();
-    let thumbnail = ThumbnailId::of(&first_session.locator(2), 1);
+    let thumbnail = ThumbnailId::of(&first_session.locator(2), 1, "lt.png@1");
     assert!(cache.put(&thumbnail, b"jpeg").unwrap());
     assert_eq!(cache.clear().unwrap(), 1);
     assert_eq!(cache.get(&thumbnail).unwrap(), None);

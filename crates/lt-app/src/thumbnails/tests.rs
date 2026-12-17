@@ -117,7 +117,11 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
 
     // A kept thumbnail is served before the page is read again.
     let locator = book.locator(pages[0]).unwrap();
-    let id = ThumbnailId::of(&locator, ThumbnailPolicy::default().generation());
+    let id = ThumbnailId::of(
+        &locator,
+        ThumbnailPolicy::default().generation(),
+        &still_version(&StillPolicy::default()),
+    );
     let kept = lt_raster::thumbnail::render(
         &Bgra8Image::from_raw(3, 2, vec![0x40; 3 * 2 * 4]),
         ThumbnailPolicy::default(),
