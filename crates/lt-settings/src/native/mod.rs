@@ -22,6 +22,7 @@ use lt_core::{
 };
 use std::path::{Path, PathBuf};
 
+use lt_i18n::Language;
 use lt_theme::{BackgroundMode, CanvasColors, Density, OptIn, ThemeType};
 
 pub use schema::{DecodeError, EncodeError, SettingIssue};
@@ -30,6 +31,10 @@ pub use store::{LoadError, LoadOutcome, SaveError, SettingsFile, UnreadableSetti
 /// The persisted reader configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeSettings {
+    /// The language of the reader interface.
+    pub language: Language,
+    /// Whether filename page order uses the interface language's collation.
+    pub localized_filename_sort: bool,
     /// Values from the current or most recently opened book. This is the
     /// source for Continue.
     pub current_book: BookSetting,
@@ -455,6 +460,8 @@ impl PdfArchiveSettings {
 impl Default for NativeSettings {
     fn default() -> Self {
         Self {
+            language: Language::English,
+            localized_filename_sort: false,
             current_book: BookSetting::default(),
             default_book: BookSetting::default(),
             book_policy: BookSettingPolicy::default(),

@@ -15,7 +15,9 @@ use std::{
 
 use gpui_kit::{App, Global, WindowId};
 use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
+use lt_core::book_setting::PageSortMode;
 use lt_format_host::adjacent::{AdjacentBooks, AdjacentError};
+use lt_i18n::Language;
 use lt_platform::grant::Sandbox;
 use lt_ui::reader::StartPage;
 
@@ -49,7 +51,15 @@ pub(super) struct Report {
 
 /// Where the window's reader last settled, reported while it is read, so a
 /// reload returns to it with or without a library.
-pub(super) type Position = Arc<Mutex<Option<StartPage>>>;
+pub(super) type Position = Arc<Mutex<Option<(StartPage, PageSortMode)>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReloadPage {
+    pub start: StartPage,
+    pub sort_mode: PageSortMode,
+    /// A reload uses the collation in which the ordinal was recorded.
+    pub filename_language: Option<Language>,
+}
 
 /// What a reader window shows, and which book command may still act for it.
 struct Shown {
@@ -57,6 +67,7 @@ struct Shown {
     path: PathBuf,
     progress: Progress,
     position: Position,
+    filename_language: Option<Language>,
     journal: Option<crate::remember::BookJournal>,
     /// Changes whenever the book does or a move starts, so a listing that
     /// finishes after either is stale.
@@ -87,7 +98,12 @@ impl ActiveBooks {
     /// that have closed. A move still listing for the old book is stale.
     /// The loader reports how opening ended, and the reader where it settled,
     /// through the returned handles.
-    pub fn record(window: WindowId, path: &Path, cx: &mut App) -> (Progress, Position) {
+    pub fn record(
+        window: WindowId,
+        path: &Path,
+        filename_language: Option<Language>,
+        cx: &mut App,
+    ) -> (Progress, Position) {
         let open: Vec<_> = cx
             .windows()
             .iter()
@@ -107,6 +123,7 @@ impl ActiveBooks {
                 path: path.to_owned(),
                 progress: Arc::clone(&progress),
                 position: Arc::clone(&position),
+                filename_language,
                 journal: None,
                 generation,
             },
@@ -165,12 +182,17 @@ impl ActiveBooks {
     }
 
     /// Where the reader of `window` last settled.
-    pub fn position(window: WindowId, cx: &App) -> Option<StartPage> {
+    pub fn position(window: WindowId, cx: &App) -> Option<ReloadPage> {
         let shown = cx.try_global::<Self>()?.0.get(&window)?;
-        *shown
+        let (start, sort_mode) = (*shown
             .position
             .lock()
-            .expect("position lock is never held across a panic")
+            .expect("position lock is never held across a panic"))?;
+        Some(ReloadPage {
+            start,
+            sort_mode,
+            filename_language: shown.filename_language,
+        })
     }
 
     /// How opening the book `window` shows has gone, or `None` for a window

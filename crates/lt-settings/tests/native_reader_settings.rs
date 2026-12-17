@@ -64,6 +64,8 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
     );
 
     let expected = NativeSettings {
+        language: lt_i18n::Language::English,
+        localized_filename_sort: false,
         view_transforms: TransformPreferences::default(),
         page_end_action: PageEndAction::None,
         theme: ThemeType::Dark,

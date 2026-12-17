@@ -12,6 +12,7 @@ use lt_format_api::{
 };
 use lt_format_host::book::{Book, BookError, MEMBER_BYTES, PageOrdering, ZipOptions};
 use lt_format_host::registry::{Executor, Registration, Registry};
+use lt_i18n::Language;
 use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
 use lt_provider_zip::{Encoding, NamePolicy};
 
@@ -368,6 +369,60 @@ fn a_directory_past_the_index_budget_spills_and_still_sorts_and_reads() {
             assert_eq!(book.name(ordinal).unwrap(), label(ordinal));
         }
         assert!(book.zip_metadata_bytes().unwrap() <= budget);
+    }
+}
+
+#[test]
+fn localized_filename_order_agrees_between_resident_and_spilled_zip_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("localized.cbz");
+    let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+    for name in ["中.png", "阿 10.png", "阿 2.png", "阿 2.png"] {
+        let entry = MemberSpec {
+            utf8_flag: true,
+            ..MemberSpec::stored(name.as_bytes())
+        };
+        zip.add(entry, PNG).unwrap();
+    }
+    for index in 0..32_000 {
+        let name = format!("metadata/{index:05}.txt");
+        zip.add(MemberSpec::stored(name.as_bytes()), b"x").unwrap();
+    }
+    std::fs::write(&path, zip.finish(b"", Zip64::Auto).unwrap().into_inner()).unwrap();
+
+    for index_budget in [1 << 20, 4 << 20] {
+        let options = ZipOptions {
+            index_budget,
+            ..Default::default()
+        };
+        let mut book = Book::open_zip(&path, stills(), &options)
+            .unwrap()
+            .with_filename_language(Language::SimplifiedChinese);
+        book.sort(PageOrdering::FileName);
+        assert!(book.select(0));
+        let first_duplicate = book.active().unwrap();
+        book.finish_listing().unwrap();
+        let names = |book: &Book| {
+            (0..book.count())
+                .map(|index| book.name(index).unwrap().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&book),
+            ["阿 2.png", "阿 2.png", "阿 10.png", "中.png"]
+        );
+        assert_eq!(book.active(), Some(first_duplicate));
+        book.sort(PageOrdering::FileNameDescending);
+        assert_eq!(
+            names(&book),
+            ["中.png", "阿 10.png", "阿 2.png", "阿 2.png"]
+        );
+        assert_eq!(book.order().ordinal(first_duplicate), Some(2));
+        book.sort(PageOrdering::Entry);
+        assert_eq!(
+            names(&book),
+            ["中.png", "阿 10.png", "阿 2.png", "阿 2.png"]
+        );
     }
 }
 

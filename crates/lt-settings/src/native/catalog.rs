@@ -6,6 +6,7 @@
 //! the window its reads, validated writes, defaults and search by either name.
 //! Tests hold the catalogue to the native serde schema and the upstream one.
 
+use lt_i18n::Language;
 use toml::Value;
 
 use super::{NativeSettings, SettingIssue, schema};
@@ -319,10 +320,11 @@ impl Setting {
     #[must_use]
     pub fn matches(&self, query: &str) -> bool {
         let mut text = format!(
-            "{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}",
             self.label,
             self.description,
             self.page.title(),
+            self.page.localized_title(),
             self.path,
             split_words(self.key()),
         );
@@ -692,6 +694,24 @@ const SECONDS: Control = Control::Number(Range {
     unit: Unit::Seconds,
 });
 
+const LANGUAGES: &[Choice] = &[
+    choice(Language::English.code(), "English"),
+    choice(Language::Spanish.code(), "Español"),
+    choice(Language::Italian.code(), "Italiano"),
+    choice(Language::Japanese.code(), "日本語 (Japanese)"),
+    choice(Language::Korean.code(), "한국어 (Korean)"),
+    choice(Language::BrazilianPortuguese.code(), "Português (Brasil)"),
+    choice(Language::Russian.code(), "Русский"),
+    choice(
+        Language::SimplifiedChinese.code(),
+        "简体中文 (Simplified Chinese)",
+    ),
+    choice(
+        Language::TraditionalChinese.code(),
+        "繁體中文 (Traditional Chinese)",
+    ),
+];
+
 static SETTINGS: &[Setting] = &[
     // Appearance
     setting(
@@ -700,6 +720,13 @@ static SETTINGS: &[Setting] = &[
         "Theme",
         "The reader's colours. System follows the OS light or dark appearance.",
         Control::Choice(THEME),
+    ),
+    setting(
+        Page::Appearance,
+        "System.Language",
+        "Language",
+        "The reader interface changes immediately.",
+        Control::Choice(LANGUAGES),
     ),
     setting(
         Page::Appearance,
@@ -779,6 +806,13 @@ static SETTINGS: &[Setting] = &[
         Control::Toggle,
     ),
     // Book defaults
+    leafturn(
+        Page::Book,
+        "System.UseLocalizedFilenameSort",
+        "Sort filenames in the interface language",
+        "Applies to Filename page order when you open a book. Off uses the compatibility order.",
+        Control::Toggle,
+    ),
     setting(
         Page::Book,
         "BookSettingDefault.PageMode",
@@ -1533,7 +1567,8 @@ mod tests {
     }
 
     /// Catalogued settings with no NeeView 46.3 config path.
-    const LEAFTURN_ONLY: [&str; 10] = [
+    const LEAFTURN_ONLY: [&str; 11] = [
+        "System.UseLocalizedFilenameSort",
         "Background.AutoIntensity",
         "Background.BlackColor",
         "Background.WhiteColor",
@@ -1628,6 +1663,7 @@ mod tests {
             rows,
             [
                 "Theme.ThemeType",
+                "System.Language",
                 "Background.BackgroundType",
                 "Background.AutoIntensity",
                 "Background.CustomBackground.Type",

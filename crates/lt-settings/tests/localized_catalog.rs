@@ -4,12 +4,53 @@
 
 use lt_i18n::{Language, set_ui_language};
 use lt_settings::native::catalog::{self, Page};
+use lt_settings::native::{NativeSettings, SettingsFile};
 
 fn paths(query: &str) -> Vec<&'static str> {
     catalog::search(query)
         .into_iter()
         .map(|setting| setting.path)
         .collect()
+}
+
+#[test]
+fn all_bundled_languages_are_offered_with_english_as_the_profile_default() {
+    use lt_settings::native::catalog::{Control, SettingValue};
+
+    let setting = catalog::find("System.Language").expect("language is a reader setting");
+    let Control::Choice(choices) = setting.control else {
+        panic!("language is a choice");
+    };
+    assert_eq!(
+        choices
+            .iter()
+            .map(|choice| choice.value)
+            .collect::<Vec<_>>(),
+        Language::ALL.map(Language::code),
+    );
+    assert_eq!(
+        setting.value(&NativeSettings::default()),
+        SettingValue::Text("en".into()),
+    );
+}
+
+#[test]
+fn language_settings_keep_the_existing_profile_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let file = SettingsFile::new(path.clone());
+    std::fs::write(&path, "schema_version = 1\n").unwrap();
+    assert_eq!(file.load().unwrap().settings().language, Language::English);
+    assert!(!file.load().unwrap().settings().localized_filename_sort);
+
+    file.save(&NativeSettings::default()).unwrap();
+    let raw: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    let system = raw["System"].as_table().unwrap();
+    assert_eq!(system.len(), 1);
+    assert_eq!(
+        system["default_source"].as_str(),
+        Some("leafturn-1-system-config")
+    );
 }
 
 #[test]
@@ -21,6 +62,11 @@ fn search_finds_settings_by_any_name_in_any_language() {
     assert_eq!(paths("center of rotation"), ["View.RotateCenter"]);
 
     set_ui_language(Language::Japanese);
+    assert_eq!(
+        catalog::find("System.Language").unwrap().localized_label(),
+        "言語"
+    );
+    assert_eq!(paths("言語")[0], "System.Language");
     // The catalogue and its settings are the same objects in every language.
     assert!(std::ptr::eq(catalog::all(), catalogue));
     assert!(std::ptr::eq(
@@ -50,6 +96,9 @@ fn search_finds_settings_by_any_name_in_any_language() {
     // A choice's English and Japanese labels both find its setting.
     assert!(paths("facing").contains(&"BookSettingDefault.PageMode"));
     assert!(paths("1 ページ表示").contains(&"BookSettingDefault.PageMode"));
+    for page in ["Slider", "スライダー"] {
+        assert!(paths(page).contains(&"Slider.SliderIndexLayout"));
+    }
     // Leafturn's English label is an exact name and ranks first.
     assert_eq!(paths("Page mode")[0], "BookSettingDefault.PageMode");
     assert!(paths("nonsense query").is_empty());

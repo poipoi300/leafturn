@@ -8,18 +8,20 @@ use std::{
 };
 
 use crate::{
-    adjacent::{ActiveBooks, Neighbours, Status},
+    adjacent::{ActiveBooks, Neighbours, ReloadPage, Status},
     bookmark,
     routing::Target,
 };
 use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
 use lt_command::InputSettings;
 use lt_command::{CommandId, DisabledReason, ToggleMode};
+use lt_core::book_setting::PageSortMode;
 use lt_format_host::{
     adjacent::{AdjacentBooks, AdjacentError, AdjacentLimits},
     book::{FolderOptions, is_page},
     still::StillPolicy,
 };
+use lt_i18n::Language;
 use lt_input::{InputRouter, Overrides, ShortcutEditor};
 use lt_platform::{
     ActivationQueue, OpenError, OpenRequest, OpenSource,
@@ -499,8 +501,9 @@ impl ReaderLaunch {
             });
         })
         .detach();
-        let (progress, position) = ActiveBooks::record(id, &path, cx);
         let this = self.edited(cx);
+        let (progress, position) =
+            ActiveBooks::record(id, &path, this.filename_language(reload), cx);
         let theme = this.theme.clone();
         let options = this.options();
         let journal = this.library.as_ref().map(remember::Library::handle);
@@ -602,9 +605,10 @@ impl ReaderLaunch {
     pub(crate) fn load(
         &self,
         path: &Path,
-        reload: Option<StartPage>,
+        reload: Option<ReloadPage>,
         focus: Option<&OsStr>,
     ) -> Result<Loaded, String> {
+        let filename_language = self.filename_language(reload);
         let mut book = if !path.is_dir()
             && !self.book.zip.matches(path)
             && !crate::archive::is_worker_archive(path)
@@ -618,11 +622,16 @@ impl ReaderLaunch {
             );
             OpenedBook::Pdf(Box::new(pdf::PdfBook::open(path, options)?))
         } else {
-            OpenedBook::Standard(Box::new(open(
+            let book = open(
                 path,
                 &self.book,
                 stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
-            )?))
+            )?;
+            let book = match filename_language {
+                Some(language) => book.with_filename_language(language),
+                None => book,
+            };
+            OpenedBook::Standard(Box::new(book))
         };
         let root = remember::root(&book).ok_or("The book has no first page")?;
         let remembered = self
@@ -646,18 +655,28 @@ impl ReaderLaunch {
             opened.single_first_page = shifted;
         }
         let start = match (reload, focus) {
-            (Some(mut reload), _) => {
+            (Some(reload), _) => {
                 // The page was counted in the order of a completed, sorted
                 // listing.
+                opened.sort_mode = reload.sort_mode;
                 remember::settle(&mut book, &opened)?;
+                let mut start = reload.start;
                 if book.count() > 0 {
-                    reload.index = reload.index.min(book.count() - 1);
+                    start.index = start.index.min(book.count() - 1);
                 }
-                Some(reload)
+                Some(start)
             }
             (None, Some(name)) => remember::focus(&mut book, name, &opened)?,
             (None, None) => remember::start(&mut book, remembered.as_ref(), policy, &opened)?,
         };
+        if start.is_none()
+            && filename_language.is_some()
+            && opened.sort_mode.reader_mode() == PageSortMode::FileName
+        {
+            // A partial ZIP index might not hold the first page in this
+            // language. Choose the opening page after the whole index sorts.
+            remember::settle(&mut book, &opened)?;
+        }
         Ok(Loaded {
             book,
             root,
@@ -681,6 +700,17 @@ impl ReaderLaunch {
             .lock()
             .expect("the grants are never held across a panic")
             .opens_folder(self.platform.sandbox, &FileSystem, folder)
+    }
+
+    fn filename_language(&self, reload: Option<ReloadPage>) -> Option<Language> {
+        reload.map_or_else(
+            || {
+                self.settings
+                    .localized_filename_sort
+                    .then_some(self.settings.language)
+            },
+            |page| page.filename_language,
+        )
     }
 
     /// The folder that holds the picture or video at `path`, opened on it, as
@@ -798,6 +828,91 @@ mod tests {
         reading::PageEndAction,
         view_transform::TransformCenter,
     };
+
+    #[test]
+    fn filename_language_is_used_for_open_focus_and_retained_on_reload() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.toml");
+        let mut preferences = NativeSettings::default();
+        preferences.default_book.sort_mode = PageSortMode::FileName;
+        preferences.book_policy.sort_mode = SelectMode::Default;
+        preferences.language = Language::SimplifiedChinese;
+        preferences.localized_filename_sort = true;
+        SettingsFile::new(settings.clone())
+            .save(&preferences)
+            .unwrap();
+        let args = crate::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--settings".as_ref(),
+                settings.as_os_str(),
+            ])
+            .unwrap();
+        let mut launch = ReaderLaunch::from_args(&args).unwrap();
+        let folder = directory.path().join("book");
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["阿 10.png", "阿 2.png", "中.png"] {
+            std::fs::write(folder.join(name), b"synthetic page name").unwrap();
+        }
+        let page = OsStr::new("中.png");
+        let focused = launch.load(&folder, None, Some(page)).unwrap();
+        assert_eq!(focused.start.unwrap().index, 2);
+
+        let reload = ReloadPage {
+            start: focused.start.unwrap(),
+            sort_mode: PageSortMode::FileName,
+            filename_language: launch.filename_language(None),
+        };
+        launch.settings.language = Language::TraditionalChinese;
+        let reloaded = launch.load(&folder, Some(reload), None).unwrap();
+        let index = reloaded.start.unwrap().index;
+        let handle = reloaded.book.order().request(index).unwrap().handle();
+        assert_eq!(reloaded.book.label(handle).as_deref(), Some("中.png"));
+        assert_eq!(
+            launch
+                .load(&folder, None, Some(page))
+                .unwrap()
+                .start
+                .unwrap()
+                .index,
+            0
+        );
+    }
+
+    #[test]
+    fn localized_filename_order_starts_at_the_first_page_beyond_the_zip_prefix() {
+        use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
+        use std::io::Cursor;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("book.cbz");
+        let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+        let page = |name: &'static str| MemberSpec {
+            utf8_flag: true,
+            ..MemberSpec::stored(name.as_bytes())
+        };
+        zip.add(page("中.png"), b"first listed").unwrap();
+        for index in 0..100 {
+            let name = format!("metadata/{index}.txt");
+            zip.add(MemberSpec::stored(name.as_bytes()), b"").unwrap();
+        }
+        zip.add(page("阿 2.png"), b"first in pinyin order").unwrap();
+        std::fs::write(&path, zip.finish(b"", Zip64::Auto).unwrap().into_inner()).unwrap();
+
+        let mut launch = ReaderLaunch::default();
+        launch.settings.language = Language::SimplifiedChinese;
+        launch.settings.default_book.sort_mode = PageSortMode::FileName;
+        launch.settings.book_policy.sort_mode = SelectMode::Default;
+        let compatibility = launch.load(&path, None, None).unwrap();
+        assert_eq!(compatibility.book.count(), 1);
+
+        launch.settings.localized_filename_sort = true;
+        let localized = launch.load(&path, None, None).unwrap();
+        assert!(localized.start.is_none());
+        assert_eq!(localized.book.count(), 2);
+        let first = localized.book.order().request(0).unwrap().handle();
+        assert_eq!(localized.book.label(first).as_deref(), Some("阿 2.png"));
+    }
 
     #[test]
     fn command_line_settings_supply_book_rotation_and_view_preferences() {

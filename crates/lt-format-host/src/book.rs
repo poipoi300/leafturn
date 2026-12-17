@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cmp::Ordering as NameOrder,
     collections::HashMap,
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -26,6 +27,7 @@ use lt_core::{
     reading::Turn,
 };
 use lt_format_api::{EntryKind, FormatProvider, Frame, Limit, MediaClass, ProviderError, Session};
+use lt_i18n::{Language, NaturalCollator};
 use lt_provider_zip::{NameEncoding, NamePolicy, ZipError, ZipIndex, ZipProvider, decode_name};
 use lt_source::{FolderSnapshot, SnapshotError};
 use regex::{RegexSet, RegexSetBuilder};
@@ -203,6 +205,41 @@ pub enum PageOrdering {
     FileName,
     /// Reverse natural path order.
     FileNameDescending,
+}
+
+/// The comparator and direction captured for one pass over a page listing.
+#[derive(Clone, Copy)]
+struct PageSort {
+    ordering: PageOrdering,
+    collator: Option<&'static NaturalCollator>,
+}
+
+impl PageSort {
+    fn is_entry(self) -> bool {
+        self.ordering == PageOrdering::Entry
+    }
+
+    fn compare_entries(self, left: &str, right: &str) -> NameOrder {
+        self.collator.map_or_else(
+            || compare_entry_paths(left, right),
+            |collator| collator.compare_entry_paths(left, right),
+        )
+    }
+
+    fn compare_names(self, left: &str, right: &str) -> NameOrder {
+        self.collator.map_or_else(
+            || compare_natural(left, right),
+            |collator| collator.compare(left, right),
+        )
+    }
+
+    fn direction(self, order: NameOrder) -> NameOrder {
+        if self.ordering == PageOrdering::FileNameDescending {
+            order.reverse()
+        } else {
+            order
+        }
+    }
 }
 
 /// One raster page prior to presentation.
@@ -396,7 +433,7 @@ pub struct Book {
     stills: Registry,
     pages: Arc<Vec<Page>>,
     generation: PageGeneration,
-    sorting: PageOrdering,
+    sorting: PageSort,
     order: PageOrder,
     direction: ReadOrder,
     chapters: Vec<BookChapter>,
@@ -951,6 +988,10 @@ impl Book {
         sorting: PageOrdering,
     ) -> Self {
         let generation = PageGeneration::fresh();
+        let sorting = PageSort {
+            ordering: sorting,
+            collator: None,
+        };
         let order = ordered(&pages, generation, sorting);
         Self {
             root,
@@ -1125,17 +1166,31 @@ impl Book {
         self.order.len()
     }
 
+    /// Uses the language's natural filename order for this book.
+    #[must_use]
+    pub fn with_filename_language(mut self, language: Language) -> Self {
+        self.sorting.collator = Some(NaturalCollator::for_language(language));
+        if !self.sorting.is_entry() {
+            self.apply_sort();
+        }
+        self
+    }
+
     /// Reorders the current table without moving its anchored occurrence.
     pub fn sort(&mut self, sorting: PageOrdering) {
-        if sorting == self.sorting {
+        if sorting == self.sorting.ordering {
             return;
         }
+        self.sorting.ordering = sorting;
+        self.apply_sort();
+    }
+
+    fn apply_sort(&mut self) {
         if let Contents::Zip(zip) = &self.contents {
-            zip.sort(&mut self.order, sorting, &self.stills, self.generation);
+            zip.sort(&mut self.order, self.sorting, &self.stills, self.generation);
         } else {
-            sort_pages(&self.pages, &mut self.order, sorting);
+            sort_pages(&self.pages, &mut self.order, self.sorting);
         }
-        self.sorting = sorting;
     }
 
     /// Current physical left/right reading direction.
@@ -1380,32 +1435,28 @@ fn handle(generation: PageGeneration, slot: usize) -> PageHandle {
     generation.handle(u32::try_from(slot).expect("book listing is bounded"))
 }
 
-fn ordered(pages: &[Page], generation: PageGeneration, sorting: PageOrdering) -> PageOrder {
+fn ordered(pages: &[Page], generation: PageGeneration, sorting: PageSort) -> PageOrder {
     let len = u32::try_from(pages.len()).expect("book listing is bounded");
     let mut order = PageOrder::new(generation, (0..len).collect());
-    if sorting != PageOrdering::Entry {
+    if !sorting.is_entry() {
         sort_pages(pages, &mut order, sorting);
     }
     order
 }
 
-fn sort_pages(pages: &[Page], order: &mut PageOrder, sorting: PageOrdering) {
+fn sort_pages(pages: &[Page], order: &mut PageOrder, sorting: PageSort) {
     order.reorder(|&a, &b| {
-        if sorting == PageOrdering::Entry {
+        if sorting.is_entry() {
             return a.cmp(&b);
         }
         let (left, right) = (&pages[a as usize], &pages[b as usize]);
         let primary = match (&left.locator.selector, &right.locator.selector) {
             (PageSelector::File(left), PageSelector::File(right)) => {
-                compare_folder_paths(left, right)
+                compare_folder_paths(left, right, sorting)
             }
-            _ => compare_entry_paths(&sort_key(left), &sort_key(right)),
+            _ => sorting.compare_entries(&sort_key(left), &sort_key(right)),
         };
-        let primary = if sorting == PageOrdering::FileNameDescending {
-            primary.reverse()
-        } else {
-            primary
-        };
+        let primary = sorting.direction(primary);
         compare_page_entries(primary, (a, raw_name(left)), (b, raw_name(right)))
     });
 }
@@ -1425,13 +1476,21 @@ fn raw_name(page: &Page) -> &[u8] {
     }
 }
 
-fn compare_path_parts(left: &Path, right: &Path) -> std::cmp::Ordering {
+fn compare_path_parts(left: &Path, right: &Path) -> NameOrder {
+    compare_path_parts_with(left, right, compare_natural)
+}
+
+fn compare_path_parts_with(
+    left: &Path,
+    right: &Path,
+    compare: impl Fn(&str, &str) -> NameOrder,
+) -> NameOrder {
     let mut right = right.iter();
     for part in left.iter() {
         let Some(other) = right.next() else {
             return std::cmp::Ordering::Greater;
         };
-        let order = compare_natural(&part.to_string_lossy(), &other.to_string_lossy());
+        let order = compare(&part.to_string_lossy(), &other.to_string_lossy());
         if !order.is_eq() {
             return order;
         }
@@ -1439,12 +1498,14 @@ fn compare_path_parts(left: &Path, right: &Path) -> std::cmp::Ordering {
     false.cmp(&right.next().is_some())
 }
 
-fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
-    compare_path_parts(
+fn compare_folder_paths(left: &Path, right: &Path, sorting: PageSort) -> NameOrder {
+    let compare = |a: &str, b: &str| sorting.compare_names(a, b);
+    compare_path_parts_with(
         left.parent().expect("relative file has a parent"),
         right.parent().expect("relative file has a parent"),
+        compare,
     )
-    .then_with(|| compare_path_parts(left, right))
+    .then_with(|| compare_path_parts_with(left, right, compare))
 }
 
 const EPUB_DIRECTION_HINT: &str = "lt:epub-direction";

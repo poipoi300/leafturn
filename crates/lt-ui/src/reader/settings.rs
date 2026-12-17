@@ -109,6 +109,7 @@ impl SettingsModel {
     /// file, each edit is written to it in edit order off the UI thread, and
     /// quitting waits for the queued writes within GPUI's shutdown timeout.
     pub fn install(settings: NativeSettings, file: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
+        crate::i18n::set_ui_language(settings.language, cx);
         let writer = file.clone().map(|path| {
             let file = SettingsFile::new(path);
             spawn_writer(cx, "settings", None, move |burst: Vec<Edit>| {
@@ -371,7 +372,11 @@ impl SettingsModel {
         value: SettingValue,
         cx: &mut Context<Self>,
     ) -> Result<(), SettingIssue> {
+        let language = self.settings.language;
         setting.set(&mut self.settings, &value)?;
+        if language != self.settings.language {
+            crate::i18n::set_ui_language(self.settings.language, cx);
+        }
         self.sync_pack_keymap();
         if let Some(writer) = &self.writer {
             // An unbounded channel only refuses sends after quitting closes it.
