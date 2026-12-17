@@ -313,6 +313,8 @@ mod tests {
                 .unwrap(),
         );
         let page = LoadedPage {
+            animation: None,
+            vector: None,
             name: name.to_owned(),
             pixel_aspect: 1.0,
             sprites,
@@ -660,6 +662,8 @@ mod tests {
                 .unwrap(),
         );
         let page = LoadedPage {
+            animation: None,
+            vector: None,
             name: "scheduled-p3.avif".into(),
             pixel_aspect: 1.0,
             sprites,

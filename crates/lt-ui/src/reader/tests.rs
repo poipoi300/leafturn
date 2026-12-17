@@ -47,6 +47,8 @@ pub(super) fn page(index: usize) -> LoadedPage {
 
 pub(crate) fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
     LoadedPage {
+        animation: None,
+        vector: None,
         pixel_aspect: 1.0,
         name: format!("page {index}"),
         sprites: Arc::new(TestCard::new(
@@ -2223,6 +2225,8 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
                     move || {
                         Ok((NonZeroUsize::MIN, move |_| {
                             Ok(LoadedPage {
+                                animation: None,
+                                vector: None,
                                 pixel_aspect: 1.3,
                                 name: "Grid".into(),
                                 sprites: Arc::new(TestCard::new(
@@ -3148,6 +3152,8 @@ fn reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi() {
                                 })
                                 .collect();
                             Ok(LoadedPage {
+                                animation: None,
+                                vector: None,
                                 pixel_aspect: 1.0,
                                 name: "Orientation chart".into(),
                                 sprites: Arc::new(LevelSprites::from_rgba(64, 48, rgba, 1)),
@@ -4462,6 +4468,8 @@ impl ScheduledBook for TiledBook {
                 data: Arc::new(move |_| {
                     Ok(DecodeOutput {
                         page: LoadedPage {
+                            animation: None,
+                            vector: None,
                             pixel_aspect: 1.0,
                             name: format!("tiled {index}"),
                             sprites: Arc::new(TestCard::new(
@@ -6449,6 +6457,8 @@ mod auto_canvas {
 
     fn bordered_page(index: usize, margin: [u8; 4]) -> LoadedPage {
         LoadedPage {
+            animation: None,
+            vector: None,
             pixel_aspect: 1.0,
             name: format!("page {index}"),
             sprites: bordered(40, 56, margin),
@@ -6689,6 +6699,8 @@ mod auto_canvas {
                         requests.lock().unwrap().push((index, quality));
                         Ok(DecodeOutput {
                             page: LoadedPage {
+                                animation: None,
+                                vector: None,
                                 pixel_aspect: 1.0,
                                 name: format!("page {index}"),
                                 sprites: bordered(size.0, size.1, corner),
@@ -6821,6 +6833,8 @@ mod auto_canvas {
                 move || {
                     Ok((pages.len().try_into().unwrap(), move |index: usize| {
                         Ok(LoadedPage {
+                            animation: None,
+                            vector: None,
                             pixel_aspect: 1.0,
                             name: format!("page {index}"),
                             sprites: Arc::clone(&pages[index]),

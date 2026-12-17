@@ -33,6 +33,7 @@ use lt_theme::LengthToken;
 use crate::page::{AtlasState, PageElement, PageModel, PageSettings, PageTag, SharedAtlas};
 
 mod accessibility;
+pub mod animation;
 mod binding_inspector;
 mod canvas;
 mod canvas_bg;
@@ -67,6 +68,7 @@ mod thumbnails;
 mod token_inspector;
 mod transforms;
 mod transition;
+pub mod vector;
 pub mod video;
 mod viewport;
 mod which_key;
@@ -102,6 +104,11 @@ pub struct LoadedPage {
     pub name: String,
     /// The oriented image pyramid behind the stock atlas element.
     pub sprites: Arc<dyn SpriteSource>,
+    /// How to play the page, when its first bytes show it animates and
+    /// these sprites are its final pyramid.
+    pub animation: Option<Arc<dyn animation::PageAnimation>>,
+    /// How to re-render the page sharply when zoomed, if it is a vector image.
+    pub vector: Option<Arc<dyn vector::PageVector>>,
 }
 
 /// Initial reader settings for one book.
@@ -150,6 +157,8 @@ pub struct ReaderOptions {
     pub scroll_overlap_cue: bool,
     /// Slideshow playback settings.
     pub slide_show: lt_settings::native::SlideShowSettings,
+    /// Which animated image containers play.
+    pub image_standard: lt_settings::native::ImageStandardSettings,
 }
 
 impl Default for ReaderOptions {
@@ -175,6 +184,7 @@ impl Default for ReaderOptions {
             strip: lt_settings::native::StripSettings::default(),
             scroll_overlap_cue: true,
             slide_show: lt_settings::native::SlideShowSettings::default(),
+            image_standard: lt_settings::native::ImageStandardSettings::default(),
         }
     }
 }
@@ -817,6 +827,16 @@ struct VisiblePage {
     /// nearest-neighbour filter) or that was off screen has none, and a page
     /// move has nothing of it to keep.
     drawn: Option<transition::Drawn>,
+    /// Playback source when the page animates.
+    animation_source: Option<Arc<dyn animation::PageAnimation>>,
+    /// Running animation actor, if playing (or resting on its last frame).
+    animation: Option<animation::Animation>,
+    /// Vector re-render source, when the page is an SVG.
+    vector_source: Option<Arc<dyn vector::PageVector>>,
+    /// Longest edge of the vector raster currently installed on `model`.
+    vector_edge: u32,
+    /// Debounced background vector re-render in flight, if any.
+    vector_render: Option<vector::VectorRender>,
 }
 
 #[derive(Clone, Copy)]
@@ -1057,6 +1077,10 @@ pub struct ReaderView {
     slideshow: slideshow::SlideshowController,
     /// Whether a user `spread.shift` toggle is awaiting emission on apply.
     spread_shift_dirty: bool,
+    /// Which animated image containers may play.
+    image_standard: lt_settings::native::ImageStandardSettings,
+    /// Working-memory allowance shared with per-page animation and vector work.
+    animation_allowance: u64,
 }
 
 impl ReaderView {
@@ -1297,6 +1321,7 @@ impl ReaderView {
         );
         view.scheduled = true;
         view.mount_retry = Some(retry);
+        view.animation_allowance = limits.scratch;
         view
     }
 
@@ -1485,6 +1510,8 @@ impl ReaderView {
             overlap_cue: overlap_cue::OverlapCueState::new(options.scroll_overlap_cue),
             slideshow: slideshow::SlideshowController::new(options.slide_show),
             spread_shift_dirty: false,
+            image_standard: options.image_standard,
+            animation_allowance: lt_sched::still::Limits::default().scratch,
         };
         // A look pack's keymap goes beneath the user's own changes.
         let saved = settings::SettingsModel::global(cx);
@@ -1571,6 +1598,11 @@ impl ReaderView {
                     }
                     "Slider" => view.apply_slider_settings(settings.slider, window, cx),
                     "Loupe" | "Mouse" => view.set_loupe_config(settings.loupe_config(), window, cx),
+                    "Image.Standard" => {
+                        view.image_standard = settings.image_standard;
+                        view.stop_disallowed_animations(window, cx);
+                        cx.notify();
+                    }
                     _ => {}
                 }
             },
@@ -2216,11 +2248,17 @@ impl ReaderView {
                 })
             });
             let visible = if let Some(retained) = retained {
-                let mut page = previous
+                let mut page_state = previous
                     .swap_remove(retained)
                     .expect("retained slot has a model");
-                page.placement = placement;
-                page
+                page_state.placement = placement;
+                if page_state.animation_source.is_none() {
+                    page_state.animation_source = page.animation;
+                }
+                if page_state.vector_source.is_none() {
+                    page_state.vector_source = page.vector;
+                }
+                page_state
             } else {
                 // A page redrawn from its preview keeps the place it was drawn
                 // at, with the preview's pixels scaled to the old ones'.
@@ -2250,6 +2288,11 @@ impl ReaderView {
                             ..drawn
                         })
                     });
+                let vector_edge = {
+                    let pyramid = page.sprites.pyramid();
+                    pyramid.width().max(pyramid.height())
+                };
+                let vector_intrinsic = page.vector.as_ref().map(|v| v.intrinsic_size());
                 let model = cx.new(|_| {
                     let mut model = PageModel::new(page.sprites, settings);
                     if let Some(seed) = seed {
@@ -2273,9 +2316,14 @@ impl ReaderView {
                     model,
                     atlas,
                     lease: seed.map(|seed| seed.lease.clone()),
-                    detail_size: seed.and_then(|seed| seed.detail_size),
+                    detail_size: seed.and_then(|seed| seed.detail_size).or(vector_intrinsic),
                     display_size: seed.map(|seed| seed.display_size),
                     drawn,
+                    animation_source: page.animation,
+                    animation: None,
+                    vector_source: page.vector,
+                    vector_edge,
+                    vector_render: None,
                 }
             };
             let native_edge = visible.detail_size.map_or_else(
@@ -2297,7 +2345,9 @@ impl ReaderView {
         // ends. Any other page goes at once, and so does one that was never
         // drawn: it has nothing to show.
         let mut leaving = Vec::new();
-        for page in previous.into_iter().flatten() {
+        for mut page in previous.into_iter().flatten() {
+            page.animation = None;
+            page.vector_render = None;
             if moving.is_some() && page.drawn.is_some() {
                 page.model.update(cx, |model, _| {
                     model.release_window(id);
@@ -2347,7 +2397,9 @@ impl ReaderView {
 
     /// Gives back what `page` holds: its tile work, atlas images and share of
     /// the budget.
-    fn release_page(&mut self, page: VisiblePage, window: &mut Window, cx: &mut Context<Self>) {
+    fn release_page(&mut self, mut page: VisiblePage, window: &mut Window, cx: &mut Context<Self>) {
+        page.animation = None;
+        page.vector_render = None;
         let id = window.window_handle().window_id().as_u64();
         page.model.update(cx, |model, _| {
             model.release_window(id);
@@ -2356,6 +2408,164 @@ impl ReaderView {
         let mut atlas = page.atlas.borrow_mut();
         self.retired.merge(atlas.take_report());
         atlas.release(window);
+    }
+
+    /// Stops any running animation whose container is now disabled or blocked
+    /// by reduced motion, clearing its atlas frames so frame 0 shows again.
+    fn stop_disallowed_animations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = animation::animation_settings(&self.image_standard);
+        let reduced = cx.reduce_motion();
+        for page in self.visible.iter_mut().flatten() {
+            let allowed = page.animation_source.as_ref().is_some_and(|source| {
+                lt_format_host::animation::Playback::initial(settings, source.container(), reduced)
+                    == lt_format_host::animation::Playback::Playing
+            });
+            if !allowed && page.animation.take().is_some() {
+                page.atlas.borrow_mut().clear_frames(window);
+            }
+        }
+    }
+
+    /// Starts or stops per-page animation playback to match visibility,
+    /// rendering mode, settings and OS reduced motion.
+    fn sync_animations(&mut self, composited: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = animation::animation_settings(&self.image_standard);
+        let reduced = cx.reduce_motion();
+        let settled = !self.strip.enabled && !composited && !self.page_moving();
+        let allowance = self.animation_allowance;
+        for slot in 0..self.visible.len() {
+            let Some(page) = self.visible[slot].as_ref() else {
+                continue;
+            };
+            let pyramid = page.model.read(cx).source().pyramid();
+            let fits_edge =
+                pyramid.width() <= animation::MAX_EDGE && pyramid.height() <= animation::MAX_EDGE;
+            let should_play = settled
+                && fits_edge
+                && page.drawn.is_some()
+                && page.animation_source.as_ref().is_some_and(|source| {
+                    lt_format_host::animation::Playback::initial(
+                        settings,
+                        source.container(),
+                        reduced,
+                    ) == lt_format_host::animation::Playback::Playing
+                });
+            if should_play {
+                if page.animation.is_none()
+                    && let Some(source) = page.animation_source.clone()
+                {
+                    let atlas = Rc::clone(&page.atlas);
+                    let running = animation::Animation::start(source, allowance, atlas, window, cx);
+                    if let Some(page) = self.visible[slot].as_mut() {
+                        page.animation = Some(running);
+                    }
+                }
+            } else if let Some(page) = self.visible[slot].as_mut()
+                && page.animation.take().is_some()
+            {
+                page.atlas.borrow_mut().clear_frames(window);
+            }
+        }
+    }
+
+    /// Schedules debounced sharp re-renders for visible vector pages zoomed
+    /// beyond their current raster edge.
+    fn sync_vectors(
+        &mut self,
+        drawn_edges: &[Option<f64>; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.strip.enabled || self.page_moving() {
+            return;
+        }
+        let allowance = self.animation_allowance;
+        for (slot, drawn_edge) in drawn_edges.iter().enumerate() {
+            let Some(drawn_edge) = *drawn_edge else {
+                continue;
+            };
+            let Some(page) = self.visible.get(slot).and_then(Option::as_ref) else {
+                continue;
+            };
+            let Some(source) = page.vector_source.clone() else {
+                continue;
+            };
+            let Some(target) =
+                vector::desired_edge(source.intrinsic_size(), page.vector_edge, drawn_edge)
+            else {
+                continue;
+            };
+            if page
+                .vector_render
+                .as_ref()
+                .is_some_and(|render| render.edge == target)
+            {
+                continue;
+            }
+            let page_index = page.placement.index;
+            let render = vector::VectorRender::start(
+                slot, page_index, target, source, allowance, window, cx,
+            );
+            if let Some(page) = self.visible[slot].as_mut() {
+                page.vector_render = Some(render);
+            }
+        }
+    }
+
+    /// Installs a freshly rendered vector pyramid on `slot` while keeping its
+    /// intrinsic layout size.
+    pub(super) fn install_vector_sprites(
+        &mut self,
+        slot: usize,
+        page_index: usize,
+        edge: u32,
+        sprites: Arc<dyn SpriteSource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = self.visible.get(slot).and_then(Option::as_ref) else {
+            return;
+        };
+        if page.placement.index != page_index
+            || !page
+                .vector_render
+                .as_ref()
+                .is_some_and(|render| render.edge == edge)
+        {
+            return;
+        }
+        let settings = page.model.read(cx).settings();
+        let id = window.window_handle().window_id().as_u64();
+        let rendered_edge = {
+            let pyramid = sprites.pyramid();
+            pyramid.width().max(pyramid.height())
+        };
+        page.model.update(cx, |model, _| {
+            model.release_window(id);
+            model.pause_tiles();
+        });
+        page.atlas.borrow_mut().release(window);
+        let new_model = cx.new(|_| PageModel::new(sprites, settings));
+        cx.observe(&new_model, |_, _, cx| cx.notify()).detach();
+        new_model.update(cx, |model, _| model.resume_tiles());
+        if let Some(page) = self.visible[slot].as_mut() {
+            page.model = new_model;
+            page.vector_edge = rendered_edge.max(edge);
+            page.vector_render = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_vector_render(&mut self, slot: usize, page_index: usize, edge: u32) {
+        if let Some(page) = self.visible.get_mut(slot).and_then(Option::as_mut)
+            && page.placement.index == page_index
+            && page
+                .vector_render
+                .as_ref()
+                .is_some_and(|render| render.edge == edge)
+        {
+            page.vector_render = None;
+        }
     }
 
     fn visible_page(&self, slot: usize) -> Option<&VisiblePage> {
@@ -2874,6 +3084,8 @@ impl Render for ReaderView {
             page.drawn = None;
         }
         let mut shown = [None; 2];
+        let mut composited_render = self.strip.enabled;
+        let mut vector_drawn_edges = [None; 2];
         let mut viewport_element = if self.strip.enabled {
             self.transforms.compositor.clear(window);
             let strip_layer = self.render_strip(viewport, scale, window, cx);
@@ -2954,6 +3166,7 @@ impl Render for ReaderView {
                 let composited = !map.has_identity_linear_part()
                     || self.transforms.filter == Filter::Nearest
                     || !effects.is_empty();
+                composited_render = composited;
                 let pixel_exact =
                     pixel_exact && self.transforms.manual.scale() == 1.0 && loupe.is_none();
                 let mut content = div().absolute().inset_0();
@@ -2970,6 +3183,20 @@ impl Render for ReaderView {
                             }
                         }
                         let view = geometry.view(fitted, canvas, pixel_exact && !composited);
+                        if page.vector_source.is_some() {
+                            let bounds = page.model.read(cx).source().pyramid().bounds();
+                            let device_bounds = if composited {
+                                let mut s2d = view.source_to_device.then(map);
+                                if let Some(loupe) = loupe {
+                                    s2d = s2d.then(loupe.map);
+                                }
+                                s2d.map_rect_bounds(&bounds)
+                            } else {
+                                view.source_to_device.map_rect_bounds(&bounds)
+                            };
+                            vector_drawn_edges[slot] =
+                                Some(device_bounds.width().max(device_bounds.height()));
+                        }
                         if composited {
                             let mut source_to_device = view.source_to_device.then(map);
                             if let Some(loupe) = loupe {
@@ -3036,6 +3263,8 @@ impl Render for ReaderView {
                 page.drawn = shown;
             }
         }
+        self.sync_animations(composited_render, window, cx);
+        self.sync_vectors(&vector_drawn_edges, window, cx);
         let appearance = &self.appearance;
         // The page's focus ring: ink outside, the chrome surface inside, so
         // one of them stands out from any canvas or page beneath.

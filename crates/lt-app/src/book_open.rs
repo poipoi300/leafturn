@@ -44,7 +44,8 @@ pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
 use super::{
-    OpenOptions, ReaderBook, open, reader_policy, remember, still_version, stills, theme_source,
+    OpenOptions, ReaderBook, open, reader_policy, remember, still_version_with_svg,
+    stills_with_svg, theme_source,
 };
 
 gpui_kit::actions!(
@@ -182,7 +183,12 @@ impl ReaderLaunch {
     }
 
     pub fn supports(&self, path: &Path) -> bool {
-        path.is_dir() || self.is_archive(path) || is_page(&stills(self.still.clone()), path)
+        path.is_dir()
+            || self.is_archive(path)
+            || is_page(
+                &stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
+                path,
+            )
     }
 
     /// Whether `path` opens as an archive book.
@@ -328,7 +334,7 @@ impl ReaderLaunch {
 
     /// The books around `active`, in the order the commands use.
     async fn listing(self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
-        let stills = stills(self.still.clone());
+        let stills = stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled);
         AdjacentBooks::scan(
             &active,
             &FolderOptions::default().exclusions,
@@ -392,6 +398,7 @@ impl ReaderLaunch {
             strip: self.settings.strip,
             scroll_overlap_cue: self.settings.scroll_overlap_cue,
             slide_show: self.settings.slide_show,
+            image_standard: self.settings.image_standard,
             input: InputRouter::new(
                 InputSettings {
                     preset: self.keymap.base,
@@ -491,8 +498,13 @@ impl ReaderLaunch {
                     Some(Refusal::Failed(message)) => Err((Status::Failed, message)),
                     None => (|| {
                         this.openable(&path).map_err(|error| error.to_string())?;
-                        let provider = still_version(&this.still);
-                        let mut book = open(&path, &this.book, stills(this.still.clone()))?;
+                        let svg_enabled = this.settings.image_svg.is_enabled;
+                        let provider = still_version_with_svg(&this.still, svg_enabled);
+                        let mut book = open(
+                            &path,
+                            &this.book,
+                            stills_with_svg(this.still.clone(), svg_enabled),
+                        )?;
                         let root = remember::root(&book).ok_or("The book has no first page")?;
                         let remembered = this
                             .library
@@ -535,6 +547,7 @@ impl ReaderLaunch {
                             ReaderBook {
                                 book,
                                 policy: this.still,
+                                svg_enabled,
                                 provider,
                                 initial: Some(opened),
                                 start,
@@ -1755,7 +1768,7 @@ PresetPageReadOrder = "LeftToRight"
             launch.settings.default_book.base_scale = 1.25;
             let library = launch.library().unwrap();
             for (path, base_scale, effect_profile_id) in [(&book_a, 1.5, 2), (&book_b, 0.75, 1)] {
-                let book = open(path, &launch.book, stills(launch.still.clone())).unwrap();
+                let book = open(path, &launch.book, crate::stills(launch.still.clone())).unwrap();
                 let setting = lt_core::book_setting::BookSetting {
                     base_scale,
                     effect_profile_id,

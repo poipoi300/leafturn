@@ -28,7 +28,7 @@ use super::ReaderLaunch;
 use crate::{
     adjacent::{ActiveBooks, Status},
     routing::{Step, Target, plan},
-    stills,
+    stills_with_svg,
 };
 
 /// What an empty window says.
@@ -332,7 +332,11 @@ impl ReaderLaunch {
         }
         cx.update(|cx| match outcome {
             Ok(Siblings::Folder(folder)) => {
-                let picture = !active.is_dir() && is_page(&stills(self.still.clone()), &active);
+                let picture = !active.is_dir()
+                    && is_page(
+                        &stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
+                        &active,
+                    );
                 if id == CommandId::ParentBook && picture {
                     let opening = Opening {
                         focus: active.file_name().map(OsString::from),

@@ -827,6 +827,7 @@ fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, St
 struct ReaderBook {
     book: Book,
     policy: StillPolicy,
+    svg_enabled: bool,
     provider: Arc<str>,
     /// The per-book options resolved after consulting the journal.
     initial: Option<BookSetting>,
@@ -975,6 +976,7 @@ impl ScheduledBook for ReaderBook {
             frame,
         };
         let policy = self.policy.clone();
+        let svg_enabled = self.svg_enabled;
         let guard = page.read_guard();
         let data = Arc::new(move |cancelled| {
             let quality = match quality {
@@ -982,7 +984,12 @@ impl ScheduledBook for ReaderBook {
                 Quality::Detail => DecodeQuality::Detail,
             };
             let mut decoded = page
-                .decode(&mut stills(policy.clone()), quality, budget, cancelled)
+                .decode(
+                    &mut stills_with_svg(policy.clone(), svg_enabled),
+                    quality,
+                    budget,
+                    cancelled,
+                )
                 .map_err(|error| match error {
                     BookError::InputRequired(required) => DecodeFailure::Credit {
                         bytes: DecodeCredit {
@@ -1007,13 +1014,20 @@ impl ScheduledBook for ReaderBook {
                     regions,
                     Arc::clone(&page),
                     policy.clone(),
+                    svg_enabled,
                     budget,
                     input,
                 )
                 .map_err(DecodeFailure::Page);
             }
-            display_page(decoded, page.name().to_owned(), quality, input)
-                .map_err(DecodeFailure::Page)
+            display_page(
+                decoded,
+                page.name().to_owned(),
+                quality,
+                input,
+                Some((&page, &policy, svg_enabled)),
+            )
+            .map_err(DecodeFailure::Page)
         });
         Ok(DecodeJob {
             guard,
@@ -1084,18 +1098,26 @@ fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, archive_member:
         }
 }
 
+#[cfg(test)]
 fn still_version(policy: &StillPolicy) -> Arc<str> {
+    still_version_with_svg(policy, true)
+}
+
+fn still_version_with_svg(policy: &StillPolicy, svg_enabled: bool) -> Arc<str> {
     let png = lt_png::PngProvider::default();
     let image = lt_image::ImageProvider::default();
-    let svg = lt_image::SvgProvider::default();
+    let svg = if svg_enabled {
+        let svg = lt_image::SvgProvider::default();
+        format!("{}@{};", svg.info().id, svg.info().version)
+    } else {
+        String::from("svg:off;")
+    };
     format!(
-        "{}@{};{}@{};{}@{};{:?};{};icc-srgb-v1",
+        "{}@{};{}@{};{svg}{:?};{};icc-srgb-v1",
         png.info().id,
         png.info().version,
         image.info().id,
         image.info().version,
-        svg.info().id,
-        svg.info().version,
         policy.maximum_source_size,
         policy.use_pixel_aspect
     )
@@ -1112,6 +1134,10 @@ fn pyramid_bytes(pyramid: &Pyramid) -> u64 {
 }
 
 fn stills(policy: StillPolicy) -> Registry {
+    stills_with_svg(policy, true)
+}
+
+fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
     let mut stills = Registry::default();
     stills.still_policy = policy;
     register(
@@ -1124,17 +1150,143 @@ fn stills(policy: StillPolicy) -> Registry {
         Box::new(lt_image::ImageProvider::reader()),
         Executor::Builtin,
     );
-    // Text draws with the installed fonts, as a reader shows it.
-    register(
-        &mut stills,
-        Box::new(lt_image::SvgProvider::new(lt_image::SvgFonts::System)),
-        Executor::Builtin,
-    );
+    if svg_enabled {
+        // Text draws with the installed fonts, as a reader shows it.
+        register(
+            &mut stills,
+            Box::new(lt_image::SvgProvider::new(lt_image::SvgFonts::System)),
+            Executor::Builtin,
+        );
+    }
     #[cfg(target_os = "linux")]
     if let Some(worker) = video_pages() {
         register(&mut stills, Box::new(worker), Executor::Worker);
     }
     stills
+}
+
+fn animations(policy: StillPolicy) -> Registry {
+    let mut registry = Registry::default();
+    registry.still_policy = policy;
+    register(
+        &mut registry,
+        Box::new(lt_image::AnimatedProvider::default()),
+        Executor::Builtin,
+    );
+    registry
+}
+
+struct AppPageAnimation {
+    page: Arc<PageDecode>,
+    policy: StillPolicy,
+    container: lt_format_host::animation::Container,
+}
+
+struct AppAnimationFrames {
+    opened: lt_format_host::book::AnimationSession,
+    pipeline: ColorPipeline,
+}
+
+impl lt_ui::reader::animation::AnimationFrames for AppAnimationFrames {
+    fn description(&self) -> &lt_format_api::Description {
+        &self.opened.description
+    }
+
+    fn frame(&mut self, index: usize) -> Result<lt_raster::image::Bgra8Image, String> {
+        let frame = lt_format_host::animation::decode_frame(
+            &mut *self.opened.session,
+            &self.opened.description,
+            index,
+            64 * MIB,
+        )
+        .map_err(|error| error.to_string())?;
+        self.pipeline.convert_to_oriented_bgra(
+            frame.shape.width,
+            frame.shape.height,
+            frame.shape.format,
+            frame.pixels,
+            self.opened.description.orientation,
+        )
+    }
+}
+
+impl lt_ui::reader::animation::PageAnimation for AppPageAnimation {
+    fn container(&self) -> lt_format_host::animation::Container {
+        self.container
+    }
+
+    fn open(
+        &self,
+        allowance: u64,
+        cancelled: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn lt_ui::reader::animation::AnimationFrames>, String> {
+        let budget = DecodeBudget {
+            input: self.page.encoded_bytes(),
+            codec_input: None,
+            scratch: allowance,
+            frame: 64 * MIB,
+        };
+        let opened = self
+            .page
+            .open_animation(&mut animations(self.policy.clone()), budget, cancelled)
+            .map_err(|error| error.to_string())?;
+        let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: opened.description.color,
+            alpha: opened.description.alpha,
+            icc_profile: opened.description.icc_profile.as_deref(),
+        });
+        Ok(Box::new(AppAnimationFrames { opened, pipeline }))
+    }
+}
+
+struct AppPageVector {
+    page: Arc<PageDecode>,
+    policy: StillPolicy,
+    svg_enabled: bool,
+    intrinsic: (u32, u32),
+}
+
+impl lt_ui::reader::vector::PageVector for AppPageVector {
+    fn intrinsic_size(&self) -> (u32, u32) {
+        self.intrinsic
+    }
+
+    fn render(
+        &self,
+        edge: u32,
+        allowance: u64,
+        cancelled: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Arc<dyn lt_raster::source::SpriteSource>, String> {
+        let budget = DecodeBudget {
+            input: self.page.encoded_bytes(),
+            codec_input: None,
+            scratch: allowance,
+            frame: 64 * MIB,
+        };
+        let decoded = self
+            .page
+            .decode(
+                &mut stills_with_svg(self.policy.clone(), self.svg_enabled),
+                DecodeQuality::Scaled(edge),
+                budget,
+                Arc::clone(cancelled),
+            )
+            .map_err(|error| error.to_string())?;
+        let frame = decoded.frame;
+        let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: decoded.color,
+            alpha: frame.shape.alpha,
+            icc_profile: decoded.icc_profile.as_deref(),
+        });
+        let sprites = pipeline.build_level_sprites(
+            frame.shape.width,
+            frame.shape.height,
+            frame.shape.format,
+            frame.pixels,
+            decoded.orientation,
+        )?;
+        Ok(Arc::new(sprites))
+    }
 }
 
 /// The media pack's page worker, started on first use and shared by every
@@ -1197,7 +1349,7 @@ fn load_page(book: &mut Book, request: PageRequest) -> Result<LoadedPage, String
         .label(request.handle())
         .expect("decoded page is in the book")
         .into_owned();
-    Ok(display_page(page, name, DecodeQuality::Detail, 0)?.page)
+    Ok(display_page(page, name, DecodeQuality::Detail, 0, None)?.page)
 }
 
 fn region_page(
@@ -1205,6 +1357,7 @@ fn region_page(
     regions: lt_format_host::book::RegionDecode,
     page: Arc<PageDecode>,
     policy: StillPolicy,
+    svg_enabled: bool,
     mut budget: DecodeBudget,
     input: u64,
 ) -> Result<DecodeOutput, String> {
@@ -1246,7 +1399,7 @@ fn region_page(
         Box::new(move |xs, ys, cancelled| {
             let tile = page
                 .decode_samples(
-                    &mut stills(policy.clone()),
+                    &mut stills_with_svg(policy.clone(), svg_enabled),
                     &regions,
                     xs,
                     ys,
@@ -1266,6 +1419,8 @@ fn region_page(
     .with_color_diagnostics(diagnostics);
     Ok(DecodeOutput {
         page: LoadedPage {
+            animation: None,
+            vector: None,
             name,
             pixel_aspect: decoded.pixel_aspect,
             sprites: Arc::new(sprites),
@@ -1281,6 +1436,7 @@ fn display_page(
     name: String,
     quality: DecodeQuality,
     input: u64,
+    source: Option<(&Arc<PageDecode>, &StillPolicy, bool)>,
 ) -> Result<DecodeOutput, String> {
     use lt_raster::source::SpriteSource as _;
 
@@ -1325,8 +1481,40 @@ fn display_page(
         page.orientation,
     )?;
     let bytes = pyramid_bytes(sprites.pyramid());
+    let final_pyramid = detail.is_none();
+    let animation = final_pyramid
+        .then(|| {
+            let anim = page.animation?;
+            let (decode, policy, _) = source?;
+            Some(Arc::new(AppPageAnimation {
+                page: Arc::clone(decode),
+                policy: policy.clone(),
+                container: anim.container,
+            })
+                as Arc<dyn lt_ui::reader::animation::PageAnimation>)
+        })
+        .flatten();
+    let vector = (final_pyramid && page.vector)
+        .then(|| {
+            let (decode, policy, svg_enabled) = source?;
+            let rotated = (5..=8).contains(&page.orientation);
+            let intrinsic = if rotated {
+                (page.detail_size.1, page.detail_size.0)
+            } else {
+                page.detail_size
+            };
+            Some(Arc::new(AppPageVector {
+                page: Arc::clone(decode),
+                policy: policy.clone(),
+                svg_enabled,
+                intrinsic,
+            }) as Arc<dyn lt_ui::reader::vector::PageVector>)
+        })
+        .flatten();
     Ok(DecodeOutput {
         page: LoadedPage {
+            animation,
+            vector,
             name,
             pixel_aspect: page.pixel_aspect,
             sprites: Arc::new(sprites),
@@ -1477,13 +1665,14 @@ mod tests {
         assert!(open_with(&zip, &OpenOptions::from_args(&disabled)).is_err());
     }
 
-    fn scheduled_book(path: &Path) -> ReaderBook {
+    pub(super) fn scheduled_book(path: &Path) -> ReaderBook {
         let policy = StillPolicy::default();
         let provider = still_version(&policy);
         let book = open(path, &OpenOptions::default(), stills(policy.clone())).unwrap();
         ReaderBook {
             book,
             policy,
+            svg_enabled: true,
             provider,
             initial: None,
             start: None,
@@ -2434,5 +2623,113 @@ mod profile_routing_tests {
                 Some(native)
             );
         }
+    }
+
+    #[test]
+    fn animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled() {
+        use std::sync::atomic::AtomicBool;
+
+        use lt_format_api::{Disposal, PlayCount};
+        use lt_format_host::animation::Container;
+        use lt_image::fixtures::{self, Frame as FixtureFrame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let frames = [
+            FixtureFrame::solid(0, 0, 4, 2, [255, 0, 0, 255], 40).disposing(Disposal::Background),
+            FixtureFrame::solid(0, 0, 4, 2, [0, 255, 0, 255], 60),
+        ];
+        std::fs::write(
+            dir.path().join("1.gif"),
+            fixtures::gif(4, 2, &frames, Some(1)),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("2.png"),
+            fixtures::apng(4, 2, &frames, 2, None),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("3.webp"), fixtures::webp(4, 2, &frames, 2)).unwrap();
+        std::fs::write(
+            dir.path().join("4.svg"),
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32" viewBox="0 0 64 32">
+                <rect width="32" height="32" fill="#ff0000"/>
+                <rect x="32" width="32" height="32" fill="#0000ff"/>
+            </svg>"##,
+        )
+        .unwrap();
+
+        // With Image.Svg.IsEnabled = false, the SVG is not opened as a page.
+        let no_svg = open(
+            dir.path(),
+            &OpenOptions::default(),
+            stills_with_svg(StillPolicy::default(), false),
+        )
+        .unwrap();
+        assert_eq!(no_svg.count(), 3);
+
+        // With Image.Svg.IsEnabled = true, all 4 pages open: 3 animated + 1 SVG.
+        let book = crate::tests::scheduled_book(dir.path());
+        assert_eq!(book.book.count(), 4);
+        let limits = Limits::default();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let expected = fixtures::expected(4, 2, &frames);
+
+        let run_job = |index: usize| {
+            let mut urgency = DecodeUrgency::Visible;
+            for _ in 0..3 {
+                let job = book
+                    .job(index, Quality::Preview, None, urgency, limits)
+                    .unwrap();
+                match (job.work.data)(Arc::clone(&cancelled)) {
+                    Ok(output) => return output,
+                    Err(DecodeFailure::Credit { bytes, .. }) => {
+                        urgency = DecodeUrgency::Retry(bytes);
+                    }
+                    Err(other) => panic!("page {index} failed: {other:?}"),
+                }
+            }
+            panic!("page {index} kept requesting credit");
+        };
+
+        for (index, container) in [
+            (0, Container::Gif),
+            (1, Container::Png),
+            (2, Container::Webp),
+        ] {
+            let output = run_job(index);
+            let anim = output
+                .page
+                .animation
+                .expect("small animated fixture attaches playback on final preview");
+            assert_eq!(anim.container(), container);
+            let mut opened = anim.open(limits.scratch, &cancelled).unwrap();
+            assert_eq!(opened.description().frames.len(), 2);
+            assert_eq!(opened.description().plays, PlayCount::Times(2));
+            for (frame_index, rgba_pixels) in expected.iter().enumerate() {
+                let bgra = opened.frame(frame_index).unwrap();
+                let actual: Vec<[u8; 4]> = bgra
+                    .as_bytes()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| [p[2], p[1], p[0], p[3]])
+                    .collect();
+                assert_eq!(&actual, rgba_pixels, "{container:?} frame {frame_index}");
+            }
+        }
+
+        // SVG page attaches vector re-renderer and renders sharply at 512 px.
+        let svg_out = run_job(3);
+        assert!(svg_out.page.animation.is_none());
+        let vector = svg_out
+            .page
+            .vector
+            .expect("SVG attaches vector re-renderer");
+        assert_eq!(vector.intrinsic_size(), (64, 32));
+        let zoomed = vector.render(512, limits.scratch, &cancelled).unwrap();
+        assert_eq!(
+            (zoomed.pyramid().width(), zoomed.pyramid().height()),
+            (512, 256)
+        );
     }
 }
