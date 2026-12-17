@@ -1,5 +1,6 @@
 //! The page slider's configurable behaviour, as NeeView 46.3's `SliderConfig`
-//! and `PageSlider` define it.
+//! and `PageSlider` define it, and the playlist marks it draws, as
+//! `PageMarkers` and `PageMarkersViewModel` place them.
 
 use crate::book_setting::ReadOrder;
 
@@ -111,6 +112,137 @@ fn to_signed(page: usize) -> i64 {
     i64::try_from(page).unwrap_or(i64::MAX)
 }
 
+/// NeeView draws no playlist mark at all once a book holds this many
+/// entries.
+pub const SLIDER_MARK_LIMIT: usize = 1000;
+
+/// Which way to look for the next mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    /// Towards the first page.
+    Backward,
+    /// Towards the last page.
+    Forward,
+}
+
+/// The playlist marks on the page slider of an open book: the pages that
+/// entries of the current playlist resolved to.
+///
+/// Entries that name the same page share one mark, as their decode is
+/// shared; each still counts towards [`SLIDER_MARK_LIMIT`], as NeeView
+/// counts the entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SliderMarks {
+    page_count: usize,
+    pages: Vec<usize>,
+    entries: usize,
+}
+
+impl SliderMarks {
+    /// The marks of entries that resolved to `pages` ordinals in a book of
+    /// `page_count` pages, in the order the reader shows them. An ordinal
+    /// past the end is not a page of this book and is left out.
+    #[must_use]
+    pub fn new(page_count: usize, pages: impl IntoIterator<Item = usize>) -> Self {
+        let mut marked: Vec<usize> = pages
+            .into_iter()
+            .filter(|&page| page < page_count)
+            .collect();
+        let entries = marked.len();
+        marked.sort_unstable();
+        marked.dedup();
+        Self {
+            page_count,
+            pages: marked,
+            entries,
+        }
+    }
+
+    /// The marked page ordinals, ascending and without repeats.
+    #[must_use]
+    pub fn pages(&self) -> &[usize] {
+        &self.pages
+    }
+
+    /// Whether `page` is marked, as the current page's playlist toggle shows.
+    #[must_use]
+    pub fn is_marked(&self, page: usize) -> bool {
+        self.pages.binary_search(&page).is_ok()
+    }
+
+    /// Where each mark sits along the track, from 0 at the first page to 1
+    /// at the last, mirrored when the slider runs right to left. The view
+    /// maps these into the track between the thumb's half-widths. Like
+    /// NeeView, nothing is drawn for a single page or for
+    /// [`SLIDER_MARK_LIMIT`] entries or more.
+    #[must_use]
+    pub fn track_positions(&self, reversed: bool) -> Vec<f32> {
+        if self.page_count < 2 || self.entries >= SLIDER_MARK_LIMIT {
+            return Vec::new();
+        }
+        let last = self.page_count - 1;
+        self.pages
+            .iter()
+            .map(|&page| {
+                let value = if reversed { last - page } else { page };
+                fraction(value, last)
+            })
+            .collect()
+    }
+
+    /// Whether the in-book playlist commands can run: some page is marked,
+    /// or the first and last pages count as marks.
+    #[must_use]
+    pub fn can_move(&self, include_terminal: bool) -> bool {
+        !self.pages.is_empty() || include_terminal
+    }
+
+    /// The page `PrevPlaylistItemInBook` or `NextPlaylistItemInBook` goes to
+    /// from `current`: the nearest mark in `direction`, wrapping to the far
+    /// end when `wrap` is set, with the first and last pages counting as
+    /// marks when `include_terminal` is set. `None` when there is nowhere to
+    /// go, including in a book of fewer than two pages.
+    #[must_use]
+    pub fn near(
+        &self,
+        current: usize,
+        direction: Direction,
+        wrap: bool,
+        include_terminal: bool,
+    ) -> Option<usize> {
+        if self.page_count < 2 {
+            return None;
+        }
+        let mut candidates = self.pages.clone();
+        if include_terminal {
+            if candidates.first() != Some(&0) {
+                candidates.insert(0, 0);
+            }
+            if candidates.last() != Some(&(self.page_count - 1)) {
+                candidates.push(self.page_count - 1);
+            }
+        }
+        match direction {
+            Direction::Forward => candidates
+                .iter()
+                .find(|&&page| page > current)
+                .or_else(|| wrap.then(|| candidates.first()).flatten()),
+            Direction::Backward => candidates
+                .iter()
+                .rev()
+                .find(|&&page| page < current)
+                .or_else(|| wrap.then(|| candidates.last()).flatten()),
+        }
+        .copied()
+    }
+}
+
+/// `value / last`, a place along the track. Ordinals past 2^24 round, by
+/// far less than a pixel.
+fn fraction(value: usize, last: usize) -> f32 {
+    value as f32 / last as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +324,59 @@ mod tests {
     fn a_request_past_the_book_is_kept_in_it() {
         assert_eq!(follow_page_mode(40, 4, 9, 2, false, false, false), 9);
         assert!(follow_page_mode(40, 4, 9, 2, true, false, true) <= 9);
+    }
+
+    #[test]
+    fn entries_that_share_a_page_share_one_mark_and_each_counts_toward_the_limit() {
+        let marks = SliderMarks::new(10, [7, 2, 7, 12]);
+        assert_eq!(marks.pages(), [2, 7]);
+        assert!(marks.is_marked(7));
+        assert!(!marks.is_marked(3));
+        assert_eq!(marks.track_positions(false), [2.0 / 9.0, 7.0 / 9.0]);
+        assert_eq!(marks.track_positions(true), [7.0 / 9.0, 2.0 / 9.0]);
+
+        let crowded = SliderMarks::new(2_000, (0..SLIDER_MARK_LIMIT).map(|index| index % 3));
+        assert_eq!(crowded.pages(), [0, 1, 2]);
+        assert!(
+            crowded.track_positions(false).is_empty(),
+            "NeeView counts entries, repeats included, against its limit"
+        );
+        let just_under = SliderMarks::new(2_000, 0..SLIDER_MARK_LIMIT - 1);
+        assert_eq!(
+            just_under.track_positions(false).len(),
+            SLIDER_MARK_LIMIT - 1
+        );
+        assert!(SliderMarks::new(1, [0]).track_positions(false).is_empty());
+    }
+
+    #[test]
+    fn in_book_moves_go_to_the_nearest_mark_with_wrap_and_terminals() {
+        let marks = SliderMarks::new(10, [3, 6]);
+        assert_eq!(marks.near(0, Direction::Forward, false, false), Some(3));
+        assert_eq!(marks.near(3, Direction::Forward, false, false), Some(6));
+        assert_eq!(marks.near(6, Direction::Forward, false, false), None);
+        assert_eq!(marks.near(6, Direction::Forward, true, false), Some(3));
+        assert_eq!(marks.near(6, Direction::Forward, false, true), Some(9));
+        assert_eq!(marks.near(9, Direction::Forward, true, true), Some(0));
+        assert_eq!(marks.near(6, Direction::Backward, false, false), Some(3));
+        assert_eq!(marks.near(3, Direction::Backward, false, false), None);
+        assert_eq!(marks.near(3, Direction::Backward, true, false), Some(6));
+        assert_eq!(marks.near(3, Direction::Backward, false, true), Some(0));
+        assert_eq!(marks.near(0, Direction::Backward, true, true), Some(9));
+
+        let unmarked = SliderMarks::new(10, []);
+        assert!(!unmarked.can_move(false));
+        assert!(unmarked.can_move(true));
+        assert_eq!(unmarked.near(4, Direction::Forward, false, false), None);
+        assert_eq!(unmarked.near(4, Direction::Forward, false, true), Some(9));
+        assert_eq!(unmarked.near(4, Direction::Backward, false, true), Some(0));
+        assert!(marks.can_move(false));
+
+        let ends = SliderMarks::new(10, [0, 9]);
+        assert_eq!(ends.near(0, Direction::Forward, false, true), Some(9));
+        assert_eq!(
+            SliderMarks::new(1, [0]).near(0, Direction::Forward, true, true),
+            None
+        );
     }
 }

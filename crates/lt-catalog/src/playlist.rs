@@ -17,6 +17,8 @@ use std::{
 
 use serde_json::{Map, Value};
 
+pub use lt_core::slider::{Direction, SLIDER_MARK_LIMIT, SliderMarks};
+
 /// The extension of a playlist file.
 pub const EXTENSION: &str = ".nvpls";
 /// The format family of current playlists.
@@ -28,8 +30,6 @@ const LEGACY_FORMAT_NAME: &str = "NeeViewPlaylist.1";
 /// 45.0 alpha 4 stamped playlists with its build number; NeeView reads them
 /// as 2.0.0.
 const ALPHA_STAMP: (i32, i32, i32) = (45, 0, 3981);
-/// NeeView draws no mark at all once a book holds this many.
-pub const SLIDER_MARK_LIMIT: usize = 1000;
 
 /// A playlist file as NeeView reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -462,132 +462,6 @@ const fn escapes_as_unicode(character: char) -> bool {
             | '\u{feff}'
             | '\u{10000}'..
     )
-}
-
-/// Which way to look for the next mark.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    /// Towards the first page.
-    Backward,
-    /// Towards the last page.
-    Forward,
-}
-
-/// The playlist marks on the page slider of an open book: the pages that
-/// entries of the current playlist resolved to.
-///
-/// Entries that name the same page share one mark, as their decode is
-/// shared; each still counts towards [`SLIDER_MARK_LIMIT`], as NeeView
-/// counts the entries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SliderMarks {
-    page_count: usize,
-    pages: Vec<usize>,
-    entries: usize,
-}
-
-impl SliderMarks {
-    /// The marks of entries that resolved to `pages` ordinals in a book of
-    /// `page_count` pages, in the order the reader shows them. An ordinal
-    /// past the end is not a page of this book and is left out.
-    #[must_use]
-    pub fn new(page_count: usize, pages: impl IntoIterator<Item = usize>) -> Self {
-        let mut marked: Vec<usize> = pages
-            .into_iter()
-            .filter(|&page| page < page_count)
-            .collect();
-        let entries = marked.len();
-        marked.sort_unstable();
-        marked.dedup();
-        Self {
-            page_count,
-            pages: marked,
-            entries,
-        }
-    }
-
-    /// The marked page ordinals, ascending and without repeats.
-    #[must_use]
-    pub fn pages(&self) -> &[usize] {
-        &self.pages
-    }
-
-    /// Whether `page` is marked, as the current page's playlist toggle shows.
-    #[must_use]
-    pub fn is_marked(&self, page: usize) -> bool {
-        self.pages.binary_search(&page).is_ok()
-    }
-
-    /// Where each mark sits along the track, from 0 at the first page to 1
-    /// at the last, mirrored when the slider runs right to left. The view
-    /// maps these into the track between the thumb's half-widths. Like
-    /// NeeView, nothing is drawn for a single page or for
-    /// [`SLIDER_MARK_LIMIT`] entries or more.
-    #[must_use]
-    pub fn track_positions(&self, reversed: bool) -> Vec<f64> {
-        if self.page_count < 2 || self.entries >= SLIDER_MARK_LIMIT {
-            return Vec::new();
-        }
-        let last = self.page_count - 1;
-        self.pages
-            .iter()
-            .map(|&page| {
-                let value = if reversed { last - page } else { page };
-                fraction(value, last)
-            })
-            .collect()
-    }
-
-    /// Whether the in-book playlist commands can run: some page is marked,
-    /// or the first and last pages count as marks.
-    #[must_use]
-    pub fn can_move(&self, include_terminal: bool) -> bool {
-        !self.pages.is_empty() || include_terminal
-    }
-
-    /// The page `PrevPlaylistItemInBook` or `NextPlaylistItemInBook` goes to
-    /// from `current`: the nearest mark in `direction`, wrapping to the far
-    /// end when `wrap` is set, with the first and last pages counting as
-    /// marks when `include_terminal` is set. `None` when there is nowhere to
-    /// go, including in a book of fewer than two pages.
-    #[must_use]
-    pub fn near(
-        &self,
-        current: usize,
-        direction: Direction,
-        wrap: bool,
-        include_terminal: bool,
-    ) -> Option<usize> {
-        if self.page_count < 2 {
-            return None;
-        }
-        let mut candidates = self.pages.clone();
-        if include_terminal {
-            if candidates.first() != Some(&0) {
-                candidates.insert(0, 0);
-            }
-            if candidates.last() != Some(&(self.page_count - 1)) {
-                candidates.push(self.page_count - 1);
-            }
-        }
-        match direction {
-            Direction::Forward => candidates
-                .iter()
-                .find(|&&page| page > current)
-                .or_else(|| wrap.then(|| candidates.first()).flatten()),
-            Direction::Backward => candidates
-                .iter()
-                .rev()
-                .find(|&&page| page < current)
-                .or_else(|| wrap.then(|| candidates.last()).flatten()),
-        }
-        .copied()
-    }
-}
-
-/// `value / last`. Page ordinals are far below 2^52, so both are exact.
-fn fraction(value: usize, last: usize) -> f64 {
-    value as f64 / last as f64
 }
 
 #[cfg(test)]
