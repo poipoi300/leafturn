@@ -1482,6 +1482,10 @@ impl ReaderView {
         // one, so losing focus forgets every button.
         cx.observe_window_activation(window, |view: &mut Self, window, cx| {
             if !window.is_window_active() {
+                // Kit delivers Blur on redraw, which may come after reactivation.
+                if view.palette_open() {
+                    composition::cancel(view.palette.field(), window, cx);
+                }
                 view.input.reset();
                 view.pinch.reset();
                 view.flush_drag_events(window, cx);
