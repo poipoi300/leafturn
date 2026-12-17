@@ -1285,26 +1285,28 @@ rendered in 0.07 s and was priced at 15 s.
 
 ## Ledger rows
 
-The rows stay as they are until the reader plays animations and keeps SVG
-pages sharp when zoomed, which is the rest of #163:
-
-| Row | Now |
+| Row | Status |
 | --- | --- |
-| `mode.PageContent.AnimatedStill` | P0 and passing: the reader still shows the first frame |
-| `cfg.Image.Standard.IsAnimatedGifEnabled`, `IsAnimatedPngEnabled`, `IsAnimatedWebpEnabled` | P1, pending: the keys exist and import, but nothing plays |
-| `cfg.Image.Svg.IsEnabled`, `cfg.Image.Svg.SupportFileTypes` | P1, pending: SVG pages open, with no setting for them |
+| `mode.PageContent.AnimatedStill` | P0, passing: animated GIF, APNG and animated WebP play on the host clock and release atlas frames on navigation or disable |
+| `cfg.Image.Standard.IsAnimatedGifEnabled`, `IsAnimatedPngEnabled`, `IsAnimatedWebpEnabled` | P1, passing: native settings, NeeView import, Settings -> View toggles, live reader playback control and OS reduced motion |
+| `cfg.Image.Svg.IsEnabled` | P1, passing: native setting, NeeView import, Settings -> View toggle, provider registration gate, and zoomed sharp re-render |
+| `cfg.Image.Svg.SupportFileTypes` | P1, pending: `.svg` works by default; user-edited `FileTypeCollection` lists wait on #6 |
 
-The evidence that will back them is `lt-image` `animated::tests::*` and
+The evidence backing them is `lt-image` `animated::tests::*` and
 `svg::tests::*`, `lt-format-host` `tests/animation.rs`, `lt-settings`
-`animation_switches_are_native_and_import_as_neeview_wrote_them` and
-`native_animation_switches_are_sparse_and_nest_under_image`, and `lt-app`
-`an_svg_page_is_charged_its_open_credit_and_renders_at_its_size`, with the
-reader's own tests once it plays.
+`animation_switches_are_native_and_import_as_neeview_wrote_them`,
+`native_animation_switches_are_sparse_and_nest_under_image` and
+`image_svg_is_enabled_round_trips_and_imports_from_neeview`, `lt-ui`
+`reader::animation::tests::*` and `reader::vector::tests::*`, and `lt-app`
+`an_svg_page_is_charged_its_open_credit_and_renders_at_its_size` and
+`animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled`.
 
 ## Follow-ups
 
-- Play animations in the reader canvas, and show the three settings.
-- Re-render SVG pages when the reader zooms past the decoded size.
-- Run SVG in a worker process under an address-space limit.
+- Run SVG in a worker process under an address-space limit (#281).
+- Check `acTL`/`fcTL` CRCs in `lt-image`'s APNG scan (#288).
+- Support animated playback in continuous strip mode and add a dedicated
+  play/pause command for animated stills.
+- Tiled vector rendering beyond the 16,384 px / 64 MiB single-frame cap.
 - Fix tiny-skia's rounding of negative offsets upstream, then drop the
   repeated row from the tall filter test.
