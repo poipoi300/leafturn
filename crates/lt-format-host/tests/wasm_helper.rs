@@ -19,11 +19,11 @@ use lt_format_host::worker::StartError;
 
 const HELPER: &str = env!("CARGO_BIN_EXE_lt-wasm-worker");
 
-/// A worker cap no test runner's own cgroup is configured with. The kernel
-/// keeps `memory.max` in whole pages, so the cap is a 64 KiB multiple.
+/// A worker cap no test runner's own cgroup is configured with. It is no
+/// whole number of pages, so the kernel stores a smaller `memory.max`.
 const MEMORY: MemoryLimits = MemoryLimits {
     guest: std::num::NonZeroUsize::new(64 << 20).unwrap(),
-    worker: std::num::NonZeroU64::new((192 << 20) + (64 << 10)).unwrap(),
+    worker: std::num::NonZeroU64::new(200_000_000).unwrap(),
 };
 
 fn helper(args: &[&str]) -> Output {

@@ -37,19 +37,33 @@ impl MemoryLimits {
         self.check(
             &fs::read_to_string(directory.join("memory.max"))?,
             &fs::read_to_string(directory.join("memory.swap.max"))?,
+            page_size()?,
         )
     }
 
     /// Whether a cgroup's `memory.max` and `memory.swap.max` are this
-    /// launch's worker cap with swap off.
-    fn check(self, max: &str, swap: &str) -> io::Result<()> {
-        if max.trim().parse().ok() != Some(self.worker.get()) || swap.trim() != "0" {
+    /// launch's worker cap with swap off. The kernel keeps `memory.max` in
+    /// whole pages of `page` bytes and rounds the requested cap down.
+    fn check(self, max: &str, swap: &str, page: NonZeroU64) -> io::Result<()> {
+        let granted = self.worker.get() - self.worker.get() % page;
+        if max.trim().parse().ok() != Some(granted) || swap.trim() != "0" {
             return Err(io::Error::other(
                 "worker cgroup memory limits do not match the launch",
             ));
         }
         Ok(())
     }
+}
+
+/// The running kernel's page size.
+fn page_size() -> io::Result<NonZeroU64> {
+    // SAFETY: `sysconf` takes no pointers, has no preconditions and is
+    // thread-safe.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(size)
+        .ok()
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| io::Error::other("the kernel page size is unavailable"))
 }
 
 /// The cgroup v2 path in a `/proc/<pid>/cgroup` listing, relative to the
@@ -199,6 +213,9 @@ mod tests {
     use super::super::LoadError;
     use super::*;
 
+    const PAGE_4K: NonZeroU64 = NonZeroU64::new(4 << 10).unwrap();
+    const PAGE_64K: NonZeroU64 = NonZeroU64::new(64 << 10).unwrap();
+
     const MEMORY: MemoryLimits = MemoryLimits {
         guest: NonZeroUsize::new(64 << 20).unwrap(),
         worker: NonZeroU64::new(192 << 20).unwrap(),
@@ -229,7 +246,7 @@ mod tests {
 
     #[test]
     fn only_the_launch_cap_without_swap_is_accepted() {
-        MEMORY.check("201326592\n", "0\n").unwrap();
+        MEMORY.check("201326592\n", "0\n", PAGE_4K).unwrap();
         for (max, swap) in [
             ("max\n", "0\n"),
             ("201326591\n", "0\n"),
@@ -237,11 +254,45 @@ mod tests {
             ("201326592\n", "1\n"),
         ] {
             assert_eq!(
-                MEMORY.check(max, swap).unwrap_err().to_string(),
+                MEMORY.check(max, swap, PAGE_4K).unwrap_err().to_string(),
                 "worker cgroup memory limits do not match the launch",
                 "{max:?} {swap:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_kernel_may_round_the_cap_down_to_whole_pages_but_never_up() {
+        // 200,000,000 bytes is no whole number of 4 KiB or 64 KiB pages.
+        let memory = MemoryLimits {
+            worker: NonZeroU64::new(200_000_000).unwrap(),
+            ..MEMORY
+        };
+        for (page, rounded) in [(PAGE_4K, 199_999_488_u64), (PAGE_64K, 199_950_336)] {
+            memory.check(&format!("{rounded}\n"), "0\n", page).unwrap();
+            for (max, swap) in [
+                (rounded + page.get(), "0"),
+                (200_000_000, "0"),
+                (rounded - page.get(), "0"),
+                (rounded, "max"),
+            ] {
+                assert_eq!(
+                    memory
+                        .check(&format!("{max}\n"), swap, page)
+                        .unwrap_err()
+                        .to_string(),
+                    "worker cgroup memory limits do not match the launch",
+                    "page {page}: {max} {swap:?}"
+                );
+            }
+        }
+        // A 64 KiB-page kernel stores less than the 4 KiB rounding.
+        assert!(memory.check("199999488\n", "0\n", PAGE_64K).is_err());
+    }
+
+    #[test]
+    fn the_page_size_is_a_power_of_two() {
+        assert!(page_size().unwrap().is_power_of_two());
     }
 
     #[test]
