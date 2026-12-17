@@ -368,7 +368,12 @@ impl Renderer {
     ///
     /// # Errors
     ///
-    /// [`ProviderError::LimitExceeded`] when the viewport is out of bounds.
+    /// [`ProviderError::LimitExceeded`] with [`Limit::OutputBytes`] when the
+    /// viewport is out of bounds, and with [`Limit::Deadline`] when the view
+    /// would take more than [`raster::MAX_RASTER_WORK`] pixel tests: such a
+    /// view is refused before drawing rather than left to outrun the host's
+    /// deadline. Both renderers apply the budget, so a view does not depend on
+    /// which one is open.
     pub fn render(
         &mut self,
         scene: &Scene,
@@ -379,6 +384,9 @@ impl Renderer {
     ) -> Result<Vec<u8>, ProviderError> {
         if !scene_viewport_fits(width, height) {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+        }
+        if raster::raster_work(scene, camera, width, height) > raster::MAX_RASTER_WORK {
+            return Err(ProviderError::LimitExceeded(Limit::Deadline));
         }
         if let Some(gpu) = self.gpu.as_ref() {
             match gpu.render(scene, camera, width, height, bgra) {

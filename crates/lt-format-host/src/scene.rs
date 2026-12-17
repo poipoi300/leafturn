@@ -1,10 +1,12 @@
-//! Host side of an interactive glTF scene.
+//! Host side of a glTF scene.
 //!
 //! The format worker (`lt-scene-worker`) answers probe and still preview through
-//! [`crate::worker::WorkerProvider`], including external-buffer grants. This
-//! module supervises the stream worker (`lt-scene-stream`). Each tick waits
-//! for one frame. The supervisor kills the worker when it observes an
-//! unsolicited frame during handshake or an idle check.
+//! [`crate::worker::WorkerProvider`], including external-buffer grants.
+//! [`ScenePages`] puts that worker in a still registry so `.glb` and `.gltf`
+//! files are pages that show their preview. This module also supervises the
+//! stream worker (`lt-scene-stream`). Each tick waits for one frame. The
+//! supervisor kills the worker when it observes an unsolicited frame during
+//! handshake or an idle check.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -12,7 +14,7 @@ use std::io::Write;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use lt_command::CommandId;
@@ -27,13 +29,16 @@ use lt_format_api::stream::{
 use lt_format_api::transport::Channel;
 use lt_format_api::wire::WireError;
 use lt_format_api::{
-    ByteSource, ExternalBuffer, Limit, ProviderError, SceneBounds, SceneTick, classify_buffer_uri,
+    ByteSource, ExternalBuffer, FormatProvider, Limit, MediaClass, ProbeResult, ProviderError,
+    ProviderInfo, SceneBounds, SceneTick, Session, classify_buffer_uri,
 };
 use rustix::event::{PollFd, PollFlags};
 use rustix::fs::{FileType, MemfdFlags, OFlags, SealFlags};
 use rustix::time::Timespec;
 
-use crate::worker::{ChildProcess, confinement_holds, kernel_confined, spool};
+use crate::worker::{
+    ChildProcess, StartError, WorkerProvider, WorkerSpec, confinement_holds, kernel_confined, spool,
+};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_millis(500);
@@ -571,6 +576,126 @@ pub(crate) fn validate_grants(grants: &BTreeMap<String, OwnedFd>) -> Result<(), 
     Ok(())
 }
 
+/// The provider ID the scene page worker reports at hello.
+pub const SCENE_PROVIDER_ID: &str = "org.leafturn.scene";
+
+/// The page worker's output arena: one RGBA preview at the largest edge.
+pub const PAGE_ARENA_BYTES: u64 = (MAX_SCENE_EDGE as u64) * (MAX_SCENE_EDGE as u64) * 4;
+
+/// How long the page worker may take to open a scene or draw its preview.
+///
+/// A scene within the parser's budgets opens in milliseconds, and the worker
+/// refuses a draw past its pixel-test budget before starting it, so a call
+/// that runs this long is stuck. Killing it sooner than the general 15 s
+/// releases the shared worker, which every page's probe waits on, sooner.
+pub const PAGE_CALL_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The confined page worker at `program`: its hello and every restart must
+/// show confinement, its arena fits exactly one preview, and opens and draws
+/// have [`PAGE_CALL_DEADLINE`]. The memory cap stays the default.
+#[must_use]
+pub fn page_worker_spec(program: PathBuf) -> WorkerSpec {
+    let mut spec = WorkerSpec::new(program);
+    spec.confine = true;
+    spec.arena_bytes = PAGE_ARENA_BYTES;
+    spec.deadlines.open = PAGE_CALL_DEADLINE;
+    spec.deadlines.decode = PAGE_CALL_DEADLINE;
+    spec
+}
+
+/// The scene page worker as a still provider, so `.glb` and `.gltf` files are
+/// pages that show their preview.
+///
+/// A still registry probes every provider for every page, and the worker
+/// answers one call at a time. Only a page named `.glb` or `.gltf`, or one
+/// that starts with the binary glTF magic, is probed by the worker: any other
+/// page's bytes never reach it and its probe never waits behind a scene draw.
+///
+/// The still path opens a scene with no buffer grants. A `.gltf` that keeps
+/// its buffers or images in other files fails to open with a typed error, and
+/// the worker reads nothing beside the page.
+#[derive(Clone)]
+pub struct ScenePages<P = WorkerProvider> {
+    provider: P,
+}
+
+impl ScenePages {
+    /// Starts the confined page worker at `program` with
+    /// [`page_worker_spec`].
+    ///
+    /// # Errors
+    ///
+    /// The worker's [`StartError`], or [`StartError::Identity`] when the
+    /// program is not the scene worker.
+    pub fn start(program: PathBuf) -> Result<Self, StartError> {
+        Self::new(WorkerProvider::start(page_worker_spec(program))?)
+    }
+}
+
+impl<P: FormatProvider> ScenePages<P> {
+    /// Wraps a provider that reports itself as the scene worker.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::Identity`] when `provider` reports another ID or any
+    /// media class but [`MediaClass::Model3d`]. The host caps a worker's
+    /// source at the scene limit only when it reports exactly that class.
+    pub fn new(provider: P) -> Result<Self, StartError> {
+        let info = provider.info();
+        if info.id != SCENE_PROVIDER_ID || info.media != [MediaClass::Model3d] {
+            return Err(StartError::Identity(
+                format!("{} {:?}", info.id, info.media),
+                format!("{SCENE_PROVIDER_ID} [Model3d]"),
+            ));
+        }
+        Ok(Self { provider })
+    }
+
+    /// The wrapped provider.
+    #[must_use]
+    pub const fn provider(&self) -> &P {
+        &self.provider
+    }
+}
+
+/// Whether the page could be a scene: the binary glTF magic, or a `.glb` or
+/// `.gltf` name.
+fn may_be_scene(head: &[u8], name_hint: Option<&str>) -> bool {
+    head.starts_with(b"glTF")
+        || name_hint
+            .and_then(|name| name.rsplit(['/', '\\']).next())
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(_, extension)| {
+                extension.eq_ignore_ascii_case("glb") || extension.eq_ignore_ascii_case("gltf")
+            })
+}
+
+impl<P: FormatProvider> FormatProvider for ScenePages<P> {
+    fn info(&self) -> &ProviderInfo {
+        self.provider.info()
+    }
+
+    fn supports_large_source(&self, head: &[u8]) -> bool {
+        self.provider.supports_large_source(head)
+    }
+
+    fn probe(
+        &mut self,
+        head: &[u8],
+        name_hint: Option<&str>,
+    ) -> Result<ProbeResult, ProviderError> {
+        if may_be_scene(head, name_hint) {
+            self.provider.probe(head, name_hint)
+        } else {
+            Ok(ProbeResult::NOT_MINE)
+        }
+    }
+
+    fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+        self.provider.open(source)
+    }
+}
+
 /// The tick a scene-camera command sends while the page is current.
 ///
 /// `dt_ms` is one frame at 60 Hz. The viewport is the caller's. Reset and the
@@ -720,5 +845,131 @@ mod tests {
                 Limit::ReadBytes
             )))
         ));
+    }
+
+    /// A provider that counts the probes and opens that reach it.
+    struct Counting {
+        info: ProviderInfo,
+        probes: usize,
+        opens: usize,
+    }
+
+    impl Counting {
+        fn scene() -> Self {
+            Self {
+                info: ProviderInfo {
+                    id: SCENE_PROVIDER_ID.into(),
+                    version: "1".into(),
+                    media: vec![MediaClass::Model3d],
+                    extensions: vec!["glb".into(), "gltf".into()],
+                },
+                probes: 0,
+                opens: 0,
+            }
+        }
+    }
+
+    impl FormatProvider for Counting {
+        fn info(&self) -> &ProviderInfo {
+            &self.info
+        }
+
+        fn supports_large_source(&self, head: &[u8]) -> bool {
+            head == b"large"
+        }
+
+        fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+            self.probes += 1;
+            Ok(ProbeResult {
+                score: 90,
+                media: MediaClass::Model3d,
+                access: lt_format_api::AccessClass::Random,
+            })
+        }
+
+        fn open(&mut self, _: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+            self.opens += 1;
+            Err(ProviderError::Unsupported)
+        }
+    }
+
+    #[test]
+    fn only_pages_that_could_be_scenes_reach_the_page_worker() {
+        let mut pages = ScenePages::new(Counting::scene()).unwrap();
+        for (head, name) in [
+            (&b"\x89PNG\r\n"[..], Some("page.png")),
+            (b"{\"asset\":{}}", Some("notes.json")),
+            (b"{\"asset\":{}}", None),
+            (b"gltf", Some("gltf")),
+            (b"", Some("dir.glb/page.png")),
+            (b"", Some("dir.glb\\page.png")),
+        ] {
+            assert_eq!(
+                pages.probe(head, name),
+                Ok(ProbeResult::NOT_MINE),
+                "{name:?}"
+            );
+        }
+        assert_eq!(pages.provider().probes, 0);
+        for (head, name) in [
+            (&b"glTF\x02"[..], Some("page.png")),
+            (b"glTF\x02", None),
+            (b"{", Some("scene.GLTF")),
+            (b"", Some("models/scene.Glb")),
+            (b"", Some("models\\scene.gltf")),
+        ] {
+            assert_eq!(pages.probe(head, name).unwrap().score, 90, "{name:?}");
+        }
+        assert_eq!(pages.provider().probes, 5);
+
+        assert_eq!(pages.info().id, SCENE_PROVIDER_ID);
+        assert!(pages.supports_large_source(b"large"));
+        assert!(!pages.supports_large_source(b"small"));
+        let source = crate::source::MemorySource(std::sync::Arc::from(&b"glTF"[..]));
+        assert!(matches!(
+            pages.open(Box::new(source)),
+            Err(ProviderError::Unsupported)
+        ));
+        assert_eq!(pages.provider().opens, 1);
+    }
+
+    #[test]
+    fn the_page_worker_must_report_itself_as_the_scene_worker() {
+        let mut other = Counting::scene();
+        other.info.id = "org.example.scene".into();
+        assert!(matches!(
+            ScenePages::new(other),
+            Err(StartError::Identity(..))
+        ));
+        let mut wider = Counting::scene();
+        wider.info.media.push(MediaClass::Still);
+        assert!(matches!(
+            ScenePages::new(wider),
+            Err(StartError::Identity(..))
+        ));
+        let mut still = Counting::scene();
+        still.info.media = vec![MediaClass::Still];
+        assert!(matches!(
+            ScenePages::new(still),
+            Err(StartError::Identity(..))
+        ));
+        // A program that is not a worker never says hello.
+        assert!(matches!(
+            ScenePages::start(PathBuf::from("/bin/true")),
+            Err(StartError::Hello(..))
+        ));
+    }
+
+    #[test]
+    fn the_page_worker_spec_is_confined_and_sized_for_one_preview() {
+        let spec = page_worker_spec(PathBuf::from("lt-scene-worker"));
+        assert!(spec.confine);
+        assert_eq!(spec.arena_bytes, 1 << 20);
+        assert_eq!(spec.deadlines.open, PAGE_CALL_DEADLINE);
+        assert_eq!(spec.deadlines.decode, PAGE_CALL_DEADLINE);
+        let default = WorkerSpec::new(PathBuf::new());
+        assert_eq!(spec.memory_bytes, default.memory_bytes);
+        assert_eq!(spec.spool_bytes, default.spool_bytes);
+        assert!(!spec.large_sources);
     }
 }

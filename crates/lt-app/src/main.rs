@@ -65,6 +65,7 @@ mod reader_benchmark_tests;
 mod reader_window;
 mod remember;
 mod routing;
+mod scene;
 mod session;
 #[cfg(target_os = "linux")]
 mod svg;
@@ -1411,6 +1412,7 @@ fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
         Box::new(lt_image::ImageProvider::reader()),
         Executor::Builtin,
     );
+    scene::register(&mut stills);
     if svg_enabled {
         #[cfg(target_os = "linux")]
         register(

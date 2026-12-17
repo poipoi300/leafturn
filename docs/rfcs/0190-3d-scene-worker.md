@@ -5,10 +5,12 @@ native-worker wire contracts (`lt:format` and `lt:stream@1`) and
 [RFC 0001 · Stable command IDs](0001-command-ids.md).
 
 The scene workers render `.glb` and `.gltf` offscreen without pulling a 3D engine
-or untrusted parser into the host process. The worker and host transport in
-this RFC precede reader integration. Opening scene files as pages, presenting
-their frames, and shipping the workers as trusted components remain part of
-issue #190.
+or untrusted parser into the host process. Scene files open in the reader as
+pages that show the worker's still preview (see
+[Scene pages in the reader](#scene-pages-in-the-reader)). Driving the stream
+worker's interactive views from the reader, granting a `.gltf` its sibling
+files in a book, shipping the workers as trusted components of a release, and
+GPU rendering under confinement remain part of issue #190.
 
 ## Architecture and process isolation
 
@@ -45,6 +47,56 @@ Rust CPU rasterizer because the seccomp filter disallows GPU `ioctl`
 submissions. Unconfined format runs can use `wgpu` when an adapter is
 available and `LT_SCENE_CPU` is unset. Both renderers share the same camera
 framing, perspective projection and Lambert shading model.
+
+## Scene pages in the reader
+
+`lt-app` finds the page worker as `LEAFTURN_SCENE_WORKER`, or as
+`lt-scene-worker` beside its own executable, and starts it once, the first
+time it builds a still registry, like the media pack's video page worker. The variable names only the
+`lt:format` executable. When the worker is missing or does not start, scenes
+are not pages. `lt_format_host::scene::ScenePages` wraps the worker for every
+still registry:
+
+- **Spec:** `page_worker_spec` keeps confinement required at hello and at
+  every restart, sizes the output arena to one `512×512` RGBA preview
+  (`PAGE_ARENA_BYTES`, 1 MiB), keeps the default 1 GiB address-space cap, and
+  gives open and decode `PAGE_CALL_DEADLINE` (5 s) instead of 15 s.
+- **Identity:** the wrapper refuses a program that does not report
+  `org.leafturn.scene` with exactly `[Model3d]`. The host caps a worker's
+  source at `MAX_SCENE_SOURCE_BYTES` (9 MiB) only for that media class.
+- **Probe filter:** a still registry probes every provider for every page,
+  and a worker answers one call at a time. Only a page named `.glb` or
+  `.gltf`, or one whose head starts with the binary `glTF` magic, reaches
+  the worker. Every other page is answered `not mine` in the host, so its
+  bytes never reach the worker and its probe never waits behind a scene draw.
+- **Pages:** `lt_format_host::book::is_page` accepts `MediaClass::Model3d`,
+  so scenes are pages in folders, ZIP and worker archives, nested archives
+  and adjacent-book listings, and a loose scene opens its folder. As for
+  videos, the still policy's extension exclusions do not apply to scenes.
+- **Grants:** the still path opens a scene with an empty grant table. A
+  `.gltf` whose buffers or images live in other files is listed but its
+  page fails with `Corrupt("buffer was not granted")`; the worker reads
+  nothing beside the page. `.glb` files and `.gltf` files with `data:` URIs
+  show their preview.
+- **Host cost:** the description's `peak_working_set` is the draw's colour
+  and depth planes (2 MiB), which fits the reader's still scratch without a
+  credit retry. The source, buffers and triangles stay in the worker under
+  the parser's budgets and its address-space cap.
+- **Draw budget:** a small file of stacked screen-filling triangles could
+  hold the worker, and with it every scene page, for many seconds. The CPU
+  rasterizer walks each row of a triangle between its edges, so a draw costs
+  the pixels it covers plus its rows, and a fan of thin slivers costs its
+  area rather than its bounding boxes. Before drawing, both renderers sum
+  that work and refuse a view past `MAX_RASTER_WORK` (64 layers of a
+  `512×512` view) with `LimitExceeded(Deadline)`. The stream worker draws
+  through the same renderer. A refused or malformed scene is a typed error
+  and costs no restart.
+- **Failure policy:** a crash or a missed deadline kills the worker. The
+  page that was decoding fails, and a replacement starts after the
+  supervisor's backoff (100 ms, 400 ms, 1.6 s). After one more failure than
+  the backoff allows, the worker stays down until the reader restarts: scene
+  files are still listed, and each fails to decode. Other pages are
+  unaffected, because the probe filter keeps them from the worker.
 
 ## Wire revisions
 
@@ -134,6 +186,7 @@ The parser enforces strict budgets before admitting geometry or returning
 | Nodes per document | `MAX_NODES` | 128 |
 | Native still preview edge | `MAX_SCENE_EDGE` | 512 px |
 | Interactive stream viewport | `SceneTick::is_bounded` | `1..=512` × `1..=512` |
+| Raster work per drawn view (rows plus pixels tested) | `MAX_RASTER_WORK` | 64 × 512² |
 
 Non-finite floats (`NaN`, `±inf`), unbounded coordinates or transform components
 (`|v| > 10^6`), cyclic node graphs, multi-parent DAGs, duplicate scene roots,
