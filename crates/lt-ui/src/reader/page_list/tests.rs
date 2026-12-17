@@ -556,3 +556,215 @@ fn a_right_to_left_interface_puts_the_current_page_mark_on_the_right() {
         "right to left, the mark leads on the right"
     );
 }
+
+#[derive(Clone)]
+struct OutlinedListing {
+    generation: PageGeneration,
+    order: PageOrder,
+    outline: Arc<[lt_core::page_order::OutlineItem]>,
+}
+
+impl PageListing for OutlinedListing {
+    fn order(&self) -> &PageOrder {
+        &self.order
+    }
+
+    fn label(&self, handle: PageHandle) -> Option<Cow<'_, str>> {
+        let slot = self.generation.slot(handle)?;
+        Some(Cow::Owned(format!("{:03}.png", slot + 1)))
+    }
+
+    fn outline(&self) -> &[lt_core::page_order::OutlineItem] {
+        &self.outline
+    }
+}
+
+struct OutlinedLoader {
+    listing: OutlinedListing,
+}
+
+impl PageLoader for OutlinedLoader {
+    fn decode(&mut self, index: usize) -> Result<LoadedPage, String> {
+        let handle = self.listing.order.request(index).unwrap().handle();
+        let slot = self.listing.generation.slot(handle).unwrap();
+        let mut loaded = page(slot);
+        loaded.name = format!("{:03}.png", slot + 1);
+        Ok(loaded)
+    }
+
+    fn listing(&self) -> Option<Arc<dyn PageListing>> {
+        Some(Arc::new(self.listing.clone()))
+    }
+}
+
+fn open_outlined(
+    app: &mut TestApp,
+    count: u32,
+    outline: Vec<lt_core::page_order::OutlineItem>,
+    generation: PageGeneration,
+) -> TestAppWindow<ReaderView> {
+    let listing = OutlinedListing {
+        generation,
+        order: PageOrder::new(generation, (0..count).collect()),
+        outline: Arc::from(outline),
+    };
+    let loader = OutlinedLoader { listing };
+    app.open_window_with_options(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(900.0), px(400.0)),
+            ))),
+            ..WindowOptions::default()
+        },
+        |window, cx| {
+            ReaderView::with_loader(
+                "Outlined PDF fixture".into(),
+                ReaderOptions::default(),
+                move || Ok((usize::try_from(count).unwrap().try_into().unwrap(), loader)),
+                window,
+                cx,
+            )
+        },
+    )
+}
+
+#[test]
+fn page_list_outline_lists_bookmarks_jumps_to_pages_and_ignores_unlinked_headers() {
+    use lt_core::page_order::OutlineItem;
+
+    let mut app = TestApp::new();
+    let generation = PageGeneration::fresh();
+    let outline = vec![
+        OutlineItem {
+            title: "Front matter".into(),
+            depth: 0,
+            page: None,
+        },
+        OutlineItem {
+            title: "Chapter 1\nIntro".into(),
+            depth: 0,
+            page: Some(generation.handle(0)),
+        },
+        OutlineItem {
+            title: "Section 1.1".into(),
+            depth: 1,
+            page: Some(generation.handle(2)),
+        },
+        OutlineItem {
+            title: "Chapter 2".into(),
+            depth: 0,
+            page: Some(generation.handle(5)),
+        },
+        OutlineItem {
+            title: "External link".into(),
+            depth: 1,
+            page: None,
+        },
+    ];
+    let mut window = open_outlined(&mut app, 10, outline, generation);
+
+    // Open page list, switch to Outline with Right arrow.
+    window.simulate_keystroke("p");
+    window.draw();
+    window.read(|view, _| {
+        assert!(view.page_list.open);
+        assert_eq!(view.page_list.tab, PageListTab::Pages);
+        assert_eq!(view.page_list.active_outline, Some(1));
+    });
+
+    window.simulate_keystroke("right");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.page_list.tab, PageListTab::Outline);
+        assert_eq!(view.page_list.outline_cursor, 1);
+    });
+
+    // Moving up to the unlinked Front matter header and pressing Enter is a safe no-op.
+    window.simulate_keystrokes("up enter");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.page_list.outline_cursor, 0);
+        assert_eq!(indices(view), [0]);
+    });
+
+    // Move down to Chapter 2 (outline index 3 -> page 5) and activate it.
+    window.simulate_keystrokes("down down down enter");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(indices(view), [5]);
+        assert_eq!(view.page_list.selected, 5);
+        assert_eq!(view.page_list.active_outline, Some(3));
+    });
+
+    // Returning focus to the page list keeps outline mode and reveals active_outline (not page index).
+    window.simulate_keystrokes("f6 f6");
+    window.draw();
+    window.update(|view, window, _| {
+        assert!(view.page_list.focus.is_focused(window));
+        assert_eq!(view.page_list.tab, PageListTab::Outline);
+        assert_eq!(view.page_list.outline_cursor, 3);
+    });
+
+    // Home/End/PageUp/PageDown and Left arrow back to Pages tab.
+    window.simulate_keystrokes("end pageup pagedown home left");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.page_list.tab, PageListTab::Pages);
+        assert_eq!(view.page_list.cursor, 5);
+    });
+
+    // Switching to a book without an outline resets tab to Pages and clears active_outline.
+    let plain_gen = PageGeneration::fresh();
+    let plain: Arc<dyn PageListing> = Arc::new(OutlinedListing {
+        generation: plain_gen,
+        order: PageOrder::new(plain_gen, (0..3).collect()),
+        outline: Arc::from([]),
+    });
+    window.update(|view, _, _| {
+        view.page_list.select_tab(PageListTab::Outline);
+        view.page_list.follow(Some(plain), 1);
+        assert_eq!(view.page_list.tab, PageListTab::Pages);
+        assert_eq!(view.page_list.active_outline, None);
+        assert_eq!(view.page_list.outline_cursor, 0);
+    });
+}
+
+#[test]
+fn page_list_outline_handles_twenty_thousand_entries_and_rtl_layout() {
+    use lt_core::page_order::OutlineItem;
+    use lt_i18n::UiDirection;
+
+    let mut app = TestApp::new();
+    let generation = PageGeneration::fresh();
+    let outline: Vec<_> = (0..20_000_u32)
+        .map(|i| OutlineItem {
+            title: format!("Section {i}"),
+            depth: u8::try_from(i % 10).unwrap(),
+            page: Some(generation.handle(i)),
+        })
+        .collect();
+    let mut window = open_outlined(&mut app, 20_000, outline, generation);
+
+    window.simulate_keystroke("p");
+    window.simulate_keystroke("right");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.page_list.tab, PageListTab::Outline);
+        assert_eq!(view.page_list.active_outline, Some(0));
+    });
+
+    // Switch to RTL and verify outline renders cleanly with mirrored indicator and Left selects Outline.
+    window.update(|_, _, cx| {
+        assert!(crate::i18n::set_ui_direction(
+            Some(UiDirection::RightToLeft),
+            cx
+        ));
+    });
+    window.draw();
+    window.simulate_keystroke("right");
+    window.read(|view, _| assert_eq!(view.page_list.tab, PageListTab::Pages));
+    window.simulate_keystroke("left");
+    window.draw();
+    window.read(|view, _| assert_eq!(view.page_list.tab, PageListTab::Outline));
+}

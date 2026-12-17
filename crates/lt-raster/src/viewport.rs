@@ -146,6 +146,25 @@ impl<'a> SamplingLayer<'a> {
         {
             level -= 1;
         }
+        // Vector/document pyramids extend up to a high zoom ceiling whose fine
+        // tiles require worker calls; the synchronous compositor samples from
+        // the finest level covered by the resident base image instead of
+        // synthesizing L0 sprites from it.
+        if layer.source.layout_size().is_some() {
+            let top = pyramid.top_level();
+            while level < top
+                && layer
+                    .source
+                    .tile_read(TileKey {
+                        level,
+                        col: 0,
+                        row: 0,
+                    })
+                    .is_some()
+            {
+                level += 1;
+            }
+        }
         let scale = 1.0 / pyramid.level_scale(level);
         let to_level = Affine::scale(scale, scale);
         let dimensions = pyramid.level(level);

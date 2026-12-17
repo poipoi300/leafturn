@@ -52,14 +52,39 @@ impl RowColors {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PageListTab {
+    #[default]
+    Pages,
+    Outline,
+}
+
 pub(super) struct PageList {
     pub listing: Option<Arc<dyn PageListing>>,
     pub open: bool,
+    pub tab: PageListTab,
     pub focus: FocusHandle,
     button_focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    outline_scroll: UniformListScrollHandle,
     selected: usize,
     cursor: usize,
+    outline_cursor: usize,
+    active_outline: Option<usize>,
+}
+
+fn active_outline_index(listing: &dyn PageListing, selected: usize) -> Option<usize> {
+    let order = listing.order();
+    let mut best: Option<(usize, usize)> = None;
+    for (index, item) in listing.outline().iter().enumerate() {
+        let Some(ordinal) = item.page.and_then(|handle| order.ordinal(handle)) else {
+            continue;
+        };
+        if ordinal <= selected && best.is_none_or(|(best_ord, _)| ordinal >= best_ord) {
+            best = Some((ordinal, index));
+        }
+    }
+    best.map(|(_, index)| index)
 }
 
 impl PageList {
@@ -67,11 +92,15 @@ impl PageList {
         Self {
             listing: None,
             open: false,
+            tab: PageListTab::Pages,
             focus: cx.focus_handle().tab_stop(true),
             button_focus: cx.focus_handle().tab_stop(true),
             scroll: UniformListScrollHandle::new(),
+            outline_scroll: UniformListScrollHandle::new(),
             selected: 0,
             cursor: 0,
+            outline_cursor: 0,
+            active_outline: None,
         }
     }
 
@@ -82,9 +111,28 @@ impl PageList {
             _ => false,
         };
         self.listing = listing;
+        let has_outline = self
+            .listing
+            .as_deref()
+            .is_some_and(|listing| !listing.outline().is_empty());
+        if !has_outline {
+            self.tab = PageListTab::Pages;
+        }
+        if !same_order {
+            self.outline_cursor = 0;
+        }
+        self.active_outline = self
+            .listing
+            .as_deref()
+            .and_then(|listing| active_outline_index(listing, selected));
         if !same_order || self.selected != selected {
             self.selected = selected;
-            self.reveal(selected);
+            self.reveal_page(selected);
+            if let Some(active) = self.active_outline {
+                self.reveal_outline(active);
+            } else if !same_order && has_outline {
+                self.reveal_outline(0);
+            }
         }
     }
 
@@ -94,17 +142,70 @@ impl PageList {
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<ReaderView>) {
-        self.reveal(self.selected);
+        match self.tab {
+            PageListTab::Pages => self.reveal_page(self.selected),
+            PageListTab::Outline => {
+                let len = self
+                    .listing
+                    .as_deref()
+                    .map_or(0, |listing| listing.outline().len());
+                if len > 0 {
+                    let target = self
+                        .active_outline
+                        .unwrap_or(self.outline_cursor)
+                        .min(len - 1);
+                    self.reveal_outline(target);
+                }
+            }
+        }
         self.focus.focus(window, cx);
     }
 
-    fn reveal(&mut self, index: usize) {
+    pub fn select_tab(&mut self, tab: PageListTab) {
+        let has_outline = self
+            .listing
+            .as_deref()
+            .is_some_and(|listing| !listing.outline().is_empty());
+        let next = if has_outline { tab } else { PageListTab::Pages };
+        if self.tab == next {
+            return;
+        }
+        self.tab = next;
+        match next {
+            PageListTab::Pages => self.reveal_page(self.selected),
+            PageListTab::Outline => {
+                let len = self
+                    .listing
+                    .as_deref()
+                    .map_or(0, |listing| listing.outline().len());
+                if len > 0 {
+                    let target = self
+                        .active_outline
+                        .unwrap_or(self.outline_cursor)
+                        .min(len - 1);
+                    self.reveal_outline(target);
+                }
+            }
+        }
+    }
+
+    fn reveal_page(&mut self, index: usize) {
         self.cursor = index;
         self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
     }
 
+    fn reveal_outline(&mut self, index: usize) {
+        self.outline_cursor = index;
+        self.outline_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+    }
+
     fn viewport_height(&self) -> Pixels {
-        self.scroll
+        let handle = match self.tab {
+            PageListTab::Pages => &self.scroll,
+            PageListTab::Outline => &self.outline_scroll,
+        };
+        handle
             .0
             .borrow()
             .last_item_size
@@ -125,161 +226,394 @@ impl PageList {
         }
         let row_height = metrics.list_row;
         let listing = Arc::clone(self.listing.as_ref()?);
-        let count = listing.order().len();
-        let selected = self.selected;
-        let cursor = self.focus.is_focused(window).then_some(self.cursor);
+        let outline_count = listing.outline().len();
+        let has_outline = outline_count > 0;
+        let tab = if has_outline {
+            self.tab
+        } else {
+            PageListTab::Pages
+        };
+        let is_focused = self.focus.is_focused(window);
         let reader = cx.entity().downgrade();
-        let list = uniform_list("page-rows", count, move |range, _, _| {
-            range
-                .map(|index| {
-                    let request = listing
-                        .order()
-                        .request(index)
-                        .expect("visible ordinal is in the order");
-                    let name = listing
-                        .label(request.handle())
-                        .expect("an ordered occurrence has a label");
-                    let name = name.replace(char::is_control, "�");
-                    let selected = index == selected;
-                    let focused = Some(index) == cursor;
-                    let activate = {
-                        let reader = reader.clone();
-                        move |window: &mut Window, cx: &mut App| {
-                            let _ = reader.update(cx, |reader, cx| {
-                                reader.activate_page(index, request, window, cx);
-                            });
-                        }
-                    };
-                    // The page number trails the name, on the left in a
-                    // right-to-left interface.
-                    let mut row = crate::i18n::mirror_row(
-                        div()
-                            .id(ElementId::NamedInteger(
-                                "page-row".into(),
-                                request.handle().key(),
-                            ))
-                            .role(Role::ListBoxOption)
-                            .aria_label(format!("{name}, page {} of {count}", index + 1))
-                            .aria_position_in_set(index + 1)
-                            .aria_size_of_set(count)
-                            .aria_selected(selected)
-                            .cursor(CursorStyle::PointingHand)
-                            .relative()
-                            .h(px(row_height))
-                            .w_full()
-                            .px_3()
-                            .gap_3()
-                            .flex()
-                            .items_center()
-                            .rounded_md()
-                            .border(px(ROW_BORDER))
-                            .border_color(if focused {
-                                colors.focus
-                            } else {
-                                transparent_black()
-                            })
-                            .bg(if selected {
-                                colors.current
-                            } else {
-                                transparent_black()
-                            })
-                            .active(move |style| style.bg(colors.pressed))
-                            .on_click({
-                                let activate = activate.clone();
-                                move |_: &ClickEvent, window, cx| activate(window, cx)
-                            })
-                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                                activate(window, cx);
-                            })
-                            .child(
+        let list_element = match tab {
+            PageListTab::Pages => {
+                let count = listing.order().len();
+                let selected = self.selected;
+                let cursor = is_focused.then_some(self.cursor);
+                let list_reader = reader.clone();
+                let list_listing = Arc::clone(&listing);
+                uniform_list("page-rows", count, move |range, _, _| {
+                    let listing = &list_listing;
+                    let reader = &list_reader;
+                    range
+                        .map(|index| {
+                            let request = listing
+                                .order()
+                                .request(index)
+                                .expect("visible ordinal is in the order");
+                            let name = listing
+                                .label(request.handle())
+                                .expect("an ordered occurrence has a label");
+                            let name = name.replace(char::is_control, "�");
+                            let selected = index == selected;
+                            let focused = Some(index) == cursor;
+                            let activate = {
+                                let reader = reader.clone();
+                                move |window: &mut Window, cx: &mut App| {
+                                    let _ = reader.update(cx, |reader, cx| {
+                                        reader.activate_page(index, request, window, cx);
+                                    });
+                                }
+                            };
+                            // The page number trails the name, on the left in a
+                            // right-to-left interface.
+                            let mut row = crate::i18n::mirror_row(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(if selected {
-                                        FontWeight::MEDIUM
+                                    .id(ElementId::NamedInteger(
+                                        "page-row".into(),
+                                        request.handle().key(),
+                                    ))
+                                    .role(Role::ListBoxOption)
+                                    .aria_label(format!("{name}, page {} of {count}", index + 1))
+                                    .aria_position_in_set(index + 1)
+                                    .aria_size_of_set(count)
+                                    .aria_selected(selected)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .relative()
+                                    .h(px(row_height))
+                                    .w_full()
+                                    .px_3()
+                                    .gap_3()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .border(px(ROW_BORDER))
+                                    .border_color(if focused {
+                                        colors.focus
                                     } else {
-                                        FontWeight::NORMAL
+                                        transparent_black()
                                     })
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(ink.opacity(alpha::MUTED_TEXT))
-                                    .child((index + 1).to_string()),
-                            ),
-                    );
-                    if focused {
-                        row = row.aria_active_descendant();
-                    }
-                    if selected {
-                        // The fill alone is too faint to mark the current page.
-                        // Offsets start inside the reserved focus outline.
-                        // It sits on the leading edge.
-                        let indicator = div()
-                            .absolute()
-                            .top(px(row_height / 4.0 - ROW_BORDER))
-                            .bottom(px(row_height / 4.0 - ROW_BORDER))
-                            .w(px(3.0))
-                            .rounded_full()
-                            .bg(colors.indicator);
-                        let inset = px(4.0 - ROW_BORDER);
-                        row = row.child(if crate::i18n::ui_direction().is_rtl() {
-                            indicator.right(inset)
-                        } else {
-                            indicator.left(inset)
-                        });
-                    } else {
-                        // Hover would hide the current page's fill.
-                        row = row.hover(move |style| style.bg(colors.hover));
-                    }
-                    row
+                                    .bg(if selected {
+                                        colors.current
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .active(move |style| style.bg(colors.pressed))
+                                    .on_click({
+                                        let activate = activate.clone();
+                                        move |_: &ClickEvent, window, cx| activate(window, cx)
+                                    })
+                                    .on_a11y_action(
+                                        AccessibleAction::Click,
+                                        move |_, window, cx| {
+                                            activate(window, cx);
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(if selected {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(ink.opacity(alpha::MUTED_TEXT))
+                                            .child((index + 1).to_string()),
+                                    ),
+                            );
+                            if focused {
+                                row = row.aria_active_descendant();
+                            }
+                            if selected {
+                                // The fill alone is too faint to mark the current page.
+                                // Offsets start inside the reserved focus outline.
+                                // It sits on the leading edge.
+                                let indicator = div()
+                                    .absolute()
+                                    .top(px(row_height / 4.0 - ROW_BORDER))
+                                    .bottom(px(row_height / 4.0 - ROW_BORDER))
+                                    .w(px(3.0))
+                                    .rounded_full()
+                                    .bg(colors.indicator);
+                                let inset = px(4.0 - ROW_BORDER);
+                                row = row.child(if crate::i18n::ui_direction().is_rtl() {
+                                    indicator.right(inset)
+                                } else {
+                                    indicator.left(inset)
+                                });
+                            } else {
+                                // Hover would hide the current page's fill.
+                                row = row.hover(move |style| style.bg(colors.hover));
+                            }
+                            row
+                        })
+                        .collect()
                 })
-                .collect()
-        })
-        .track_scroll(&self.scroll)
-        .flex_1()
-        .min_h_0()
-        .w_full();
-        Some(
-            div()
-                .id("page-list")
-                // A narrower window slides the history and Effects panels
-                // over this one; each panel keeps pointer events to itself.
-                .occlude()
-                .role(Role::ListBox)
-                .aria_label(crate::i18n::PAGE_LIST.shared())
-                .track_focus(&self.focus)
-                .on_key_down(cx.listener(ReaderView::page_list_key))
-                .absolute()
-                .top(px(metrics.toolbar))
-                .right_0()
-                .bottom_0()
-                .w(px(WIDTH))
-                .flex()
-                .flex_col()
-                .text_size(px(13.0))
-                .bg(surface)
-                .border_l_1()
-                .border_color(ink.opacity(alpha::RULE))
-                .child(
+                .track_scroll(&self.scroll)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+            }
+            PageListTab::Outline => {
+                let active_outline = self.active_outline;
+                let cursor = is_focused.then_some(self.outline_cursor);
+                let list_reader = reader.clone();
+                let list_listing = Arc::clone(&listing);
+                uniform_list("outline-rows", outline_count, move |range, _, _| {
+                    let outline = list_listing.outline();
+                    let order = list_listing.order();
+                    let rtl = crate::i18n::ui_direction().is_rtl();
+                    range
+                        .map(|index| {
+                            let item = &outline[index];
+                            let title = item.title.replace(char::is_control, " ");
+                            let target = item.page.and_then(|handle| {
+                                let ordinal = order.ordinal(handle)?;
+                                let request = order.request(ordinal)?;
+                                Some((ordinal, request))
+                            });
+                            let selected = Some(index) == active_outline;
+                            let focused = Some(index) == cursor;
+                            let indent = f32::from(item.depth.min(8)) * 12.0;
+                            let aria_label = match target {
+                                Some((ordinal, _)) => {
+                                    format!("{title}, page {}", ordinal + 1)
+                                }
+                                None => title.clone(),
+                            };
+                            let mut label = div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(title);
+                            if indent > 0.0 {
+                                label = if rtl {
+                                    label.pr(px(indent))
+                                } else {
+                                    label.pl(px(indent))
+                                };
+                            }
+                            if target.is_none() {
+                                label = label.text_color(ink.opacity(alpha::MUTED_TEXT));
+                            }
+                            let mut base = div()
+                                .id(ElementId::NamedInteger(
+                                    "outline-row".into(),
+                                    u64::try_from(index).unwrap_or(u64::MAX),
+                                ))
+                                .role(Role::ListBoxOption)
+                                .aria_label(aria_label)
+                                .aria_position_in_set(index + 1)
+                                .aria_size_of_set(outline_count)
+                                .aria_selected(selected)
+                                .relative()
+                                .h(px(row_height))
+                                .w_full()
+                                .px_3()
+                                .gap_3()
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .border(px(ROW_BORDER))
+                                .border_color(if focused {
+                                    colors.focus
+                                } else {
+                                    transparent_black()
+                                })
+                                .bg(if selected {
+                                    colors.current
+                                } else {
+                                    transparent_black()
+                                })
+                                .child(label);
+                            if let Some((ordinal, request)) = target {
+                                let activate = {
+                                    let reader = list_reader.clone();
+                                    move |window: &mut Window, cx: &mut App| {
+                                        let _ = reader.update(cx, |reader, cx| {
+                                            reader.activate_page(ordinal, request, window, cx);
+                                        });
+                                    }
+                                };
+                                base = base
+                                    .cursor(CursorStyle::PointingHand)
+                                    .active(move |style| style.bg(colors.pressed))
+                                    .on_click({
+                                        let activate = activate.clone();
+                                        move |_: &ClickEvent, window, cx| activate(window, cx)
+                                    })
+                                    .on_a11y_action(
+                                        AccessibleAction::Click,
+                                        move |_, window, cx| {
+                                            activate(window, cx);
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(ink.opacity(alpha::MUTED_TEXT))
+                                            .child((ordinal + 1).to_string()),
+                                    );
+                            }
+                            let mut row = crate::i18n::mirror_row(base);
+                            if focused {
+                                row = row.aria_active_descendant();
+                            }
+                            if selected {
+                                let indicator = div()
+                                    .absolute()
+                                    .top(px(row_height / 4.0 - ROW_BORDER))
+                                    .bottom(px(row_height / 4.0 - ROW_BORDER))
+                                    .w(px(3.0))
+                                    .rounded_full()
+                                    .bg(colors.indicator);
+                                let inset = px(4.0 - ROW_BORDER);
+                                row = row.child(if rtl {
+                                    indicator.right(inset)
+                                } else {
+                                    indicator.left(inset)
+                                });
+                            } else if target.is_some() {
+                                row = row.hover(move |style| style.bg(colors.hover));
+                            }
+                            row
+                        })
+                        .collect()
+                })
+                .track_scroll(&self.outline_scroll)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+            }
+        };
+        let list_label = match tab {
+            PageListTab::Pages => crate::i18n::PAGE_LIST.shared(),
+            PageListTab::Outline => crate::i18n::OUTLINE.shared(),
+        };
+        let mut panel = div()
+            .id("page-list")
+            // A narrower window slides the history and Effects panels
+            // over this one; each panel keeps pointer events to itself.
+            .occlude()
+            .absolute()
+            .top(px(metrics.toolbar))
+            .right_0()
+            .bottom_0()
+            .w(px(WIDTH))
+            .flex()
+            .flex_col()
+            .text_size(px(13.0))
+            .bg(surface)
+            .border_l_1()
+            .border_color(ink.opacity(alpha::RULE))
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(crate::i18n::PAGE_LIST.shared()),
+            );
+        if has_outline {
+            let tab_button =
+                |id: &'static str, label: String, choice: PageListTab, active: bool| {
+                    let reader = reader.clone();
+                    let switch = move |window: &mut Window, cx: &mut App| {
+                        let _ = reader.update(cx, |reader, cx| {
+                            reader.page_list.select_tab(choice);
+                            reader.page_list.focus.focus(window, cx);
+                            cx.notify();
+                        });
+                    };
                     div()
-                        .px_4()
-                        .py_3()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(crate::i18n::PAGE_LIST.shared()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
+                        .id(id)
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .aria_selected(active)
+                        .cursor(CursorStyle::PointingHand)
                         .flex_1()
-                        .min_h_0()
-                        .px_2()
-                        .pb_2()
-                        .child(list),
-                ),
+                        .h(px(metrics.text_button))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(ink.opacity(if active {
+                            alpha::HOVER_BORDER
+                        } else {
+                            alpha::RULE
+                        }))
+                        .bg(if active {
+                            colors.current
+                        } else {
+                            transparent_black()
+                        })
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .hover(move |style| style.bg(colors.hover))
+                        .on_click({
+                            let switch = switch.clone();
+                            move |_: &ClickEvent, window, cx| switch(window, cx)
+                        })
+                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                            switch(window, cx);
+                        })
+                        .child(label)
+                };
+            panel = panel.child(crate::i18n::mirror_row(
+                div()
+                    .id("page-list-tabs")
+                    .role(Role::Group)
+                    .aria_label(crate::i18n::PAGE_LIST.shared())
+                    .px_3()
+                    .pb_2()
+                    .gap_2()
+                    .flex()
+                    .items_center()
+                    .child(tab_button(
+                        "page-list-tab-pages",
+                        crate::i18n::PAGES.get().into_owned(),
+                        PageListTab::Pages,
+                        tab == PageListTab::Pages,
+                    ))
+                    .child(tab_button(
+                        "page-list-tab-outline",
+                        format!("{} ({outline_count})", crate::i18n::OUTLINE.get()),
+                        PageListTab::Outline,
+                        tab == PageListTab::Outline,
+                    )),
+            ));
+        }
+        Some(
+            panel.child(
+                div()
+                    .id("page-list-box")
+                    .role(Role::ListBox)
+                    .aria_label(list_label)
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(ReaderView::page_list_key))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .px_2()
+                    .pb_2()
+                    .child(list_element),
+            ),
         )
     }
 
@@ -389,9 +723,34 @@ impl ReaderView {
             return;
         }
         let list = &mut self.page_list;
-        let Some(listing) = &list.listing else { return };
-        let index = list.cursor;
-        let last = listing.order().len() - 1;
+        let Some(listing) = list.listing.clone() else {
+            return;
+        };
+        let has_outline = !listing.outline().is_empty();
+        if has_outline && matches!(event.keystroke.key.as_str(), "left" | "right") {
+            let rtl = crate::i18n::ui_direction().is_rtl();
+            let outline = (event.keystroke.key.as_str() == "right") ^ rtl;
+            list.select_tab(if outline {
+                PageListTab::Outline
+            } else {
+                PageListTab::Pages
+            });
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        let tab = if has_outline {
+            list.tab
+        } else {
+            PageListTab::Pages
+        };
+        let (index, count) = match tab {
+            PageListTab::Pages => (list.cursor, listing.order().len()),
+            PageListTab::Outline => (list.outline_cursor, listing.outline().len()),
+        };
+        let Some(last) = count.checked_sub(1) else {
+            return;
+        };
         let next = match event.keystroke.key.as_str() {
             "up" => index.saturating_sub(1),
             "down" => (index + 1).min(last),
@@ -411,11 +770,22 @@ impl ReaderView {
             }
             "enter" | "space" => {
                 if !event.is_held {
-                    let request = listing
-                        .order()
-                        .request(index)
-                        .expect("cursor is in the order");
-                    self.activate_page(index, request, window, cx);
+                    match tab {
+                        PageListTab::Pages => {
+                            if let Some(request) = listing.order().request(index) {
+                                self.activate_page(index, request, window, cx);
+                            }
+                        }
+                        PageListTab::Outline => {
+                            if let Some(handle) =
+                                listing.outline().get(index).and_then(|item| item.page)
+                                && let Some(ordinal) = listing.order().ordinal(handle)
+                                && let Some(request) = listing.order().request(ordinal)
+                            {
+                                self.activate_page(ordinal, request, window, cx);
+                            }
+                        }
+                    }
                 }
                 cx.stop_propagation();
                 return;
@@ -427,7 +797,10 @@ impl ReaderView {
             }
             _ => return,
         };
-        list.reveal(next);
+        match tab {
+            PageListTab::Pages => list.reveal_page(next),
+            PageListTab::Outline => list.reveal_outline(next),
+        }
         cx.notify();
         cx.stop_propagation();
     }

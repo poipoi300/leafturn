@@ -82,6 +82,18 @@ impl PageRequest {
     }
 }
 
+/// One entry in a book's table of contents or document outline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutlineItem {
+    /// Display title of the bookmark or chapter.
+    pub title: String,
+    /// Zero-based nesting depth (`0` at the top level).
+    pub depth: u8,
+    /// Target page handle in the book's listing, or `None` when the entry is a
+    /// section heading or points outside the book.
+    pub page: Option<PageHandle>,
+}
+
 /// An immutable order with in-memory access to occurrence labels.
 pub trait PageListing: Send + Sync {
     /// The order associated with the labels in this snapshot.
@@ -90,6 +102,11 @@ pub trait PageListing: Send + Sync {
     /// The display label for an occurrence, without reading or decoding its contents.
     /// Every handle issued by the order has a label.
     fn label(&self, handle: PageHandle) -> Option<Cow<'_, str>>;
+
+    /// Outline or bookmark entries for this book, parents before their children.
+    fn outline(&self) -> &[OutlineItem] {
+        &[]
+    }
 }
 
 /// A shareable, immutable traversal order over an occurrence table.
@@ -136,6 +153,13 @@ impl PageOrder {
     #[must_use]
     pub fn ordinal(&self, handle: PageHandle) -> Option<usize> {
         let slot = self.generation.slot(handle)?;
+        if self
+            .slots
+            .get(slot)
+            .is_some_and(|&current| current as usize == slot)
+        {
+            return Some(slot);
+        }
         self.slots
             .iter()
             .position(|&current| current as usize == slot)

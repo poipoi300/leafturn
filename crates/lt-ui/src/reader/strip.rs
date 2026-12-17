@@ -958,18 +958,20 @@ impl ReaderView {
             };
             let seed = loaded.seeds.iter().find(|s| s.index == *index);
             let pyramid = page.sprites.pyramid();
+            let base_size = page
+                .sprites
+                .layout_size()
+                .unwrap_or((pyramid.width(), pyramid.height()));
             let display_size = seed.map_or(
                 (
-                    f64::from(pyramid.width()) * page.pixel_aspect,
-                    f64::from(pyramid.height()),
+                    f64::from(base_size.0) * page.pixel_aspect,
+                    f64::from(base_size.1),
                 ),
                 |s| s.display_size,
             );
             self.strip.record_measured_page(*index, display_size, order);
             let settings = strip_page_settings(page.pixel_aspect);
-            let native_size = seed
-                .and_then(|s| s.detail_size)
-                .unwrap_or_else(|| (pyramid.width(), pyramid.height()));
+            let native_size = seed.and_then(|s| s.detail_size).unwrap_or(base_size);
             let tag = PageTag {
                 generation: loaded.intent.or(loaded.answers).unwrap_or(0),
                 slot: *index,
