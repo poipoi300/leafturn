@@ -116,11 +116,17 @@ objdump -T "$prefix/bin/lt-app" "$prefix/bin/lt-archive-worker" |
 
 step "Start a private headless sway with Xwayland"
 books=$out/books
+folder_title="folder — 1/12 — "
+cbz_title="pages.cbz — 1/12 — "
 mkdir -p "$books/folder"
 cp fixtures/baseline-stills/pages.cbz "$books/pages.cbz"
 python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
     "$books/pages.cbz" "$books/folder"
 mkdir -m 700 "$runtime/home"
+# Start with the disposable profile's import wizard dismissed. The X11
+# first_run_dismissal_opens_the_book_and_is_remembered test drives the wizard.
+mkdir -p "$runtime/data/leafturn"
+: > "$runtime/data/leafturn/neeview-import-skipped"
 cat > "$runtime/sway.conf" <<'CONF'
 xwayland force
 default_border none
@@ -129,9 +135,15 @@ output HEADLESS-1 mode 2560x1440 scale 1.5
 for_window [app_id=".*"] floating enable
 for_window [class=".*"] floating enable
 CONF
-unset WAYLAND_DISPLAY DISPLAY NIRI_SOCKET SWAYSOCK I3SOCK DBUS_SESSION_BUS_ADDRESS XAUTHORITY
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY NIRI_SOCKET SWAYSOCK I3SOCK DBUS_SESSION_BUS_ADDRESS XAUTHORITY
 export XDG_RUNTIME_DIR=$runtime
-allow=(PATH="$PATH" HOME="$runtime/home" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime")
+allow=(PATH="$PATH" HOME="$runtime/home" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime"
+    XDG_DATA_HOME="$runtime/data" PULSE_SERVER="unix:$runtime/no-pulse"
+    PIPEWIRE_REMOTE="$runtime/no-pipewire" ALSA_CONFIG_PATH=/dev/null)
+for variable in WLR_RENDER_DRM_DEVICE VK_DRIVER_FILES ZED_DEVICE_ID; do
+    if [[ -v $variable ]]; then allow+=("$variable=${!variable}"); fi
+done
+ulimit -f 1048576
 env -i "${allow[@]}" WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_LIBINPUT_NO_DEVICES=1 \
     sway -c "$runtime/sway.conf" > "$out/sway.log" 2>&1 &
 sway_pid=$!
@@ -144,7 +156,7 @@ for ((attempt=0; attempt<200; ++attempt)); do
     fi
     sleep 0.05
 done
-if ((${#wayland[@]} != 1 || ${#ipc[@]} != 1)); then
+if ((${#wayland[@]} != 1 || ${#ipc[@]} != 1)) || [[ ! -S ${wayland[0]} || ! -S ${ipc[0]} ]]; then
     echo "sway never opened its Wayland and IPC sockets; its log:" >&2
     cat "$out/sway.log" >&2
     exit 1
@@ -158,6 +170,20 @@ for ((attempt=0; attempt<200; ++attempt)); do
 done
 x_display=$(cat "$runtime/display")
 echo "wayland $WAYLAND_DISPLAY, xwayland $x_display, sway $(sway --version)"
+
+# X11 display numbers are shared across sessions. Verify the server that
+# answers this display belongs to the private runtime before launching a client.
+private_xwayland() {
+    local command program display
+    for command in /proc/[0-9]*/cmdline; do
+        if { IFS= read -r -d '' program && IFS= read -r -d '' display; } 2>/dev/null < "$command" &&
+            [[ ${program##*/} == Xwayland && $display == "$x_display" ]] &&
+            grep -zFxq -- "XDG_RUNTIME_DIR=$runtime" "${command%/cmdline}/environ" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
 
 # The reader's windows, as `<shell> <app_id or class> <width>x<height> <title>`.
 windows() {
@@ -227,14 +253,16 @@ step "Native Wayland at scale 1.5: open a folder, then hand over a CBZ"
 launch_primary wayland WAYLAND_DISPLAY="$WAYLAND_DISPLAY" WAYLAND_DEBUG=1
 grep -Fx "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" "$out/wayland.environ" > /dev/null
 if grep -Eq '^DISPLAY=' "$out/wayland.environ"; then echo "DISPLAY leaked" >&2; exit 1; fi
-wait_windows 1 folder
+wait_windows 1 "$folder_title"
 # A desktop entry's %U hands over file:// URIs; one book goes to the selected window.
-warm_launch wayland-warm WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -- "file://$books/pages.cbz"
-wait_windows 1 pages.cbz
+cbz_uri=$(python3 -I -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).as_uri())' "$books/pages.cbz")
+warm_launch wayland-warm WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -- "$cbz_uri"
+wait_windows 1 "$cbz_title"
 sleep 1
 grim -o HEADLESS-1 "$out/wayland.png"
 warm_launch wayland-new-window WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -- --new-window "$books/folder"
-wait_windows 2 folder | tee "$out/wayland-windows.txt"
+wait_windows 2 "$folder_title" | tee "$out/wayland-windows.txt"
+grep -Fq -- "$cbz_title" "$out/wayland-windows.txt"
 echo "fractional scale events (120ths):"
 grep -Eo 'wp_fractional_scale_v1#[0-9]+\.preferred_scale\([0-9]+\)' "$out/wayland.log" | sort | uniq -c
 grep -Eq 'preferred_scale\(180\)' "$out/wayland.log"
@@ -245,15 +273,21 @@ stop_primary
 
 step "Xwayland with GPUI_X11_SCALE_FACTOR=1.5 on a scale-1 output: open a folder, then hand over a CBZ"
 swaymsg -q output HEADLESS-1 scale 1
+if ! private_xwayland; then
+    echo "Xwayland $x_display does not belong to $runtime" >&2
+    exit 1
+fi
 launch_primary x11 DISPLAY="$x_display" GPUI_X11_SCALE_FACTOR=1.5
+grep -Fx "DISPLAY=$x_display" "$out/x11.environ" > /dev/null
 if grep -Eq '^WAYLAND_DISPLAY=' "$out/x11.environ"; then echo "WAYLAND_DISPLAY leaked" >&2; exit 1; fi
-wait_windows 1 folder
+wait_windows 1 "$folder_title"
 warm_launch x11-warm DISPLAY="$x_display" -- "$books/pages.cbz"
-wait_windows 1 pages.cbz
+wait_windows 1 "$cbz_title"
 sleep 1
 grim -o HEADLESS-1 "$out/x11.png"
 warm_launch x11-new-window DISPLAY="$x_display" -- --new-window "$books/folder"
-wait_windows 2 folder | tee "$out/x11-windows.txt"
+wait_windows 2 "$folder_title" | tee "$out/x11-windows.txt"
+grep -Fq -- "$cbz_title" "$out/x11-windows.txt"
 stop_primary
 
 step "Done"
