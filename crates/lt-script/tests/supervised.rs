@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use lt_command::{Argument, CommandId, Direction, ScriptEvent};
 use lt_script::{
-    Batch, Book, Call, CancelToken, Coordinator, Grant, Limits, LoadError, Operation, Outcome,
-    Page, Refusal, Scalar, ScriptError, ScriptHost, ScriptWorker, Setting, Snapshot, Trigger,
-    ViewPage, WorkerLoadError,
+    Batch, Book, Call, CancelToken, Coordinator, Grant, IntegerRule, Limits, LoadError, NumberRule,
+    Operation, Outcome, Page, Refusal, Scalar, ScriptError, ScriptHost, ScriptWorker, Setting,
+    Snapshot, Trigger, ViewPage, WorkerLoadError,
 };
 
 const TIME: Duration = Duration::from_secs(3);
@@ -764,5 +764,94 @@ fn confined_script_worker_publishes_complete_profiles_and_hides_truncated_ones()
     assert!(
         total_count > 0,
         "merged script-worker profile should record positive counts: {report}"
+    );
+}
+
+#[test]
+fn supervised_worker_applies_and_revalidates_setting_normalisation_rules() {
+    let worker = worker();
+    let cancel = CancelToken::new();
+    let mut host = ScriptHost::new(Limits {
+        time: TIME,
+        ..Limits::default()
+    });
+    let volume_up = include_str!("fixtures/luau/MediaVolumeUp.luau");
+    let slideshow_up = include_str!("fixtures/luau/SlideshowSpeedUp.luau");
+    let clamp_int = "-- @grant config\n\
+        assert(nv.Config.System.SearchHistorySize == 8)\n\
+        nv.Config.System.SearchHistorySize = -3\n\
+        assert(nv.Config.System.SearchHistorySize == 0)\n";
+    for (stem, source) in [
+        ("VolumeUp", volume_up),
+        ("SlideshowUp", slideshow_up),
+        ("ClampInt", clamp_int),
+    ] {
+        let script = worker.load(stem, source, TIME, &cancel).unwrap();
+        let grants = script.header().grants.clone();
+        host.insert(script);
+        host.approve(stem, grants).unwrap();
+    }
+
+    let snapshot = Snapshot {
+        config: Arc::new(
+            [
+                (
+                    "Archive.Media.Volume".to_owned(),
+                    Setting::number_with(0.55, NumberRule::NEEVIEW_ROUND),
+                ),
+                (
+                    "SlideShow.SlideShowInterval".to_owned(),
+                    Setting::number_with(1.0, NumberRule::NEEVIEW_ROUND.with_min(0.1).unwrap()),
+                ),
+                (
+                    "System.SearchHistorySize".to_owned(),
+                    Setting::integer_with(8, IntegerRule::NONE.with_min(0).unwrap()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+        ..Snapshot::default()
+    };
+
+    let mut reader = Reader {
+        snapshot,
+        ..Reader::default()
+    };
+    assert_eq!(
+        host.dispatch_supervised(call("VolumeUp"), &mut reader, &cancel, &worker)[0].outcome,
+        Outcome::Completed { operations: 1 }
+    );
+    assert_eq!(
+        host.dispatch_supervised(call("SlideshowUp"), &mut reader, &cancel, &worker)[0].outcome,
+        Outcome::Completed { operations: 2 }
+    );
+    assert_eq!(
+        host.dispatch_supervised(call("ClampInt"), &mut reader, &cancel, &worker)[0].outcome,
+        Outcome::Completed { operations: 1 }
+    );
+    assert_eq!(
+        reader.batches[0].operations,
+        [Operation::SetConfig {
+            path: "Archive.Media.Volume".to_owned(),
+            value: Scalar::Number(0.6),
+        }]
+    );
+    assert_eq!(
+        reader.batches[1].operations,
+        [
+            Operation::SetConfig {
+                path: "SlideShow.SlideShowInterval".to_owned(),
+                value: Scalar::Number(0.1),
+            },
+            Operation::Message("Slideshow Interval = 0.1 sec.".to_owned()),
+        ]
+    );
+    assert_eq!(
+        reader.batches[2].operations,
+        [Operation::SetConfig {
+            path: "System.SearchHistorySize".to_owned(),
+            value: Scalar::Integer(0),
+        }]
     );
 }

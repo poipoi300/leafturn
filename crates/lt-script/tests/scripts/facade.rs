@@ -10,11 +10,12 @@ use lt_command::{
 };
 use lt_core::{book_setting::ReadOrder, stretch::StretchCycle};
 use lt_script::{
-    Batch, Call, CancelToken, Coordinator, Grant, Limits, Operation, Outcome, ReviewError, Scalar,
-    Script, ScriptError, ScriptHost, Snapshot, Trigger, UndeclaredGrant,
+    Batch, Call, CancelToken, Coordinator, Grant, IntegerRule, Limits, NumberRule, Operation,
+    Outcome, ReviewError, Scalar, Script, ScriptError, ScriptHost, Setting, Snapshot, Trigger,
+    UndeclaredGrant,
 };
 
-use crate::common::{config, probe, probe_in, snapshot};
+use crate::common::{config, probe, probe_in, snapshot, snapshot_with};
 
 const FAILS: &str = "local function fails(run, expected)\n\
     local ok, message = pcall(run)\n\
@@ -234,6 +235,141 @@ fn settings_take_their_own_type_and_read_back_what_the_run_wrote() {
             set("ImageCustomSize.Size", Scalar::Text("640,480".to_owned())),
             set("Book.PageEndAction", Scalar::Text("Loop".to_owned())),
         ]
+    );
+}
+
+#[test]
+fn numeric_setting_writes_apply_setter_rounding_bounds_and_aggregation() {
+    let custom = snapshot_with(&[
+        (
+            "BookSetting.BaseScale",
+            Setting::number_with(
+                20.0,
+                NumberRule::NEEVIEW_ROUND.with_bounds(15.0, 50.0).unwrap(),
+            ),
+        ),
+        (
+            "System.SearchHistorySize",
+            Setting::integer_with(8, IntegerRule::NONE.with_bounds(5, 100).unwrap()),
+        ),
+    ]);
+    let source = format!(
+        "-- @grant config\n{FAILS}\n\
+         -- Midpoint round-half-to-even and negative-zero canonicalisation\n\
+         nv.Config.Archive.Media.Volume = 0.000005\n\
+         assert(nv.Config.Archive.Media.Volume == 0)\n\
+         nv.Config.Archive.Media.Volume = 0.000015\n\
+         assert(nv.Config.Archive.Media.Volume == 0.00002)\n\
+         nv.Config.Archive.Media.Volume = 0.000025\n\
+         assert(nv.Config.Archive.Media.Volume == 0.00002)\n\
+         nv.Config.Archive.Media.Volume = -0.000001\n\
+         assert(nv.Config.Archive.Media.Volume == 0 and tostring(nv.Config.Archive.Media.Volume) == '0')\n\
+         -- Large finite values stay exact without overflow\n\
+         nv.Config.Archive.Media.Volume = 100000000000003\n\
+         assert(nv.Config.Archive.Media.Volume == 100000000000003)\n\
+         nv.Config.Archive.Media.Volume = 1e305\n\
+         assert(nv.Config.Archive.Media.Volume == 1e305)\n\
+         -- Aggregation across repeated increments without floating-point drift\n\
+         nv.Config.Archive.Media.Volume = 0.1\n\
+         nv.Config.Archive.Media.Volume += 0.1\n\
+         nv.Config.Archive.Media.Volume += 0.1\n\
+         assert(nv.Config.Archive.Media.Volume == 0.3)\n\
+         -- Lower-bound saturation followed by aggregation\n\
+         nv.Config.SlideShow.SlideShowInterval = -5\n\
+         assert(nv.Config.SlideShow.SlideShowInterval == 0.1)\n\
+         nv.Config.SlideShow.SlideShowInterval += 1.0\n\
+         assert(nv.Config.SlideShow.SlideShowInterval == 1.1)\n\
+         -- Two-sided number clamping + rounding\n\
+         nv.Config.BookSetting.BaseScale = 10.0\n\
+         assert(nv.Config.BookSetting.BaseScale == 15.0)\n\
+         nv.Config.BookSetting.BaseScale = 60.0\n\
+         assert(nv.Config.BookSetting.BaseScale == 50.0)\n\
+         nv.Config.BookSetting.BaseScale = 25.123456\n\
+         assert(nv.Config.BookSetting.BaseScale == 25.12346)\n\
+         -- Two-sided integer clamping, -0.0 acceptance, i64::MIN saturation, and out-of-range rejection\n\
+         nv.Config.System.SearchHistorySize = -0.0\n\
+         assert(nv.Config.System.SearchHistorySize == 5)\n\
+         nv.Config.System.SearchHistorySize = -2^63\n\
+         assert(nv.Config.System.SearchHistorySize == 5)\n\
+         nv.Config.System.SearchHistorySize = 200\n\
+         assert(nv.Config.System.SearchHistorySize == 100)\n\
+         fails(function() nv.Config.System.SearchHistorySize = 2^63 end, 'takes a whole number')\n\
+         fails(function() nv.Config.Archive.Media.Volume = math.huge end, 'takes a finite number')\n\
+         fails(function() nv.Config.Archive.Media.Volume = -math.huge end, 'takes a finite number')\n\
+         assert(nv.Config.Archive.Media.Volume == 0.3)\n"
+    );
+    let set = |path: &str, value| Operation::SetConfig {
+        path: path.to_owned(),
+        value,
+    };
+    let (outcome, operations) = probe_in(custom, &source, Vec::new(), Limits::default());
+    assert_eq!(outcome, completed(17));
+    assert_eq!(
+        operations,
+        [
+            set("Archive.Media.Volume", Scalar::Number(0.0)),
+            set("Archive.Media.Volume", Scalar::Number(0.000_02)),
+            set("Archive.Media.Volume", Scalar::Number(0.000_02)),
+            set("Archive.Media.Volume", Scalar::Number(0.0)),
+            set(
+                "Archive.Media.Volume",
+                Scalar::Number(100_000_000_000_003.0)
+            ),
+            set("Archive.Media.Volume", Scalar::Number(1e305)),
+            set("Archive.Media.Volume", Scalar::Number(0.1)),
+            set("Archive.Media.Volume", Scalar::Number(0.2)),
+            set("Archive.Media.Volume", Scalar::Number(0.3)),
+            set("SlideShow.SlideShowInterval", Scalar::Number(0.1)),
+            set("SlideShow.SlideShowInterval", Scalar::Number(1.1)),
+            set("BookSetting.BaseScale", Scalar::Number(15.0)),
+            set("BookSetting.BaseScale", Scalar::Number(50.0)),
+            set("BookSetting.BaseScale", Scalar::Number(25.123_46)),
+            set("System.SearchHistorySize", Scalar::Integer(5)),
+            set("System.SearchHistorySize", Scalar::Integer(5)),
+            set("System.SearchHistorySize", Scalar::Integer(100)),
+        ]
+    );
+    // Check -0.0 on an unbounded integer setting yields 0 without clamping negative values.
+    let unbounded_int = snapshot_with(&[("System.SearchHistorySize", Setting::integer(8))]);
+    let (outcome, operations) = probe_in(
+        unbounded_int,
+        "-- @grant config\n\
+         nv.Config.System.SearchHistorySize = 0 * -1\n\
+         assert(nv.Config.System.SearchHistorySize == 0)\n\
+         nv.Config.System.SearchHistorySize = -5\n\
+         assert(nv.Config.System.SearchHistorySize == -5)\n",
+        Vec::new(),
+        Limits::default(),
+    );
+    assert_eq!(
+        (outcome, operations),
+        (
+            completed(2),
+            vec![
+                set("System.SearchHistorySize", Scalar::Integer(0)),
+                set("System.SearchHistorySize", Scalar::Integer(-5)),
+            ]
+        )
+    );
+    // And on the default NeeView-bounded SearchHistorySize (min = 0), -5 clamps to 0.
+    let (outcome, operations) = probe(
+        "-- @grant config\n\
+         nv.Config.System.SearchHistorySize = 0 * -1\n\
+         assert(nv.Config.System.SearchHistorySize == 0)\n\
+         nv.Config.System.SearchHistorySize = -5\n\
+         assert(nv.Config.System.SearchHistorySize == 0)\n",
+        Vec::new(),
+        Limits::default(),
+    );
+    assert_eq!(
+        (outcome, operations),
+        (
+            completed(2),
+            vec![
+                set("System.SearchHistorySize", Scalar::Integer(0)),
+                set("System.SearchHistorySize", Scalar::Integer(0)),
+            ]
+        )
     );
 }
 
