@@ -54,7 +54,7 @@ repos:
         always_run: true
       - id: cargo-deny
         name: Audit dependency policy
-        entry: cargo deny check
+        entry: uv run --locked python tools/cargo_deny_gate.py
         language: system
         stages: [pre-push]
         pass_filenames: false

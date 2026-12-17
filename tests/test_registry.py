@@ -58,7 +58,16 @@ def test_hooks_and_ci_pin_the_same_forge_commit():
     assert gates["uses"] == f"{FORGE_WORKFLOW}@{rev}"
 
 
-GATE_COMMANDS = ("pre-commit", "cargo deny", "cargo clippy", "cargo fmt", "nextest", "llvm-cov", "pytest")
+GATE_COMMANDS = (
+    "pre-commit",
+    "cargo deny",
+    "cargo_deny_gate",
+    "cargo clippy",
+    "cargo fmt",
+    "nextest",
+    "llvm-cov",
+    "pytest",
+)
 
 
 def check_ci(workflow):
@@ -131,6 +140,9 @@ def cancel_main(workflow):
             {"run": "uv run --locked pre-commit run --hook-stage pre-push --all-files || true"}
         ),
         lambda workflow: workflow["jobs"]["spike-a"]["steps"].append({"run": "cargo deny check"}),
+        lambda workflow: workflow["jobs"]["spike-a"]["steps"].append(
+            {"run": "uv run --locked python tools/cargo_deny_gate.py"}
+        ),
         linux_only,
         drop_vulkan,
         dropping("sway"),
@@ -146,6 +158,7 @@ def cancel_main(workflow):
         "skip-job",
         "local-gate",
         "local-deny",
+        "local-deny-gate",
         "linux-only",
         "no-vulkan",
         "no-sway",
@@ -168,6 +181,20 @@ def test_every_lane_links_every_workspace_binary():
     (hook,) = (h for repo in load_config()["repos"] for h in repo["hooks"] if h["id"] == "workspace-build")
     assert hook["entry"] == "cargo build --locked --workspace"
     assert hook["stages"] == ["pre-push"]
+
+
+def test_cargo_deny_hook_ci_and_docs_pin_the_same_version():
+    from tools.cargo_deny_gate import pinned_cargo_deny_version
+
+    (hook,) = (h for repo in load_config()["repos"] for h in repo["hooks"] if h["id"] == "cargo-deny")
+    assert hook["entry"] == "uv run --locked python tools/cargo_deny_gate.py"
+    assert hook["stages"] == ["pre-push"]
+
+    version = pinned_cargo_deny_version(ROOT)
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"cargo install --locked cargo-deny --version {version}" in readme
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "uv run --locked python tools/cargo_deny_gate.py" in agents
 
 
 def test_every_lane_holds_the_ledger_to_the_tests_nextest_lists():
