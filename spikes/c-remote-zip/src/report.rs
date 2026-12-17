@@ -265,12 +265,12 @@ pub fn render_seeks(rows: &[SeekRow], profile: LinkProfile) -> String {
         profile.bytes_per_second >> 20,
         profile.max_read >> 10,
     );
-    out.push_str("| fixture | entries | directory KiB | member KiB | seeks | directory prefetch read KiB | member read KiB | total read KiB (max) | allowance KiB (min) | reads (open/dir/member) | cold p50 ms | cold p95 ms | prefetched p95 ms | bytes | cold p95 |\n");
+    out.push_str("| fixture | entries | directory KiB | member KiB | seeks | open + dir read KiB | member read KiB | total read KiB (max) | allowance KiB (min) | reads (open/dir/member) | directory reads (max) | preview edge px | cold p50 ms | cold p95 ms | prefetched p95 ms | bytes | cold p95 |\n");
     out.push_str(
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
     );
     for row in rows {
-        let first = &row.seeks[0];
+        let representative = median_seek(&row.seeks);
         let cold: Vec<_> = row.seeks.iter().map(Seek::first_preview).collect();
         let max_bytes = row.seeks.iter().map(Seek::bytes).max().unwrap_or(0);
         let prefetch = row
@@ -291,21 +291,37 @@ pub fn render_seeks(rows: &[SeekRow], profile: LinkProfile) -> String {
             .map(|seek| seek.byte_allowance(&row.archive))
             .min()
             .unwrap_or(0);
+        let most_reads = row
+            .seeks
+            .iter()
+            .map(|seek| seek.directory.reads)
+            .max()
+            .unwrap_or(0);
+        // A one-pixel filler decoded in place of the page would show here.
+        let edges = row.seeks.iter().map(|seek| seek.preview_edge);
+        let (low, high) = (edges.clone().min().unwrap_or(0), edges.max().unwrap_or(0));
+        let preview = if low == high {
+            low.to_string()
+        } else {
+            format!("{low}–{high}")
+        };
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} | {} | {} | {} | {} | {} | {} | {} |",
             row.label,
             row.archive.directory.entry_count,
             kib(row.archive.directory.size),
-            kib(first.target.member_span),
+            kib(representative.target.member_span),
             row.seeks.len(),
             kib(prefetch),
             kib(member),
             kib(max_bytes),
             kib(allowance),
-            first.open.reads,
-            first.directory.reads,
-            first.member.reads,
+            representative.open.reads,
+            representative.directory.reads,
+            representative.member.reads,
+            most_reads,
+            preview,
             ms(percentile(&cold, 50)),
             ms(row.cold_p95()),
             ms(row.prefetched_p95()),
@@ -757,6 +773,26 @@ mod tests {
         }
         assert_eq!(rows.len(), 2, "the PNG scaling row follows the gate row");
         assert!(rows[1].bytes_within_bound(), "{table}");
+        assert!(rows[1].link_p95() <= FIRST_PREVIEW_P95, "{table}");
+
+        // A scaling directory larger than SMALL_DIRECTORY_BYTES also stays well within 1.5 s cold.
+        let large_rows = seek_rows(
+            &Config {
+                entries: vec![10_000],
+                gate_entries: 0,
+                ..config(dir.path())
+            },
+            profile,
+        )
+        .unwrap();
+        assert!(large_rows[0].bytes_within_bound());
+        assert!(large_rows[0].link_p95() <= FIRST_PREVIEW_P95);
+        assert!(
+            large_rows[0]
+                .seeks
+                .iter()
+                .all(|seek| seek.directory.reads <= 1)
+        );
         // Page 0 is the first-page lanes' and not a distant seek.
         assert!(rows.iter().all(|row| row.seeks.len() == 3));
         assert!(gate.seeks.iter().all(|seek| seek.target.ordinal > 0));
@@ -811,6 +847,7 @@ mod tests {
             open_wall: Duration::ZERO,
             listing_wall: Duration::from_millis(1),
             decode_wall: Duration::ZERO,
+            preview_edge: 1,
         };
         let row = SeekRow {
             label: "synthetic",
@@ -834,6 +871,25 @@ mod tests {
             table.contains("| 2400 | 3600 | 0.0 / 1.0 / 0.0 | 6001 | 6001 | NO | over 1.5 s |"),
             "{table}"
         );
+        let seeks_table = render_seeks(
+            &[SeekRow {
+                label: "range",
+                archive: row.archive.clone(),
+                seeks: vec![
+                    Seek {
+                        preview_edge: 512,
+                        ..seek
+                    },
+                    Seek {
+                        preview_edge: 1024,
+                        ..seek
+                    },
+                ],
+                first_pages: Vec::new(),
+            }],
+            profile,
+        );
+        assert!(seeks_table.contains("| 512–1024 |"), "{seeks_table}");
         let breakdown = render_breakdown(&[row], profile);
         assert!(breakdown.contains("| 60 / 2400 / 3600 |"), "{breakdown}");
     }

@@ -19,6 +19,9 @@ impl ZipProvider {
     /// Registry ID of Leafturn's bundled ZIP provider.
     pub const ID: &str = "org.leafturn.zip";
 
+    /// Version of Leafturn's bundled ZIP provider.
+    pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
     /// Uses a fixed policy for the names of entries without the UTF-8 flag.
     #[must_use]
     pub fn new(policy: NamePolicy) -> Self {
@@ -31,7 +34,7 @@ impl ZipProvider {
         Self {
             info: ProviderInfo {
                 id: Self::ID.into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: Self::VERSION.into(),
                 media: vec![MediaClass::Archive],
                 extensions,
             },
