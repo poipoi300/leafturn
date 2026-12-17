@@ -1,0 +1,24 @@
+{
+  "id": "rotate-auto-forced",
+  "title": "AutoRotate ForcedLeft and ForcedRight rotate both landscape and portrait pages regardless of orientation",
+  "layer": "command",
+  "books": ["landscape-4.zip", "even-10.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "SinglePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\landscape-4.zip"] },
+    { "do": "command", "name": "ToggleIsAutoRotateForcedLeft", "args": [true] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "ToggleIsAutoRotateForcedRight", "args": [true] },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "ToggleIsAutoRotateForcedRight", "args": [false] },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "ToggleIsAutoRotateForcedLeft", "args": [true] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "ToggleIsAutoRotateForcedRight", "args": [true] },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "ToggleIsAutoRotateForcedRight", "args": [false] }
+  ]
+}

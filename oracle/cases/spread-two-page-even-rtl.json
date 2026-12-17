@@ -1,0 +1,23 @@
+{
+  "id": "spread-two-page-even-rtl",
+  "title": "Two-page mode on an even book (right-to-left): pairing and physical screen order forward and back",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "WidePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" }
+  ]
+}

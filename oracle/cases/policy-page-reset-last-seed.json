@@ -1,0 +1,18 @@
+{
+  "id": "policy-page-reset-last-seed",
+  "title": "Paired seed session for policy-page-reset-last: leave 1P book on last page and 2P book on last-but-one page",
+  "layer": "command",
+  "books": ["even-10.zip", "folder/even-10"],
+  "setup": [
+    { "do": "config", "path": "BookSettingPolicy.Page", "value": "RestoreOrDefaultReset" },
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "SinglePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "LastPage" },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\folder\\even-10"] },
+    { "do": "command", "name": "SetPageModeTwo" },
+    { "do": "command", "name": "JumpPage", "args": [9] }
+  ]
+}

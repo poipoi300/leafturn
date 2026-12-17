@@ -1,0 +1,23 @@
+{
+  "id": "spread-two-page-even-ltr",
+  "title": "Two-page mode on an even book (left-to-right): physical sides swap while pairing stays the same, forward and back",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "WidePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "LeftToRight" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" }
+  ]
+}

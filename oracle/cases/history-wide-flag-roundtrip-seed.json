@@ -1,0 +1,17 @@
+{
+  "id": "history-wide-flag-roundtrip-seed",
+  "title": "Paired seed session for history-wide-flag-roundtrip: disable IsSupportedWidePage in 2P mode and exit",
+  "layer": "command",
+  "books": ["wide-insert-12.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "WidePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" },
+    { "do": "config", "path": "BookSettingDefault.IsSupportedWidePage", "value": true }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\wide-insert-12.zip"] },
+    { "do": "command", "name": "ToggleIsSupportedWidePage", "args": [false] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" }
+  ]
+}

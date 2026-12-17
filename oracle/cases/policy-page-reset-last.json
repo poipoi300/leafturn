@@ -1,0 +1,16 @@
+{
+  "id": "policy-page-reset-last",
+  "title": "BookSettingPolicy.Page = RestoreOrDefaultReset: 1P last page and 2P last-but-one page reset to first while mid-book still restores",
+  "layer": "command",
+  "books": ["even-10.zip", "folder/even-10"],
+  "initial_profile_from": "policy-page-reset-last-seed",
+  "setup": [
+    { "do": "config", "path": "BookSettingPolicy.Page", "value": "RestoreOrDefaultReset" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "JumpPage", "args": [5] },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\folder\\even-10"] },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] }
+  ]
+}

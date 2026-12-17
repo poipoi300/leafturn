@@ -1,0 +1,18 @@
+{
+  "id": "history-order-on-disk",
+  "title": "Open three books in sequence and exit: record the order of Items written to final/History.json",
+  "layer": "command",
+  "books": ["even-10.zip", "odd-9.zip", "landscape-4.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "SinglePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\odd-9.zip"] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\landscape-4.zip"] },
+    { "do": "command", "name": "NextPage" }
+  ]
+}

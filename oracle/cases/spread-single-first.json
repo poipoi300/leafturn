@@ -1,0 +1,30 @@
+{
+  "id": "spread-single-first",
+  "title": "Two-page mode with IsSupportedSingleFirstPage: cover alone and shifted pairing, forward, reverse, and reverse from LastPage",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "WidePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" },
+    { "do": "config", "path": "BookSettingDefault.IsSupportedSingleFirstPage", "value": true }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "LastPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" }
+  ]
+}

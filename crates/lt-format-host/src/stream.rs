@@ -3003,4 +3003,52 @@ mod tests {
         drop(session);
         worker.join().unwrap();
     }
+
+    #[test]
+    fn attach_with_clock_presents_steady_30fps_cadence_with_zero_late_drops() {
+        use crate::stream::testing::{Script, VirtualClock, scripted_worker};
+
+        const FRAMES: u32 = 45;
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let worker = scripted_worker(theirs, Script::new(FRAMES));
+        let clock = Arc::new(VirtualClock::new());
+        let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        let session = MediaSession::attach_with_clock(
+            &spec,
+            ours,
+            &source(),
+            caps(),
+            None,
+            Arc::clone(&clock) as Arc<dyn HostClock>,
+        )
+        .unwrap();
+        session.play().unwrap();
+        let mut seen = Vec::with_capacity(FRAMES as usize);
+        for index in 0..FRAMES {
+            assert!(session.wait_frames_received(u64::from(index) + 1, Duration::from_secs(5)));
+            if index > 0 {
+                let target_us = u64::from(index) * 1_000_000 / 30;
+                let step_us = target_us.saturating_sub(session.mono_us());
+                clock.advance(Duration::from_micros(step_us));
+            }
+            let lease = session.next_frame().expect("frame is due at its pts");
+            assert_eq!(lease.generation(), 0);
+            let frame = lt_format_api::stream::pattern::frame_index(
+                lease.pixels(),
+                lease.stride(),
+                lease.width(),
+                lease.height(),
+            )
+            .unwrap();
+            seen.push(frame);
+            drop(lease);
+        }
+        assert_eq!(seen, (0..FRAMES).collect::<Vec<_>>());
+        let (scheduler, _) = session.stats();
+        assert_eq!(scheduler.presented, u64::from(FRAMES));
+        assert_eq!(scheduler.late_dropped, 0);
+        assert_eq!(scheduler.due_drop_ratio(), 0.0);
+        drop(session);
+        worker.join().unwrap();
+    }
 }

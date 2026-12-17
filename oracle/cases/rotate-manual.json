@@ -1,0 +1,22 @@
+{
+  "id": "rotate-manual",
+  "title": "Manual view rotation: ViewRotateRight and ViewRotateLeft default angle steps, 90-degree patch, and survival across a page turn under default IsKeepAngle",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "SinglePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "ViewRotateRight" },
+    { "do": "command", "name": "ViewRotateRight" },
+    { "do": "command", "name": "ViewRotateLeft" },
+    { "do": "command", "name": "ViewRotateLeft" },
+    { "do": "command", "name": "ViewRotateLeft" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "ViewRotateRight", "patch": { "Angle": 90 } },
+    { "do": "command", "name": "NextPage" }
+  ]
+}

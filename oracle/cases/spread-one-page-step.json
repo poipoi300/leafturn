@@ -1,0 +1,21 @@
+{
+  "id": "spread-one-page-step",
+  "title": "Two-page mode with NextOnePage and PrevOnePage: single-page parity shifts and subsequent spread pairing",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "WidePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "NextOnePage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextOnePage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "PrevOnePage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevOnePage" },
+    { "do": "command", "name": "PrevPage" }
+  ]
+}

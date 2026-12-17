@@ -1,0 +1,12 @@
+{
+  "id": "policy-page-mode-restore-or-default-seed",
+  "title": "Paired seed session for policy-page-mode-restore-or-default: set two-page mode on book A and exit",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "setup": [],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "SetPageModeTwo" },
+    { "do": "command", "name": "NextPage" }
+  ]
+}

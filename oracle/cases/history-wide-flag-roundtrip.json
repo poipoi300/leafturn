@@ -1,0 +1,16 @@
+{
+  "id": "history-wide-flag-roundtrip",
+  "title": "Reopen wide-insert-12 after disabling IsSupportedWidePage and exiting: record stored Props and resulting wide-page pairing",
+  "layer": "command",
+  "books": ["wide-insert-12.zip"],
+  "initial_profile_from": "history-wide-flag-roundtrip-seed",
+  "setup": [],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\wide-insert-12.zip"] },
+    { "do": "command", "name": "FirstPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "PrevPage" }
+  ]
+}

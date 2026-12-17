@@ -1,0 +1,15 @@
+{
+  "id": "policy-page-default",
+  "title": "BookSettingPolicy.Page = Default: reopening starts at page 1 while restoring non-page book settings from History.json",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "initial_profile_from": "policy-page-default-seed",
+  "setup": [
+    { "do": "config", "path": "BookSettingPolicy.Page", "value": "Default" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "JumpPage", "args": [5] },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] }
+  ]
+}
