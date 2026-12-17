@@ -70,8 +70,9 @@ The sandbox holds only these permissions:
 | `--socket=pulseaudio` | Sound for animated and media pages |
 
 There is no `--filesystem` grant. A book opened from a file manager arrives as a document-portal path.
-The file and folder dialogs are the portal's file chooser (GPUI's `prompt_for_paths`). A picture's
-sibling folder is asked for through `lt_platform::grant`.
+The file and folder dialogs are the portal's file chooser (GPUI's `prompt_for_paths`). A picture opened
+from a listable folder outside the document portal (for example via a user `--filesystem` override)
+opens with its folder directly; a document-portal path still asks through `lt_platform::grant`.
 
 Warm activation uses a Unix-domain socket under
 `$XDG_RUNTIME_DIR/app/io.github.poipoi300.Leafturn` (which Flatpak 1.14+ exposes via the
