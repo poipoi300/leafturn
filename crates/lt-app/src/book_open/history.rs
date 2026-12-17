@@ -7,9 +7,9 @@ use gpui_kit::{AnyWindowHandle, App};
 use lt_catalog::store::{BookResolution, RecentBook as Remembered};
 use lt_command::CommandId;
 use lt_platform::OpenError;
-use lt_ui::reader::{HistoryHost, ReaderView, RecentBook, Unavailable, Unreachable};
+use lt_ui::reader::{HistoryHost, RecentBook, Unavailable, Unreachable};
 
-use super::{ReaderLaunch, flow};
+use super::{ReaderLaunch, ReaderWindow, flow};
 use crate::adjacent::ActiveBooks;
 
 /// The launch, as the history panel's library.
@@ -31,9 +31,7 @@ impl HistoryHost for RecentBooks {
         window: AnyWindowHandle,
         cx: &mut App,
     ) -> Result<(), String> {
-        let window = window
-            .downcast::<ReaderView>()
-            .ok_or("This window is not a reader")?;
+        let window = ReaderWindow::from_window(window, cx).ok_or("This window is not a reader")?;
         let path = book
             .path
             .clone()

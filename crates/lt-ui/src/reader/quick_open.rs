@@ -655,7 +655,9 @@ impl ReaderView {
         session.opening = Some(cx.spawn(async move |reader, cx| {
             let is_current = |cx: &mut App| {
                 handle
-                    .update(cx, |root, _, _| root.entity_id() == reader.entity_id())
+                    .update(cx, |root, _, cx| {
+                        crate::dock::shows_page_view(root, reader.entity_id(), cx)
+                    })
                     .unwrap_or(false)
             };
             if !cx.update(is_current) {

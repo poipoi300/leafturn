@@ -142,8 +142,8 @@ impl ReaderView {
     /// signed towards where it lies: the next page is on the right in a
     /// left-to-right book, and on the left in a right-to-left one.
     pub(super) fn slide_distance(&self, window: &Window) -> f64 {
-        let width =
-            f64::from(f32::from(window.viewport_size().width)) * f64::from(window.scale_factor());
+        let width = f64::from(f32::from(self.reader_bounds(window).size.width))
+            * f64::from(window.scale_factor());
         let towards = match (self.transforms.turn, self.transforms.book.read_order) {
             (Turn::Next, ReadOrder::LeftToRight) | (Turn::Previous, ReadOrder::RightToLeft) => 1.0,
             _ => -1.0,

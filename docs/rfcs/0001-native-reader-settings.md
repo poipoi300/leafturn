@@ -278,9 +278,9 @@ overlay keys, as NeeView's `MainWindowModel.CanHidePageSlider` and
 - The filmstrip follows an overlaid slider onto the layer, as
   `UpdateFilmStripLayout` has it, shows with it and has its `Opacity`. Both
   take clicks and the wheel from the page under them.
-- The window is in auto-hide mode while it is fullscreen, which is NeeView's
-  default `Window.IsAutoHideInFullScreen`. A host that keeps a layout for each
-  window state ([RFC 0164](0164-layout-files.md)) says so instead.
+- The profile workspace's layout gives the reader its auto-hide mode for
+  each window state ([RFC 0164](0164-layout-files.md)). A standalone reader
+  follows fullscreen, the NeeView default `Window.IsAutoHideInFullScreen`.
 - `panel.page-slider.hide-toggle` flips and saves `IsHidePageSlider`. While
   the slider hides, `panel.page-slider.toggle` enables it and shows, hides or
   flips it once, as `SetPageSliderVisible` does, instead of turning it off.

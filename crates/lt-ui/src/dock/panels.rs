@@ -7,9 +7,9 @@
 //! features fill in.
 
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
     component::{
         button::Button,
         dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState},
@@ -38,6 +38,7 @@ pub struct DockPanel {
     filter: Option<Entity<InputState>>,
     /// Whether the panel is in a floating window, as the host last said.
     floating: bool,
+    can_float: bool,
 }
 
 impl DockPanel {
@@ -45,6 +46,7 @@ impl DockPanel {
         kind: PanelKind,
         host: WeakEntity<DockHost>,
         main: Option<(AnyView, FocusHandle)>,
+        can_float: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -55,6 +57,7 @@ impl DockPanel {
             main: main.filter(|_| kind == PanelKind::Viewer),
             filter: None,
             floating: false,
+            can_float,
         }
     }
 
@@ -70,6 +73,13 @@ impl DockPanel {
             self.main = Some((main, focus));
             cx.notify();
         }
+    }
+
+    /// Whether the page view panel shows `view`.
+    pub(super) fn shows_main(&self, view: EntityId) -> bool {
+        self.main
+            .as_ref()
+            .is_some_and(|(main, _)| main.entity_id() == view)
     }
 
     /// The host moved the panel into or out of a floating window: its
@@ -222,6 +232,9 @@ impl Panel for DockPanel {
     /// Float a docked panel into a window of its own, or dock a floating one
     /// back where it came from.
     fn toolbar_buttons(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Vec<Button>> {
+        if !self.can_float {
+            return None;
+        }
         let (host, floating, id) = (self.host.clone(), self.floating, self.id.clone());
         let (name, label) = if floating {
             ("dock", "Dock")

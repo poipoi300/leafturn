@@ -18,7 +18,7 @@ use lt_ui::reader::{
 };
 
 use super::{Opening, ReaderLaunch, flow, history};
-use crate::adjacent::ActiveBooks;
+use crate::{adjacent::ActiveBooks, reader_window::ReaderWindow};
 
 pub(super) struct LibraryItems(pub ReaderLaunch);
 
@@ -54,7 +54,7 @@ impl QuickOpenHost for LibraryItems {
         window: AnyWindowHandle,
         cx: &mut App,
     ) -> Task<Result<QuickOpenCommit, String>> {
-        let Some(window) = window.downcast::<ReaderView>() else {
+        let Some(window) = ReaderWindow::from_window(window, cx) else {
             return Task::ready(Err("This window is not a reader".into()));
         };
         let status = ActiveBooks::status(window.window_id(), cx);

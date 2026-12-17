@@ -5,10 +5,10 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, CursorStyle, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, NavigationDirection, ParentElement as _,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
-    px, rgba,
+    AppContext as _, Bounds, ClickEvent, Context, CursorStyle, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
+    NavigationDirection, ParentElement as _, Pixels, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
 };
 use lt_command::{Argument, CommandId, InputSettings, Invocation, ToggleMode, TurnDirection};
 use lt_core::{
@@ -1055,6 +1055,7 @@ pub struct ReaderView {
     /// `F6` past the last open region, or `Shift+F6` past the first, leaves
     /// the reader for the panels around it instead of wrapping.
     hands_off_f6: bool,
+    dock_hosted: bool,
     frame_revision: u64,
     /// The frame the loader last published, even when its pixels failed to
     /// load or were replaced by a fallback, and the book's page count.
@@ -1590,6 +1591,7 @@ impl ReaderView {
             announcer: accessibility::Announcer::default(),
             page_ring: false,
             hands_off_f6: false,
+            dock_hosted: false,
             frame_revision: 0,
             frame: None,
             frame_drawable: true,
@@ -3039,24 +3041,42 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// Viewport area available to pages, excluding top toolbar, docked side
-    /// panels, page slider, and docked filmstrip, in device pixels.
-    pub(super) fn viewport_rect(&self, window: &Window) -> Rect {
-        let page_list_width = if self.page_list.open {
-            page_list::WIDTH
-        } else {
-            0.0
-        };
-        let size = window.viewport_size();
-        let viewport_width = f32::from(size.width);
-        let dock = dock::Dock::new(
-            viewport_width,
-            page_list_width,
+    /// Gives the surrounding dock the ends of the F6 ring and fits to the
+    /// viewer panel's bounds inside the window.
+    pub fn set_dock_hosted(&mut self) {
+        self.dock_hosted = true;
+        self.set_hands_off_f6(true);
+    }
+
+    fn reader_bounds(&self, window: &Window) -> Bounds<Pixels> {
+        if self.dock_hosted
+            && let Some(bounds) = self.page_slider.overlay.bounds.get()
+        {
+            return bounds;
+        }
+        Bounds::new(gpui_kit::Point::default(), window.viewport_size())
+    }
+
+    fn reader_dock(&self, width: f32) -> dock::Dock {
+        dock::Dock::new(
+            width,
+            if self.page_list.open {
+                page_list::WIDTH
+            } else {
+                0.0
+            },
             self.history.width(),
             self.effects.width(),
             self.file_info.width(),
-        );
-        let (_, canvas_width) = clamped_panel_inset(viewport_width, dock.taken, 0.0);
+        )
+    }
+
+    /// Viewport available to pages in window-relative device pixels,
+    /// excluding the toolbar, docked panels, slider and filmstrip.
+    pub(super) fn viewport_rect(&self, window: &Window) -> Rect {
+        let bounds = self.reader_bounds(window);
+        let width = f32::from(bounds.size.width);
+        let (_, canvas_width) = clamped_panel_inset(width, self.reader_dock(width).taken, 0.0);
         let toolbar_height = self.appearance.metrics().toolbar;
         let chrome_bottom = self.slider_docked_height(window)
             + if self.slider_overlaid(window) {
@@ -3069,7 +3089,11 @@ impl ReaderView {
             0.0,
             f64::from(toolbar_height) * scale,
             f64::from(canvas_width) * scale,
-            f64::from((f32::from(size.height) - chrome_bottom).max(toolbar_height)) * scale,
+            f64::from((f32::from(bounds.size.height) - chrome_bottom).max(toolbar_height)) * scale,
+        )
+        .translate(
+            f64::from(f32::from(bounds.origin.x)) * scale,
+            f64::from(f32::from(bounds.origin.y)) * scale,
         )
     }
 
@@ -3140,23 +3164,13 @@ impl Render for ReaderView {
         if !self.page_moving() {
             self.appearance.auto.settle();
         }
-        let page_list_width = if self.page_list.open {
-            page_list::WIDTH
-        } else {
-            0.0
-        };
         // The history, Effects and file info panels dock beside the page list,
         // and the canvas gives way to all open right-side panels without going
         // negative on narrow viewports. A window too narrow for them keeps
         // each on screen, over its neighbours.
-        let viewport_width = f32::from(window.viewport_size().width);
-        let dock = dock::Dock::new(
-            viewport_width,
-            page_list_width,
-            self.history.width(),
-            self.effects.width(),
-            self.file_info.width(),
-        );
+        let size = self.reader_bounds(window).size;
+        let viewport_width = f32::from(size.width);
+        let dock = self.reader_dock(viewport_width);
         let (panel_width, canvas_width) = clamped_panel_inset(viewport_width, dock.taken, 0.0);
         let file_info_pages = if self.file_info.open {
             self.file_info(cx)
@@ -3249,14 +3263,8 @@ impl Render for ReaderView {
                 .on_mouse_up(button, cx.listener(Self::button_released))
                 .on_mouse_up_out(button, cx.listener(Self::button_released_away));
         }
-        let size = window.viewport_size();
         let scale = f64::from(window.scale_factor());
-        let viewport = Rect::new(
-            0.0,
-            f64::from(toolbar_height) * scale,
-            f64::from(canvas_width) * scale,
-            f64::from((f32::from(size.height) - chrome_bottom).max(toolbar_height)) * scale,
-        );
+        let viewport = self.viewport_rect(window);
         let mode = self.sizing.selection.mode();
         let native_pixels = mode == StretchMode::ActualSize;
         let base_scale = self.sizing.base_scale(&self.transforms.book);
@@ -3629,7 +3637,7 @@ impl Render for ReaderView {
             .children(self.inspector_overlay(window, cx))
             .children(self.which_key_overlay(chrome_bottom))
             .children(self.gesture_hud_overlay(toolbar_height))
-            .children(self.marquee_overlay())
+            .children(self.marquee_overlay(window))
             .child(accessibility::LiveRegion::new(self.announcer.spoken()))
     }
 }

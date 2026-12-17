@@ -5,7 +5,7 @@
 
 use gpui_kit::{AnyWindowHandle, App, WindowId};
 use lt_command::{Argument, CommandId, Invocation, ReaderState};
-use lt_ui::reader::{CommandHost, ReaderView};
+use lt_ui::reader::CommandHost;
 
 use super::ReaderLaunch;
 use crate::adjacent::{ActiveBooks, Status};
@@ -51,7 +51,7 @@ impl CommandHost for PaletteCommands {
     /// Each command acts on the reader window that ran it, even when another
     /// window has become active since.
     fn run(&self, invocation: Invocation, window: AnyWindowHandle, cx: &mut App) {
-        let Some(window) = window.downcast::<ReaderView>() else {
+        let Some(window) = super::ReaderWindow::from_window(window, cx) else {
             return;
         };
         let launch = &self.0;

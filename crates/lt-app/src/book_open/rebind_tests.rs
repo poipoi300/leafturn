@@ -1,12 +1,14 @@
 //! The book and bookmark commands answer to the keys the shortcut editor
 //! gives them, and to no fixed key of their own.
 
+use crate::reader_window::ReaderWindow;
+
 use std::path::Path;
 
-use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 use lt_command::{CommandId, Preset};
 use lt_input::{Resolution, Trigger, editor::first_slot};
-use lt_ui::reader::{ReaderView, settings::SettingsModel};
+use lt_ui::reader::settings::SettingsModel;
 
 use super::{ReaderLaunch, tests::series};
 
@@ -38,7 +40,7 @@ fn rebind(app: &mut TestAppContext, command: CommandId, new: &str) {
     });
 }
 
-fn settle(app: &mut TestAppContext, window: WindowHandle<ReaderView>) {
+fn settle(app: &mut TestAppContext, window: ReaderWindow) {
     app.run_until_parked();
     app.update_window(window.into(), |_, window, cx| {
         window.draw(cx).clear(cx);
@@ -46,7 +48,7 @@ fn settle(app: &mut TestAppContext, window: WindowHandle<ReaderView>) {
     .unwrap();
 }
 
-fn press(app: &mut TestAppContext, window: WindowHandle<ReaderView>, keys: &str) {
+fn press(app: &mut TestAppContext, window: ReaderWindow, keys: &str) {
     app.simulate_keystrokes(window.into(), keys);
     settle(app, window);
 }

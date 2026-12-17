@@ -14,7 +14,7 @@ use lt_platform::{
 };
 use lt_ui::reader::ReaderView;
 
-use crate::{ReaderLaunch, open_window_with, routing::Target};
+use crate::{ReaderLaunch, open_probe_window, routing::Target};
 
 /// Forwards each hand-off the running program receives to `sender`, on a
 /// thread of its own. The thread ends when the program stops listening to
@@ -62,7 +62,7 @@ pub(super) fn start(
     if let Some(windows) = probing {
         let path = request.paths()[0].clone();
         return (0..windows)
-            .map(|_| open_window_with(path.clone(), launch.clone(), true, cx))
+            .map(|_| open_probe_window(path.clone(), launch.clone(), cx))
             .collect();
     }
     if request.is_empty() {
@@ -108,11 +108,11 @@ mod tests {
         OpenRequest::new(OpenSource::CommandLine, queue, new_window)
     }
 
-    fn windows(app: &TestAppContext) -> Vec<WindowHandle<ReaderView>> {
+    fn windows(app: &TestAppContext) -> Vec<crate::reader_window::ReaderWindow> {
         app.update(|cx| {
             cx.windows()
                 .into_iter()
-                .filter_map(|handle| handle.downcast::<ReaderView>())
+                .filter_map(|handle| crate::reader_window::ReaderWindow::from_window(handle, cx))
                 .collect()
         })
     }

@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use gpui_kit::{App, AsyncApp, Global, PathPromptOptions, WindowHandle, WindowId};
+use gpui_kit::{App, AsyncApp, Global, PathPromptOptions, WindowId};
 use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
 use lt_format_host::book::is_page;
 use lt_platform::{
@@ -22,9 +22,8 @@ use lt_platform::{
     grant::{Begin, BoxFuture, FileSystem, Grants, PortalError, Sandbox, Siblings},
     profile::Profile,
 };
-use lt_ui::reader::ReaderView;
 
-use super::ReaderLaunch;
+use super::{ReaderLaunch, ReaderWindow};
 use crate::{
     adjacent::{ActiveBooks, ReloadPage, Status},
     routing::{Step, Target, plan},
@@ -154,32 +153,33 @@ pub(in crate::book_open) fn select(window: WindowId, cx: &mut App) {
     cx.default_global::<Selected>().0 = Some(window);
 }
 
-fn reader_window(handle: gpui_kit::AnyWindowHandle) -> Option<WindowHandle<ReaderView>> {
-    handle.downcast::<ReaderView>()
-}
-
 /// The window requests go to when they name none: the active one, else the
 /// last one the reader used, else any that is open.
-pub(in crate::book_open) fn selected_window(cx: &App) -> Option<WindowHandle<ReaderView>> {
+pub(in crate::book_open) fn selected_window(cx: &App) -> Option<ReaderWindow> {
     let windows = cx.windows();
-    cx.active_window()
-        .and_then(reader_window)
+    ReaderWindow::active(cx)
         .or_else(|| {
             let last = cx.try_global::<Selected>()?.0?;
             windows
                 .iter()
                 .find(|handle| handle.window_id() == last)
                 .copied()
-                .and_then(reader_window)
+                .and_then(|handle| ReaderWindow::from_window(handle, cx))
         })
-        .or_else(|| windows.iter().rev().copied().find_map(reader_window))
+        .or_else(|| {
+            windows
+                .iter()
+                .rev()
+                .copied()
+                .find_map(|handle| ReaderWindow::from_window(handle, cx))
+        })
 }
 
-fn window_by_id(id: WindowId, cx: &App) -> Option<WindowHandle<ReaderView>> {
+fn window_by_id(id: WindowId, cx: &App) -> Option<ReaderWindow> {
     cx.windows()
         .into_iter()
         .find(|handle| handle.window_id() == id)
-        .and_then(reader_window)
+        .and_then(|handle| ReaderWindow::from_window(handle, cx))
 }
 
 /// The registry's answer for `id` against a window whose book is in `status`.
@@ -241,14 +241,14 @@ impl ReaderLaunch {
                 self.clone().replace_with(opening, window, cx)?;
                 window.update(cx, |_, window, _| window.activate_window())
             }
-            None => crate::open_window_for(opening, self.clone(), false, cx).map(drop),
+            None => crate::open_window_for(opening, self.clone(), cx).map(drop),
         }
     }
 
     /// `book.reload`: opens `window`'s book again on the page it was left at.
     /// A window whose open failed tries again, which is how a book is retried
     /// once its folder is granted or its file has come back.
-    pub fn reload(&self, window: WindowHandle<ReaderView>, cx: &mut App) {
+    pub fn reload(&self, window: ReaderWindow, cx: &mut App) {
         let id = window.window_id();
         let status = ActiveBooks::status(id, cx);
         let address = ActiveBooks::address(id, cx);
@@ -280,7 +280,7 @@ impl ReaderLaunch {
 
     /// `book.close`: closes `window`'s book, or stops it opening, and leaves
     /// the window empty.
-    pub fn close(&self, window: WindowHandle<ReaderView>, cx: &mut App) {
+    pub fn close(&self, window: ReaderWindow, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         if let Err(reason) = gate(CommandId::CloseBook, status.as_ref(), false) {
             eprintln!("Cannot close — {reason:?}");
@@ -305,7 +305,7 @@ impl ReaderLaunch {
         self,
         active: PathBuf,
         id: CommandId,
-        (window, ticket): (WindowHandle<ReaderView>, u64),
+        (window, ticket): (ReaderWindow, u64),
         cx: &mut AsyncApp,
     ) {
         let begin = self
@@ -466,16 +466,16 @@ mod tests {
             .with_library()
     }
 
-    fn windows(app: &TestAppContext) -> Vec<WindowHandle<ReaderView>> {
+    fn windows(app: &TestAppContext) -> Vec<ReaderWindow> {
         app.update(|cx| {
             cx.windows()
                 .into_iter()
-                .filter_map(|handle| handle.downcast::<ReaderView>())
+                .filter_map(|handle| ReaderWindow::from_window(handle, cx))
                 .collect()
         })
     }
 
-    fn settle(app: &mut TestAppContext, window: WindowHandle<ReaderView>) {
+    fn settle(app: &mut TestAppContext, window: ReaderWindow) {
         app.run_until_parked();
         app.update_window(window.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
@@ -483,22 +483,22 @@ mod tests {
         .unwrap();
     }
 
-    fn title(app: &TestAppContext, window: WindowHandle<ReaderView>) -> String {
+    fn title(app: &TestAppContext, window: ReaderWindow) -> String {
         VisualTestContext::from_window(AnyWindowHandle::from(window), app)
             .window_title()
             .unwrap()
     }
 
-    fn root(app: &TestAppContext, window: WindowHandle<ReaderView>) -> gpui_kit::EntityId {
+    fn root(app: &TestAppContext, window: ReaderWindow) -> gpui_kit::EntityId {
         app.update(|cx| window.root(cx).unwrap().entity_id())
     }
 
-    fn status(app: &TestAppContext, window: WindowHandle<ReaderView>) -> Option<Status> {
+    fn status(app: &TestAppContext, window: ReaderWindow) -> Option<Status> {
         app.update(|cx| ActiveBooks::status(window.window_id(), cx))
     }
 
     /// Makes `window` the one the reader is using.
-    fn activate(app: &mut TestAppContext, window: WindowHandle<ReaderView>) {
+    fn activate(app: &mut TestAppContext, window: ReaderWindow) {
         app.update_window(window.into(), |_, window, cx| {
             window.activate_window();
             window.draw(cx).clear(cx);
@@ -974,7 +974,7 @@ mod tests {
         let mut app = TestAppContext::single();
         app.update(|cx| launch.bind_open(cx));
         let image = shots.join("b.png");
-        let open_alone = |app: &mut TestAppContext, window: Option<WindowHandle<ReaderView>>| {
+        let open_alone = |app: &mut TestAppContext, window: Option<ReaderWindow>| {
             let target = window.map_or(Target::New, |window| Target::Window(window.window_id()));
             open(
                 app,
@@ -986,7 +986,7 @@ mod tests {
             activate(app, window);
             window
         };
-        let ask_for_siblings = |app: &mut TestAppContext, window: WindowHandle<ReaderView>| {
+        let ask_for_siblings = |app: &mut TestAppContext, window: ReaderWindow| {
             app.simulate_keystrokes(window.into(), "alt-up");
             settle(app, window);
         };
@@ -1085,7 +1085,7 @@ mod tests {
         flatpak_grant_and_revocation(directory.path());
     }
 
-    fn address(app: &TestAppContext, window: WindowHandle<ReaderView>) -> Option<PathBuf> {
+    fn address(app: &TestAppContext, window: ReaderWindow) -> Option<PathBuf> {
         app.update(|cx| ActiveBooks::address(window.window_id(), cx))
     }
 
@@ -1100,7 +1100,7 @@ mod tests {
     }
 
     /// Presses `keys` and returns the window title they lead to.
-    fn press(app: &mut TestAppContext, window: WindowHandle<ReaderView>, keys: &str) -> String {
+    fn press(app: &mut TestAppContext, window: ReaderWindow, keys: &str) -> String {
         app.simulate_keystrokes(window.into(), keys);
         settle(app, window);
         title(app, window)
@@ -1167,7 +1167,7 @@ mod tests {
     }
 
     /// `window` shows the picture `path` as a book of its own.
-    fn alone(app: &mut TestAppContext, window: WindowHandle<ReaderView>, path: &Path) {
+    fn alone(app: &mut TestAppContext, window: ReaderWindow, path: &Path) {
         settle(app, window);
         let picture = path.canonicalize().unwrap();
         assert_eq!(status(app, window), Some(Status::Open(picture.clone())));

@@ -4,6 +4,8 @@
 //! test that does not park between the drag and the reopening is the case of
 //! a loader that is slow.
 
+use crate::reader_window::ReaderWindow;
+
 use std::time::Duration;
 
 use gpui_kit::{
@@ -12,7 +14,6 @@ use gpui_kit::{
 };
 use lt_core::book_setting::SelectMode;
 use lt_input::{DragActionId, DragKeymap};
-use lt_ui::reader::ReaderView;
 
 use super::ReaderLaunch;
 
@@ -23,11 +24,7 @@ fn alt() -> Modifiers {
     }
 }
 
-fn wait_for(
-    app: &mut TestAppContext,
-    window: gpui_kit::WindowHandle<ReaderView>,
-    mut until: impl FnMut() -> bool,
-) {
+fn wait_for(app: &mut TestAppContext, window: ReaderWindow, mut until: impl FnMut() -> bool) {
     for _ in 0..10_000 {
         app.run_until_parked();
         app.update_window(window.into(), |_, window, cx| {

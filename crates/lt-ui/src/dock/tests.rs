@@ -251,6 +251,128 @@ fn every_preset_opens_and_a_switch_saves_the_layout_it_leaves(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn a_workspace_switch_back_sees_edits_before_the_disk_write(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    let menu = BarId::new("menu").unwrap();
+    cx.update(|cx| {
+        host.update(cx, |host, cx| {
+            host.move_bar(&main_window(), &menu, Edge::Bottom, cx);
+            host.switch_workspace(Preset::Browser, cx);
+            host.switch_workspace(Preset::Reader, cx);
+            assert_eq!(
+                host.layout()
+                    .reader(&main_window())
+                    .unwrap()
+                    .bars
+                    .edge_of(&menu),
+                Some(Edge::Bottom)
+            );
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn changing_the_primary_layout_id_keeps_the_native_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LayoutStore::new(dir.path().join("layouts"));
+    let mut preset = Preset::Browser.layout(WindowState::Normal, MonitorId::new("test").unwrap());
+    let changed_id = WindowId::new("browser-main").unwrap();
+    preset.layout.windows[0].id = changed_id.clone();
+    store
+        .save(Preset::Browser, WindowState::Normal, &preset)
+        .unwrap();
+
+    let host = host_in(cx, dir.path());
+    let native = handle(cx, &host, &main_window());
+    update(cx, &host, |host, cx| {
+        host.switch_workspace(Preset::Browser, cx)
+    });
+    assert_eq!(handle(cx, &host, &changed_id), native);
+    assert!(!VisualTestContext::from_window(native, cx).simulate_close());
+    cx.run_until_parked();
+    assert!(cx.read(|cx| host.read(cx).window_ids().is_empty()));
+}
+
+#[gpui_kit::test]
+fn closing_the_hosted_viewer_also_closes_companion_dock_windows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LayoutStore::new(dir.path().join("layouts"));
+    let mut preset = Preset::Reader.layout(WindowState::Normal, MonitorId::new("test").unwrap());
+    let lt_layout::window::WindowContent::Reader(first) = &mut preset.layout.windows[0].content
+    else {
+        unreachable!()
+    };
+    let second = lt_layout::window::Reader {
+        center: first.center.take(),
+        docks: Default::default(),
+        edges: Default::default(),
+        bars: Default::default(),
+    };
+    let viewer = WindowId::new("viewer-window").unwrap();
+    preset.layout.windows.push(lt_layout::window::WindowLayout {
+        id: viewer.clone(),
+        placement: preset.layout.windows[0].placement.clone(),
+        content: lt_layout::window::WindowContent::Reader(second),
+    });
+    store
+        .save(Preset::Reader, WindowState::Normal, &preset)
+        .unwrap();
+
+    let host = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let host = cx.new(|cx| DockHost::for_reader(store, cx));
+        host.update(cx, |host, cx| host.open(cx));
+        host
+    });
+    draw_all(cx, &host);
+    assert!(cx.read(|cx| host.read(cx).main_window() == Some(&viewer)));
+    assert_eq!(cx.read(|cx| host.read(cx).window_ids().len()), 2);
+    let main = handle(cx, &host, &viewer);
+    assert!(!VisualTestContext::from_window(main, cx).simulate_close());
+    cx.run_until_parked();
+    assert!(cx.read(|cx| host.read(cx).window_ids().is_empty()));
+}
+
+#[gpui_kit::test]
+fn reusing_a_companion_id_for_a_different_window_role_replaces_its_root(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = classic_host_in(cx, dir.path());
+    let main = handle(cx, &host, &main_window());
+    let tools = WindowId::new("float-1").unwrap();
+    update(cx, &host, |host, cx| {
+        host.detach_panel(&PanelKind::History.id(), None, cx);
+    });
+    let old_tools = handle(cx, &host, &tools);
+    let mut browser = Preset::Browser.layout(WindowState::Normal, MonitorId::new("test").unwrap());
+    browser
+        .layout
+        .windows
+        .push(lt_layout::window::WindowLayout {
+            id: tools.clone(),
+            placement: browser.layout.windows[0].placement.clone(),
+            content: lt_layout::window::WindowContent::Reader(lt_layout::window::Reader {
+                center: None,
+                docks: Default::default(),
+                edges: Default::default(),
+                bars: Default::default(),
+            }),
+        });
+    LayoutStore::new(dir.path().join("layouts"))
+        .save(Preset::Browser, WindowState::Normal, &browser)
+        .unwrap();
+    update(cx, &host, |host, cx| {
+        host.switch_workspace(Preset::Browser, cx)
+    });
+    let replacement = handle(cx, &host, &tools);
+    assert_ne!(replacement, old_tools);
+    assert!(!VisualTestContext::from_window(replacement, cx).simulate_close());
+    cx.run_until_parked();
+    assert!(cx.read(|cx| host.read(cx).window_handle(&tools).is_none()));
+    assert_eq!(handle(cx, &host, &main_window()), main);
+}
+
+#[gpui_kit::test]
 fn each_window_state_has_its_own_layout_and_auto_hide_mode(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let host = classic_host_in(cx, dir.path());
@@ -852,7 +974,7 @@ fn host_reader(
         .unwrap();
     update(cx, host, |host, cx| {
         let focus = reader.read(cx).page_focus();
-        reader.update(cx, |reader, _| reader.set_hands_off_f6(true));
+        reader.update(cx, |reader, _| reader.set_dock_hosted());
         let entering = reader.clone();
         host.on_enter_main_view(Rc::new(move |direction, window, cx| {
             entering.update(cx, |reader, cx| reader.enter_regions(direction, window, cx));
@@ -860,6 +982,30 @@ fn host_reader(
         host.set_main_view(reader.clone().into(), focus, cx);
     });
     reader
+}
+
+#[gpui_kit::test]
+fn a_reader_view_fits_inside_pinned_left_and_bottom_docks(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    update(cx, &host, |host, cx| {
+        host.switch_workspace(Preset::Browser, cx)
+    });
+    let reader = host_reader(cx, &host);
+    draw_all(cx, &host);
+    let main = handle(cx, &host, &main_window());
+    cx.update_window(main, |_, window, cx| {
+        let viewport = reader.read(cx).viewport_rect(window);
+        let scale = f64::from(window.scale_factor());
+        let height = f64::from(f32::from(window.viewport_size().height)) * scale;
+        assert!(viewport.min.x >= 360.0 * scale, "{viewport:?}");
+        assert!(viewport.max.y <= height - 180.0 * scale, "{viewport:?}");
+        assert!(
+            viewport.width() > 0.0 && viewport.height() > 0.0,
+            "{viewport:?}"
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -1183,6 +1329,63 @@ fn closing_windows_saves_the_layout_and_the_last_reader_takes_its_floats(cx: &mu
 }
 
 #[gpui_kit::test]
+fn close_persists_a_dock_change_accepted_while_waiting_for_a_write(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = classic_host_in(cx, dir.path());
+    let history = PanelKind::History.id();
+    cx.update(|cx| {
+        host.update(cx, |host, cx| {
+            host.detach_panel(&history, None, cx);
+            host.close_reader(&main_window(), cx);
+            host.attach_panel(&history, cx);
+            assert!(!host.is_floating(&history));
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| host.read(cx).window_ids().is_empty()));
+    let store = LayoutStore::new(dir.path().join("layouts"));
+    let saved = store.load(Preset::NeeViewClassic, WindowState::Normal, || {
+        panic!("the layout must be saved before removing the window")
+    });
+    assert!(matches!(
+        saved.value.layout.locate(&history),
+        Some((_, lt_layout::Place::Region(_)))
+    ));
+}
+
+#[gpui_kit::test]
+fn returning_to_a_workspace_retries_its_failed_layout_save(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("layouts");
+    fs::write(&path, "temporarily blocks layout writes").unwrap();
+    let host = host_in(cx, dir.path());
+    let menu = BarId::new("menu").unwrap();
+    update(cx, &host, |host, cx| {
+        host.move_bar(&main_window(), &menu, Edge::Bottom, cx);
+        host.switch_workspace(Preset::Browser, cx);
+    });
+    fs::remove_file(&path).unwrap();
+    update(cx, &host, |host, cx| {
+        host.switch_workspace(Preset::Reader, cx);
+        host.flush(cx);
+    });
+    let store = LayoutStore::new(path);
+    let saved = store.load(Preset::Reader, WindowState::Normal, || {
+        panic!("the failed save is retried after storage recovers")
+    });
+    assert_eq!(
+        saved
+            .value
+            .layout
+            .reader(&main_window())
+            .unwrap()
+            .bars
+            .edge_of(&menu),
+        Some(Edge::Bottom)
+    );
+}
+
+#[gpui_kit::test]
 fn a_reset_is_not_undone_by_the_next_save(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let host = host_in(cx, dir.path());
@@ -1248,6 +1451,7 @@ fn unusable_bounds_missing_panels_and_unmovable_files_are_reported(cx: &mut Test
             PanelKind::Viewer,
             gpui_kit::WeakEntity::new_invalid(),
             None,
+            true,
             cx,
         )
     });
