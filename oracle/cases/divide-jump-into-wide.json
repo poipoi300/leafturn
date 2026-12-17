@@ -1,0 +1,24 @@
+{
+  "id": "divide-jump-into-wide",
+  "title": "Single-page mode with divide on: which half shows when JumpPage, FirstPage, and LastPage land on a wide page",
+  "layer": "command",
+  "books": ["wide-insert-12.zip", "wide-first-last-6.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "SinglePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" },
+    { "do": "config", "path": "BookSettingDefault.IsSupportedDividePage", "value": true }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\wide-insert-12.zip"] },
+    { "do": "command", "name": "JumpPage", "args": [5] },
+    { "do": "command", "name": "JumpPage", "args": [10] },
+    { "do": "command", "name": "JumpPage", "args": [8] },
+    { "do": "command", "name": "JumpPage", "args": [5] },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\wide-first-last-6.zip"] },
+    { "do": "command", "name": "LastPage" },
+    { "do": "command", "name": "FirstPage" },
+    { "do": "command", "name": "SetBookReadOrderLeft" },
+    { "do": "command", "name": "LastPage" },
+    { "do": "command", "name": "FirstPage" }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "id": "policy-page-mode-restore-or-default",
+  "title": "Default BookSettingPolicy.PageMode (RestoreOrDefault): new book gets BookSettingDefault while known book restores its saved mode",
+  "layer": "command",
+  "books": ["even-10.zip", "odd-9.zip"],
+  "initial_profile_from": "policy-page-mode-restore-or-default-seed",
+  "setup": [],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\odd-9.zip"] },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\odd-9.zip"] }
+  ]
+}

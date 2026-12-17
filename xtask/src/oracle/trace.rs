@@ -7,10 +7,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::fixtures::{self, MANIFEST_SCHEMA};
 use super::shot::{VisiblePage, decode_png};
-use super::{Error, at, fixtures::MANIFEST_SCHEMA, sha256};
+use super::{Error, at, sha256};
 
 const TRACE_SCHEMA: &str = "leafturn.oracle.trace/1";
+const PINNED_NEEVIEW_COMMIT: &str = "686a43362dc4b3c9f2ea014240dbba2d0e9fbcaa";
 
 /// Observations recovered from pixels, keyed by shot filename.
 pub type DecodedShots = BTreeMap<String, Vec<VisiblePage>>;
@@ -24,15 +26,27 @@ struct TraceData {
     schema: String,
     id: String,
     layer: String,
+    #[serde(default)]
+    reference: Option<Value>,
+    #[serde(default)]
+    host: Option<Value>,
     fixtures: FixtureReference,
+    #[serde(default)]
+    capture: Option<Value>,
     initial: Initial,
+    #[serde(default)]
+    setup_log: Option<Vec<Value>>,
     steps: Vec<Step>,
+    #[serde(default, rename = "final")]
+    final_state: Option<FinalState>,
     shots: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FixtureReference {
     manifest_sha256: String,
+    #[serde(default)]
+    books: Option<Vec<String>>,
 }
 
 /// Initial state of the capture.
@@ -40,8 +54,26 @@ struct FixtureReference {
 pub struct Initial {
     /// Directory of the initial profile, relative to the trace directory.
     pub dir: String,
+    /// SHA-256 digests of the initial profile files at capture time.
+    #[serde(default)]
+    pub files: Option<BTreeMap<String, String>>,
     /// Setup inputs in the order they were applied.
     pub setup: Vec<Value>,
+    /// Prior seed trace ID for paired restart sessions, if any.
+    #[serde(default)]
+    pub from_trace: Option<String>,
+    /// SHA-256 of the seed trace's `trace.json` at capture time, if any.
+    #[serde(default)]
+    pub from_trace_sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FinalState {
+    dir: String,
+    #[serde(default)]
+    files: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    finish: Option<Vec<Value>>,
 }
 
 /// A recorded input and its reference observation.
@@ -128,6 +160,58 @@ impl Trace {
     /// The profile and setup to apply before replaying commands.
     pub fn initial(&self) -> &Initial {
         &self.0.initial
+    }
+
+    /// Every shot filename referenced by the trace's recorded steps.
+    pub fn step_shots(&self) -> impl Iterator<Item = &str> {
+        self.0.steps.iter().filter_map(|step| step.shot.as_deref())
+    }
+
+    /// True when the trace carries non-synthetic Windows host and pinned 46.3 binary fingerprints.
+    pub fn is_real_capture(&self) -> bool {
+        let Some(reference) = self.0.reference.as_ref() else {
+            return false;
+        };
+        let Some(host) = self.0.host.as_ref() else {
+            return false;
+        };
+        let app = reference.get("app").and_then(Value::as_str).unwrap_or("");
+        let version = reference
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let commit = reference
+            .get("commit")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let os = host.get("os").and_then(Value::as_str).unwrap_or("");
+        let pkg = reference.get("package");
+        let pkg_file = pkg
+            .and_then(|value| value.get("file"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let pkg_rev = pkg
+            .and_then(|value| value.get("revision"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let pkg_sha = pkg
+            .and_then(|value| value.get("sha256"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let exe_sha = reference
+            .get("exe_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        app == "NeeView"
+            && version == "46.3"
+            && commit == PINNED_NEEVIEW_COMMIT
+            && os.to_ascii_lowercase().contains("windows")
+            && !looks_synthetic(os)
+            && !pkg_file.is_empty()
+            && !looks_synthetic(pkg_file)
+            && !looks_synthetic(pkg_rev)
+            && is_nonzero_sha256(pkg_sha)
+            && is_nonzero_sha256(exe_sha)
     }
 
     /// Decode every hashed shot in the trace directory.
@@ -269,4 +353,242 @@ pub(crate) fn decode_directory(dir: &Path, manifest_path: &Path) -> Result<usize
     let path = dir.join("decoded.json");
     fs::write(&path, output).map_err(at(&path))?;
     Ok(decoded.len())
+}
+
+/// Compare two command-layer capture directories for repeatability against the same manifest.
+///
+/// Compares fingerprints, setup, step observations, shot filenames, decoded pixel
+/// observations, and normalized `History.json` and `UserSetting.json` inside `initial/`
+/// and `final/` (checking their recorded SHA-256 digests when present). Ignores volatile
+/// `titles` polling, `History.json` `LastAccessTime`, `WindowPlacement`, raw PNG/backup
+/// hashes, and `from_trace_sha256`.
+///
+/// # Errors
+///
+/// Returns an error if either directory fails verification, uses a non-command layer,
+/// or differs on any deterministic observation.
+pub fn compare_run_directories(
+    dir_a: &Path,
+    dir_b: &Path,
+    manifest_path: &Path,
+) -> Result<usize, Error> {
+    let manifest = fs::read(manifest_path).map_err(at(manifest_path))?;
+    let trace_a = load_trace(dir_a, &manifest)?;
+    let trace_b = load_trace(dir_b, &manifest)?;
+    if trace_a.0.layer != "command" || trace_b.0.layer != "command" {
+        return Err(Error::Trace(format!(
+            "repeatability comparison requires command-layer traces (got {:?} and {:?})",
+            trace_a.0.layer, trace_b.0.layer
+        )));
+    }
+    compare_equal("id", &trace_a.0.id, &trace_b.0.id)?;
+    compare_opt_json("reference", &trace_a.0.reference, &trace_b.0.reference)?;
+    compare_opt_json("host", &trace_a.0.host, &trace_b.0.host)?;
+    compare_opt_json("capture", &trace_a.0.capture, &trace_b.0.capture)?;
+    compare_equal(
+        "fixtures.books",
+        &trace_a.0.fixtures.books,
+        &trace_b.0.fixtures.books,
+    )?;
+    compare_equal(
+        "initial.from_trace",
+        &trace_a.0.initial.from_trace,
+        &trace_b.0.initial.from_trace,
+    )?;
+    compare_json(
+        0,
+        "initial.setup",
+        &Value::Array(trace_a.0.initial.setup.clone()),
+        &Value::Array(trace_b.0.initial.setup.clone()),
+    )?;
+    compare_opt_vec("setup_log", &trace_a.0.setup_log, &trace_b.0.setup_log)?;
+
+    let final_a = trace_a
+        .0
+        .final_state
+        .as_ref()
+        .ok_or_else(|| Error::Trace("first trace is missing `final`".to_owned()))?;
+    let final_b = trace_b
+        .0
+        .final_state
+        .as_ref()
+        .ok_or_else(|| Error::Trace("second trace is missing `final`".to_owned()))?;
+    compare_opt_vec("final.finish", &final_a.finish, &final_b.finish)?;
+
+    let decoded_a = trace_a.decode_shots(dir_a)?;
+    let decoded_b = trace_b.decode_shots(dir_b)?;
+    if trace_a.0.steps.len() != trace_b.0.steps.len() {
+        return Err(Error::Trace(format!(
+            "step count differs: {} vs {}",
+            trace_a.0.steps.len(),
+            trace_b.0.steps.len()
+        )));
+    }
+    for (step_a, step_b) in trace_a.0.steps.iter().zip(&trace_b.0.steps) {
+        compare_json(step_a.n, "input", &step_a.input, &step_b.input)?;
+        compare_json(
+            step_a.n,
+            "",
+            &serde_json::to_value(&step_a.observed)?,
+            &serde_json::to_value(&step_b.observed)?,
+        )?;
+        if step_a.shot != step_b.shot {
+            return Err(Error::Mismatch {
+                step: step_a.n,
+                field: "shot".to_owned(),
+                expected: format!("{:?}", step_a.shot),
+                actual: format!("{:?}", step_b.shot),
+            });
+        }
+        if let Some(shot) = &step_a.shot {
+            let pages_a = serde_json::to_value(&decoded_a[shot])?;
+            let pages_b = serde_json::to_value(&decoded_b[shot])?;
+            compare_json(step_a.n, "visible", &pages_a, &pages_b)?;
+        }
+    }
+
+    fixtures::check_safe_relative(&trace_a.0.initial.dir, "initial.dir")?;
+    fixtures::check_safe_relative(&trace_b.0.initial.dir, "initial.dir")?;
+    fixtures::check_safe_relative(&final_a.dir, "final.dir")?;
+    fixtures::check_safe_relative(&final_b.dir, "final.dir")?;
+
+    compare_profile_dir(
+        "initial",
+        &dir_a.join(&trace_a.0.initial.dir),
+        trace_a.0.initial.files.as_ref(),
+        &dir_b.join(&trace_b.0.initial.dir),
+        trace_b.0.initial.files.as_ref(),
+    )?;
+    compare_profile_dir(
+        "final",
+        &dir_a.join(&final_a.dir),
+        final_a.files.as_ref(),
+        &dir_b.join(&final_b.dir),
+        final_b.files.as_ref(),
+    )?;
+    Ok(trace_a.0.steps.len())
+}
+
+fn load_trace(dir: &Path, manifest: &[u8]) -> Result<Trace, Error> {
+    let path = dir.join("trace.json");
+    let bytes = fs::read(&path).map_err(at(&path))?;
+    Trace::parse(&bytes, manifest)
+}
+
+fn looks_synthetic(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("synthetic") || lower.contains("mock")
+}
+
+fn is_nonzero_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && value.bytes().any(|byte| byte != b'0')
+}
+
+fn compare_equal<T: PartialEq + std::fmt::Debug>(field: &str, a: &T, b: &T) -> Result<(), Error> {
+    if a == b {
+        Ok(())
+    } else {
+        Err(Error::Trace(format!(
+            "repeatability mismatch at {field}: {a:?} vs {b:?}"
+        )))
+    }
+}
+
+fn compare_opt_json(field: &str, a: &Option<Value>, b: &Option<Value>) -> Result<(), Error> {
+    let (Some(a), Some(b)) = (a, b) else {
+        return Err(Error::Trace(format!(
+            "trace is missing required field `{field}` for repeatability comparison"
+        )));
+    };
+    compare_json(0, field, a, b)
+}
+
+fn compare_opt_vec(
+    field: &str,
+    a: &Option<Vec<Value>>,
+    b: &Option<Vec<Value>>,
+) -> Result<(), Error> {
+    let (Some(a), Some(b)) = (a, b) else {
+        return Err(Error::Trace(format!(
+            "trace is missing required field `{field}` for repeatability comparison"
+        )));
+    };
+    compare_json(0, field, &Value::Array(a.clone()), &Value::Array(b.clone()))
+}
+
+fn compare_json(step: usize, field: &str, a: &Value, b: &Value) -> Result<(), Error> {
+    compare(step, field, Some(a), Some(b))
+}
+
+fn compare_profile_dir(
+    label: &str,
+    dir_a: &Path,
+    files_a: Option<&BTreeMap<String, String>>,
+    dir_b: &Path,
+    files_b: Option<&BTreeMap<String, String>>,
+) -> Result<(), Error> {
+    for (file, required, normalizer) in [
+        (
+            "UserSetting.json",
+            true,
+            normalize_user_setting as fn(&mut Value),
+        ),
+        ("History.json", false, normalize_history as fn(&mut Value)),
+    ] {
+        let path_a = dir_a.join(file);
+        let path_b = dir_b.join(file);
+        match (path_a.is_file(), path_b.is_file()) {
+            (false, false) if !required => {}
+            (false, false) => {
+                return Err(Error::Trace(format!(
+                    "missing required profile file {label}/{file} in both traces"
+                )));
+            }
+            (true, true) => {
+                let bytes_a = fs::read(&path_a).map_err(at(&path_a))?;
+                let bytes_b = fs::read(&path_b).map_err(at(&path_b))?;
+                if let Some(expected) = files_a.and_then(|map| map.get(file)) {
+                    check_sha256(&format!("run 1 {label}/{file}"), expected, &bytes_a)?;
+                }
+                if let Some(expected) = files_b.and_then(|map| map.get(file)) {
+                    check_sha256(&format!("run 2 {label}/{file}"), expected, &bytes_b)?;
+                }
+                let mut a: Value = serde_json::from_slice(&bytes_a)?;
+                let mut b: Value = serde_json::from_slice(&bytes_b)?;
+                normalizer(&mut a);
+                normalizer(&mut b);
+                compare_json(0, &format!("{label}/{file}"), &a, &b)?;
+            }
+            (has_a, has_b) => {
+                return Err(Error::Trace(format!(
+                    "repeatability mismatch at {label}/{file}: present={has_a} vs present={has_b}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_history(doc: &mut Value) {
+    if let Some(items) = doc.get_mut("Items").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("LastAccessTime");
+            }
+        }
+    }
+}
+
+fn normalize_user_setting(doc: &mut Value) {
+    if let Some(config) = doc.get_mut("Config").and_then(Value::as_object_mut) {
+        for section in ["Window", "MainView"] {
+            if let Some(obj) = config.get_mut(section).and_then(Value::as_object_mut) {
+                obj.remove("WindowPlacement");
+            }
+        }
+    }
 }

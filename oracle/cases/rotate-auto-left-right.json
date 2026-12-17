@@ -1,0 +1,24 @@
+{
+  "id": "rotate-auto-left-right",
+  "title": "AutoRotate Left and Right under default FitToViewArea policy on landscape and portrait books",
+  "layer": "command",
+  "books": ["landscape-4.zip", "even-10.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "SinglePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\landscape-4.zip"] },
+    { "do": "command", "name": "ToggleIsAutoRotateLeft", "args": [true] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "ToggleIsAutoRotateRight", "args": [true] },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "ToggleIsAutoRotateRight", "args": [false] },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "ToggleIsAutoRotateLeft", "args": [true] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "ToggleIsAutoRotateRight", "args": [true] },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "ToggleIsAutoRotateRight", "args": [false] }
+  ]
+}

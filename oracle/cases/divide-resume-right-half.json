@@ -1,0 +1,13 @@
+{
+  "id": "divide-resume-right-half",
+  "title": "Single-page mode with divide on: restart from seed stopped on second half of page 5 and observe reopened half and History.json",
+  "layer": "command",
+  "books": ["wide-insert-12.zip"],
+  "initial_profile_from": "divide-resume-right-half-seed",
+  "setup": [],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\wide-insert-12.zip"] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "PrevPage" }
+  ]
+}

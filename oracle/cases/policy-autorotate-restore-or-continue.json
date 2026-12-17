@@ -1,0 +1,15 @@
+{
+  "id": "policy-autorotate-restore-or-continue",
+  "title": "Default BookSettingPolicy.AutoRotate (RestoreOrContinue): new book continues previous setting across restart, known book restores its own",
+  "layer": "command",
+  "books": ["even-10.zip", "odd-9.zip"],
+  "initial_profile_from": "policy-autorotate-restore-or-continue-seed",
+  "setup": [],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\odd-9.zip"] },
+    { "do": "command", "name": "ToggleIsAutoRotateRight", "args": [true] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\odd-9.zip"] }
+  ]
+}

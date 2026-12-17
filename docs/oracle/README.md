@@ -80,8 +80,10 @@ settings, exported files, screenshots where pixels matter"), tracked in #19 and 
    `PackageType` and `Revision` in every trace.
 6. **Tools.** `C:\oracle\tools\AutoHotkey64.exe` (AutoHotkey v2, exact version and SHA-256
    recorded) for the raw-input layer. Windows PowerShell 5.1 is enough for the host script.
-7. **Repository content.** Copy `oracle/capture/`, `oracle/cases/` and the generated fixtures
-   (section 3) to `C:\oracle\capture`, `C:\oracle\cases`, `C:\oracle\fixtures`.
+7. **Repository content.** Copy `oracle/capture/` and `oracle/cases/` to `C:\oracle\capture`
+   and `C:\oracle\cases`. Generate the synthetic fixtures directly on the Windows target volume
+   (`C:\oracle\fixtures`, section 3) rather than copying a Linux-generated `folder/` tree onto
+   NTFS, and verify them with `xtask oracle-verify-fixtures` before recording.
 8. **Network.** Remove the virtual network adapter after provisioning. NeeView's update check and
    any telemetry of the guest never run.
 9. **Snapshot.** Shut down and take the snapshot `oracle-46.3-clean`. Revert to it before every
@@ -93,17 +95,29 @@ settings, exported files, screenshots where pixels matter"), tracked in #19 and 
 
 ## 3. Synthetic books
 
-Generate the books from a clean Leafturn checkout on the host or in Windows PowerShell:
+Generate the books directly on the target capture volume (Windows PowerShell in the guest or a
+volume with matching case sensitivity):
 
 ```text
 cargo run --locked -p xtask -- oracle-fixtures
+cargo run --locked -p xtask -- oracle-verify-fixtures fixtures/oracle
 ```
 
 This creates `fixtures/oracle/`. An optional positional path selects a new output directory.
 Keep the generated `manifest.json` byte for byte with the books. The manifest records the
 Leafturn commit and the folder form reflects the filesystem's case sensitivity. To regenerate
-the same manifest, use the recorded commit and the same filesystem case sensitivity. Copy the
-whole generated directory to `C:\oracle\fixtures` for capture. All images are redistributable.
+the same manifest, use the recorded commit and the same filesystem case sensitivity. All images
+are redistributable.
+
+**Case-insensitive transfer hazard (`sort-corpus-16`).** On a case-sensitive Linux filesystem,
+`folder/sort-corpus-16/` contains both `a1.png` and `A1.png` with different image bytes and
+`manifest.json` records `omitted: []` with a 16-file `tree_sha256`. Copying that folder straight
+onto case-insensitive Windows NTFS collapses `A1.png` onto `a1.png`, leaving 15 files whose
+bytes disagree with the Linux manifest. Generating directly on NTFS omits `A1.png` cleanly and
+records the matching 15-file `tree_sha256` and `omitted: ["A1.png"]` while both entries remain in
+`zip/sort-corpus-16.zip`. Always build fixtures on the target volume or run
+`xtask oracle-verify-fixtures` on the destination; `Invoke-OracleRun.ps1` also verifies every
+referenced ZIP `sha256` and folder `tree_sha256` before launching NeeView.
 
 ### 3.1 Page images
 
@@ -287,6 +301,7 @@ resolves to exactly `oracle/traces/<trace-id>/trace.json`.
 ```text
 oracle/traces/<trace-id>/
   trace.json          metadata, steps, observations, hashes
+  manifest.json       exact fixture manifest used during capture
   initial/            profile directory as launched (UserSetting.json, History.json, …)
   final/              profile directory after the run
   backup.nvzip        ExportBackup output of the final state
@@ -401,17 +416,44 @@ Field rules:
   first capture shows they agree with the pixels.
 - Paths are stored with `{fixtures}`, `{profile}` and `{out}` placeholders. `initial/` and
   `final/` files are raw and still contain machine paths; see redaction in section 9.
+- Paired restart captures also record `initial.from_trace` (the seed trace ID) and
+  `initial.from_trace_sha256` (the SHA-256 of the seed's `trace.json`); non-paired traces omit
+  both fields.
 
 A **case file** (`oracle/cases/<trace-id>.json`) is the authored input: `id`, `title`, `layer`,
-`books`, optional `initial_profile`, `setup` and `steps`. Step kinds: `command` (`name`, `args`,
+`books` (`"<name>.zip"` or `"folder/<name>"`), optional `initial_profile` (static profile folder)
+or `initial_profile_from` (paired restart seed trace ID whose verified `final/` profile becomes
+this run's `initial/` profile), `setup` and `steps`. Step kinds: `command` (`name`, `args`,
 `patch`), `config` (`path`, `value` on `nv.Config`), `book_config` (`key`, `value` on
-`nv.Book.Config`), `window`, `sleep`. `oracle/cases/divide-reverse-mid-page-rtl.json` is the
-worked example. Parity-defining defaults are never changed in the common setup: a case that
-needs two-page mode sets it explicitly, so the trace shows it.
+`nv.Book.Config`), `window`, `sleep` (any step may set optional `settle_ms`). `oracle/cases/divide-reverse-mid-page-rtl.json`
+is the worked example. Parity-defining defaults are never changed in the common setup: a case
+that needs two-page mode sets it explicitly, so the trace shows it.
+
+**Paired restart sessions.** Cases that test persistence across an application restart
+(`divide-resume-right-half`, `policy-autorotate-restore-or-continue`,
+`policy-page-mode-restore-or-default`, `policy-page-reset-last`, `policy-page-default`,
+`history-wide-flag-roundtrip`) pair a `*-seed.json` case with the main case declaring
+`"initial_profile_from": "<id>-seed"`. Run the seed case first with the same `-Fixtures` path,
+then run the main case (optionally passing `-SeedTraceDir` if the seed trace lives outside
+`-OutRoot`). `Invoke-OracleRun.ps1` verifies the seed trace's schema, manifest/executable hashes,
+and `final/` file digests before copying `final/` verbatim into the main run's `initial/`,
+making the main trace self-contained for replay. Note on flush timing: `SaveSetting` and
+`ExportBackup` in `common-setup.json` run before `CloseApplication`, whereas NeeView flushes the
+currently open book's final `BookMemento` to `History.json` inside `App.Terminate()` on exit
+(`NeeView/App.xaml.cs:524,538`); `final/History.json` therefore carries the authoritative post-exit
+state (copied by paired restarts), while `backup.nvzip` reflects the state saved prior to exit.
+
+**Upstream `SetSortModeEntry` gate.** In NeeView 46.3, only `PlaylistArchive` receives
+`PageSortModeClass.WithEntry`; both `ZipArchive` and `FolderArchive` receive
+`PageSortModeClass.Normal` (`NeeView/Book/BookSourceFactory.cs:45-51`), so `SetSortModeEntry`
+returns `executed: false` on ZIP and folder books. `sort-natural-corpus` and `sort-jp-names`
+record that command refusal explicitly and then set `book_config` `SortMode = "Entry"` to
+observe archive entry order.
 
 ## 7. Capture scripts
 
-All under `oracle/capture/`, all untested:
+All under `oracle/capture/` (verified offline with simulated inputs; still awaiting their first
+Windows VM run against NeeView 46.3):
 
 | File | Role |
 | --- | --- |
@@ -434,19 +476,26 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\oracle\capture\Invoke
 ```
 
 After the smoke case, rerun the command with `-Case C:\oracle\cases\divide-reverse-mid-page-rtl.json`.
-Copy each output directory and the original `manifest.json` to the Leafturn host. Decode each
-capture from the repository checkout:
+`Invoke-OracleRun.ps1` copies `manifest.json` into each trace output directory. Copy each output
+directory to the Leafturn host and decode each capture from the repository checkout:
 
 ```text
-cargo run --locked -p xtask -- oracle-decode <trace-directory> <path-to-manifest.json>
+cargo run --locked -p xtask -- oracle-decode <trace-directory> <trace-directory>/manifest.json
+cargo run --locked -p xtask -- oracle-compare <run-1-dir> <run-2-dir> <run-1-dir>/manifest.json
+cargo run --locked -p xtask -- oracle-check
 ```
 
 The decoder verifies the manifest fingerprint and every PNG hash in `trace.json` before writing
 `decoded.json`. It emits an array of visible pages per shot in physical screen order, with fields
-`page_id`, `half`, `rotation` and `mirrored`. Keep `trace.json`, `decoded.json`, `shots/`, `initial/`,
-`final/`, `backup.nvzip` and the matching manifest for replay. A failed capture keeps any
-`observations.jsonl` it wrote. Preserve it with the work and output directories while diagnosing,
-then use fresh roots or revert the VM before retrying.
+`page_id`, `half`, `rotation` and `mirrored`. `oracle-compare` checks two consecutive command-layer
+runs for repeatability across fingerprints, step observations, shot filenames, decoded pixels, and
+normalized `History.json` and `UserSetting.json` inside `initial/` and `final/` (ignoring volatile
+`titles` polling, `LastAccessTime`, and `WindowPlacement`).
+`oracle-check` validates every authored case against the generated NeeView 46.3 schema, verifies
+no synthetic or incomplete trace sits under `oracle/traces/`, confirms no ledger row cites an
+uncaptured `replay:<trace-id>`, and prints the deterministic catalog fingerprint. Keep `trace.json`,
+`manifest.json`, `decoded.json`, `shots/`, `initial/`, `final/` and `backup.nvzip` for replay. A failed capture keeps any `observations.jsonl` it wrote. Preserve it with the work and
+output directories while diagnosing, then use fresh roots or revert the VM before retrying.
 
 **First session checklist** (resolves the assumptions in section 1 before any trace is kept):
 
@@ -476,15 +525,15 @@ single-page mode.
 | `divide-forward-rtl` | `wide-insert-12` | 1P with divide: half order on a wide page, right-to-left |
 | `divide-forward-ltr` | `wide-insert-12` | the same, left-to-right |
 | `divide-reverse-mid-page-rtl` | `wide-insert-12` | which half shows after reversing direction on the first and on the second half |
-| `divide-jump-into-wide` | `wide-insert-12` | `JumpPage`, `FirstPage`, `LastPage` landing on a wide page: which half |
-| `divide-resume-right-half` | `wide-insert-12` | stop on the second half, close, restart with the `final/` profile as `initial_profile`, reopen: half shown, and what `History.json` stored |
+| `divide-jump-into-wide` | `wide-insert-12`, `wide-first-last-6` | `JumpPage`, `FirstPage`, `LastPage` landing on a wide page: which half |
+| `divide-resume-right-half` | `wide-insert-12` | stop on the second half (`divide-resume-right-half-seed`), close, restart with `initial_profile_from`, reopen: half shown, and what `History.json` stored |
 | `rotate-manual` | `even-10` | `ViewRotateLeft` and `ViewRotateRight` steps (default angle parameter), decoded rotation, whether it survives a page turn (`View.IsKeepAngle` default) |
-| `rotate-auto-left-right` | `landscape-4` | `AutoRotate` `Left` and `Right`: decoded rotation of landscape and portrait pages |
+| `rotate-auto-left-right` | `landscape-4`, `even-10` | `AutoRotate` `Left` and `Right`: decoded rotation of landscape and portrait pages |
 | `rotate-auto-forced` | `landscape-4`, `even-10` | `ForcedLeft` and `ForcedRight` ignore content orientation |
 | `policy-autorotate-restore-or-continue` | `even-10`, `odd-9` | default policy: set auto-rotate in book A, open new book B (continues), reopen A after changing it in B (restores) |
 | `policy-effect-profile-continue` | `even-10`, `odd-9` | `EffectProfileId` default `Continue`: the value follows the reader into a book that has history |
 | `policy-page-mode-restore-or-default` | `even-10`, `odd-9` | a field under `RestoreOrDefault`: new book gets `BookSettingDefault`, known book gets its own |
-| `policy-page-reset-last` | `even-10` | `BookSettingPolicy.Page = RestoreOrDefaultReset`: leave on the last page, reopen at the first; in 2P the last-but-one page also resets (`NeeView/Book/Book.cs:183-188`) |
+| `policy-page-reset-last` | `even-10` (ZIP + folder) | `BookSettingPolicy.Page = RestoreOrDefaultReset`: leave on the last page, reopen at the first; in 2P the last-but-one page also resets (`NeeView/Book/Book.cs:183-188`) |
 | `policy-page-default` | `even-10` | `Page = Default`: reopen always starts at the first page |
 | `history-wide-flag-roundtrip` | `wide-insert-12` | turn `IsSupportedWidePage` off for a book, exit, restart, reopen. `ToPropertiesString` omits the `IsWide` label when false and `ParseWithProperties` starts from `true` and only ever sets `true` (`NeeView/Book/BookMemento.cs:47`, `:137-140`, `:244-246`), so the source predicts the flag comes back **on**. The trace confirms or refutes that and records the stored `Props` |
 | `history-order-on-disk` | three books | open A, B, C, exit: order of `Items` in `History.json` (the source saves newest first) |
@@ -570,10 +619,13 @@ target version, in one reviewed change that lists every behavioural difference.
 
 ## 10. Blockers and open questions
 
-**Blockers (nothing here could be run):**
+**Blockers (real Windows capture still pending):**
 
-- No Windows VM, no NeeView 46.3 binary: zero traces exist. The spike F criterion "reference
-  traces captured" is **not met**; this document and the scripts are the preparation.
+- No Windows VM, no NeeView 46.3 binary: 0/25 real Windows traces exist under `oracle/traces/`
+  (all 25 Issue #19 cases plus 6 paired restart seed cases are authored under `oracle/cases/` and
+  offline-verified by `xtask oracle-check` and `oracle/tests/Invoke-OracleRun.Tests.ps1`). The
+  spike F criterion "reference traces captured" is **not met**; Issue #19 remains open until two
+  matching Windows runs per case are committed.
 - No real 46.3 backup was available for the "one real backup imported" criterion.
 
 **Open questions the first session must answer** (record the answers here):

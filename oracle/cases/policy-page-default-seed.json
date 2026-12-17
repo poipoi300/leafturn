@@ -1,0 +1,15 @@
+{
+  "id": "policy-page-default-seed",
+  "title": "Paired seed session for policy-page-default: save a mid-book page and two-page mode in History.json",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "SinglePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "SetPageModeTwo" },
+    { "do": "command", "name": "JumpPage", "args": [5] }
+  ]
+}
