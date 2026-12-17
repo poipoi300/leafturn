@@ -37,6 +37,8 @@ use std::{
 };
 
 use crc32fast::Hasher;
+#[cfg(unix)]
+use libc::O_NOFOLLOW;
 use lt_source::{ByteSource, FileSource, read_exact_at};
 
 use crate::{
@@ -59,52 +61,6 @@ pub const MAX_VERIFY_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum allowed deflate expansion ratio once inflated output exceeds 1 MiB.
 pub const MAX_VERIFY_EXPANSION_RATIO: u64 = 100;
 const VERIFY_RATIO_MIN_BYTES: u64 = 1024 * 1024;
-
-#[cfg(unix)]
-const O_NOFOLLOW: i32 = {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "s390x",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64",
-        )
-    ))]
-    {
-        0x20000
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-        )
-    ))]
-    {
-        0x8000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    {
-        0x0100
-    }
-};
 
 static STAGE_SERIAL: AtomicU64 = AtomicU64::new(1);
 
