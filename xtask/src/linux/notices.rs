@@ -35,6 +35,11 @@ pub enum NoticeError {
 
 /// Runs `cargo metadata` for the Linux target in the workspace at `root`.
 pub fn metadata(root: &Path) -> Result<Value, NoticeError> {
+    metadata_for(root, TARGET)
+}
+
+/// Runs `cargo metadata` for the release target.
+pub(crate) fn metadata_for(root: &Path, target: &str) -> Result<Value, NoticeError> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = std::process::Command::new(cargo)
         .current_dir(root)
@@ -44,7 +49,7 @@ pub fn metadata(root: &Path) -> Result<Value, NoticeError> {
             "--format-version",
             "1",
             "--filter-platform",
-            TARGET,
+            target,
         ])
         .output()
         .map_err(|error| NoticeError::Metadata(error.to_string()))?;

@@ -2,16 +2,27 @@
 
 use std::fmt::Write as _;
 
-use super::catalog;
+use super::{AssociationKind, DocumentType, catalog};
 
 /// Workspace-relative path of the generated bundle property list.
 pub const INFO_PLIST_PATH: &str = "packaging/macos/Info.plist";
+
+/// Main executable name in the bundle's `Contents/MacOS` directory.
+pub const BUNDLE_EXECUTABLE: &str = "lt-app";
+
+fn document_types() -> impl Iterator<Item = &'static DocumentType> {
+    // The macOS reader has the built-in ZIP provider but no native workers (#175).
+    catalog().iter().filter(|document| {
+        document.kind != AssociationKind::Archive || matches!(document.id, "zip" | "cbz")
+    })
+}
 
 /// Render the bundle property list, including the catalog's document and UTI
 /// declarations. Leafturn registers as a secondary viewer for each type.
 pub fn info_plist_xml() -> String {
     let id = crate::APP_ID;
     let version = env!("CARGO_PKG_VERSION");
+    let executable = BUNDLE_EXECUTABLE;
     let mut xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -25,7 +36,7 @@ pub fn info_plist_xml() -> String {
   <key>CFBundleName</key>
   <string>Leafturn</string>
   <key>CFBundleExecutable</key>
-  <string>lt-app</string>
+  <string>{executable}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -40,7 +51,7 @@ pub fn info_plist_xml() -> String {
   <array>
 "#
     );
-    for document in catalog() {
+    for document in document_types() {
         xml.push_str("    <dict>\n");
         string(&mut xml, "      ", "CFBundleTypeName", document.description);
         string(&mut xml, "      ", "CFBundleTypeRole", "Viewer");
@@ -54,7 +65,7 @@ pub fn info_plist_xml() -> String {
         xml.push_str("    </dict>\n");
     }
     xml.push_str("  </array>\n  <key>UTImportedTypeDeclarations</key>\n  <array>\n");
-    for document in catalog() {
+    for document in document_types() {
         let Some(parent) = document.macos.imported_conformance else {
             continue;
         };
@@ -136,11 +147,11 @@ mod tests {
         assert!(!info_plist_matches(&xml.replacen("Alternate", "Owner", 1)));
         assert_eq!(
             xml.matches("<string>Alternate</string>").count(),
-            catalog().len()
+            document_types().count()
         );
         assert_eq!(
             xml.matches("<string>Viewer</string>").count(),
-            catalog().len()
+            document_types().count()
         );
         assert!(xml.contains("<key>CFBundleInfoDictionaryVersion</key>"));
         assert!(xml.contains("<key>CFBundleShortVersionString</key>"));
