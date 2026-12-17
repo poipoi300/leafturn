@@ -49,6 +49,8 @@ mod palette;
 mod quarantine_tests;
 mod quick_open;
 #[cfg(test)]
+mod reading_mvp_tests;
+#[cfg(test)]
 mod rebind_tests;
 #[cfg(test)]
 mod remote_resume_tests;
