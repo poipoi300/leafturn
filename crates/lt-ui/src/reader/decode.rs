@@ -571,6 +571,11 @@ impl TileClient {
         output
     }
 
+    /// The decoded bytes every lease of the service shares, tiles included.
+    pub(crate) const fn decoded_bytes(&self) -> u64 {
+        self.service.limits.decoded
+    }
+
     pub(crate) fn cancel_tile(&self, key: TileKey) {
         let _ = self.service.inbox.try_send(Message::CancelTile {
             owner: self.owner,

@@ -2921,10 +2921,13 @@ tests = [
     "test:lt-ui::page_list_outline_lists_bookmarks_jumps_to_pages_and_ignores_unlinked_headers",
     "test:lt-app::pdf_book_zoom_tiles_edge_clamping_worker_gone_retry_and_thumbnails_work",
     "test:lt-app::pdf_book_opens_in_reader_with_navigation_zoom_tiles_outline_and_settings",
+    "test:lt-ui::rotated_document_composites_from_display_resolution_tiles",
+    "test:lt-ui::nearest_neighbour_document_composites_from_display_resolution_tiles",
+    "test:lt-ui::effected_document_composites_from_display_resolution_tiles",
 ]
 input_accepted = true
 behaviour_matches = false
-note = "PDF books open through the confined native worker (lt-pdf-worker, pdfium-render with hayro fallback) with page navigation, zoom-responsive crisp tile re-rendering, reading memory resume, private thumbnails and outline entries in the page list. Linux native worker confinement is proven by providers/conformance; macOS/Windows worker sandboxes and nested PDFs inside folders or archives remain pending."
+note = "PDF books open through the confined native worker (lt-pdf-worker, pdfium-render with hayro fallback) with page navigation, zoom-responsive crisp tile re-rendering (rotated, effected and nearest-neighbour views included), reading memory resume, private thumbnails and outline entries in the page list. Linux native worker confinement is proven by providers/conformance; macOS/Windows worker sandboxes and nested PDFs inside folders or archives remain pending."
 
 [[rules]]
 ids = ["cfg.Archive.Pdf.IsEnabled"]

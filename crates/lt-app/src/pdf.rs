@@ -1696,6 +1696,33 @@ mod tests {
             "zooming a PDF page in the reader must request high-DPI View tiles, saw max edge {max_zoom_edge}"
         );
 
+        // A rotated view is composited on the CPU. Zoomed further, it asks the
+        // worker for View tiles at the finer displayed size once it rests.
+        views.lock().unwrap().clear();
+        app.simulate_keystrokes(window.into(), "] = = = =");
+        let rotated_edge = |views: &Mutex<Vec<PageView>>| {
+            views
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|view| view.edge)
+                .max()
+                .unwrap_or(0)
+        };
+        // The worker renders on its own threads, in real time.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while rotated_edge(&views) <= max_zoom_edge && std::time::Instant::now() < deadline {
+            app.executor()
+                .advance_clock(std::time::Duration::from_millis(50));
+            draw(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let rotated_edge = rotated_edge(&views);
+        assert!(
+            rotated_edge > max_zoom_edge,
+            "a rotated zoomed PDF page must request View tiles at its displayed size, saw max edge {rotated_edge} after {max_zoom_edge}"
+        );
+
         // Page navigation advances to 002.png (US Letter 612x792: >3 MiB preview + 1 MiB seed tile).
         app.simulate_keystrokes(window.into(), "pagedown");
         draw(&mut app);

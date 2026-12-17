@@ -3359,6 +3359,9 @@ impl Render for ReaderView {
         let effects = self.effects.chain();
         self.output = None;
         let mut drawn = [false; 2];
+        // Document pages the compositor samples from tiles their worker
+        // renders, which keep their tile jobs running.
+        let mut composited_from_tiles = [false; 2];
         let policy = StretchPolicy {
             mode,
             ..self.sizing.preferences.policy
@@ -3464,6 +3467,7 @@ impl Render for ReaderView {
                 let mut original_size = self.transforms.manual;
                 original_size.recenter();
                 let output_map = original_size.map(Point::new(0.0, 0.0), automatic);
+                let mut layer_models = Vec::new();
                 for (slot, geometry, fitted) in [(0, left, Some(left_fit)), (1, right, right_fit)] {
                     if let (Some(page), Some(geometry), Some(mut fitted)) =
                         (self.visible_page(slot), geometry, fitted)
@@ -3535,15 +3539,30 @@ impl Render for ReaderView {
                             ));
                         }
                         layers.push(layer);
+                        layer_models.push((slot, page.model.clone()));
                     }
                 }
                 let effects = (!effects.is_empty()).then(|| compositor::Effects {
                     chain: effects,
                     device: window.scale_factor(),
                 });
-                let scene =
+                let mut scene =
                     compositor::Scene::new(layers, canvas, self.transforms.filter, effects.clone());
-                if let Some(scene) = scene.as_ref().filter(|_| composited) {
+                if let Some(scene) = scene.as_mut().filter(|_| composited) {
+                    // Document pages composite from tiles rendered at the
+                    // size they are shown, asked for once the view rests.
+                    let at_rest = self.transforms.compositor.at_rest(scene);
+                    let window_id = window.window_handle().window_id().as_u64();
+                    let (extent, filter) = (scene.extent(), scene.filter());
+                    for (index, (slot, model)) in layer_models.iter().enumerate() {
+                        let layer = scene.layers()[index].clone();
+                        composited_from_tiles[*slot] =
+                            lt_raster::viewport::renders_at_any_size(layer.source.as_ref());
+                        let source = model.update(cx, |model, cx| {
+                            model.composite_source(window_id, &layer, extent, filter, at_rest, cx)
+                        });
+                        scene.refine(index, source);
+                    }
                     self.transforms
                         .compositor
                         .request(scene.clone(), window, cx);
@@ -3607,14 +3626,18 @@ impl Render for ReaderView {
             );
         }
         if self.scheduled {
-            for (page, drawn) in self.visible.iter().zip(drawn) {
+            for ((page, drawn), from_tiles) in
+                self.visible.iter().zip(drawn).zip(composited_from_tiles)
+            {
                 let Some(page) = page else { continue };
-                if drawn {
+                if drawn || from_tiles {
                     if !self.loading {
                         page.model.update(cx, |model, _| model.resume_tiles());
                     }
                 } else {
                     page.model.update(cx, |model, _| model.pause_tiles());
+                }
+                if !drawn {
                     page.atlas.borrow_mut().release(window);
                 }
             }
@@ -3847,6 +3870,8 @@ fn plugin_banner(
         .child(message)
 }
 
+#[cfg(test)]
+mod composite_tiles_tests;
 #[cfg(test)]
 mod drag_action_tests;
 #[cfg(test)]

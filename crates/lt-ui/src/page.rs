@@ -183,6 +183,21 @@ pub struct PageModel {
     /// Finished sprite jobs, kept only while a caller records them.
     timings: Option<Vec<SpriteTiming>>,
     scheduled: Option<ScheduledTiles>,
+    /// Each window's composite of this page, while the CPU compositor
+    /// draws it there.
+    composite: HashMap<u64, Composite>,
+}
+
+/// What the CPU compositor asked a document page for in one window, and the
+/// snapshot of those tiles it samples.
+#[derive(Default)]
+struct Composite {
+    /// The tiles of the last view at rest, most central first.
+    wanted: Vec<TileKey>,
+    /// The level the budget last held the view at, coarser than it asked.
+    held: Option<u8>,
+    /// The rendered wanted tiles the snapshot holds, and the snapshot.
+    snapshot: Option<(Vec<TileKey>, Arc<dyn SpriteSource>)>,
 }
 
 impl PageModel {
@@ -201,6 +216,7 @@ impl PageModel {
             demand: HashMap::new(),
             timings: None,
             scheduled: None,
+            composite: HashMap::new(),
         }
     }
 
@@ -249,6 +265,7 @@ impl PageModel {
         scheduled.held = keep_sprites;
         scheduled.revision += 1;
         scheduled.client.cancel();
+        self.composite.clear();
         self.demand.clear();
         self.in_flight.clear();
         self.cancelled.clear();
@@ -322,7 +339,14 @@ impl PageModel {
     }
 
     /// Replaces one window's wanted tiles, most urgent first, and starts jobs.
+    /// The page is drawn from its own sprites again, so the compositor's
+    /// snapshot goes.
     pub fn set_demand(&mut self, window: u64, wanted: Vec<TileKey>, cx: &mut Context<Self>) {
+        self.composite.remove(&window);
+        self.demand(window, wanted, cx);
+    }
+
+    fn demand(&mut self, window: u64, wanted: Vec<TileKey>, cx: &mut Context<Self>) {
         self.demand.insert(window, wanted);
         self.cancel_unwanted();
         self.schedule(cx);
@@ -330,8 +354,91 @@ impl PageModel {
 
     /// Forgets a window's demand.
     pub fn release_window(&mut self, window: u64) {
+        self.composite.remove(&window);
         self.demand.remove(&window);
         self.cancel_unwanted();
+    }
+
+    /// The source the CPU compositor samples `layer` of this page from in
+    /// `extent`. A document page's finer tiles come from its worker: once
+    /// the view is `at_rest`, the tiles it shows at the displayed resolution
+    /// become this window's demand, through the same scheduler, deadlines
+    /// and byte credits as the tiles the atlas draws. The source returned
+    /// holds those already rendered, so the composite sharpens as they
+    /// arrive. A bitmap page is returned as it is.
+    pub(crate) fn composite_source(
+        &mut self,
+        window: u64,
+        layer: &lt_raster::viewport::Layer,
+        extent: Rect,
+        filter: lt_raster::compose::Filter,
+        at_rest: bool,
+        cx: &mut Context<Self>,
+    ) -> Arc<dyn SpriteSource> {
+        if !lt_raster::viewport::renders_at_any_size(self.source.as_ref()) {
+            return self.source.clone();
+        }
+        let mut composite = self.composite.remove(&window).unwrap_or_default();
+        // The page's own source says which tiles need the worker, whether
+        // they are rendered yet or not.
+        let layer = lt_raster::viewport::Layer {
+            source: self.source.clone(),
+            ..layer.clone()
+        };
+        if at_rest
+            && let Some(tiles) = lt_raster::viewport::document_tiles(
+                &layer,
+                extent,
+                filter,
+                self.composite_budget(),
+                composite.held,
+            )
+        {
+            composite.held = tiles.held;
+            composite.wanted = tiles.tiles;
+        }
+        // Until the view rests, the window asks for no more than its last
+        // view at rest did: the atlas's tiles for the page before it turned,
+        // or a moving view's, would not be shown.
+        self.touch(composite.wanted.iter().copied());
+        self.demand(window, composite.wanted.clone(), cx);
+        let rendered: Vec<_> = composite
+            .wanted
+            .iter()
+            .copied()
+            .filter(|key| self.sprites.contains_key(key))
+            .collect();
+        let source = if rendered.is_empty() {
+            composite.snapshot = None;
+            self.source.clone()
+        } else if let Some((keys, snapshot)) = &composite.snapshot
+            && *keys == rendered
+        {
+            snapshot.clone()
+        } else {
+            let snapshot: Arc<dyn SpriteSource> = Arc::new(CompositeSprites {
+                source: self.source.clone(),
+                tiles: rendered
+                    .iter()
+                    .map(|key| (*key, self.sprites[key].clone()))
+                    .collect(),
+            });
+            composite.snapshot = Some((rendered, snapshot.clone()));
+            snapshot
+        };
+        self.composite.insert(window, composite);
+        source
+    }
+
+    /// The bytes one view's composite tiles may take. Half the page's cache,
+    /// so tiles arriving one by one evict older ones rather than each other,
+    /// and half the decode pool the tiles' leases and the pages share.
+    fn composite_budget(&self) -> u64 {
+        let pool = self
+            .scheduled
+            .as_ref()
+            .map_or(u64::MAX, |tiles| tiles.client.decoded_bytes());
+        self.settings.cpu_bytes.min(pool) / 2
     }
 
     fn cancel_unwanted(&mut self) {
@@ -499,6 +606,49 @@ pub fn render_image(sprite: lt_raster::image::Bgra8Image) -> RenderImage {
 
 fn image_bytes(image: &RenderImage) -> u64 {
     image.as_bytes(0).expect("sprites have one frame").len() as u64
+}
+
+/// A document page as the CPU compositor samples it: the worker-rendered
+/// tiles the page held when the snapshot was taken, and the page's own
+/// source for everything else. It holds those sprites, and their leases,
+/// until the compositor lets the scene go. Tiles are only read here; jobs
+/// go to the page's own source.
+struct CompositeSprites {
+    source: Arc<dyn SpriteSource>,
+    tiles: HashMap<TileKey, RenderSprite>,
+}
+
+impl SpriteSource for CompositeSprites {
+    fn pyramid(&self) -> &lt_core::pyramid::Pyramid {
+        self.source.pyramid()
+    }
+
+    fn layout_size(&self) -> Option<(u32, u32)> {
+        self.source.layout_size()
+    }
+
+    fn sprite(&self, key: TileKey) -> lt_raster::image::Bgra8Image {
+        self.tiles.get(&key).map_or_else(
+            || self.source.sprite(key),
+            |sprite| {
+                let edge = self.pyramid().grid().sprite_edge();
+                let bytes = sprite.image.as_bytes(0).expect("sprites have one frame");
+                lt_raster::image::Bgra8Image::from_raw(edge, edge, bytes.to_vec())
+            },
+        )
+    }
+
+    fn uses_bitmap_preview(&self) -> bool {
+        self.source.uses_bitmap_preview()
+    }
+
+    fn tile_read(&self, key: TileKey) -> Option<lt_raster::source::TileRead> {
+        if self.tiles.contains_key(&key) {
+            None
+        } else {
+            self.source.tile_read(key)
+        }
+    }
 }
 
 /// The process's atlas budget, shared by every window and page: the tracked
