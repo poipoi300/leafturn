@@ -652,4 +652,190 @@ mod tests {
             window.draw();
         }
     }
+
+    #[test]
+    fn scheduled_loader_preserves_animation_and_vector_handles_through_decode_service() {
+        use std::path::PathBuf;
+
+        use lt_core::locator::{FileStamp, RootLocator};
+        use lt_sched::still::{Bytes, Device, Limits, Work};
+
+        use crate::reader::decode::{
+            DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint, Quality, ScheduledBook,
+        };
+        use crate::reader::vector::PageVector;
+
+        struct StubVector;
+        impl PageVector for StubVector {
+            fn intrinsic_size(&self) -> (u32, u32) {
+                (64, 64)
+            }
+            fn render(
+                &self,
+                edge: u32,
+                _allowance: u64,
+                _cancelled: &Arc<AtomicBool>,
+            ) -> Result<Arc<dyn lt_raster::source::SpriteSource>, String> {
+                Ok(Arc::new(TestCard::new(
+                    Pyramid::new(edge, edge, TileGrid::DEFAULT),
+                    Pattern::Scene,
+                    Duration::ZERO,
+                )))
+            }
+        }
+
+        struct StubBook {
+            anim: Arc<FakeAnimation>,
+        }
+
+        impl ScheduledBook for StubBook {
+            fn finish_listing(
+                &mut self,
+                _anchor: usize,
+            ) -> Result<Option<(std::num::NonZeroUsize, usize)>, String> {
+                Ok(None)
+            }
+
+            fn job(
+                &self,
+                index: usize,
+                quality: Quality,
+                _detail: Option<DetailHint>,
+                _urgency: DecodeUrgency,
+                _limits: Limits,
+            ) -> Result<DecodeJob, String> {
+                let anim = (index == 0).then(|| Arc::clone(&self.anim) as _);
+                let vector = (index == 1).then(|| Arc::new(StubVector) as Arc<dyn PageVector>);
+                Ok(DecodeJob {
+                    guard: None,
+                    key: DecodeKey {
+                        source: RootLocator {
+                            path: PathBuf::from(format!("/stub/{index}")),
+                            stamp: FileStamp {
+                                id: None,
+                                links: None,
+                                size: 1,
+                                modified: None,
+                                changed: None,
+                            },
+                        },
+                        member: None,
+                        provider: Arc::from("stub"),
+                        name: Arc::from(format!("page-{index}")),
+                        quality,
+                    },
+                    work: Work {
+                        device: Device::Local(0),
+                        service: 0,
+                        cpu: 1,
+                        bytes: Bytes {
+                            input: 1024,
+                            scratch: 1024,
+                            output: 2 << 20,
+                        },
+                        data: Arc::new(move |_| {
+                            Ok(DecodeOutput {
+                                page: LoadedPage {
+                                    pixel_aspect: 1.0,
+                                    name: format!("page-{index}"),
+                                    sprites: Arc::new(TestCard::new(
+                                        Pyramid::new(64, 64, TileGrid::DEFAULT),
+                                        Pattern::Scene,
+                                        Duration::ZERO,
+                                    )),
+                                    animation: anim.clone(),
+                                    vector: vector.clone(),
+                                },
+                                bytes: 64 * 64 * 4,
+                                display_size: (64.0, 64.0),
+                                detail: None,
+                            })
+                        }),
+                    },
+                })
+            }
+        }
+
+        let colors = vec![[0, 0, 255, 255], [0, 255, 0, 255]];
+        let FakeFixture { source: fake, .. } = fake_animation(
+            Container::Gif,
+            64,
+            64,
+            colors.clone(),
+            PlayCount::Forever,
+            1024,
+        );
+        let mut app = TestApp::new();
+        app.update(|cx| cx.set_reduce_motion(false));
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::with_scheduled_loader(
+                "Scheduled".into(),
+                ReaderOptions::default(),
+                Limits::default(),
+                move || Ok((2.try_into().unwrap(), StubBook { anim: fake })),
+                window,
+                cx,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while window.read(|v, _| drawn_first_pixel(v)) != Some(colors[0]) {
+            if Instant::now() >= deadline {
+                let diag = window.read(|v, _| {
+                    format!(
+                        "loading={} status={:?} visible={} p0={:?}",
+                        v.loading,
+                        v.status,
+                        v.visible.len(),
+                        v.visible_page(0).map(|p| (
+                            p.placement.index,
+                            p.animation_source.is_some(),
+                            p.animation.is_some(),
+                            p.drawn.is_some(),
+                            drawn_first_pixel(v),
+                        ))
+                    )
+                });
+                panic!("scheduled animation did not start: {diag}");
+            }
+            app.run_until_parked();
+            window.draw();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.background_executor()
+            .advance_clock(Duration::from_millis(55));
+        app.run_until_parked();
+        window.draw();
+        assert_eq!(window.read(|v, _| drawn_first_pixel(v)), Some(colors[1]));
+
+        // Turn to page 1 (vector) and verify it keeps its vector source and sharpens.
+        window.update(|view, window, cx| {
+            let next = CommandId::NextPage.spec().invocation(None).unwrap();
+            let _ = view.dispatch_registered(next, window, cx);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.background_executor()
+                .advance_clock(Duration::from_millis(50));
+            app.run_until_parked();
+            window.draw();
+            let edge = window.read(|v, cx| {
+                let page = v.visible_page(0)?;
+                if page.placement.index != 1 || page.vector_source.is_none() {
+                    return None;
+                }
+                let p = page.model.read(cx).source().pyramid();
+                Some(p.width().max(p.height()))
+            });
+            if let Some(edge) = edge
+                && edge > 64
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "scheduled vector page did not preserve vector_source and sharpen > 64"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }

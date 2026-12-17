@@ -707,8 +707,8 @@ impl Client {
         });
         (
             Ok(LoadedPage {
-                animation: None,
-                vector: None,
+                animation: page.animation.clone(),
+                vector: page.vector.clone(),
                 name: page.name.clone(),
                 pixel_aspect: page.pixel_aspect,
                 sprites,
