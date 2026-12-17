@@ -1,11 +1,14 @@
 //! The book commands the reader hands to the application, from its keymap
 //! and its command palette alike: opening, reloading and closing the
-//! window's book, moving to a neighbouring book, and its bookmark, and
-//! closing the application.
+//! window's book, moving to a neighbouring book, its bookmark and its
+//! pages in the current playlist, and closing the application.
+
+use std::sync::Arc;
 
 use gpui_kit::{AnyWindowHandle, App, WindowId};
 use lt_command::{Argument, CommandId, Invocation, ReaderState};
-use lt_ui::reader::CommandHost;
+use lt_core::slider::Direction;
+use lt_ui::reader::{CommandHost, PlaylistMarks};
 
 use super::ReaderLaunch;
 use crate::adjacent::{ActiveBooks, Status};
@@ -24,6 +27,9 @@ impl CommandHost for PaletteCommands {
                 | CommandId::NextBook
                 | CommandId::ParentBook
                 | CommandId::BookmarkToggle
+                | CommandId::PlaylistPageToggle
+                | CommandId::PreviousPlaylistMark
+                | CommandId::NextPlaylistMark
                 | CommandId::CloseApplication
         )
     }
@@ -41,6 +47,7 @@ impl CommandHost for PaletteCommands {
             book.has_next_book = true;
             book.has_parent = true;
             book.can_bookmark = self.0.library.is_some();
+            book.can_playlist = self.0.library.is_some();
             book.bookmarked = match (&self.0.library, &status) {
                 (Some(library), Some(Status::Open(root))) => library.is_bookmarked(root),
                 _ => false,
@@ -69,7 +76,26 @@ impl CommandHost for PaletteCommands {
                     launch.bookmark_book(mode, window, cx);
                 }
             }
+            CommandId::PlaylistPageToggle => {
+                if let Some(Argument::Toggle(mode)) = invocation.argument() {
+                    launch.toggle_playlist_page(mode, window, cx);
+                }
+            }
+            id @ (CommandId::PreviousPlaylistMark | CommandId::NextPlaylistMark) => {
+                let direction = if id == CommandId::NextPlaylistMark {
+                    Direction::Forward
+                } else {
+                    Direction::Backward
+                };
+                let _ = window.update(cx, |reader, window, cx| {
+                    reader.move_to_playlist_mark(direction, window, cx);
+                });
+            }
             _ => {}
         }
+    }
+
+    fn playlist_marks(&self, window: WindowId, cx: &App) -> Option<Arc<PlaylistMarks>> {
+        ActiveBooks::playlist(window, cx)?.marks()
     }
 }

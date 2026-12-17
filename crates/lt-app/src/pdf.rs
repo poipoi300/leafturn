@@ -1609,6 +1609,7 @@ mod tests {
             thumbnails: None,
             title: None,
             pending: None,
+            playlist: None,
         };
         assert_eq!(
             lt_ui::reader::ScheduledBook::sort(

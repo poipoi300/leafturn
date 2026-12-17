@@ -69,6 +69,8 @@ struct Shown {
     position: Position,
     filename_language: Option<Language>,
     journal: Option<crate::remember::BookJournal>,
+    /// The current playlist in the book, when a library is open.
+    playlist: Option<crate::playlist::BookPlaylist>,
     /// Changes whenever the book does or a move starts, so a listing that
     /// finishes after either is stale.
     generation: u64,
@@ -125,6 +127,7 @@ impl ActiveBooks {
                 position: Arc::clone(&position),
                 filename_language,
                 journal: None,
+                playlist: None,
                 generation,
             },
         );
@@ -142,6 +145,22 @@ impl ActiveBooks {
         if let Some(shown) = cx.default_global::<Self>().0.get_mut(&window) {
             shown.journal = journal;
         }
+    }
+
+    /// Associates the playlist of the book `window` is about to show.
+    pub fn set_playlist(
+        window: WindowId,
+        playlist: Option<crate::playlist::BookPlaylist>,
+        cx: &mut App,
+    ) {
+        if let Some(shown) = cx.default_global::<Self>().0.get_mut(&window) {
+            shown.playlist = playlist;
+        }
+    }
+
+    /// The current playlist in the book `window` shows, if a library is open.
+    pub fn playlist(window: WindowId, cx: &App) -> Option<crate::playlist::BookPlaylist> {
+        cx.try_global::<Self>()?.0.get(&window)?.playlist.clone()
     }
 
     /// Records an explicitly committed `base_scale` on the outgoing book's

@@ -203,6 +203,18 @@ roster! {
         parameters: TOGGLE,
         checked_state: Checked::Bookmark,
         osd: OsdPolicy::Always;
+    PlaylistPageToggle => "playlist.page.toggle", "Toggle page in playlist", Availability::Playlist, &[
+        nv!("TogglePlaylistItem", shortcut: "Ctrl+M", show_message: true, parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::PlaylistPage,
+        osd: OsdPolicy::Always;
+    PreviousPlaylistMark => "playlist.mark.previous", "Previous playlist page in book", Availability::PlaylistMark, &[
+        nv!("PrevPlaylistItemInBook", parameter_type: Some("MovePlaylistItemInBook")),
+    ];
+    NextPlaylistMark => "playlist.mark.next", "Next playlist page in book", Availability::PlaylistMark, &[
+        nv!("NextPlaylistItemInBook", parameter_type: Some("MovePlaylistItemInBook"), parameter_owner: Some("PrevPlaylistItemInBook")),
+    ];
     PreviousPage => "page.previous", "Previous page", Turn(TurnDirection::Previous), &[
         nv!("PrevPage", shortcut: "Right,RightClick", mouse_gesture: "R", touch: "TouchR1,TouchR2", parameter_type: Some("Reversible"), type_b: Some("Right,WheelUp"), type_c: Some("Right,RightClick"), reader_drop: "Left,Right"),
     ],

@@ -1515,6 +1515,46 @@ expected = "Toggle bookmark: Toggle bookmark for currently open book. The bookma
 input_accepted = true
 note = "Not behaviour_matches yet. The Folder parameter is not read, because the Reading MVP keeps one flat set of bookmarks; Phase 2 adds bookmark folders, hierarchy, the library panel and the import of NeeView's Bookmark.json. The command's message ('Bookmark added' or removed) waits for the app's on-screen messages, and a book is bookmarked by its canonical path, so one that has moved is a new book until relink. Leafturn binds Ctrl+D (Cmd+D on macOS), NeeView's shortcut, to the book the active reader window shows."
 
+# --- playlist pages in the reader (#165) ----------------------------------------
+[[rules]]
+ids = ["cmd.TogglePlaylistItem"]
+tests = [
+    "test:lt-catalog::a_page_change_acts_on_the_entries_the_reader_drew_there",
+    "test:lt-catalog::an_entry_the_reader_placed_elsewhere_is_not_the_page_its_old_name_now_names",
+    "test:lt-catalog::the_journal_changes_a_page_of_a_playlist_it_creates_on_first_use",
+    "test:lt-command::playlist_commands_need_a_library_and_marks_and_check_the_current_page",
+    "test:lt-app::a_toggle_needs_resolved_marks_and_the_page_the_book_reported",
+    "test:lt-app::a_page_another_window_added_since_the_book_was_read_is_drawn_once_toggled",
+    "test:lt-app::the_playlist_toggle_marks_the_page_and_the_in_book_moves_return_to_it",
+]
+expected = "Toggle playlist item: Add or delete the current page to the playlist. The current playlist is the library's `Default.nvpls`, made on first use; the page is the first page of the frame on screen, or the active page in a strip view. A new entry is pinned to the page. The command acts on the entries the reader draws on the page, so one followed there after a rename or move is the one removed, and one followed to another page is left alone. The command takes NeeView's ToggleMode: Toggle flips, On and Off are idempotent. It is disabled with no library, and its checkmark follows the page on screen."
+input_accepted = true
+note = "Not behaviour_matches yet. `Playlist.CurrentPlaylist` is not a native setting, so the playlist is always `Default.nvpls`. The command's message waits for the app's on-screen messages. Entries imported without a page pin, as NeeView's own playlists are, are neither drawn nor matched in the book; pinning them is deferred. Another window on the same book redraws its marks when it next opens the book. Leafturn binds Ctrl+M, NeeView's shortcut, on every platform (Control on macOS) and adds no Command shortcut, since Cmd+M minimizes the window there."
+
+[[rules]]
+ids = ["cmd.PrevPlaylistItemInBook"]
+tests = [
+    "test:lt-core::in_book_moves_go_to_the_nearest_mark_with_wrap_and_terminals",
+    "test:lt-command::playlist_commands_need_a_library_and_marks_and_check_the_current_page",
+    "test:lt-ui::the_in_book_moves_jump_to_the_nearest_mark_and_stop_at_the_last",
+    "test:lt-app::the_playlist_toggle_marks_the_page_and_the_in_book_moves_return_to_it",
+]
+expected = "Prev playlist item in book: Move to the previous page mark in the current book. It moves to the previous page of this book that is in the current playlist, by the pages' place in the reader's order, as NeeView's slider marks do; with no such page that way the reader stays. It is disabled with no library and while no page of the book is in the playlist."
+input_accepted = true
+note = "Not behaviour_matches yet. `MovePlaylistItemInBook`'s `IsLoop` and `IsIncludeTerminal` are not read, so the command runs with NeeView's defaults, both off. The book-crossing `PrevPlaylistItem` and `NextPlaylistItem`, which follow the playlist panel's selection, wait for that panel."
+
+[[rules]]
+ids = ["cmd.NextPlaylistItemInBook"]
+tests = [
+    "test:lt-core::in_book_moves_go_to_the_nearest_mark_with_wrap_and_terminals",
+    "test:lt-command::playlist_commands_need_a_library_and_marks_and_check_the_current_page",
+    "test:lt-ui::the_in_book_moves_jump_to_the_nearest_mark_and_stop_at_the_last",
+    "test:lt-app::the_playlist_toggle_marks_the_page_and_the_in_book_moves_return_to_it",
+]
+expected = "Next playlist item in book: Move to the next page mark in the current book. It moves to the next page of this book that is in the current playlist, by the pages' place in the reader's order, as NeeView's slider marks do; with no such page that way the reader stays. It is disabled with no library and while no page of the book is in the playlist."
+input_accepted = true
+note = "Not behaviour_matches yet. `MovePlaylistItemInBook`'s `IsLoop` and `IsIncludeTerminal` are not read, so the command runs with NeeView's defaults, both off. The book-crossing `PrevPlaylistItem` and `NextPlaylistItem`, which follow the playlist panel's selection, wait for that panel."
+
 # --- opening books from the picker, a drop and the shell (#38) ------------------
 # One open request carries every source (PLAN §10): the command line, a second
 # launch's hand-off, a platform open event, the picker and a drop. The first
@@ -1886,7 +1926,7 @@ note = "`panel.page-slider.hide-toggle` flips `Slider.IsHidePageSlider` while th
 
 [[rules]]
 ids = ["cfg.Slider.IsVisiblePlaylistMark"]
-note = "Deferred to Phase 2. It shows the playlist's marks along the track, and Leafturn has no playlists yet. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
+note = "Deferred to Phase 2. The slider draws the current playlist's marks along the track as NeeView does by default: a short gray line at each page of the book that is in the playlist, mirrored for a right-to-left book and left out from 1,000 entries (`test:lt-ui::the_slider_draws_the_marks_and_the_registry_hears_of_them`). The key that hides them is not read yet. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
 
 [[rules]]
 ids = ["cfg.BookSetting.SortMode"]

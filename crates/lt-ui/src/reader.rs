@@ -57,6 +57,7 @@ mod page_slider;
 mod palette;
 mod pinch;
 mod placeholder;
+mod playlist_marks;
 pub mod plugins;
 pub mod probe;
 mod quick_open;
@@ -92,6 +93,7 @@ pub use gesture_hud::{GestureHud, GestureHudRow};
 pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
+pub use playlist_marks::PlaylistMarks;
 pub use quick_open::{
     Category as QuickOpenCategory, Collection, QuickOpenCommit, QuickOpenHost, QuickOpenItem,
     QuickOpenLibrary, QuickOpenRow, QuickOpenSelection, install_quick_open_host,
@@ -3696,6 +3698,7 @@ impl Render for ReaderView {
                     appearance.surface(),
                     page_slider::SliderColors::new(&appearance.theme),
                     (slider_placement, panel_width),
+                    window,
                     cx,
                 )
                 .map(|bar| bar.children(probe(token_inspector::Region::PageSlider))),

@@ -126,7 +126,13 @@ fn accessible(window: &mut TestAppWindow<ReaderView>) -> Accessible {
         let colors = SliderColors::new(&view.appearance.theme);
         let ink = view.appearance.foreground();
         let element = view
-            .page_slider_track(scale, index, ink, view.appearance.surface(), colors, cx)
+            .page_slider_track(
+                (scale, index),
+                &[],
+                (ink, view.appearance.surface()),
+                colors,
+                cx,
+            )
             .into_element();
         let mut node = Default::default();
         element.write_a11y_info(&mut node);
