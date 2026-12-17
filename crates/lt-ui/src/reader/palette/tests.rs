@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -1407,6 +1407,59 @@ fn losing_focus_while_composing_drops_the_preedit_and_keeps_the_query() {
         (String::new(), None)
     );
     assert_eq!(query(&window), "");
+    assert_eq!(viewer(&window), before);
+    assert!(ran.borrow().is_empty());
+}
+
+#[test]
+fn deactivating_the_reader_cancels_palette_preedit_before_the_next_draw() {
+    let (mut app, mut window, ran) = composing_in_the_palette();
+    let mut other = app.open_window(|_, _| gpui_kit::Empty);
+    window.update(|_, window, _| window.activate_window());
+    settle(&mut app, &mut window);
+    let before = viewer(&window);
+
+    preedit(&mut window, "にほ");
+    assert_eq!(marked(&mut window), Some(2..4));
+    assert_eq!(query(&window), "ne");
+
+    // TestApp redraws dirty windows after each update. Observe the mark after
+    // activation callbacks but before that redraw can deliver Kit's Blur.
+    let composing_on_deactivation = Rc::new(Cell::new(None));
+    let observed = composing_on_deactivation.clone();
+    let _activation = window.update(|_, window, cx| {
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if !window.is_window_active() {
+                let observed = observed.clone();
+                cx.defer_in(window, move |view, window, cx| {
+                    observed.set(Some(view.palette_composing(window, cx)));
+                });
+            }
+        })
+    });
+    other.update(|_, window, _| window.activate_window());
+    assert!(!window.update(|_, window, _| window.is_window_active()));
+    assert_eq!(composing_on_deactivation.get(), Some(false));
+    assert_eq!(marked(&mut window), None);
+    assert_eq!(
+        (field(&mut window), query(&window)),
+        ("ne".into(), "ne".into())
+    );
+
+    window.update(|_, window, _| window.activate_window());
+    settle(&mut app, &mut window);
+    assert!(window.update(|view, window, cx| {
+        let focus = view.palette.field().read(cx).focus_handle(cx);
+        window.is_window_active() && focus.is_focused(window)
+    }));
+    assert_eq!(context(&mut window), lt_input::Context::TextInput);
+
+    preedit(&mut window, "ひ");
+    commit(&mut window, "火");
+    assert_eq!(marked(&mut window), None);
+    assert_eq!(query(&window), "ne火");
+    window.simulate_input("x");
+    assert_eq!(query(&window), "ne火x");
     assert_eq!(viewer(&window), before);
     assert!(ran.borrow().is_empty());
 }
