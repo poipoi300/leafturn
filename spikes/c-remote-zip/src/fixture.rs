@@ -6,6 +6,7 @@ use lt_provider_zip::{
     locate_directory,
 };
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{self, BufWriter},
     path::{Path, PathBuf},
@@ -205,7 +206,7 @@ pub fn build(path: &Path, spec: &ArchiveSpec) -> io::Result<Archive> {
             };
             spans.push(Target {
                 ordinal,
-                member_span: 0,
+                member_span: 30 + name.len() as u64 + page.len() as u64,
             });
             zip.add(member, &page)?;
         } else {
@@ -217,19 +218,22 @@ pub fn build(path: &Path, spec: &ArchiveSpec) -> io::Result<Archive> {
         .into_inner()
         .map_err(io::IntoInnerError::into_error)?;
     let len = file.metadata()?.len();
+    drop(file);
     let directory = locate_directory(&lt_source::FileSource::open(path)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     // What a reader must fetch is what is stored, which a deflated member
     // makes different from the page's size: read it from the directory.
-    let source = lt_source::FileSource::open(path)?;
-    let index = lt_provider_zip::ZipIndex::open(&source, lt_provider_zip::DEFAULT_INDEX_BUDGET)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    for target in &mut spans {
-        let entry = index
-            .get(target.ordinal)
-            .expect("a target is an entry")
-            .entry;
-        target.member_span = 30 + entry.name.len() as u64 + entry.compressed_size;
+    if spec.deflate {
+        let source = lt_source::FileSource::open(path)?;
+        let index = lt_provider_zip::ZipIndex::open(&source, lt_provider_zip::DEFAULT_INDEX_BUDGET)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        for target in &mut spans {
+            let entry = index
+                .get(target.ordinal)
+                .expect("a target is an entry")
+                .entry;
+            target.member_span = 30 + entry.name.len() as u64 + entry.compressed_size;
+        }
     }
     Ok(Archive {
         path: path.to_owned(),
@@ -245,21 +249,22 @@ pub fn build(path: &Path, spec: &ArchiveSpec) -> io::Result<Archive> {
 /// screen, which is what a seek jumps away from.
 #[must_use]
 pub fn distant_ordinals(entries: usize, count: usize, seed: u64) -> Vec<usize> {
-    let floor = (entries / 4).max(1).min(entries);
-    let room = entries - floor;
+    let range = distant_range(entries);
+    let room = range.len();
     let mut state = seed | 1;
-    let mut chosen = Vec::new();
+    let mut chosen = BTreeSet::new();
     while chosen.len() < count.min(room) {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let ordinal = floor + usize::try_from(state % room as u64).expect("fits usize");
-        if !chosen.contains(&ordinal) {
-            chosen.push(ordinal);
-        }
+        let ordinal = range.start + usize::try_from(state % room as u64).expect("fits usize");
+        chosen.insert(ordinal);
     }
-    chosen.sort_unstable();
-    chosen
+    chosen.into_iter().collect()
+}
+
+pub(crate) fn distant_range(entries: usize) -> std::ops::Range<usize> {
+    (entries / 4).max(1).min(entries)..entries
 }
 
 #[cfg(test)]
