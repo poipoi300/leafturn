@@ -1,0 +1,14 @@
+# Apple Silicon distribution inputs. See docs/packaging/macos.md.
+target = "aarch64-apple-darwin"
+bundle = "Leafturn.app"
+disk_image = "leafturn-{version}-arm64-macos.dmg"
+
+# The macOS reader uses its built-in providers. Native workers are tracked in #175.
+helpers = []
+
+[signing]
+identity = "Developer ID Application"
+hardened_runtime = true
+timestamp = true
+entitlements = []
+disk_image_id = "io.github.poipoi300.Leafturn.dmg"

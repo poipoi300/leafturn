@@ -8,6 +8,7 @@ pub mod import;
 pub mod ledger;
 pub mod linux;
 mod luau;
+mod macos;
 pub mod oracle;
 pub mod plugin;
 pub mod repro;
@@ -41,6 +42,9 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- linux-verify <release dir> --fingerprint <fpr> [--gpg-home <dir>] [--install <empty prefix>]
        cargo run -p xtask -- linux-notices <output file>
        cargo run -p xtask -- linux-flatpak-sources
+       cargo run -p xtask -- macos-check
+       cargo run -p xtask -- macos-notices <output file>
+       cargo run -p xtask -- macos-stage <bin dir> <image dir> <third-party notices>
        cargo run -p xtask -- repro-check [--rev <git rev>] [--work-dir <dir>] [--jobs <n>] [--bin <name>]... [--keep] [--rustc-wrapper <path>]
        cargo run -p xtask -- repro-env [--target-dir <dir>] [--epoch <seconds>]
 
@@ -65,6 +69,9 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   linux-verify         check a Linux release's signatures, checksums and members, optionally installing it
   linux-notices        write the third-party notices for the shipped programs
   linux-flatpak-sources  write the offline crate sources flatpak-builder needs from Cargo.lock
+  macos-check           validate the Apple Silicon bundle and its distribution signing inputs
+  macos-notices         write the third-party notices for the Apple Silicon reader
+  macos-stage           stage an unsigned Leafturn.app in the disk image source directory
   repro-check          build the release binaries from two clean checkouts of different path lengths and compare their bytes
   repro-env            print the variables a reproducible release build runs under, as NAME=value lines
 
@@ -136,6 +143,9 @@ pub enum TaskError {
     /// A Linux release task failed.
     #[error(transparent)]
     Linux(#[from] linux::Error),
+    /// The macOS release inputs could not be used.
+    #[error("macOS packaging: {0}")]
+    Macos(String),
 }
 
 /// The lower-case hexadecimal SHA-256 of `bytes`.
@@ -217,6 +227,12 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
         && task.starts_with("linux-")
     {
         let done = linux::run(task, rest, root, out)?;
+        return writeln!(out, "{done}").map_err(io(Path::new("<output>")));
+    }
+    if let Some((task, rest)) = args.split_first()
+        && task.starts_with("macos-")
+    {
+        let done = macos::run(task, rest, root)?;
         return writeln!(out, "{done}").map_err(io(Path::new("<output>")));
     }
     let mut reference = root.join("ref/NeeView");
