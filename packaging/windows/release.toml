@@ -1,0 +1,12 @@
+# Windows release inventory. Version comes from the workspace package.
+app_id = "io.github.poipoi300.Leafturn"
+publisher = "poipoi300"
+name = "Leafturn"
+winget_id = "poipoi300.Leafturn"
+architecture = "x64"
+upgrade_code = "4E2DC494-45BF-483C-B1D3-BAC319C6CFAB"
+installer = "leafturn-{version}-x64-windows.msi"
+portable = "leafturn-{version}-x64-windows-portable.zip"
+executable = "lt-app.exe"
+licenses = ["NOTICE", "LICENSE-APACHE", "LICENSE-MIT", "THIRD-PARTY-NOTICES.txt"]
+portable_instructions = "README.txt"
