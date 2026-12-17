@@ -38,6 +38,7 @@ pub fn connect() -> Result<Channel, ExitCode> {
     // SAFETY: the supervisor placed the connected socket on WORKER_FD and
     // announced it through WORKER_FD_ENV; nothing else owns that number.
     let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(WORKER_FD) });
+    lt_codec_worker::keep_profile();
     Ok(Channel::new(stream))
 }
 
