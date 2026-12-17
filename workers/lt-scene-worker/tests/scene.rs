@@ -88,6 +88,18 @@ impl FrameSink for MemorySink {
     }
 }
 
+/// Waits until a replacement worker has said hello.
+fn wait_for_restart(provider: &WorkerProvider) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while provider.restart_pending().unwrap() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker did not restart"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn mem_source(bytes: Vec<u8>) -> MemorySource {
     MemorySource(Arc::from(bytes))
 }
@@ -682,6 +694,8 @@ fn grants_and_bounds_follow_each_session_across_restart() {
     // SAFETY: this test owns the worker process and SIGKILL sends it no data.
     assert_eq!(unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) }, 0);
     assert_eq!(one.describe(), Err(ProviderError::WorkerGone));
+    // The replacement starts on the supervisor's backoff thread.
+    wait_for_restart(&provider);
     one.describe().unwrap();
     two.describe().unwrap();
     assert_ne!(provider.pid(), Some(pid));

@@ -7,6 +7,13 @@
 //! its sessions expire, and repeated poisons disable the provider.
 
 mod convert;
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod worker;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -232,10 +239,18 @@ impl WasmRuntime {
     ///
     /// [`LoadError::Compile`] when the engine cannot be configured.
     pub fn new(cache_dir: Option<PathBuf>) -> Result<Arc<Self>, LoadError> {
+        Self::configured(cache_dir, true)
+    }
+
+    fn configured(
+        cache_dir: Option<PathBuf>,
+        memory_init_cow: bool,
+    ) -> Result<Arc<Self>, LoadError> {
         let mut config = Config::new();
         config.epoch_interruption(true);
         config.wasm_component_model(true);
         config.cranelift_opt_level(OptLevel::Speed);
+        config.memory_init_cow(memory_init_cow);
         let engine = Engine::new(&config).map_err(|error| LoadError::Compile(error.to_string()))?;
         let ticker = Arc::new(Ticker::default());
         let thread = {
@@ -881,6 +896,60 @@ impl Session for WasmSession {
             .map_err(convert::error_from)?
             .checked(cursor, limit)
     }
+
+    fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        let handle = self.handle;
+        let mut instance = lock(&self.inner);
+        instance.session(self.generation)?;
+        let deadline = instance.config.deadlines.open;
+        instance.call(deadline, |live| {
+            let provider = live.bindings.lt_format_provider();
+            let child =
+                provider
+                    .session()
+                    .call_open_member(&mut live.store, handle, token, max_bytes)?;
+            let child = match child {
+                Ok(child) => child,
+                Err(error) => return Ok(Err(convert::error_from(error))),
+            };
+            let source = provider.member_byte_source();
+            let len = source.call_len(&mut live.store, child)?;
+            let bytes = collect_member(len, max_bytes, |offset, len| {
+                source.call_read_at(&mut live.store, child, offset, len)
+            })?;
+            child.resource_drop(&mut live.store)?;
+            Ok(bytes)
+        })?
+    }
+}
+
+fn collect_member(
+    len: u64,
+    max_bytes: u32,
+    mut read: impl FnMut(u64, u32) -> wasmtime::Result<Result<Vec<u8>, wit::ReadError>>,
+) -> wasmtime::Result<Result<Vec<u8>, ProviderError>> {
+    let Some(len) = u32::try_from(len).ok().filter(|&len| len <= max_bytes) else {
+        return Ok(Err(ProviderError::LimitExceeded(
+            lt_format_api::Limit::OutputBytes,
+        )));
+    };
+    let mut bytes = Vec::new();
+    let mut offset = 0;
+    while offset < len {
+        let requested = (len - offset).min(MAX_READ_BYTES);
+        let chunk = match read(u64::from(offset), requested)? {
+            Ok(chunk) => chunk,
+            Err(error) => return Ok(Err(convert::read_error_from(error).into())),
+        };
+        if chunk.len() != requested as usize {
+            return Ok(Err(ProviderError::OutputRejected(
+                "member read disagrees with its length".into(),
+            )));
+        }
+        bytes.extend(chunk);
+        offset += requested;
+    }
+    Ok(Ok(bytes))
 }
 
 impl Drop for WasmSession {

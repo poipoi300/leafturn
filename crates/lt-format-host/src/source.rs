@@ -13,6 +13,56 @@ fn check_len(buf: &[u8]) -> Result<(), ReadError> {
     }
 }
 
+/// Adapts a host IO source to the provider read contract. A source may return
+/// short reads before EOF, so this adapter fills each bounded request.
+pub struct SourceAdapter<S>(pub S);
+
+impl<S: lt_source::ByteSource> ByteSource for SourceAdapter<S> {
+    fn len(&self) -> Option<u64> {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        read_source(&self.0, offset, buf, &mut None, &mut (0..0))
+    }
+}
+
+fn read_source(
+    source: &dyn lt_source::ByteSource,
+    offset: u64,
+    buf: &mut [u8],
+    blocked: &mut Option<u64>,
+    answered: &mut std::ops::Range<u64>,
+) -> Result<usize, ReadError> {
+    check_len(buf)?;
+    let mut filled = 0;
+    *answered = offset..offset;
+    while filled < buf.len() {
+        let position = answered.end;
+        match source.read_at(position, &mut buf[filled..]) {
+            Ok(0) => {
+                // End of file answers everything from here on.
+                answered.end = u64::MAX;
+                break;
+            }
+            Ok(count) => {
+                filled += count;
+                answered.end = position
+                    .checked_add(count as u64)
+                    .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                if lt_source::is_mount_blocked(&error) {
+                    *blocked = Some(position);
+                }
+                return Err(ReadError::Io(error.to_string()));
+            }
+        }
+    }
+    Ok(filled)
+}
+
 /// How a book's file is reached when it is not read straight from disk.
 ///
 /// The opener receives the file's path and returns the source every read of
@@ -65,6 +115,8 @@ pub struct FileSource {
     /// The reads' route when they are not straight from `inner`: the medium,
     /// and the watch of a source where reads cost round trips.
     medium: Option<Arc<dyn lt_source::ByteSource>>,
+    /// An injected medium may serve different bytes from the backing file.
+    routed: bool,
     /// Reports the reads of a sequential source, which a mount can stop answering.
     watch: Option<Arc<lt_source::ReadWatch>>,
     remote_read: usize,
@@ -119,7 +171,7 @@ impl std::fmt::Debug for FileSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileSource")
             .field("inner", &self.inner)
-            .field("routed", &self.medium.is_some())
+            .field("routed", &self.routed)
             .field("guarded", &self.watch.is_some())
             .finish()
     }
@@ -161,6 +213,7 @@ impl FileSource {
         remote_read: usize,
     ) -> Self {
         let inner = Arc::new(inner);
+        let routed = medium.is_some();
         let sequential = medium.as_ref().map_or_else(
             || lt_source::ByteSource::seek_class(&*inner),
             |medium| medium.seek_class(),
@@ -176,6 +229,7 @@ impl FileSource {
         Self {
             inner,
             medium,
+            routed,
             watch,
             remote_read,
             refused: Mutex::new(Vec::new()),
@@ -265,33 +319,7 @@ impl FileSource {
         blocked: &mut Option<u64>,
         answered: &mut std::ops::Range<u64>,
     ) -> Result<usize, ReadError> {
-        check_len(buf)?;
-        let mut filled = 0;
-        *answered = offset..offset;
-        while filled < buf.len() {
-            let position = offset
-                .checked_add(filled as u64)
-                .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
-            match lt_source::ByteSource::read_at(self.local(), position, &mut buf[filled..]) {
-                Ok(0) => {
-                    // End of file answers everything from here on.
-                    answered.end = u64::MAX;
-                    break;
-                }
-                Ok(count) => {
-                    filled += count;
-                    answered.end = offset + filled as u64;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    if lt_source::is_mount_blocked(&error) {
-                        *blocked = Some(position);
-                    }
-                    return Err(ReadError::Io(error.to_string()));
-                }
-            }
-        }
-        Ok(filled)
+        read_source(self.local(), offset, buf, blocked, answered)
     }
 
     /// Whether distant reads from this file are expensive, as on a network mount.
@@ -318,7 +346,7 @@ impl FileSource {
 
 impl ByteSource for FileSource {
     fn len(&self) -> Option<u64> {
-        lt_source::ByteSource::len(&self.inner)
+        self.local().len()
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
@@ -327,12 +355,12 @@ impl ByteSource for FileSource {
 
     #[cfg(unix)]
     fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        Some(self.inner.descriptor())
+        (!self.routed).then(|| self.inner.descriptor())
     }
 
     #[cfg(windows)]
     fn handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
-        Some(self.inner.handle())
+        (!self.routed).then(|| self.inner.handle())
     }
 }
 
@@ -449,6 +477,29 @@ mod tests {
         #[cfg(unix)]
         assert!(source.descriptor().is_some());
         assert!(FileSource::open(&file.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn the_adapter_fills_short_reads_and_preserves_eof() {
+        struct Trickle;
+
+        impl lt_source::ByteSource for Trickle {
+            fn len(&self) -> Option<u64> {
+                Some(5)
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                lt_source::ByteSource::read_at(b"ABCDE".as_slice(), offset, &mut buf[..1])
+            }
+        }
+
+        let source = SourceAdapter(Trickle);
+        let mut buf = [0; 4];
+        assert_eq!(source.len(), Some(5));
+        assert_eq!(source.read_at(1, &mut buf), Ok(4));
+        assert_eq!(&buf, b"BCDE");
+        assert_eq!(source.read_at(3, &mut buf), Ok(2));
+        assert_eq!(&buf[..2], b"DE");
     }
 
     #[test]

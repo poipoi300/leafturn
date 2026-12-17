@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use lt_format_api::scene::{
@@ -239,6 +239,14 @@ enum WorkerLaunch {
     Bundled,
     #[cfg(all(
         target_os = "linux",
+        feature = "wasm",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    Wasm(Arc<crate::wasm::worker::Launch>),
+    #[cfg(all(
+        target_os = "linux",
         target_pointer_width = "64",
         target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -254,6 +262,14 @@ impl WorkerLaunch {
             Self::Bundled => None,
             #[cfg(all(
                 target_os = "linux",
+                feature = "wasm",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Self::Wasm(_) => None,
+            #[cfg(all(
+                target_os = "linux",
                 target_pointer_width = "64",
                 target_endian = "little",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -267,6 +283,14 @@ impl WorkerLaunch {
     unsafe fn exec(&self) -> std::io::Result<()> {
         match self {
             Self::Bundled => Ok(()),
+            #[cfg(all(
+                target_os = "linux",
+                feature = "wasm",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Self::Wasm(_) => Ok(()),
             #[cfg(all(
                 target_os = "linux",
                 target_pointer_width = "64",
@@ -510,13 +534,14 @@ impl Process {
 }
 
 struct Supervisor {
+    owner: Weak<Mutex<Supervisor>>,
+    cancel_recovery: Option<mpsc::Sender<()>>,
     spec: WorkerSpec,
     #[cfg(target_os = "linux")]
     launch: WorkerLaunch,
     process: Option<Process>,
-    info: Option<ProviderInfo>,
+    id: String,
     generation: u64,
-    restart_at: Option<Instant>,
     next_session: u32,
     stats: WorkerStats,
 }
@@ -591,37 +616,111 @@ fn drain(mut stderr: impl Read, tail: &Mutex<VecDeque<u8>>) {
     }
 }
 
+fn replace_worker(
+    owner: Weak<Mutex<Supervisor>>,
+    cancel: mpsc::Receiver<()>,
+    spec: WorkerSpec,
+    #[cfg(target_os = "linux")] launch: WorkerLaunch,
+    id: String,
+    mut delay: Duration,
+) {
+    loop {
+        if cancel.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+        let mut spawns = 0;
+        let result = Supervisor::start_process(
+            &spec,
+            #[cfg(target_os = "linux")]
+            &launch,
+            Some(&id),
+            &mut spawns,
+        );
+        let Some(shared) = owner.upgrade() else {
+            if let Ok((process, _, _)) = result {
+                process.retire();
+            }
+            return;
+        };
+        let mut supervisor = lock(&shared);
+        supervisor.stats.spawns += spawns;
+        match result {
+            Ok((process, _, confinement)) => {
+                supervisor.stats.confinement = confinement;
+                supervisor.generation += 1;
+                supervisor.process = Some(process);
+                supervisor.cancel_recovery = None;
+                return;
+            }
+            Err(error) => supervisor.stats.stderr_tail = error.to_string(),
+        }
+        let Some(next) = supervisor.record_failure() else {
+            supervisor.cancel_recovery = None;
+            return;
+        };
+        delay = next;
+    }
+}
+
 impl Supervisor {
-    fn spawn(&mut self) -> Result<(), StartError> {
+    fn hosts_component(&self) -> bool {
+        #[cfg(all(
+            target_os = "linux",
+            feature = "wasm",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            matches!(self.launch, WorkerLaunch::Wasm(_))
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            feature = "wasm",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            false
+        }
+    }
+
+    fn start_process(
+        spec: &WorkerSpec,
+        #[cfg(target_os = "linux")] launch: &WorkerLaunch,
+        expected_id: Option<&str>,
+        spawns: &mut u32,
+    ) -> Result<(Process, ProviderInfo, Confinement), StartError> {
         #[cfg(target_os = "linux")]
         let (child, channel, backing, arena) = {
-            let (backing, arena) = arena(self.spec.arena_bytes)?;
+            let (backing, arena) = arena(spec.arena_bytes)?;
             let (ours, theirs) = UnixStream::pair()?;
             let child = ChildProcess::spawn_command(
-                &self.spec.program,
-                &self.spec.args,
+                &spec.program,
+                &spec.args,
                 &theirs,
-                self.spec.memory_bytes,
+                spec.memory_bytes,
                 &[],
-                &self.spec.env,
-                self.launch.clone(),
+                &spec.env,
+                launch.clone(),
             )?;
             (child, Channel::new(ours), backing, arena)
         };
         #[cfg(target_os = "macos")]
-        let (child, channel, backing, arena) = macos::start(&self.spec)?;
+        let (child, channel, backing, arena) = macos::start(spec)?;
         #[cfg(windows)]
-        let (child, channel, backing, arena) = windows::start(&self.spec)?;
+        let (child, channel, backing, arena) = windows::start(spec)?;
         let process = Process {
             process: child,
             channel,
             arena,
         };
-        self.stats.spawns += 1;
+        *spawns += 1;
         #[cfg(target_os = "linux")]
-        let host_confinement = self.launch.report();
+        let host_confinement = launch.report();
         #[cfg(target_os = "linux")]
-        let confine = host_confinement.is_none() && self.spec.confine;
+        let confine = host_confinement.is_none() && spec.confine;
         #[cfg(not(target_os = "linux"))]
         let confine = false;
         #[cfg(unix)]
@@ -630,13 +729,30 @@ impl Supervisor {
         let attachment = backing.as_handle();
         let hello = HostMessage::Hello {
             protocol: PROTOCOL_VERSION,
-            arena_bytes: self.spec.arena_bytes,
+            arena_bytes: spec.arena_bytes,
             confine,
         };
-        let deadline = Instant::now() + self.spec.deadlines.start;
+        let attachments: Vec<_> = [
+            Some(attachment),
+            #[cfg(all(
+                target_os = "linux",
+                feature = "wasm",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            match launch {
+                WorkerLaunch::Wasm(launch) => Some(launch.payload.as_fd()),
+                _ => None,
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let deadline = Instant::now() + spec.deadlines.start;
         let ack = process
             .channel
-            .send_until(&hello, &[attachment], Some(deadline))
+            .send_until(&hello, &attachments, Some(deadline))
             .and_then(|()| process.channel.recv::<WorkerMessage>(Some(deadline)));
         let (protocol, info, confinement) = match ack {
             Ok((
@@ -661,53 +777,80 @@ impl Supervisor {
                 process.stop(),
             ));
         }
-        if let Some(known) = &self.info
-            && known.id != info.id
+        if let Some(expected) = expected_id
+            && expected != info.id
         {
             process.stop();
-            return Err(StartError::Identity(info.id, known.id.clone()));
+            return Err(StartError::Identity(info.id, expected.into()));
         }
         #[cfg(target_os = "linux")]
         let confinement = host_confinement.unwrap_or(confinement);
         // The unreaped child retains its PID for this check. For sealed launches,
         // Landlock is attested by the successful pre-exec setup syscall.
         #[cfg(target_os = "linux")]
-        if (self.spec.confine || host_confinement.is_some())
+        if (spec.confine || host_confinement.is_some())
             && !confinement_holds(&confinement, kernel_confined(&process.process.child))
         {
             process.stop();
             return Err(StartError::Unconfined(confinement));
         }
-        self.info = Some(info);
-        self.stats.confinement = confinement;
-        self.generation += 1;
-        self.restart_at = None;
-        self.process = Some(process);
-        Ok(())
+        #[cfg(all(
+            target_os = "linux",
+            feature = "wasm",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let WorkerLaunch::Wasm(launch) = launch
+            && let Err(error) = launch.memory.verify(process.process.child.id())
+        {
+            process.stop();
+            return Err(error.into());
+        }
+        Ok((process, info, confinement))
     }
 
-    fn ensure_running(&mut self) -> Result<(), ProviderError> {
-        if self.stats.disabled {
-            return Err(ProviderError::WorkerGone);
-        }
-        if self.process.is_some() {
-            return Ok(());
-        }
-        if self.restart_at.is_some_and(|at| Instant::now() < at) {
-            return Err(ProviderError::WorkerGone);
-        }
-        self.spawn().map_err(|error| {
-            self.stats.stderr_tail = error.to_string();
-            self.record_failure();
-            ProviderError::WorkerGone
-        })
+    fn ensure_running(&self) -> Result<(), ProviderError> {
+        self.process
+            .as_ref()
+            .map(|_| ())
+            .ok_or(ProviderError::WorkerGone)
     }
 
-    fn record_failure(&mut self) {
+    fn record_failure(&mut self) -> Option<Duration> {
         self.stats.failures += 1;
-        match self.spec.backoff.get(self.stats.failures as usize - 1) {
-            Some(delay) => self.restart_at = Some(Instant::now() + *delay),
-            None => self.stats.disabled = true,
+        let delay = self
+            .spec
+            .backoff
+            .get(self.stats.failures as usize - 1)
+            .copied();
+        self.stats.disabled = delay.is_none();
+        delay
+    }
+
+    fn start_recovery(&mut self, delay: Duration) {
+        let owner = self.owner.clone();
+        let spec = self.spec.clone();
+        #[cfg(target_os = "linux")]
+        let launch = self.launch.clone();
+        let id = self.id.clone();
+        let (sender, cancel) = mpsc::channel();
+        self.cancel_recovery = Some(sender);
+        let thread = std::thread::Builder::new().name("lt-worker-recovery".into());
+        if let Err(error) = thread.spawn(move || {
+            replace_worker(
+                owner,
+                cancel,
+                spec,
+                #[cfg(target_os = "linux")]
+                launch,
+                id,
+                delay,
+            );
+        }) {
+            self.cancel_recovery = None;
+            self.stats.stderr_tail = error.to_string();
+            self.stats.disabled = true;
         }
     }
 
@@ -721,7 +864,9 @@ impl Supervisor {
         let process = self.process.take().expect("failed exchange has a worker");
         let (stderr_tail, kill_returned_at) = process.process.stop_with_kill_time();
         self.stats.stderr_tail = stderr_tail;
-        self.record_failure();
+        if let Some(delay) = self.record_failure() {
+            self.start_recovery(delay);
+        }
         if matches!(error, WireError::Timeout) {
             let (started_at, deadline) = exchange_times.expect("a timed-out exchange has times");
             self.stats.deadline_kills += 1;
@@ -977,6 +1122,20 @@ impl WorkerProvider {
         )
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wasm",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn start_wasm(
+        spec: WorkerSpec,
+        launch: crate::wasm::worker::Launch,
+    ) -> Result<Self, StartError> {
+        Self::start_supervisor(spec, WorkerLaunch::Wasm(Arc::new(launch)))
+    }
+
     /// Starts an installed plugin with a sealed executable and a mandatory memory cap.
     #[cfg(all(
         target_os = "linux",
@@ -1004,22 +1163,35 @@ impl WorkerProvider {
         spec: WorkerSpec,
         #[cfg(target_os = "linux")] launch: WorkerLaunch,
     ) -> Result<Self, StartError> {
-        let mut supervisor = Supervisor {
-            spec,
+        let mut spawns = 0;
+        let (process, info, confinement) = Supervisor::start_process(
+            &spec,
             #[cfg(target_os = "linux")]
-            launch,
-            process: None,
-            info: None,
-            generation: 0,
-            restart_at: None,
-            next_session: 0,
-            stats: WorkerStats::default(),
-        };
-        supervisor.spawn()?;
-        let info = supervisor.info.clone().expect("spawn records the identity");
-        let large_sources = supervisor.spec.large_sources;
+            &launch,
+            None,
+            &mut spawns,
+        )?;
+        let large_sources = spec.large_sources;
+        let shared = Arc::new_cyclic(|owner| {
+            Mutex::new(Supervisor {
+                owner: owner.clone(),
+                cancel_recovery: None,
+                spec,
+                #[cfg(target_os = "linux")]
+                launch,
+                process: Some(process),
+                id: info.id.clone(),
+                generation: 1,
+                next_session: 0,
+                stats: WorkerStats {
+                    spawns,
+                    confinement,
+                    ..WorkerStats::default()
+                },
+            })
+        });
         Ok(Self {
-            shared: Arc::new(Mutex::new(supervisor)),
+            shared,
             info,
             large_sources,
         })
@@ -1031,12 +1203,17 @@ impl WorkerProvider {
         lock(&self.shared).stats.clone()
     }
 
-    /// When the next call can use or restart the worker. A disabled worker
-    /// cannot be restarted during this supervisor's lifetime.
-    #[must_use]
-    pub fn restart_eligible_at(&self) -> Option<Instant> {
+    /// Whether a replacement is still in backoff or waiting for its hello.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerGone` when the supervisor has exhausted its attempts.
+    pub fn restart_pending(&self) -> Result<bool, ProviderError> {
         let supervisor = lock(&self.shared);
-        (!supervisor.stats.disabled).then(|| supervisor.restart_at.unwrap_or_else(Instant::now))
+        if supervisor.stats.disabled {
+            return Err(ProviderError::WorkerGone);
+        }
+        Ok(supervisor.process.is_none())
     }
 
     /// Opens a logical session with its own set of canonical relative buffer grants.
@@ -1051,6 +1228,11 @@ impl WorkerProvider {
         source: Box<dyn ByteSource>,
         grants: BTreeMap<String, OwnedAttachment>,
     ) -> Result<WorkerSession, ProviderError> {
+        let mut spool_bytes = {
+            let supervisor = lock(&self.shared);
+            supervisor.ensure_running()?;
+            supervisor.spec.spool_bytes
+        };
         #[cfg(target_os = "linux")]
         crate::scene::validate_grants(&grants)?;
         #[cfg(not(target_os = "linux"))]
@@ -1059,7 +1241,6 @@ impl WorkerProvider {
         }
         let len = source.len();
         let scene = self.info.media == [lt_format_api::MediaClass::Model3d];
-        let mut spool_bytes = lock(&self.shared).spec.spool_bytes;
         if scene {
             spool_bytes = spool_bytes.min(MAX_SCENE_SOURCE_BYTES as u64);
             if len.is_some_and(|len| len > MAX_SCENE_SOURCE_BYTES as u64) {
@@ -1095,6 +1276,7 @@ impl WorkerProvider {
             fd,
             len,
             remote: None,
+            listed_members: false,
             grants,
             scene_bounds: None,
         };
@@ -1212,12 +1394,14 @@ impl FormatProvider for WorkerProvider {
     }
 }
 
-/// A session that survives worker restarts by reopening its descriptor.
+/// An open worker session. Its descriptor allows reopening after a restart
+/// unless a component session has issued session-local member tokens.
 pub struct WorkerSession {
     shared: Arc<Mutex<Supervisor>>,
     fd: OwnedAttachment,
     len: Option<u64>,
     remote: Option<(u64, u32)>,
+    listed_members: bool,
     grants: BTreeMap<String, OwnedAttachment>,
     scene_bounds: Option<SceneBounds>,
 }
@@ -1231,10 +1415,13 @@ impl WorkerSession {
 
     fn remote(&mut self, supervisor: &mut Supervisor) -> Result<u32, ProviderError> {
         supervisor.ensure_running()?;
-        if let Some((generation, id)) = self.remote
-            && generation == supervisor.generation
-        {
-            return Ok(id);
+        if let Some((generation, id)) = self.remote {
+            if generation == supervisor.generation {
+                return Ok(id);
+            }
+            if self.listed_members && supervisor.hosts_component() {
+                return Err(ProviderError::SessionExpired);
+            }
         }
         let id = supervisor.next_session;
         supervisor.next_session = id.wrapping_add(1);
@@ -1367,7 +1554,11 @@ impl Session for WorkerSession {
             deadline,
             None,
         )? {
-            WorkerMessage::Listed(result) => result?.checked(cursor, limit),
+            WorkerMessage::Listed(result) => {
+                let page = result?.checked(cursor, limit)?;
+                self.listed_members |= !page.entries.is_empty();
+                Ok(page)
+            }
             _ => Err(supervisor.violation("list answered out of turn")),
         }
     }
@@ -1375,11 +1566,21 @@ impl Session for WorkerSession {
     fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
         let shared = Arc::clone(&self.shared);
         let mut supervisor = lock(&shared);
-        if u64::from(max_bytes) > supervisor.spec.arena_bytes {
+        let component = supervisor.hosts_component();
+        let max_bytes = if u64::from(max_bytes) <= supervisor.spec.arena_bytes {
+            max_bytes
+        } else if component {
+            u32::try_from(supervisor.spec.arena_bytes)
+                .expect("arena is smaller than the u32 ceiling")
+        } else {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
-        }
+        };
         let session = self.remote(&mut supervisor)?;
-        let deadline = supervisor.spec.deadlines.decode;
+        let deadline = if component {
+            supervisor.spec.deadlines.open
+        } else {
+            supervisor.spec.deadlines.decode
+        };
         let request = HostMessage::ReadMember {
             session,
             token,

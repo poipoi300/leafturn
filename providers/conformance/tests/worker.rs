@@ -2,7 +2,8 @@
 //! restarts and confinement.
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use conformance::fixtures;
 use lt_fault::Mode;
@@ -12,7 +13,7 @@ use lt_format_api::{
 #[cfg(target_os = "linux")]
 use lt_format_host::conformance::list_all;
 use lt_format_host::conformance::{decode, frame_hash, probe_is_pure};
-use lt_format_host::source::{FileSource, MemorySource};
+use lt_format_host::source::{FileSource, Medium, MemorySource};
 use lt_format_host::worker::{DeadlineKill, WorkerProvider, WorkerSpec};
 use lt_png::PngProvider;
 
@@ -62,8 +63,16 @@ fn hex(bytes: [u8; 32]) -> String {
 /// Long enough that a call made right after a failure lands inside it.
 const BACKOFF: Duration = Duration::from_millis(250);
 
-fn wait_out_backoff() {
-    std::thread::sleep(BACKOFF + Duration::from_millis(50));
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(Instant::now() < deadline, "worker did not restart");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_replacement(worker: &WorkerProvider) {
+    wait_until(|| !worker.restart_pending().unwrap());
 }
 
 #[test]
@@ -143,7 +152,7 @@ fn a_hung_worker_is_killed_at_its_deadline_and_the_host_carries_on() {
         "inside the backoff"
     );
     assert_deadline_kill(&worker, deadline, Duration::from_millis(250));
-    wait_out_backoff();
+    wait_for_replacement(&worker);
     assert_eq!(worker.probe(&Mode::Tile.source(), None).unwrap().score, 100);
     let stats = worker.stats();
     assert_eq!(
@@ -175,7 +184,6 @@ fn assert_deadline_kill(
         cutoff.kill_returned_at - cutoff.deadline <= slack,
         "{cutoff:?} exceeded {slack:?} of slack"
     );
-    assert_eq!(worker.pid(), None, "the timed-out worker was removed");
     cutoff
 }
 
@@ -196,12 +204,7 @@ fn a_hung_decode_is_cut_off_before_the_worker_respawns() {
     );
     let cutoff = assert_deadline_kill(&worker, deadline, Duration::from_millis(300));
     assert_eq!(worker.stats().deadline_kills, 1);
-    assert_eq!(
-        worker.stats().spawns,
-        1,
-        "restart waits for a subsequent call"
-    );
-
+    wait_for_replacement(&worker);
     assert_eq!(survivor.describe().unwrap(), before);
     assert_eq!(worker.stats().spawns, 2);
     assert_eq!(worker.stats().last_deadline_kill, Some(cutoff));
@@ -222,6 +225,7 @@ fn a_session_decodes_after_a_hung_probe_kills_its_worker() {
         Err(ProviderError::LimitExceeded(Limit::Deadline))
     );
     assert_deadline_kill(&worker, deadline, Duration::from_millis(300));
+    wait_for_replacement(&worker);
 
     let contract =
         lt_format_api::OutputContract::for_request(&before, 0, DecodeTarget::Full, u64::MAX)
@@ -244,7 +248,7 @@ fn a_crash_restarts_the_worker_and_open_sessions_reopen_without_host_state_loss(
         Some(ProviderError::WorkerGone)
     );
     assert_eq!(worker.stats().last_deadline_kill, None);
-    wait_out_backoff();
+    wait_for_replacement(&worker);
     assert_eq!(
         survivor.describe().unwrap(),
         before,
@@ -257,6 +261,97 @@ fn a_crash_restarts_the_worker_and_open_sessions_reopen_without_host_state_loss(
     survivor.decode(&FULL, &mut frame).unwrap();
     assert_eq!(frame.finish().unwrap().pixels[..4], lt_fault::pixel(0, 0));
     assert_eq!(worker.stats().spawns, 2);
+}
+
+/// A fault worker whose replacements wait on, or fail through, files in `gate`.
+fn gated_fault_worker(
+    gate: &std::path::Path,
+    adjust: impl FnOnce(&mut WorkerSpec),
+) -> WorkerProvider {
+    fault_worker(|spec| {
+        spec.confine = false;
+        spec.env.push((
+            "LT_FAULT_WORKER_RESTART_GATE".into(),
+            gate.as_os_str().to_owned(),
+        ));
+        adjust(spec);
+    })
+}
+
+#[test]
+fn a_probe_fails_fast_while_the_replacement_is_waiting_to_send_hello() {
+    let gate = tempfile::tempdir().unwrap();
+    std::fs::write(gate.path().join("fail-next"), []).unwrap();
+    let mut worker = gated_fault_worker(gate.path(), |spec| spec.spool_bytes = 256);
+    let mut survivor = worker.open(memory(Mode::Tile.source())).unwrap();
+    let before = survivor.describe().unwrap();
+    assert_eq!(
+        decode(&mut worker, memory(Mode::Crash.source()), FULL, u64::MAX).err(),
+        Some(ProviderError::WorkerGone)
+    );
+    // One replacement fails before its hello. The next starts even though
+    // no provider call has been made since the crash.
+    wait_until(|| gate.path().join("starting").is_file());
+    assert!(worker.restart_pending().unwrap());
+    assert_eq!(worker.stats().failures, 2);
+    let start = Instant::now();
+    assert_eq!(
+        worker.probe(&Mode::Tile.source(), None),
+        Err(ProviderError::WorkerGone)
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let backing = tempfile::NamedTempFile::new().unwrap();
+    let medium = Medium::new(|_| Ok(Arc::new(vec![0; 512])));
+    let routed = FileSource::open_through(backing.path(), Some(&medium)).unwrap();
+    // A spool would exceed the cap. Recovery fails before touching the medium.
+    assert_eq!(
+        worker.open(Box::new(routed)).err(),
+        Some(ProviderError::WorkerGone)
+    );
+    std::fs::write(gate.path().join("release"), []).unwrap();
+    wait_for_replacement(&worker);
+    assert_eq!(survivor.describe().unwrap(), before);
+    assert_eq!(worker.stats().spawns, 3);
+}
+
+#[test]
+fn a_replacement_that_fails_after_the_last_backoff_disables_the_worker() {
+    let gate = tempfile::tempdir().unwrap();
+    std::fs::write(gate.path().join("fail-next"), []).unwrap();
+    let mut worker = gated_fault_worker(gate.path(), |spec| spec.backoff = vec![Duration::ZERO]);
+    assert_eq!(
+        decode(&mut worker, memory(Mode::Crash.source()), FULL, u64::MAX).err(),
+        Some(ProviderError::WorkerGone)
+    );
+    wait_until(|| worker.stats().disabled);
+    assert!(
+        !gate.path().join("fail-next").exists(),
+        "the replacement ran"
+    );
+    assert_eq!(worker.stats().failures, 2);
+    assert_eq!(worker.restart_pending(), Err(ProviderError::WorkerGone));
+    assert_eq!(
+        worker.probe(&Mode::Tile.source(), None),
+        Err(ProviderError::WorkerGone)
+    );
+}
+
+#[test]
+fn dropping_the_provider_cancels_its_pending_restart() {
+    let gate = tempfile::tempdir().unwrap();
+    let mut worker = gated_fault_worker(gate.path(), |spec| spec.backoff = vec![BACKOFF]);
+    assert_eq!(
+        decode(&mut worker, memory(Mode::Crash.source()), FULL, u64::MAX).err(),
+        Some(ProviderError::WorkerGone)
+    );
+    assert!(worker.restart_pending().unwrap());
+    drop(worker);
+    // Well past the backoff plus a spawn on a loaded machine.
+    std::thread::sleep(BACKOFF * 8);
+    // A replacement would have announced itself before its hello.
+    let started = gate.path().join("starting").exists();
+    std::fs::write(gate.path().join("release"), []).unwrap();
+    assert!(!started, "a replacement started for a dropped provider");
 }
 
 #[test]
@@ -273,23 +368,26 @@ fn an_externally_killed_worker_is_replaced_too() {
         worker.probe(&Mode::Tile.source(), None),
         Err(ProviderError::WorkerGone)
     );
-    wait_out_backoff();
+    wait_for_replacement(&worker);
     assert_eq!(worker.probe(&Mode::Tile.source(), None).unwrap().score, 100);
 }
 
 #[test]
 fn repeated_failures_disable_the_worker_for_the_session() {
     let mut worker = fault_worker(|spec| spec.backoff = vec![Duration::ZERO; 3]);
-    for _ in 0..4 {
+    for attempt in 0..4 {
         assert_eq!(
             decode(&mut worker, memory(Mode::Crash.source()), FULL, u64::MAX).err(),
             Some(ProviderError::WorkerGone)
         );
+        if attempt < 3 {
+            wait_for_replacement(&worker);
+        }
     }
     let stats = worker.stats();
     assert!(stats.disabled, "{stats:?}");
     assert_eq!(stats.spawns, 4);
-    assert_eq!(worker.restart_eligible_at(), None);
+    assert_eq!(worker.restart_pending(), Err(ProviderError::WorkerGone));
     assert_eq!(
         worker.probe(&Mode::Tile.source(), None),
         Err(ProviderError::WorkerGone)
@@ -309,7 +407,7 @@ fn a_worker_over_its_memory_cap_dies_and_is_replaced() {
         "{:?}",
         worker.stats().stderr_tail
     );
-    wait_out_backoff();
+    wait_for_replacement(&worker);
     assert_eq!(worker.probe(&Mode::Tile.source(), None).unwrap().score, 100);
 }
 

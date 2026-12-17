@@ -259,8 +259,8 @@ pub trait Session: Send {
 
     /// Reads a listed member by token, with a strict cap on unpacked bytes.
     ///
-    /// This is a native host operation. The component interface currently
-    /// exposes listings but has no member byte stream.
+    /// The component executor collects the child source returned by WIT
+    /// `open-member` into this bounded result.
     ///
     /// # Errors
     ///

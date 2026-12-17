@@ -18,7 +18,7 @@ use lt_format_api::{
 use lt_format_host::book::{Book, BookChapter, ZipOptions};
 use lt_format_host::conformance::{list_all, probe_is_pure};
 use lt_format_host::registry::{Executor, Registration, Registry};
-use lt_format_host::source::MemorySource;
+use lt_format_host::source::{FileSource, Medium, MemorySource};
 use lt_format_host::wasm::{WasmConfig, WasmProvider, WasmRuntime};
 use lt_png::PngProvider;
 
@@ -62,6 +62,10 @@ fn collect_entries(session: &mut dyn Session, limit: u32) -> Vec<Entry> {
 /// Synthetic EPUB 3 RTL manga: non-alphabetical spine, SVG + `<img>` wrappers,
 /// multi-image XHTML, percent-encoded filename, nested paths, EPUB 3 Nav TOC.
 fn epub3_rtl_manga() -> (Vec<u8>, Vec<([u8; 4], &'static str)>) {
+    epub3_rtl_manga_with_cover(None)
+}
+
+fn epub3_rtl_manga_with_cover(cover_png: Option<&[u8]>) -> (Vec<u8>, Vec<([u8; 4], &'static str)>) {
     let pages_spec = [
         ([220, 40, 40, 255], "OEBPS/images/z_cover.png"),
         ([40, 200, 60, 255], "OEBPS/images/page 01.png"),
@@ -155,7 +159,9 @@ fn epub3_rtl_manga() -> (Vec<u8>, Vec<([u8; 4], &'static str)>) {
         } else {
             Storage::Deflated
         };
-        zip.add_entry(path, &solid_png(8, 12, *rgba), storage, 0);
+        let cover = if idx == 0 { cover_png } else { None };
+        let image = cover.map_or_else(|| solid_png(8, 12, *rgba), <[u8]>::to_vec);
+        zip.add_entry(path, &image, storage, 0);
     }
     (zip.finish(), pages_spec.to_vec())
 }
@@ -277,6 +283,34 @@ fn epub_wasm_probe_is_pure_and_matches_builtin_without_imports() {
         before,
         "pure probes must fire zero host imports"
     );
+}
+
+#[test]
+fn listed_stored_and_deflated_members_can_be_read_from_the_component() {
+    let large_cover = conformance::fixtures::png(800, 800);
+    assert!(large_cover.len() > lt_format_api::MAX_READ_BYTES as usize);
+    let (epub, pages) = epub3_rtl_manga_with_cover(Some(&large_cover));
+    let mut provider = load_epub_wasm(&runtime());
+    let backing = tempfile::NamedTempFile::new().unwrap();
+    let medium = Medium::new(move |_| Ok(Arc::new(epub.clone())));
+    let source = FileSource::open_through(backing.path(), Some(&medium)).unwrap();
+    #[cfg(unix)]
+    assert!(source.descriptor().is_none());
+    #[cfg(windows)]
+    assert!(source.handle().is_none());
+    let mut session = provider.open(Box::new(source)).unwrap();
+    let entries = collect_entries(&mut *session, 2);
+    let images = [large_cover, solid_png(8, 12, pages[1].0)];
+    assert!(entries.len() >= images.len());
+    for (entry, expected) in entries.iter().zip(images) {
+        let len = u32::try_from(expected.len()).unwrap();
+        assert_eq!(
+            session.read_member(entry.token, len - 1),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+        assert_eq!(session.read_member(entry.token, len).unwrap(), expected);
+    }
+    assert!(session.read_member(u64::MAX, 1 << 20).is_err());
 }
 
 #[test]
