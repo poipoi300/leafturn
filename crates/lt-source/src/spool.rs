@@ -558,12 +558,14 @@ impl Spool {
         for attempt in 0..CREATE_RETRIES {
             let token = random_token(attempt as u64);
             let name = format!("leafturn-spool-{pid}-{token:016x}");
-            let mut builder = cap_std::fs::DirBuilder::new();
+            let builder = cap_std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use cap_std::fs::DirBuilderExt as _;
+                let mut builder = builder;
                 builder.mode(0o700);
-            }
+                builder
+            };
             match base.create_dir_with(&name, &builder) {
                 Ok(()) => {
                     // Opened through the base handle, so the directory just
