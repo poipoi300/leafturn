@@ -270,6 +270,10 @@ impl ReaderLaunch {
     /// saving edits when a settings file was given.
     pub fn bind_open(&self, cx: &mut App) {
         let model = SettingsModel::install(self.settings.clone(), self.settings_path.clone(), cx);
+        #[cfg(target_os = "linux")]
+        if let Some(profile) = self.profile() {
+            crate::scripts::install(profile, cx);
+        }
         let shortcuts =
             ShortcutEditor::new(&self.keymap).expect("a loaded keymap builds its keymap");
         model.update(cx, |model, cx| {
@@ -644,6 +648,10 @@ impl ReaderLaunch {
         );
         reader.select_theme(theme, window, cx);
         reader.set_plugin_banner(banner, cx);
+        #[cfg(target_os = "linux")]
+        if let Some(scripts) = lt_ui::reader::scripts::ScriptsModel::global(cx) {
+            reader.attach_scripts(scripts, window, cx);
+        }
         reader
     }
 

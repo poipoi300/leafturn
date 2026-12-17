@@ -148,10 +148,13 @@ without a response. The supervisor discards all effects from that run, and
 the next run launches a fresh child.
 
 The supervised API on other Unix targets uses the Luau sandbox and the
-existing parent deadline and cancellation checks. A Windows supervisor,
-desktop profile integration and packaged qualification are pending. Qualify hard
-timeouts and memory recovery on all six target combinations before enabling
-scripts in the reader.
+existing parent deadline and cancellation checks. A Windows supervisor and
+packaged qualification are pending. The Linux desktop application runs
+scripts only through a worker it finds: the absolute path in
+`LEAFTURN_SCRIPT_WORKER`, or `lt-script-worker` beside the program. Release
+packages do not ship that worker yet. A target's package adds it once hard
+timeouts and memory recovery are qualified on that target; all six target
+combinations need that qualification.
 
 ## One run
 
@@ -207,17 +210,21 @@ Within one dispatch, one run is in flight at a time, and `Dispatch::next`
 refuses until the previous commit's `Dispatch::raise` arrives. Each snapshot
 in that dispatch therefore sees every earlier commit, and batches commit in
 event order. Keeping only one dispatch active across concurrent reader events
-is the caller's responsibility. The checks, the budget and the record of runs
-match `dispatch`, which is this loop on one thread.
+is the caller's responsibility: each reader window drives its own dispatch,
+and the windows share one registry and its reviews. The checks, the budget
+and the record of runs match `dispatch`, which is this loop on one thread.
 
 A Linux reader view can attach a registry backed by a trusted script worker.
 The coordinator takes snapshots and applies batches on the UI thread, and
 runs approved callbacks on a background thread through that worker. It
-handles book open, later page changes, page boundaries and explicit script
-commands. After a batch queues page turns, the next callback waits for a frame
-answering the final turn or a later turn, or for the loader to close.
-The desktop application still needs to supply a profile registry, a review
-workflow and a qualified packaged worker before enabling scripts for users.
+handles the start-up hook, book open, later page changes, page boundaries
+and explicit script commands. After a batch queues page turns, the next
+callback waits for a frame answering the final turn or a later turn, or for
+the loader to close. The desktop application installs the profile's registry
+(see [The profile's scripts](#the-profiles-scripts)) and attaches it to every
+reader window. Until the registry's first scan of the folder finishes,
+triggers wait in the window's queue, and the book a window opened meanwhile
+reaches `OnBookLoaded` when the scan ends.
 
 Commands are deferred. `Execute` queues a command and returns nothing; the
 command runs after the script, so reads in the same run do not see its
@@ -263,6 +270,54 @@ Tags are case-insensitive, the first `@name` counts, and the first line that
 is neither blank nor a comment ends the block. An unknown grant refuses the
 file. The binding tags (`@shortcutkey`, `@mousegesture`, `@touchgesture`,
 `@args`) keep their NeeView meaning for the keymap.
+
+### The profile's scripts
+
+A profile keeps its scripts in the `scripts` folder of its configuration
+directory, beside `settings.toml`, and their reviews in
+`script-reviews.json` there. NeeView's `Script.ScriptFolder` and
+`Script.IsScriptFolderEnabled` have no Leafturn setting: the folder is
+fixed, and the review gate is what keeps a script off.
+
+- **The scan.** The registry reads the files named `<stem>.luau` directly in
+  the folder, with that exact lowercase extension, the first 256 by name. It
+  follows a link to the file it names, never waits on a pipe or a device,
+  and lists a file it cannot use with the reason: not a regular file, larger
+  than 1 MiB, not UTF-8 text, a name that is not UTF-8, or source the worker
+  cannot load. Each file is prepared by the worker off the UI thread. The
+  scan runs at start and again each time the settings window's Scripts page
+  opens; one asked for while another runs starts when it ends. It changes the host in place, so a dispatch in flight finishes
+  against it and a script that changed or left is refused at its commit.
+- **The review file.** Version 1 is a JSON object with a `reviews` list. Each
+  record holds a `stem`, the `sha256` of the approved text in 64 lowercase
+  hex digits, and the allowed `grants`. A record approves only the exact text
+  it names. Unknown fields, malformed digests, unknown or repeated grants and
+  repeated stems in a record void every record for that stem. A file that
+  is not JSON, has fields beside `version` and `reviews`, is another
+  version, is not a regular file or is larger than 1 MiB cannot be read: it
+  approves nothing, the Scripts page says why, and edits are not saved over
+  it, so a newer Leafturn's file is never lost. Each edit takes a lock on
+  `script-reviews.json.lock`, reads the file again, applies the edit, and
+  replaces the file with a synced copy, so two Leafturn processes on one
+  profile apply their edits in turn. An edit that could not be saved is
+  tried again before the next one. After each scan, the host's approvals are
+  exactly the records that match the text now in the folder, with this
+  session's approvals and withdrawals laid over what the scan read: a scan
+  that read the file before an edit was saved, or a save that failed, does
+  not undo a decision. Records for files that are gone are deleted, so a
+  file that comes back needs a new review. Importing a NeeView profile never
+  writes this file.
+- **The Scripts page.** The settings window lists the files with their
+  state: not approved, approved, changed since approval, changed and asking
+  for more, or unusable and why. For the selected file it shows what runs it,
+  what approving allows, the SHA-256 of its text, and the text itself, line by
+  line as Luau reads it. A bare `\r` ends a line, as it ends a Luau comment.
+  Control, bidirectional and invisible characters show as `<U+XXXX>`, in
+  the text and in file names, and long lines wrap at the view's width
+  instead of being cut. "Approve this
+  text" allows every grant the file declares, for the SHA-256 the page drew.
+  If the file changed since then, nothing is approved and the folder is read
+  again. "Withdraw approval" removes the review.
 
 ## The `nv` facade
 
@@ -435,11 +490,11 @@ it is not a proof. Nothing is evaluated.
 
 | Trigger | Porting guide |
 | --- | --- |
-| `OnStartup` | runs once after Leafturn starts; stays disabled until reviewed, like every script |
+| `OnStartup` | runs once after Leafturn starts, in one reader window, if it was approved before that start: approving it during a session takes effect at the next start. It is not ordered with the first `OnBookLoaded`, since NeeView also starts the hook while the first book is still loading. It takes no arguments |
 | `OnBookLoaded` | runs after a book opens; `nv.Book` is the new book; commands it queues run after it ends |
 | `OnPageChanged` | runs after the pages on screen change; read `nv.Book.ViewPages`; a page change its commands cause does not run it again |
 | `OnPageEnd` | runs when a turn goes past either end of the book; the direction is `nv.Args[1]` |
-| `OnWindowStateChanged` | runs after the window's state changes |
+| `OnWindowStateChanged` | runs after the window's state changes. The reader does not raise it yet. A handler can change the window's state through commands, and the change arrives after the commit, so the event first needs to be tied to the commit that caused it, as page turns are |
 | a command | runs from a binding as `Script_<name>`; port it to `<name>.luau` beside the original |
 
 ## Conformance

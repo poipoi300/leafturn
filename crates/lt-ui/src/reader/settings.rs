@@ -483,7 +483,7 @@ impl ReaderView {
 /// Runs `write` on each burst of values sent to the returned channel, in
 /// order, off the UI thread. A failure is reported and the next burst tried;
 /// each outcome is also sent to `results`.
-fn spawn_writer<T: Send + 'static>(
+pub(super) fn spawn_writer<T: Send + 'static>(
     cx: &mut App,
     what: &'static str,
     results: Option<async_channel::Sender<Result<(), String>>>,

@@ -139,6 +139,9 @@ pub enum ReviewError {
     /// The review allows a grant the script does not declare.
     #[error(transparent)]
     Undeclared(#[from] UndeclaredGrant),
+    /// The script's text is no longer the text the review was for.
+    #[error("the script changed after it was shown; review it again")]
+    Stale,
 }
 
 struct Entry {
@@ -203,6 +206,38 @@ impl ScriptHost {
             .ok_or_else(|| ReviewError::Unknown(stem.to_owned()))?;
         entry.approval = Some(Approval::new(&entry.script, grants)?);
         Ok(())
+    }
+
+    /// Records an approval of the text whose SHA-256 is `digest`: the text a
+    /// person was shown, or the text a saved review names. Refuses with
+    /// [`ReviewError::Stale`], approving nothing, when the script's current
+    /// text is another.
+    pub fn approve_exact(
+        &mut self,
+        stem: &str,
+        digest: [u8; 32],
+        grants: BTreeSet<Grant>,
+    ) -> Result<(), ReviewError> {
+        let entry = self
+            .scripts
+            .get_mut(stem)
+            .ok_or_else(|| ReviewError::Unknown(stem.to_owned()))?;
+        if entry.script.digest() != digest {
+            return Err(ReviewError::Stale);
+        }
+        entry.approval = Some(Approval::new(&entry.script, grants)?);
+        Ok(())
+    }
+
+    /// Takes a script and its review out of the host. A run of it that is
+    /// in flight is refused at its commit. Returns whether there was one.
+    pub fn remove(&mut self, stem: &str) -> bool {
+        self.scripts.remove(stem).is_some()
+    }
+
+    /// The script with this stem, exactly as it would run.
+    pub fn script(&self, stem: &str) -> Option<&Script> {
+        self.scripts.get(stem).map(|entry| &entry.script)
     }
 
     /// Withdraws a script's approval, which disables it until it is

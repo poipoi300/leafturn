@@ -150,6 +150,16 @@ impl Profile {
         self.data.join("thumbnails")
     }
 
+    /// The folder Leafturn reads `.luau` scripts from (RFC 0009).
+    pub fn scripts_directory(&self) -> PathBuf {
+        self.config.join("scripts")
+    }
+
+    /// Where the reviews of those scripts are saved.
+    pub fn script_reviews_path(&self) -> PathBuf {
+        self.config.join("script-reviews.json")
+    }
+
     /// Where the running instance publishes how to reach it.
     pub fn instance_directory(&self) -> &Path {
         &self.config
@@ -246,6 +256,12 @@ mod tests {
             at("/srv/data/leafturn/thumbnails")
         );
         assert_eq!(profile.instance_directory(), at("/etc/xdg/leafturn"));
+        // Scripts and their reviews are configuration, beside the settings.
+        assert_eq!(profile.scripts_directory(), at("/etc/xdg/leafturn/scripts"));
+        assert_eq!(
+            profile.script_reviews_path(),
+            at("/etc/xdg/leafturn/script-reviews.json")
+        );
     }
 
     #[test]
@@ -299,6 +315,7 @@ mod tests {
             at("/opt/leafturn/thumbnails")
         );
         assert_eq!(profile.instance_directory(), at("/opt/leafturn"));
+        assert_eq!(profile.scripts_directory(), at("/opt/leafturn/scripts"));
         // The two modes never share an instance.
         assert_ne!(
             profile.instance_directory(),

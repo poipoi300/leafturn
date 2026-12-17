@@ -12,16 +12,13 @@ fn script(stem: &str, source: &str) -> Script {
 }
 
 fn model(gate: Option<async_channel::Receiver<()>>) -> ScriptsModel {
-    ScriptsModel {
-        host: ScriptHost::default(),
-        executor: Executor::InProcess(gate),
-    }
+    ScriptsModel::in_memory(ScriptHost::default(), Executor::InProcess(gate))
 }
 
 fn attach(window: &mut TestAppWindow<ReaderView>, model: ScriptsModel) -> Entity<ScriptsModel> {
-    window.update(|view, _, cx| {
+    window.update(|view, window, cx| {
         let model = cx.new(|_| model);
-        view.attach_scripts(model.clone());
+        view.attach_scripts(model.clone(), window, cx);
         model
     })
 }
@@ -155,7 +152,7 @@ fn remembered_zip_opens_to_scripts(failed_turn: bool) {
                 let _ = commands.recv().await;
             },
         );
-        view.attach_scripts(cx.new(|_| scripts));
+        view.attach_scripts(cx.new(|_| scripts), window, cx);
         view
     });
     assert!(window.read(|view, _| view.provisional && view.frame_drawable));
@@ -288,7 +285,7 @@ fn delayed_strip_open(opening: StripOpening) {
                 while commands.recv().await.is_ok() {}
             },
         );
-        view.attach_scripts(cx.new(|_| scripts));
+        view.attach_scripts(cx.new(|_| scripts), window, cx);
         view
     });
 
@@ -361,7 +358,7 @@ fn book_opened(panorama: bool) {
             window,
             cx,
         );
-        reader.attach_scripts(cx.new(|_| scripts));
+        reader.attach_scripts(cx.new(|_| scripts), window, cx);
         reader
     });
     window.draw();
@@ -436,7 +433,7 @@ fn a_listing_error_does_not_release_a_script_turn_before_its_answer() {
                 let _ = commands.recv().await;
             },
         );
-        view.attach_scripts(cx.new(|_| scripts));
+        view.attach_scripts(cx.new(|_| scripts), window, cx);
         view
     });
     let recorded = runs(&mut window);
