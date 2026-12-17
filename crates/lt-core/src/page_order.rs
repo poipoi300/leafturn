@@ -119,6 +119,9 @@ pub struct PageOrder {
 
 impl PageOrder {
     /// Publishes a new order over existing handles.
+    ///
+    /// Callers must pass distinct slot indices in `slots`; [`Self::ordinal`]
+    /// relies on slot uniqueness for its identity fast-path.
     #[must_use]
     pub fn new(generation: PageGeneration, slots: Vec<u32>) -> Self {
         Self {

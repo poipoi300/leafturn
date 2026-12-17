@@ -5,8 +5,8 @@ use std::sync::Arc;
 use gpui_kit::{
     AccessibleAction, App, ClickEvent, Context, CursorStyle, Div, ElementId, FocusHandle,
     FontWeight, Hsla, InteractiveElement as _, KeyDownEvent, ParentElement as _, Pixels, Role,
-    ScrollStrategy, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
-    div, px, transparent_black, uniform_list,
+    ScrollStrategy, StatefulInteractiveElement as _, Styled as _, Toggled, UniformListScrollHandle,
+    Window, div, px, transparent_black, uniform_list,
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::page_order::{PageListing, PageRequest};
@@ -121,12 +121,12 @@ impl PageList {
         if !same_order {
             self.outline_cursor = 0;
         }
-        self.active_outline = self
-            .listing
-            .as_deref()
-            .and_then(|listing| active_outline_index(listing, selected));
         if !same_order || self.selected != selected {
             self.selected = selected;
+            self.active_outline = self
+                .listing
+                .as_deref()
+                .and_then(|listing| active_outline_index(listing, selected));
             self.reveal_page(selected);
             if let Some(active) = self.active_outline {
                 self.reveal_outline(active);
@@ -142,22 +142,7 @@ impl PageList {
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<ReaderView>) {
-        match self.tab {
-            PageListTab::Pages => self.reveal_page(self.selected),
-            PageListTab::Outline => {
-                let len = self
-                    .listing
-                    .as_deref()
-                    .map_or(0, |listing| listing.outline().len());
-                if len > 0 {
-                    let target = self
-                        .active_outline
-                        .unwrap_or(self.outline_cursor)
-                        .min(len - 1);
-                    self.reveal_outline(target);
-                }
-            }
-        }
+        self.reveal_active();
         self.focus.focus(window, cx);
     }
 
@@ -171,7 +156,11 @@ impl PageList {
             return;
         }
         self.tab = next;
-        match next {
+        self.reveal_active();
+    }
+
+    fn reveal_active(&mut self) {
+        match self.tab {
             PageListTab::Pages => self.reveal_page(self.selected),
             PageListTab::Outline => {
                 let len = self
@@ -373,20 +362,35 @@ impl PageList {
                     range
                         .map(|index| {
                             let item = &outline[index];
-                            let title = item.title.replace(char::is_control, " ");
+                            let cleaned = item.title.replace(char::is_control, " ");
+                            let trimmed = cleaned.trim();
                             let target = item.page.and_then(|handle| {
                                 let ordinal = order.ordinal(handle)?;
                                 let request = order.request(ordinal)?;
                                 Some((ordinal, request))
                             });
+                            let title = if trimmed.is_empty() {
+                                match target {
+                                    Some((ordinal, _)) => format!("Page {}", ordinal + 1),
+                                    None => "Untitled".to_owned(),
+                                }
+                            } else {
+                                trimmed.to_owned()
+                            };
                             let selected = Some(index) == active_outline;
                             let focused = Some(index) == cursor;
                             let indent = f32::from(item.depth.min(8)) * 12.0;
                             let aria_label = match target {
-                                Some((ordinal, _)) => {
+                                Some((ordinal, _)) if !trimmed.is_empty() => {
                                     format!("{title}, page {}", ordinal + 1)
                                 }
-                                None => title.clone(),
+                                _ => title.clone(),
+                            };
+                            let aria_description = match (target.is_some(), item.depth) {
+                                (false, 0) => Some("Heading".to_owned()),
+                                (false, depth) => Some(format!("Heading, level {}", depth + 1)),
+                                (true, 0) => None,
+                                (true, depth) => Some(format!("Level {}", depth + 1)),
                             };
                             let mut label = div()
                                 .flex_1()
@@ -398,6 +402,9 @@ impl PageList {
                                     FontWeight::NORMAL
                                 })
                                 .child(title);
+                            if rtl {
+                                label = label.text_right();
+                            }
                             if indent > 0.0 {
                                 label = if rtl {
                                     label.pr(px(indent))
@@ -417,7 +424,6 @@ impl PageList {
                                 .aria_label(aria_label)
                                 .aria_position_in_set(index + 1)
                                 .aria_size_of_set(outline_count)
-                                .aria_selected(selected)
                                 .relative()
                                 .h(px(row_height))
                                 .w_full()
@@ -438,6 +444,9 @@ impl PageList {
                                     transparent_black()
                                 })
                                 .child(label);
+                            if let Some(description) = aria_description {
+                                base = base.aria_description(description);
+                            }
                             if let Some((ordinal, request)) = target {
                                 let activate = {
                                     let reader = list_reader.clone();
@@ -448,6 +457,7 @@ impl PageList {
                                     }
                                 };
                                 base = base
+                                    .aria_selected(selected)
                                     .cursor(CursorStyle::PointingHand)
                                     .active(move |style| style.bg(colors.pressed))
                                     .on_click({
@@ -536,13 +546,19 @@ impl PageList {
                             cx.notify();
                         });
                     };
-                    div()
+                    let mut button = div()
                         .id(id)
                         .role(Role::Button)
                         .aria_label(label.clone())
-                        .aria_selected(active)
+                        .aria_toggled(if active {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        })
                         .cursor(CursorStyle::PointingHand)
                         .flex_1()
+                        .min_w_0()
+                        .px_2()
                         .h(px(metrics.text_button))
                         .flex()
                         .items_center()
@@ -564,7 +580,6 @@ impl PageList {
                         } else {
                             FontWeight::NORMAL
                         })
-                        .hover(move |style| style.bg(colors.hover))
                         .on_click({
                             let switch = switch.clone();
                             move |_: &ClickEvent, window, cx| switch(window, cx)
@@ -572,7 +587,11 @@ impl PageList {
                         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                             switch(window, cx);
                         })
-                        .child(label)
+                        .child(div().min_w_0().truncate().child(label));
+                    if !active {
+                        button = button.hover(move |style| style.bg(colors.hover));
+                    }
+                    button
                 };
             panel = panel.child(crate::i18n::mirror_row(
                 div()
