@@ -153,6 +153,7 @@ macro_rules! macos_command {
 
 macos_command!(OPEN_BOOK_MACOS, "Meta+O");
 macos_command!(BOOKMARK_MACOS, "Meta+D");
+macos_command!(SAVE_IMAGE_MACOS, "Meta+S");
 
 /// Ctrl and Shift with a key, or Command and Shift on macOS.
 const CLOSE_BOOK: &str = if cfg!(target_os = "macos") {
@@ -177,6 +178,11 @@ use Availability::{
 roster! {
     OpenBook => "book.open", "Open book", Window, &[nv!("LoadAs", shortcut: "Ctrl+O")],
         native_shortcut: OPEN_BOOK_MACOS;
+    ExportImageAs => "file.export-image-as", "Save image as", Pages, &[
+        nv!("ExportImageAs", shortcut: "Ctrl+S", parameter_type: Some("ExportImageAs")),
+    ],
+        native_shortcut: SAVE_IMAGE_MACOS;
+    ExportViewAs => "file.export-view-as", "Save view as", Pages, &[];
     ReloadBook => "book.reload", "Reload book", Reload, &[nv!("ReLoad", mouse_gesture: "UD")],
         native_shortcut: Some("F5");
     CloseBook => "book.close", "Close book", Close, &[nv!("Unload")],

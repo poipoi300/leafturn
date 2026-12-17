@@ -285,8 +285,8 @@ pub fn resolve_neeview(name: &str) -> Result<LegacyResolution<'_>, NameError> {
     if clone.is_some()
         && matches!(
             base,
-            LegacyName::Disposed {
-                name: "ExportImageAs",
+            LegacyName::Registered {
+                id: CommandId::ExportImageAs,
                 ..
             }
         )
@@ -441,7 +441,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         "CancelScript"
         | "ExportBookAs"
         | "ExportImage"
-        | "ExportImageAs"
         | "NextMediaPosition"
         | "OpenConsole"
         | "OpenScriptsFolder"

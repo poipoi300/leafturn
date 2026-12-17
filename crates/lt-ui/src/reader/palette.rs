@@ -462,6 +462,7 @@ impl ReaderView {
             | CommandId::SortPagesByName
             | CommandId::SortPagesByNameDescending => self.sort_mode.is_some(),
             CommandId::BaseScaleUp | CommandId::BaseScaleDown => !self.strip.enabled,
+            CommandId::ExportImageAs | CommandId::ExportViewAs => self.can_save_image(id),
             CommandId::TogglePageList => self.page_list.listing.is_some(),
             CommandId::ToggleHistory => super::history::HistoryPanel::available(cx),
             _ => true,

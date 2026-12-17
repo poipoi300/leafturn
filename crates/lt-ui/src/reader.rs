@@ -50,6 +50,7 @@ mod history;
 mod input;
 mod look;
 mod loupe;
+mod output;
 mod overlap_cue;
 pub(crate) mod page_list;
 mod page_slider;
@@ -1041,6 +1042,8 @@ pub struct ReaderView {
     turn_unit: TurnUnit,
     sizing: ReaderSizing,
     transforms: transforms::Transforms,
+    /// The still frame as last laid out, for a save request.
+    output: Option<output::Frame>,
     visible: Vec<Option<VisiblePage>>,
     /// The frame a page move is moving out, until the move ends. With
     /// `visible`, the second of PLAN §5.4's two scene snapshots.
@@ -1592,6 +1595,7 @@ impl ReaderView {
             turn_unit,
             sizing,
             transforms,
+            output: None,
             visible: Vec::new(),
             outgoing: None,
             fade: None,
@@ -2605,7 +2609,12 @@ impl ReaderView {
             });
             if !allowed {
                 page.animation = None;
-                page.atlas.borrow_mut().clear_frames(window);
+                let mut atlas = page.atlas.borrow_mut();
+                if atlas.drawn_frame().is_some() {
+                    // The still will be on screen after the redraw.
+                    self.output = None;
+                }
+                atlas.clear_frames(window);
             }
         }
     }
@@ -3292,6 +3301,7 @@ impl Render for ReaderView {
         let (width, height) = FAILED_PAGE_SIZE;
         let failed = Rect::from_size(f64::from(width), f64::from(height));
         let effects = self.effects.chain();
+        self.output = None;
         let mut drawn = [false; 2];
         let policy = StretchPolicy {
             mode,
@@ -3394,6 +3404,10 @@ impl Render for ReaderView {
                     pixel_exact && self.transforms.manual.scale() == 1.0 && loupe.is_none();
                 let mut content = div().absolute().inset_0();
                 let mut layers = Vec::new();
+                let mut output_page = None;
+                let mut original_size = self.transforms.manual;
+                original_size.recenter();
+                let output_map = original_size.map(Point::new(0.0, 0.0), automatic);
                 for (slot, geometry, fitted) in [(0, left, Some(left_fit)), (1, right, right_fit)] {
                     if let (Some(page), Some(geometry), Some(mut fitted)) =
                         (self.visible_page(slot), geometry, fitted)
@@ -3422,8 +3436,9 @@ impl Render for ReaderView {
                             vector_drawn_edges[slot] =
                                 Some(device_bounds.width().max(device_bounds.height()));
                         }
+                        let mut source_to_device = view.source_to_device;
                         if composited {
-                            let mut source_to_device = view.source_to_device.then(map);
+                            source_to_device = source_to_device.then(map);
                             if let Some(loupe) = loupe {
                                 source_to_device = source_to_device.then(loupe.map);
                             }
@@ -3433,11 +3448,6 @@ impl Render for ReaderView {
                                 source_to_device.e = (source_to_device.e + 0.5).floor();
                                 source_to_device.f = (source_to_device.f + 0.5).floor();
                             }
-                            layers.push(Layer {
-                                source: page.model.read(cx).source().clone(),
-                                crop: geometry.source,
-                                source_to_device,
-                            });
                         } else if !view.viewport.is_empty() {
                             drawn[slot] = true;
                             shown[slot] = Some(transition::Drawn {
@@ -3452,20 +3462,47 @@ impl Render for ReaderView {
                                 pixel_exact,
                             ));
                         }
+                        let layer = Layer {
+                            source: page.model.read(cx).source().clone(),
+                            crop: geometry.source,
+                            source_to_device,
+                        };
+                        if output_page
+                            .as_ref()
+                            .is_none_or(|first: &output::Page| first.index > page.placement.index)
+                        {
+                            output_page = Some(output::Page::capture(
+                                page,
+                                page.geometry(self.frames, true, cx),
+                                &layer,
+                                output_map,
+                            ));
+                        }
+                        layers.push(layer);
                     }
                 }
                 let effects = (!effects.is_empty()).then(|| compositor::Effects {
                     chain: effects,
                     device: window.scale_factor(),
                 });
-                if let Some(scene) =
-                    compositor::Scene::new(layers, canvas, self.transforms.filter, effects)
-                {
-                    self.transforms.compositor.request(scene, window, cx);
+                let scene =
+                    compositor::Scene::new(layers, canvas, self.transforms.filter, effects.clone());
+                if let Some(scene) = scene.as_ref().filter(|_| composited) {
+                    self.transforms
+                        .compositor
+                        .request(scene.clone(), window, cx);
                     content = content.children(self.transforms.compositor.image(canvas));
                 } else {
                     self.transforms.compositor.clear(window);
                 }
+                let view = scene.filter(compositor::Scene::can_export_view);
+                self.output = output_page.map(|page| output::Frame {
+                    page,
+                    view,
+                    effects,
+                    filter: self.transforms.filter,
+                    revision: self.frame_revision,
+                });
                 if self.transforms.is_gliding() {
                     window.request_animation_frame();
                 }

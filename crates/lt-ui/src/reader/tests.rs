@@ -109,6 +109,162 @@ fn without_slider(mut view: ReaderView) -> ReaderView {
 }
 
 #[test]
+fn save_as_shortcut_captures_the_reader_and_can_be_cancelled() {
+    let mut app = TestApp::new();
+    app.update(|cx| cx.set_reduce_motion(true));
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || {
+                Ok((2.try_into().unwrap(), |index| {
+                    Ok(picture(index, if index == 0 { 400 } else { 240 }, 560))
+                }))
+            },
+            window,
+            cx,
+        )
+    });
+    window.draw();
+    let save_key = if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    };
+    let directory = tempfile::tempdir().unwrap();
+    window.simulate_keystroke(save_key);
+    assert!(app.did_prompt_for_new_path());
+    app.simulate_new_path_selection(|_| None);
+    app.run_until_parked();
+    assert!(!app.did_prompt_for_new_path());
+    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+
+    window.simulate_keystroke(save_key);
+    assert!(app.did_prompt_for_new_path());
+    window.simulate_keystroke("pagedown");
+    window.read(|view, _| assert_eq!(indices(view), [1]));
+    let destination = directory.path().join("chosen..page.png");
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
+    let output = image::open(&destination).unwrap();
+    assert_eq!((output.width(), output.height()), (400, 560));
+    let original = fs::read(&destination).unwrap();
+    window.draw();
+    window.simulate_keystroke(save_key);
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
+    assert_eq!(fs::read(destination).unwrap(), original);
+
+    window.draw();
+    window.simulate_keystroke("ctrl-shift-p");
+    window.draw();
+    window.simulate_input("save view as");
+    window.simulate_keystroke("enter");
+    assert!(app.did_prompt_for_new_path());
+    let destination = directory.path().join("chosen-view.webp");
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
+    let output = image::open(destination).unwrap();
+    assert!(output.width() > 0 && output.height() > 0);
+
+    window.simulate_keystroke(save_key);
+    let destination = directory.path().join("page.JPEG");
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
+    let saved = fs::read(destination).unwrap();
+    assert_eq!(
+        image::guess_format(&saved).unwrap(),
+        image::ImageFormat::Jpeg
+    );
+    let output = image::load_from_memory(&saved).unwrap();
+    assert_eq!((output.width(), output.height()), (240, 560));
+
+    window.simulate_keystroke(save_key);
+    let unsupported = directory.path().join("page.gif");
+    app.simulate_new_path_selection(|_| Some(unsupported.clone()));
+    app.run_until_parked();
+    assert!(!unsupported.exists());
+    assert_eq!(directory.path().read_dir().unwrap().count(), 3);
+}
+
+#[test]
+fn save_page_declines_previews_but_does_not_require_an_on_screen_view() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Preview".into(),
+            ReaderOptions {
+                transforms: TransformPreferences {
+                    movement: lt_core::pan_zoom::MovementConstraint::None,
+                    ..TransformPreferences::default()
+                },
+                ..ReaderOptions::default()
+            },
+            || Ok((NonZeroUsize::MIN, |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    struct Vector;
+    impl crate::reader::vector::PageVector for Vector {
+        fn intrinsic_size(&self) -> (u32, u32) {
+            (800, 1120)
+        }
+        fn job(
+            &self,
+            _: u32,
+            _: Option<crate::reader::DecodeCredit>,
+            _: lt_sched::still::Limits,
+        ) -> Result<crate::reader::decode::DecodeJob, String> {
+            Err("the preview stays".into())
+        }
+    }
+    window.update(|view, _, _| {
+        let page = view.visible[0].as_mut().unwrap();
+        // An SVG preview: its sprites are smaller than its intrinsic size.
+        page.detail_size = Some((800, 1120));
+        page.vector_source = Some(Arc::new(Vector));
+    });
+    window.draw();
+    let page = CommandId::ExportImageAs;
+    let view = CommandId::ExportViewAs;
+    window.read(|reader, _| {
+        assert!(!reader.can_save_image(page));
+        assert!(reader.can_save_image(view));
+    });
+    window.update(|reader, window, cx| {
+        let invocation = page.spec().invocation(None).unwrap();
+        assert!(!reader.dispatch_registered(invocation, window, cx));
+        // A vector raster re-rendered above its intrinsic size.
+        reader.visible[0].as_mut().unwrap().detail_size = Some((200, 280));
+    });
+    window.draw();
+    window.update(|reader, _, _| {
+        assert!(reader.can_save_image(page));
+        reader.visible[0].as_mut().unwrap().detail_size = None;
+        reader.transforms.pan_zoom.detach();
+        reader.transforms.manual = reader
+            .transforms
+            .manual
+            .with_offset(Point::new(10_000.0, 0.0));
+    });
+    assert!(!app.did_prompt_for_new_path());
+    window.draw();
+    window.read(|reader, _| {
+        assert!(reader.can_save_image(page));
+        assert!(!reader.can_save_image(view));
+    });
+
+    // A command waits for the next paint before a save captures its result.
+    window.update(|reader, window, cx| {
+        let rotate = CommandId::RotateRight.spec().invocation(None).unwrap();
+        assert!(reader.dispatch_registered(rotate, window, cx));
+        assert!(!reader.can_save_image(page));
+    });
+    window.draw();
+    window.read(|reader, _| assert!(reader.can_save_image(page)));
+}
+
+#[test]
 fn keys_turn_single_pages_and_stop_at_book_ends() {
     let mut app = TestApp::new();
     let mut window = app.open_window(|window, cx| {
@@ -861,7 +1017,7 @@ fn queued_turns_use_the_latest_frame_and_the_configured_step() {
             ("pagedown", false),
             ("pagedown", true),
             ("pageup", false),
-            ("ctrl-s", false),
+            ("ctrl-j", false),
             ("s", true),
             ("shift-s", false),
         ] {

@@ -392,7 +392,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 99);
+    assert_eq!(published.len(), 101);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -557,7 +557,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 92);
+    assert_eq!(aliases.len(), 93);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -692,6 +692,9 @@ fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
         Some("SetEffectProfile") => {
             EffectProfile(i32::try_from(value("Id").as_integer().unwrap()).unwrap())
         }
+        // The command opens the dialog. Its old parameters are migrated into
+        // book export settings and are no longer invocation arguments.
+        Some("ExportImageAs") => return None,
         Some(other) => panic!("Unexpected upstream parameter {other}"),
         None => match name {
             "SetBookReadOrderLeft" => ReadOrder(lt_core::book_setting::ReadOrder::LeftToRight),

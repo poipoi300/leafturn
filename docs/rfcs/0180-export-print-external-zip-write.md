@@ -173,12 +173,28 @@ without touching the archive.
    `O_NOFOLLOW`, cleans stale staging files, and restores or removes any valid
    recovery backup after a crash.
 
-## 5. Planned command IDs and settings mapping
+## 5. Reader commands and settings mapping
+
+`file.export-image-as` (Ctrl+S, or Command+S on macOS) opens the native save
+dialog for the current page crop, with its source pixels, orientation, filter
+and effects. The palette's `file.export-view-as` command opens the same dialog
+for the laid-out view, using the reader's CPU scene and effect scale, including
+both pages of a spread. The filename template supplies the PNG suggestion. The
+selected filename can specify PNG, JPEG or lossless WebP. Cancelling leaves
+the filesystem untouched. The reader refuses to replace existing files. Both
+commands operate while the reader displays still pixels, and a save waits for
+the paint after any other command. Bitmap and SVG page export requires
+resident detail. Document export uses its layout size when its pyramid extends
+above that size, and requires a resident base that covers it. Nonresident
+region-backed bitmap export, strip mode, copying untouched source bytes and
+user-configured filename templates need their own paths. The other commands
+and settings below are planned.
 
 | NeeView 46.3 name | Leafturn ID / Contract |
 | --- | --- |
 | `ExportImage` | `file.export-image` |
 | `ExportImageAs` | `file.export-image-as` |
+| — | `file.export-view-as` |
 | `Print` | `file.print` |
 | `OpenExternalApp` | `file.open-external-app` |
 | `OpenExternalAppAs` | `file.open-external-app-as` |

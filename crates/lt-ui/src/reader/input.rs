@@ -42,6 +42,7 @@ pub(super) enum Owner {
     PageList,
     History,
     Effects,
+    Output,
     FileInfo,
     PageSlider,
     Filmstrip,
@@ -98,6 +99,7 @@ impl Owner {
             TokenInspector, ZoomIn, ZoomOut,
         };
         Some(match id {
+            CommandId::ExportImageAs | CommandId::ExportViewAs => Self::Output,
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
             | FirstPage | LastPage => Self::Turn,
             PanView | ZoomIn | ZoomOut | BaseScaleUp | BaseScaleDown | ResetView
@@ -322,7 +324,13 @@ impl ReaderView {
         if changes_view && self.input.end_drag(lt_input::DragCancel::Command) {
             self.flush_drag_events(window, cx);
         }
+        let saves = Owner::of(command.id()) == Some(Owner::Output);
         let ran = self.run_registered(command, window, cx);
+        if ran && !saves {
+            // A save before the next paint must not write the old pixels.
+            self.output = None;
+            cx.notify();
+        }
         // The command may have opened an overlay, entered loupe mode or
         // changed the reading order under a gesture in progress.
         self.sync_gesture_hud(window, cx);
@@ -370,6 +378,7 @@ impl ReaderView {
             Owner::PageList => self.dispatch_page_list(command, window, cx),
             Owner::History => self.dispatch_history(command, window, cx),
             Owner::Effects => self.dispatch_effects(command, window, cx),
+            Owner::Output => self.save_image_as(command.id(), window, cx),
             Owner::FileInfo => self.dispatch_file_info(command, window, cx),
             Owner::PageSlider => self.dispatch_page_slider(command, window, cx),
             Owner::Filmstrip => self.dispatch_filmstrip(command, window, cx),
