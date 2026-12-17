@@ -519,6 +519,15 @@ impl Appearance {
         paint(self.theme.osd_over(self.canvas()))
     }
 
+    /// The theme choices on screen, in toolbar order.
+    pub(super) fn theme_segments(&self) -> impl Iterator<Item = (usize, Choice, Icon)> + '_ {
+        SEGMENTS
+            .iter()
+            .enumerate()
+            .filter(|(_, (choice, _, _))| *choice != Choice::File || self.file.is_some())
+            .map(|(index, &(choice, icon, _))| (index, choice, icon))
+    }
+
     pub fn toolbar(
         &self,
         title: &str,
@@ -543,10 +552,8 @@ impl Appearance {
             .border_1()
             .border_color(ink.opacity(alpha::RULE))
             .children(probes.map(|probes| probes.probe(Region::ThemeToggle)));
-        for (index, (choice, _, _)) in SEGMENTS.iter().enumerate() {
-            if *choice != Choice::File || self.file.is_some() {
-                track = track.child(self.segment(index, cx));
-            }
+        for (index, _, _) in self.theme_segments() {
+            track = track.child(self.segment(index, cx));
         }
         theme = theme.child(track);
         let toolbar = crate::i18n::mirror_row(div())

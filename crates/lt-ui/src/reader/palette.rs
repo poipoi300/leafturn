@@ -1009,7 +1009,8 @@ impl ReaderView {
         let metrics = self.appearance.metrics();
         let row = metrics.palette_row;
         let field = self.palette.field();
-        let focused = field.read(cx).focus_handle(cx).is_focused(window);
+        let field_focus = field.read(cx).focus_handle(cx);
+        let focused = field_focus.is_focused(window);
         let reader = cx.entity().downgrade();
         let heading = self.palette_heading()?;
         let (list, detail, alert) = match &session.prompt {
@@ -1088,7 +1089,7 @@ impl ReaderView {
                         .child(
                             div()
                                 .mx_3()
-                                .h(px(36.0))
+                                .h(px(36.0_f32.max(metrics.min_target)))
                                 .px_2()
                                 .flex()
                                 .items_center()
@@ -1098,6 +1099,9 @@ impl ReaderView {
                                     ink
                                 } else {
                                     ink.opacity(alpha::HOVER_BORDER)
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    field_focus.focus(window, cx);
                                 })
                                 .child(Input::new(field).appearance(false).aria_label(
                                     if session.prompt.is_some() {

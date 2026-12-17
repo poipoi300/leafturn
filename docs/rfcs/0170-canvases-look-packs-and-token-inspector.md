@@ -58,10 +58,9 @@ the user's choice and is not clamped.
 | `view.background.toggle` | `ToggleBackground` | none |
 | `app.token-inspector` | none, Leafturn's | none |
 
-`view.background.toggle` steps through `Themed`, `Black`, `White`, `Auto`,
-`Check`, `CheckDark` and `Custom`, then wraps. NeeView steps through
-`BackgroundType` in declaration order, which is this order without
-Leafturn's `Themed`. Both background commands write
+`view.background.toggle` cycles through `Black`, `White`, `Auto`, `Check`,
+`CheckDark` and `Custom` in NeeView's declaration order. From Leafturn's
+`Themed` canvas the first step selects `Black`. Both background commands write
 `Background.BackgroundType`. The palette offers the new arguments as
 **Checkerboard**, **Dark checkerboard** and **Custom**.
 `app.token-inspector` opens and closes the inspector, and the palette marks it
@@ -101,6 +100,7 @@ and `Pack` are edited in `settings.toml`.
 | Icon | 14 | 16 | 20 |
 | Page list row | 26 | 32 | 44 |
 | Palette row | 30 | 36 | 44 |
+| Palette search field | 36 | 36 | 44 |
 | Recent books row | 40 | 48 | 56 |
 | Least slider target | `Slider.Thickness` | `Slider.Thickness` | 44 |
 
