@@ -164,7 +164,7 @@ time, were checked for paths, timestamps, directory order and randomness:
 
 | Build-time code | Finding |
 | --- | --- |
-| `providers/conformance/build.rs` | Builds the PNG and fault Wasm guests for the test providers; not a dependency of any release binary (`tests/test_reproducible_build.py` holds that). The PNG guest built from checkouts of different lengths hashes identically, so the script is checkout-independent. It does carry `CARGO_HOME` paths in panic locations, because the script clears `RUSTFLAGS` on purpose; add a remap before any guest ships. |
+| `providers/conformance/build.rs` | Builds the PNG and fault Wasm guests for the test providers; not a normal or build dependency of any release binary, directly or through another crate, on any platform (`test_no_release_binary_builds_the_conformance_guests` in `tests/test_reproducible_build.py` holds that). Tests may use the guests through dev-dependencies, as `lt-app` does to run the SDK starter plugin, because `cargo build --release --bin` never builds dev-dependencies. The PNG guest built from checkouts of different lengths hashes identically, so the script is checkout-independent. It does carry `CARGO_HOME` paths in panic locations, because the script clears `RUSTFLAGS` on purpose; add a remap before any guest ships. |
 | `const-random-macro` (via ahash) | Random keys per compile. Fixed with `CONST_RANDOM_SEED`. |
 | Native `-sys` build scripts in the release set (`libmpv2-sys`, `ffmpeg-sys-next`, `gstreamer-sys` through `system-deps`) | Locate system libraries with pkg-config and emit link arguments. No embedded path or time appears in the three release binaries, which the checkout-path scan in `repro-check` and the equal hashes show. |
 
