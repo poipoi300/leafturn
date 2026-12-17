@@ -76,6 +76,16 @@ pub const PAGE: Text = Text::neeview("Page", "Word.Page");
 pub const LIGHT_THEME: Text = Text::neeview("Light theme", "ThemeType.Light");
 /// The dark theme choice.
 pub const DARK_THEME: Text = Text::neeview("Dark theme", "ThemeType.Dark");
+/// A video page's play button.
+pub const PLAY: Text = Text::neeview("Play", "Word.Play");
+/// A playing video page's pause button.
+pub const PAUSE: Text = Text::new("Pause");
+/// The play button while a video starts, which gives the start up.
+pub const STOP: Text = Text::neeview("Stop", "Word.Stop");
+/// A video page's mute switch.
+pub const MUTE: Text = Text::neeview("Mute video", "MediaArchiveConfig.IsMuted");
+/// A video page.
+pub const VIDEO: Text = Text::neeview("Video", "Word.Video");
 
 /// A command's names in one language, built once per language.
 struct CommandNames {

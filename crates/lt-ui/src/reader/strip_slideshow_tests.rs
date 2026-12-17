@@ -281,6 +281,7 @@ impl ScheduledBook for StubStripBook {
         let detail = self.detail.clone();
         let page = LoadedPage {
             animation: None,
+            video: None,
             vector: None,
             pixel_aspect: 1.0,
             name: format!("strip-{index}.png"),

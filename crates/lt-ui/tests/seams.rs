@@ -415,6 +415,7 @@ fn divided_reader_page_renders_only_the_selected_half() {
                                 .collect();
                             Ok(LoadedPage {
                                 animation: None,
+                                video: None,
                                 vector: None,
                                 pixel_aspect: 1.0,
                                 name: "Spread".into(),
@@ -478,6 +479,7 @@ fn a_failed_page_leaves_its_side_empty_in_a_facing_frame() {
                                 }
                                 Ok(LoadedPage {
                                     animation: None,
+                                    video: None,
                                     vector: None,
                                     pixel_aspect: 1.0,
                                     name: "Facing page".into(),

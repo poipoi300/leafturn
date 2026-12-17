@@ -246,7 +246,9 @@ fn an_ended_stream_stops_ticking_holds_its_picture_and_replays_from_the_start() 
     page.tick();
     assert_eq!(page.phase(), &Phase::Ended);
     assert_eq!(live(&world), (1, 0), "the stream stays for a replay");
-    calls(&world);
+    assert!(calls(&world).contains(&"pause".to_owned()));
+    world.borrow_mut().clock_us = 5_000_000;
+    assert_eq!(page.position_us(), 4_000_000, "the end position holds");
     world.borrow_mut().ended = false;
     page.play();
     assert_eq!(page.phase(), &Phase::Playing);

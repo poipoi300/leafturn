@@ -117,6 +117,10 @@ pub struct StreamSpec {
     pub confine: bool,
     /// What the frames' pixels should mean.
     pub colour: ColourTarget,
+    /// Retain per-frame and per-seek samples for measurement harnesses.
+    pub record_timings: bool,
+    /// Maximum aggregate subtitle payload retained ahead of the clock.
+    pub subtitle_bytes: usize,
 }
 
 impl StreamSpec {
@@ -135,9 +139,27 @@ impl StreamSpec {
             send_timeout: Duration::from_secs(5),
             confine: matches!(backend, BackendKind::Ffmpeg | BackendKind::Synthetic),
             colour: ColourTarget::default(),
+            record_timings: true,
+            subtitle_bytes: usize::MAX,
+        }
+    }
+
+    /// The reader's player: FFmpeg, confined, keeping no per-frame or
+    /// per-seek records (a page may play for hours), and at most
+    /// [`PLAYER_SUBTITLE_BYTES`] of subtitles queued ahead of the clock.
+    #[must_use]
+    pub fn player(program: PathBuf) -> Self {
+        Self {
+            record_timings: false,
+            subtitle_bytes: PLAYER_SUBTITLE_BYTES,
+            ..Self::new(program, BackendKind::Ffmpeg)
         }
     }
 }
+
+/// Subtitle bytes the reader's player lets a worker queue ahead of the
+/// clock: a few seconds of full-screen 2160p bitmap cues.
+pub const PLAYER_SUBTITLE_BYTES: usize = 64 << 20;
 
 /// Parses a CPU list such as `0,1,2,3,16-19` into CPU numbers, in order.
 ///
@@ -515,6 +537,8 @@ struct Shared {
     has_audio: bool,
     /// Who keeps time.
     master: ClockMaster,
+    record_timings: bool,
+    subtitle_bytes: usize,
     /// Bumped by a seek; the audio pump flushes the device when it changes.
     audio_flush: AtomicU32,
     /// Volume in 16.16 fixed point, applied by the audio pump.
@@ -531,6 +555,38 @@ struct Shared {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Interrupts a timed worker connection, including a start or bind in progress.
+#[derive(Default, Debug)]
+pub struct StreamCancel {
+    cancelled: AtomicBool,
+    connection: Mutex<Option<UnixStream>>,
+}
+
+impl StreamCancel {
+    /// The same stop signal for preparing the input.
+    #[must_use]
+    pub const fn flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
+    /// Wakes transport operations. The session owner reaps the worker.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(connection) = lock(&self.connection).take() {
+            let _ = connection.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn connect(&self, connection: &UnixStream) -> Result<(), StreamError> {
+        let mut slot = lock(&self.connection);
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(StreamError::Closed);
+        }
+        *slot = Some(connection.try_clone()?);
+        Ok(())
+    }
 }
 
 impl Shared {
@@ -675,7 +731,8 @@ impl Shared {
         while state.bitmaps.len() > 1 && state.bitmaps[1].start_us <= clock {
             state.bitmaps.pop_front();
         }
-        let too_many = state.bitmaps.len() > MAX_BITMAP_CUES_AHEAD;
+        let too_many = state.bitmaps.len() > MAX_BITMAP_CUES_AHEAD
+            || state.bitmaps.iter().map(|cue| cue.bytes()).sum::<usize>() > self.subtitle_bytes;
         drop(state);
         if too_many {
             self.violation("more bitmap cues ahead of the clock than any queue holds");
@@ -726,7 +783,9 @@ impl Shared {
                     end_us,
                     text,
                 });
-                let too_many = state.cue.len() > MAX_CUES_AHEAD;
+                let too_many = state.cue.len() > MAX_CUES_AHEAD
+                    || state.cue.iter().map(|cue| cue.text.len()).sum::<usize>()
+                        > self.subtitle_bytes;
                 drop(state);
                 if too_many {
                     self.violation("more subtitle cues ahead of the clock than any queue holds");
@@ -962,7 +1021,22 @@ impl PreparedStream {
     /// [`StreamError::Unconfined`] when confinement was required and is not
     /// in force; the worker is stopped.
     pub fn start(spec: &StreamSpec, source: &StreamSource) -> Result<Self, StreamError> {
+        Self::start_with_cancel(spec, source, None)
+    }
+
+    /// Starts a worker with optional connection cancellation for page teardown.
+    ///
+    /// # Errors
+    /// As in [Self::start], or [StreamError::Closed] when already cancelled.
+    pub fn start_with_cancel(
+        spec: &StreamSpec,
+        source: &StreamSource,
+        cancel: Option<&StreamCancel>,
+    ) -> Result<Self, StreamError> {
         let (ours, theirs) = UnixStream::pair()?;
+        if let Some(cancel) = cancel {
+            cancel.connect(&ours)?;
+        }
         let child =
             ChildProcess::spawn(&spec.program, &[], &theirs, spec.memory_bytes, &spec.cpus)?;
         drop(theirs);
@@ -1245,6 +1319,8 @@ impl PreparedStream {
             arena,
             has_audio: audio_active,
             master: caps.clock,
+            record_timings: spec.record_timings,
+            subtitle_bytes: spec.subtitle_bytes,
             audio_flush: AtomicU32::new(0),
             gain: AtomicU32::new(UNITY_GAIN),
             muted: AtomicBool::new(false),
@@ -1497,15 +1573,17 @@ impl MediaSession {
                 }
             }
             state.stats.seeks += 1;
-            state.seeks.push(SeekRecord {
-                generation,
-                target_us: pts_us,
-                issued_us: mono,
-                flushed_us: None,
-                flush_complete_us: None,
-                first_frame_us: None,
-                presented_us: None,
-            });
+            if self.shared.record_timings {
+                state.seeks.push(SeekRecord {
+                    generation,
+                    target_us: pts_us,
+                    issued_us: mono,
+                    flushed_us: None,
+                    flush_complete_us: None,
+                    first_frame_us: None,
+                    presented_us: None,
+                });
+            }
             (generation, flushed)
         };
         self.shared.audio_flush.store(generation, Ordering::Release);
@@ -1609,7 +1687,9 @@ impl MediaSession {
             let mut state = lock(&self.shared.state);
             let clock_us = state.clock.now_us(mono);
             let tick = state.scheduler.tick(clock_us);
-            if let Some(frame) = tick.present {
+            if self.shared.record_timings
+                && let Some(frame) = tick.present
+            {
                 state.presents.push(PresentRecord {
                     mono_us: mono,
                     generation: frame.generation,
@@ -2893,6 +2973,104 @@ mod tests {
             let _ = fake.channel.recv::<StreamHost>(None);
         });
         assert_killed(&session, worker);
+    }
+
+    #[test]
+    fn the_player_keeps_no_records_of_frames_or_seeks() {
+        let spec = StreamSpec::player(PathBuf::from("w"));
+        assert!(!spec.record_timings && spec.confine);
+        assert_eq!(spec.backend, BackendKind::Ffmpeg);
+        assert_eq!(spec.subtitle_bytes, PLAYER_SUBTITLE_BYTES);
+        let (session, worker) = scripted_with(
+            info(),
+            caps(),
+            None,
+            |spec| spec.record_timings = false,
+            |fake| {
+                let StreamHost::Seek { generation, .. } = fake.recv() else {
+                    panic!("expected seek");
+                };
+                fake.send(fake.frame(generation, 1, 5_000_000));
+                assert_eq!(fake.recv(), StreamHost::Release { slot: 1 });
+            },
+        );
+        let generation = session.seek(5_000_000, SeekMode::Exact).unwrap();
+        eventually("the frame", || session.stats().1.frames_received == 1);
+        assert_eq!(session.next_frame().unwrap().generation(), generation);
+        worker.join().unwrap();
+        assert_eq!(session.stats().0.presented, 1);
+        let (presents, seeks) = session.take_records();
+        assert!(presents.is_empty() && seeks.is_empty());
+        assert!(session.seek_timing(generation).is_none());
+    }
+
+    #[test]
+    fn subtitles_queued_past_the_byte_cap_are_a_violation() {
+        let cap = |spec: &mut StreamSpec| spec.subtitle_bytes = 8;
+        let (session, worker) = scripted_with(info(), caps(), None, cap, |fake| {
+            for n in 0..2 {
+                fake.send(StreamWorker::Subtitle {
+                    generation: 0,
+                    start_us: 100_000_000 + n,
+                    end_us: 101_000_000 + n,
+                    text: "ahead".into(),
+                });
+            }
+            let _ = fake.channel.recv::<StreamHost>(None);
+        });
+        assert_killed(&session, worker);
+        let (session, worker) = scripted_with(info(), caps(), None, cap, |fake| {
+            fake.send(StreamWorker::BitmapSubtitle(BitmapCue {
+                generation: 0,
+                start_us: 100_000_000,
+                end_us: i64::MAX,
+                canvas_width: 4,
+                canvas_height: 4,
+                rects: vec![lt_format_api::stream::BitmapRect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    bgra: vec![0; 16],
+                }],
+            }));
+            let _ = fake.channel.recv::<StreamHost>(None);
+        });
+        assert_killed(&session, worker);
+    }
+
+    #[test]
+    fn a_cancelled_start_spawns_nothing_and_a_cancel_wakes_a_waiting_handshake() {
+        let cancel = StreamCancel::default();
+        cancel.cancel();
+        assert!(cancel.flag().load(Ordering::Acquire));
+        let mut spec = StreamSpec::new(PathBuf::from("/nonexistent"), BackendKind::Synthetic);
+        assert!(matches!(
+            PreparedStream::start_with_cancel(&spec, &source(), Some(&cancel)),
+            Err(StreamError::Closed)
+        ));
+
+        // A worker that never says hello holds the start until the cancel.
+        let dir = tempfile::tempdir().unwrap();
+        let silent = dir.path().join("silent");
+        std::fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&silent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        spec.program = silent;
+        let cancel = Arc::new(StreamCancel::default());
+        let canceller = Arc::clone(&cancel);
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+        let began = Instant::now();
+        assert!(PreparedStream::start_with_cancel(&spec, &source(), Some(&cancel)).is_err());
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
+        waker.join().unwrap();
     }
 
     #[test]

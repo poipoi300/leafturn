@@ -124,6 +124,8 @@ pub struct LoadedPage {
     /// How to play the page, when its first bytes show it animates and
     /// these sprites are its final pyramid.
     pub animation: Option<Arc<dyn animation::PageAnimation>>,
+    /// How to play the page, when it is a video's poster.
+    pub video: Option<Arc<dyn video::PageVideo>>,
     /// How to re-render the page sharply when zoomed, if it is a vector image.
     pub vector: Option<Arc<dyn vector::PageVector>>,
 }
@@ -878,6 +880,11 @@ struct VisiblePage {
     /// Debounced vector render for the current target, kept on failure
     /// until the target changes so a redraw cannot retry it.
     vector_render: Option<vector::VectorRender>,
+    /// Playback source when the page is a video's poster.
+    video_source: Option<Arc<dyn video::PageVideo>>,
+    /// The video's playback once the viewer pressed play.
+    #[cfg(target_os = "linux")]
+    video: Option<video::playback::VideoPlayback>,
 }
 
 #[derive(Clone, Copy)]
@@ -1083,6 +1090,9 @@ pub struct ReaderView {
     /// model.
     settings: Option<[gpui_kit::Subscription; 3]>,
     settings_focus: FocusHandle,
+    /// The video transport bar's play button, seek bar and mute button.
+    #[cfg(target_os = "linux")]
+    video_focus: [FocusHandle; 3],
     /// What keys, clicks and the wheel mean.
     input: InputRouter,
     /// The device-pixel fraction remaining from this pointer drag.
@@ -1616,6 +1626,12 @@ impl ReaderView {
             log: probe::FrameLog::default(),
             settings: None,
             settings_focus: cx.focus_handle().tab_stop(true),
+            #[cfg(target_os = "linux")]
+            video_focus: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
             input: options.input.clone(),
             drag_pan_remainder: Point::default(),
             drag_actions: drag_actions::DragActions::default(),
@@ -2437,6 +2453,9 @@ impl ReaderView {
                 if page_state.vector_source.is_none() {
                     page_state.vector_source = page.vector;
                 }
+                if page_state.video_source.is_none() {
+                    page_state.video_source = page.video;
+                }
                 page_state
             } else {
                 // A page redrawn from its preview keeps the place it was drawn
@@ -2508,6 +2527,9 @@ impl ReaderView {
                     vector_source: page.vector,
                     vector_edge,
                     vector_render: None,
+                    video_source: page.video,
+                    #[cfg(target_os = "linux")]
+                    video: None,
                 }
             };
             let native_edge = visible
@@ -2602,7 +2624,13 @@ impl ReaderView {
     fn stop_disallowed_animations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = animation::animation_settings(&self.image_standard);
         let reduced = cx.reduce_motion();
-        for page in self.visible.iter_mut().flatten() {
+        // A video page's frames belong to its player.
+        for page in self
+            .visible
+            .iter_mut()
+            .flatten()
+            .filter(|page| page.video_source.is_none())
+        {
             let allowed = page.animation_source.as_ref().is_some_and(|source| {
                 lt_format_host::animation::Playback::initial(settings, source.container(), reduced)
                     == lt_format_host::animation::Playback::Playing
@@ -2658,6 +2686,10 @@ impl ReaderView {
             let Some(page) = self.visible[slot].as_ref() else {
                 continue;
             };
+            // A video page's frames belong to its player.
+            if page.video_source.is_some() {
+                continue;
+            }
             if can_play(page, cx) {
                 if !self.loading
                     && page.animation.is_none()
@@ -2975,6 +3007,13 @@ impl ReaderView {
                 page.vector_render = None;
                 if let Some(animation) = page.animation.take() {
                     navigation.retired_animations.push(animation.stop());
+                    if keeps {
+                        page.atlas.borrow_mut().freeze_frame(window);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(video) = page.video.take() {
+                    navigation.retired_animations.extend(video.retire());
                     if keeps {
                         page.atlas.borrow_mut().freeze_frame(window);
                     }
@@ -3526,6 +3565,8 @@ impl Render for ReaderView {
             }
         }
         self.sync_animations(composited_render, window, cx);
+        #[cfg(target_os = "linux")]
+        self.sync_videos(composited_render, window, cx);
         self.sync_vectors(&vector_drawn_edges, window, cx);
         let appearance = &self.appearance;
         // The page's focus ring: ink outside, the chrome surface inside, so
@@ -3596,6 +3637,10 @@ impl Render for ReaderView {
         }
         if let Some(badge) = self.loupe_indicator(ink, appearance.surface(), toolbar_height) {
             reader = reader.child(badge);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(transport) = self.video_transport(ink, appearance.surface(), cx) {
+            reader = reader.child(transport);
         }
         let compact = theme::compact(size.width);
         let metrics = appearance.metrics();

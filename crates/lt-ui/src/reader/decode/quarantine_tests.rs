@@ -404,6 +404,7 @@ fn a_page_pinned_for_the_reader_still_names_the_guard_of_its_tiles() {
         Ok(DecodeOutput {
             page: LoadedPage {
                 animation: None,
+                video: None,
                 vector: None,
                 name: "tiled".into(),
                 pixel_aspect: 1.0,

@@ -2,8 +2,9 @@
 //! sits on a [`crate::stream::MediaSession`] without starting a codec.
 //!
 //! It answers the handshake, then delivers the conformance picture frame by
-//! frame into the slots the host releases, and restarts at the right frame on
-//! a seek, under the seek's generation. It reports square-pixel sRGB video
+//! frame into the slots the host releases, reports the end once its last
+//! frame is out, and restarts at the right frame on a seek, under the seek's
+//! generation. It reports square-pixel sRGB video
 //! details and agrees to sRGB frames, like a backend without colour
 //! management.
 
@@ -194,8 +195,10 @@ pub fn scripted_worker(theirs: UnixStream, script: Script) -> JoinHandle<()> {
             script.height.min(caps.max_height),
         );
         let mut free: Vec<u32> = (0..SLOTS).rev().collect();
-        let (mut generation, mut next) = (0, 0);
-        let deliver = |free: &mut Vec<u32>, generation: u32, next: &mut u32| {
+        let (mut generation, mut next, mut ended) = (0, 0, false);
+        // Delivers frames while slots are free; past the last one, reports
+        // the generation's end once.
+        let deliver = |free: &mut Vec<u32>, generation: u32, next: &mut u32, ended: &mut bool| {
             while *next < script.frames {
                 if script.fail_at == Some(*next) {
                     let failure = StreamWorker::Failed(ProviderError::Corrupt("scripted".into()));
@@ -227,13 +230,17 @@ pub fn scripted_worker(theirs: UnixStream, script: Script) -> JoinHandle<()> {
                 }
                 *next += 1;
             }
+            if !*ended {
+                *ended = true;
+                let _ = channel.send(&StreamWorker::Ended { generation }, &[]);
+            }
         };
         loop {
             match channel.recv::<StreamHost>(None) {
-                Ok((StreamHost::Play, _)) => deliver(&mut free, generation, &mut next),
+                Ok((StreamHost::Play, _)) => deliver(&mut free, generation, &mut next, &mut ended),
                 Ok((StreamHost::Release { slot }, _)) => {
                     free.push(slot);
-                    deliver(&mut free, generation, &mut next);
+                    deliver(&mut free, generation, &mut next, &mut ended);
                 }
                 Ok((
                     StreamHost::Seek {
@@ -245,8 +252,9 @@ pub fn scripted_worker(theirs: UnixStream, script: Script) -> JoinHandle<()> {
                 )) => {
                     generation = wanted;
                     next = script.index_at(pts_us);
+                    ended = false;
                     let _ = channel.send(&StreamWorker::Flushed { generation }, &[]);
-                    deliver(&mut free, generation, &mut next);
+                    deliver(&mut free, generation, &mut next, &mut ended);
                 }
                 Ok(_) => {}
                 Err(_) => return,

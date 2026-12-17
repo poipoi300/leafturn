@@ -177,6 +177,18 @@ enum Input {
     },
 }
 
+/// Why a video page's player did not start.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+pub enum VideoStartError {
+    /// The page's file or member changed, went missing or could not be read.
+    #[error(transparent)]
+    Source(#[from] BookError),
+    /// The media worker did not start, confine itself or open the media.
+    #[error(transparent)]
+    Stream(#[from] crate::stream::StreamError),
+}
+
 /// Immutable, revision-scoped read capability for one still page.
 pub struct PageDecode {
     root: RootLocator,
@@ -334,6 +346,98 @@ impl PageDecode {
     /// Upper bound on encoded bytes admitted for the page.
     pub const fn encoded_bytes(&self) -> u64 {
         self.size
+    }
+
+    /// Opens the exact revision used for the poster as a timed stream source.
+    ///
+    /// # Errors
+    /// The source changed, its ZIP member exceeds the spool cap, playback
+    /// was cancelled, or this book has no supported stream source.
+    #[cfg(target_os = "linux")]
+    pub fn video_stream_source(
+        &self,
+        cancelled: &AtomicBool,
+    ) -> Result<crate::stream::StreamSource, BookError> {
+        use crate::stream::StreamSource;
+
+        check_cancel(cancelled)?;
+        let name = Some(self.name.clone());
+        let result = match &self.input {
+            Input::Folder { snapshot, slot } => {
+                let file = snapshot.open(*slot)?;
+                StreamSource::from_span(
+                    file.descriptor().try_clone_to_owned()?.into(),
+                    0,
+                    self.size,
+                    name,
+                )?
+            }
+            Input::Loose(file) => {
+                self.validate()?;
+                let fd = file.descriptor().expect("a file source has a descriptor");
+                StreamSource::from_span(fd.try_clone_to_owned()?.into(), 0, self.size, name)?
+            }
+            Input::Zip { source, member } => {
+                self.validate()?;
+                let guarded = FlagSource {
+                    inner: source.local(),
+                    cancelled,
+                };
+                let location = match member {
+                    ZipMember::Slot { index, slot } => index.locate_member(&guarded, *slot)?,
+                    ZipMember::Sought(entry) => entry.locate_member(&guarded)?,
+                };
+                match location.method {
+                    lt_provider_zip::Method::Stored => {
+                        let fd = source.descriptor().expect("a file source has a descriptor");
+                        StreamSource::from_span(
+                            fd.try_clone_to_owned()?.into(),
+                            location.data_offset,
+                            location.uncompressed_size,
+                            name,
+                        )?
+                    }
+                    lt_provider_zip::Method::Deflate => {
+                        let cap = u64::from(MEMBER_BYTES);
+                        if location.uncompressed_size > cap {
+                            return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+                        }
+                        let reader = member.open_in_blocks(&guarded, ARCHIVE_CHUNK)?;
+                        crate::media::spool_reader(reader, name, cap)?
+                    }
+                }
+            }
+            Input::Archive { .. } | Input::Nested { .. } => {
+                return Err(ProviderError::Unsupported.into());
+            }
+        };
+        check_cancel(cancelled)?;
+        self.validate()?;
+        Ok(result)
+    }
+
+    /// Starts the reader's player for this page: the media worker at
+    /// `program` confined, the poster's revision opened and described, and
+    /// nothing bound. `cancel` stops the source preparation and wakes the
+    /// worker handshake, so a page left while starting gives up at once.
+    ///
+    /// # Errors
+    ///
+    /// The source failed as [`Self::video_stream_source`] does, or the
+    /// worker did not start, confine itself or open the media.
+    #[cfg(target_os = "linux")]
+    pub fn prepare_video(
+        &self,
+        program: std::path::PathBuf,
+        cancel: &crate::stream::StreamCancel,
+    ) -> Result<crate::stream::PreparedStream, VideoStartError> {
+        let source = self.video_stream_source(cancel.flag())?;
+        let spec = crate::stream::StreamSpec::player(program);
+        Ok(crate::stream::PreparedStream::start_with_cancel(
+            &spec,
+            &source,
+            Some(cancel),
+        )?)
     }
 
     /// The saved-revision identity of a built-in ZIP member.
@@ -1102,6 +1206,7 @@ fn decode_image(
         scratch_bytes,
         regions,
         animation,
+        video: opened.candidate.probe.media == MediaClass::Video,
         vector: description.vector,
     })
 }

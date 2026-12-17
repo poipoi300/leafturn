@@ -113,6 +113,7 @@ fn transparent_reader(
                         Ok((NonZeroUsize::MIN, |_| {
                             Ok(LoadedPage {
                                 animation: None,
+                                video: None,
                                 vector: None,
                                 pixel_aspect: 1.0,
                                 name: "Clear".into(),
