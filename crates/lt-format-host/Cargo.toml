@@ -47,7 +47,7 @@ lt-command = { path = "../lt-command", version = "0.1.0" }
 libpulse-binding = { version = "2.29.0", optional = true }
 libpulse-simple-binding = { version = "2.29.0", optional = true }
 memmap2 = "0.9.12"
-rustix = { version = "1.1.6", features = ["event", "fs", "process", "std", "time"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "param", "process", "std", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 getrandom = "0.4.3"

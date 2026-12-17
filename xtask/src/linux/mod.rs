@@ -368,6 +368,11 @@ fn check_inventory(root: &Path, inventory: &Inventory, problems: &mut Vec<String
             0o755,
         ),
         (
+            "bin/lt-svg-worker".to_owned(),
+            "build:lt-svg-worker".to_owned(),
+            0o755,
+        ),
+        (
             format!("share/applications/{id}.desktop"),
             inventory.desktop.entry.clone(),
             0o644,
@@ -752,7 +757,7 @@ pub fn run(
             let bin = options.required("--bin-dir")?;
             let out_dir = options.required("--out")?;
             let mtime = options.mtime()?;
-            let notices = notices::render(&notices::metadata(root)?, &release::SHIPPED)?;
+            let notices = notices::render(&notices::metadata(root)?, &release::NOTICE_PACKAGES)?;
             let written = release::package(
                 root,
                 &inventory,
@@ -784,7 +789,7 @@ pub fn run(
             ))
         }
         ("linux-notices", [path]) => {
-            let text = notices::render(&notices::metadata(root)?, &release::SHIPPED)?;
+            let text = notices::render(&notices::metadata(root)?, &release::NOTICE_PACKAGES)?;
             crate::write_file(Path::new(path), text.as_bytes()).map_err(io(Path::new(path)))?;
             Ok(format!("wrote {path}"))
         }

@@ -156,19 +156,22 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
 
 #[test]
 fn disabling_svg_also_disables_its_cached_thumbnail() {
+    use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
+
     let temp = tempfile::tempdir().unwrap();
-    let folder = temp.path().join("book");
-    std::fs::create_dir(&folder).unwrap();
+    let path = temp.path().join("book.cbz");
+    let mut zip = ZipBuilder::new(std::fs::File::create(&path).unwrap());
     // The name passes the still-image listing with SVG off. Only the SVG
     // provider can decode the contents.
-    std::fs::write(
-        folder.join("page.png"),
+    zip.add(
+        MemberSpec::stored(b"page.png"),
         br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
              <rect width="8" height="8" fill="#ff0000"/></svg>"##,
     )
     .unwrap();
+    zip.finish(b"", Zip64::Auto).unwrap();
     let policy = StillPolicy::default();
-    let book = open(&folder, &OpenOptions::default(), stills(policy.clone())).unwrap();
+    let book = open(&path, &OpenOptions::default(), stills(policy.clone())).unwrap();
     let source = BookThumbnails {
         reader: book.page_reader(),
         provider: still_version(&policy),

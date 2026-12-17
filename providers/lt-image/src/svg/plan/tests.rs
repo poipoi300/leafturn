@@ -925,7 +925,8 @@ fn every_copy_of_an_image_reads_its_raster_once() {
         r##"<use xlink:href="#i" visibility="hidden"/>"##.repeat(50),
     );
     // Parsed as the provider parses, which hands every copy the same data.
-    let drawing = super::super::parse(&document(&body), super::super::SvgFonts::None).unwrap();
+    let drawing =
+        super::super::parse(&document(&body), || super::super::SvgFonts::None.database()).unwrap();
     let mut plan = plan(drawing.root(), Transform::identity(), 100).unwrap();
     assert_eq!(plan.rasters.len(), 1);
     let bands = Bands {

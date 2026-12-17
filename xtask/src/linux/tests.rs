@@ -55,7 +55,7 @@ fn problems(root: &Path) -> Vec<String> {
 fn programs(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    for program in release::SHIPPED {
+    for program in ["lt-app", "lt-archive-worker", "lt-svg-worker"] {
         fs::write(bin.join(program), format!("#!/bin/sh\necho {program}\n")).unwrap();
     }
     bin
@@ -108,7 +108,11 @@ fn linux_release_inventory_matches_signed_reader_artifacts() {
     assert!(!permissions.iter().any(|p| p.starts_with("--filesystem")));
     assert!(!permissions.contains(&"--share=network"));
 
-    let notices = notices::render(&notices::metadata(&root).unwrap(), &release::SHIPPED).unwrap();
+    let notices = notices::render(
+        &notices::metadata(&root).unwrap(),
+        &release::NOTICE_PACKAGES,
+    )
+    .unwrap();
     let version = &package_info.version;
     // Every lane checks the tarball, checksums, status parsing and install
     // with the digest stand-in; Linux also signs and verifies with GnuPG.
@@ -198,6 +202,11 @@ fn signed_release_smoke(
         report
             .members
             .contains(&(format!("{top}/bin/lt-app"), 0o755))
+    );
+    assert!(
+        report
+            .members
+            .contains(&(format!("{top}/bin/lt-svg-worker"), 0o755))
     );
     for file in &inventory.tarball.files {
         let installed = prefix.join(&file.path);

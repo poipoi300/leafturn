@@ -39,3 +39,4 @@ ttf-parser = "=0.25.1"
 
 [dev-dependencies]
 image = { workspace = true, features = ["webp"] }
+tempfile = "3.27.0"

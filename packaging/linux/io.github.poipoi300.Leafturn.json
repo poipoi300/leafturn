@@ -27,9 +27,10 @@
       "name": "leafturn",
       "buildsystem": "simple",
       "build-commands": [
-        "cargo --offline build --release --locked --bin lt-app --bin lt-archive-worker",
+        "cargo --offline build --release --locked --bin lt-app --bin lt-archive-worker --bin lt-svg-worker",
         "install -Dm755 target/release/lt-app /app/bin/lt-app",
         "install -Dm755 target/release/lt-archive-worker /app/bin/lt-archive-worker",
+        "install -Dm755 target/release/lt-svg-worker /app/bin/lt-svg-worker",
         "install -Dm644 packaging/linux/io.github.poipoi300.Leafturn.desktop /app/share/applications/io.github.poipoi300.Leafturn.desktop",
         "install -Dm644 packaging/linux/io.github.poipoi300.Leafturn.metainfo.xml /app/share/metainfo/io.github.poipoi300.Leafturn.metainfo.xml",
         "install -Dm644 packaging/linux/io.github.poipoi300.Leafturn.svg /app/share/icons/hicolor/scalable/apps/io.github.poipoi300.Leafturn.svg",

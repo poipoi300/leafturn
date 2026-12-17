@@ -65,6 +65,8 @@ mod reader_benchmark_tests;
 mod remember;
 mod routing;
 mod session;
+#[cfg(target_os = "linux")]
+mod svg;
 mod thumbnails;
 use book_open::{Opening, ReaderLaunch};
 
@@ -1326,7 +1328,15 @@ fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, archive_member:
             lt_image::ImageProvider::ID => {
                 lt_image::ImageProvider::local_input_credit(head, encoded)
             }
-            // An SVG is read whole and converted before it renders.
+            // The sealed snapshot survives both phases. The spool buffer
+            // is gone before the worker parses and converts the document.
+            #[cfg(target_os = "linux")]
+            lt_image::SvgProvider::ID => {
+                encoded
+                    + u64::from(lt_format_api::MAX_READ_BYTES)
+                        .max(lt_image::SvgProvider::input_credit(encoded))
+            }
+            #[cfg(not(target_os = "linux"))]
             lt_image::SvgProvider::ID => lt_image::SvgProvider::input_credit(encoded),
             _ => 0,
         }
@@ -1386,7 +1396,13 @@ fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
         Executor::Builtin,
     );
     if svg_enabled {
-        // Text draws with the installed fonts, as a reader shows it.
+        #[cfg(target_os = "linux")]
+        register(
+            &mut stills,
+            Box::new(svg::SvgWorker::default()),
+            Executor::Worker,
+        );
+        #[cfg(not(target_os = "linux"))]
         register(
             &mut stills,
             Box::new(lt_image::SvgProvider::new(lt_image::SvgFonts::System)),
@@ -2519,18 +2535,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn the_reader_registers_svg_as_a_worker() {
+        let mut registry = stills(StillPolicy::default());
+        let registration = registry.provider_mut(lt_image::SvgProvider::ID).unwrap();
+        assert_eq!(registration.executor, Executor::Worker);
+    }
+
+    #[test]
     fn an_svg_page_is_charged_its_open_credit_and_renders_at_its_size() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("page.svg");
-        std::fs::write(
-            &path,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="red"/></svg>"#,
-        )
-        .unwrap();
+        let mut page = br#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="red"/></svg>"#.to_vec();
+        page.resize(896 << 10, b' ');
+        std::fs::write(&path, page).unwrap();
         let encoded = std::fs::metadata(&path).unwrap().len();
         let credit = codec_input_credit(lt_image::SvgProvider::ID, b"<svg", encoded, false);
         let probe = u64::try_from(lt_format_api::MAX_PROBE_HEAD).unwrap();
-        assert_eq!(credit, probe + lt_image::SvgProvider::input_credit(encoded));
+        let open_credit = lt_image::SvgProvider::input_credit(encoded);
+        #[cfg(target_os = "linux")]
+        let open_credit = encoded + open_credit.max(u64::from(lt_format_api::MAX_READ_BYTES));
+        assert_eq!(credit, probe + open_credit);
         let limits = Limits::low_memory();
         assert!(credit <= limits.input);
         let book = scheduled_book(&path);
@@ -2540,12 +2565,51 @@ mod tests {
                 .unwrap()
         };
         let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
-        let Err(DecodeFailure::Credit { bytes, .. }) = run(make(DecodeUrgency::Visible)) else {
+        let Err(DecodeFailure::Credit {
+            bytes: page_credit, ..
+        }) = run(make(DecodeUrgency::Visible))
+        else {
             panic!("an unfunded SVG was opened");
         };
-        assert_eq!(bytes.input, credit);
-        let output = run(make(DecodeUrgency::Retry(bytes))).unwrap();
-        assert_eq!(output.display_size, (300.0, 200.0));
+        assert_eq!(page_credit.input, credit);
+        let output = run(make(DecodeUrgency::Retry(page_credit))).unwrap();
+        assert_eq!(output.display_size, (300.0, 300.0));
+        #[cfg(target_os = "linux")]
+        {
+            // A 64 MiB zoom can use the low-memory profile's 48 MiB scratch
+            // pool because the worker publishes one bounded chunk at a time.
+            let vector = output.page.vector.unwrap();
+            let edge = 4096;
+            let zoom = vector
+                .job(
+                    edge,
+                    Some(DecodeCredit {
+                        scratch: Some(STAGING_BYTES),
+                        ..page_credit
+                    }),
+                    limits,
+                )
+                .unwrap();
+            let Err(DecodeFailure::Credit {
+                bytes: zoom_credit, ..
+            }) = run(zoom)
+            else {
+                panic!("zoom rendered without credit for the shared pixels");
+            };
+            assert!(
+                zoom_credit.scratch.unwrap() > lt_image::MAX_SVG_TRANSFER_BYTES + STAGING_BYTES
+            );
+            let zoom = vector.job(edge, Some(zoom_credit), limits).unwrap();
+            assert!(zoom.work.bytes.scratch <= limits.scratch);
+            assert!(zoom.work.bytes.output <= limits.decoded);
+            assert!(
+                zoom.work.bytes.input + zoom.work.bytes.scratch + zoom.work.bytes.output
+                    <= limits.bytes
+            );
+            let zoomed = run(zoom).unwrap();
+            let pyramid = zoomed.page.sprites.pyramid();
+            assert_eq!((pyramid.width(), pyramid.height()), (edge, edge));
+        }
     }
 
     #[test]
