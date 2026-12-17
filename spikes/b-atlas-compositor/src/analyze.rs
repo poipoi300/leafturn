@@ -5,6 +5,8 @@
 //! median and worst per-second value of a statistic, alongside exact totals:
 //! frame counts, late intervals, uploads, every cold open and, from the raw
 //! samples each record carries, exact exposure-latency percentiles.
+//! The reader's final per-window records also carry whole-run statistics,
+//! which are reported separately from the warmup-filtered spike statistics.
 
 use std::collections::BTreeMap;
 
@@ -91,6 +93,60 @@ pub fn summarize_probe(records: &[Value], warmup: u64) -> Value {
             .collect()
     };
     let total = |field: &str| kept.iter().filter_map(|r| number(&r[field])).sum::<f64>();
+    let mut summary = json!({
+        "seconds": kept.iter().filter_map(|r| r["t"].as_u64()).max(),
+        "draws_counted": stat("draw_ms", "n").iter().sum::<f64>(),
+        "draw_ms_p95": median_and_max(stat("draw_ms", "p95")),
+        "draw_ms_max": median_and_max(stat("draw_ms", "max")),
+        "paint_ms_p95": median_and_max(stat("paint_ms", "p95")),
+        "present_ms_p95": median_and_max(stat("present_ms", "p95")),
+        "uploads": total("uploads"),
+        "upload_mib": total("upload_mib"),
+        "max_upload_mib_per_frame": kept.iter().filter_map(|r| number(&r["max_upload_mib_per_frame"])).fold(0.0, f64::max),
+        "deferred": total("deferred"),
+        "evicted": total("evicted"),
+        "exposure_ms_p95": median_and_max(stat("exposure_ms", "p95")),
+        "exposure_ms_max": median_and_max(stat("exposure_ms", "max")),
+        "exposed_tiles": stat("exposure_ms", "n").iter().sum::<f64>(),
+        "exposure_ms": percentiles(
+            &kept
+                .iter()
+                .flat_map(|r| r["exposure_raw_ms"].as_array().cloned().unwrap_or_default())
+                .filter_map(|v| v.as_f64())
+                .collect::<Vec<_>>()
+        ),
+    });
+    let mut reader_ticks = BTreeMap::<u64, u64>::new();
+    for (window, tick) in records
+        .iter()
+        .filter(|r| r.get("page_atlas_mib").is_some())
+        .filter_map(|r| Some((r["window"].as_u64()?, r["t"].as_u64()?)))
+    {
+        let last = reader_ticks.entry(window).or_default();
+        *last = (*last).max(tick);
+    }
+    let reader_summaries: BTreeMap<u64, &Value> = records
+        .iter()
+        .filter(|r| r["summary"] == true)
+        .filter_map(|r| Some((r["window"].as_u64()?, r)))
+        .collect();
+    if !reader_ticks.is_empty() || !reader_summaries.is_empty() {
+        summary["reader_whole_run_by_window"] = json!(
+            reader_summaries
+                .values()
+                .map(|r| reader_window_summary(r))
+                .collect::<Vec<_>>()
+        );
+        summary["reader_windows_missing_summary"] = json!(
+            reader_ticks
+                .keys()
+                .filter(|window| !reader_summaries.contains_key(window))
+                .collect::<Vec<_>>()
+        );
+        summary["reader_last_tick_by_window"] = json!(reader_ticks);
+        return summary;
+    }
+
     let intervals: f64 = kept
         .iter()
         .filter_map(|r| number(&r["interval_ms"]["n"]))
@@ -107,40 +163,57 @@ pub fn summarize_probe(records: &[Value], warmup: u64) -> Value {
             per_window.entry(window).or_default().push(atlas);
         }
     }
+    summary["interval_ms_p95"] = median_and_max(stat("interval_ms", "p95"));
+    summary["interval_ms_max"] = median_and_max(stat("interval_ms", "max"));
+    summary["late_interval_share"] = json!(if intervals > 0.0 {
+        late / intervals
+    } else {
+        0.0
+    });
+    summary["intervals"] = json!(intervals);
+    summary["atlas_mib_max_per_window"] = json!(
+        per_window
+            .values()
+            .map(|v| v.iter().copied().fold(0.0, f64::max))
+            .collect::<Vec<_>>()
+    );
+    summary["sprite_ms_p95"] = median_and_max(stat("sprite_ms", "p95"));
+    summary["opens"] = json!(opens.len());
+    summary["first_preview_ms"] = percentiles(&opens.iter().map(|o| o.0).collect::<Vec<_>>());
+    summary["first_complete_ms"] = percentiles(&opens.iter().map(|o| o.1).collect::<Vec<_>>());
+    summary["compose_ms_p95"] = median_and_max(stat("compose_ms", "p95"));
+    summary["refine_ms"] = percentiles(
+        &kept
+            .iter()
+            .filter(|r| r["refine_ms"]["n"].as_u64() > Some(0))
+            .filter_map(|r| number(&r["refine_ms"]["max"]))
+            .collect::<Vec<_>>(),
+    );
+    summary["upload_paint_ms_p95"] = median_and_max(stat("upload_paint_ms", "p95"));
+    summary
+}
+
+/// Keep exact end-of-run statistics. The producer zero-fills percentiles of
+/// empty samples, which would otherwise look like measured zero latencies.
+fn reader_window_summary(record: &Value) -> Value {
+    let stat = |field: &str| {
+        if record[field]["n"].as_u64() == Some(0) {
+            json!({ "n": 0 })
+        } else {
+            record[field].clone()
+        }
+    };
     json!({
-        "seconds": kept.iter().filter_map(|r| r["t"].as_u64()).max(),
-        "draws_counted": stat("draw_ms", "n").iter().sum::<f64>(),
-        "draw_ms_p95": median_and_max(stat("draw_ms", "p95")),
-        "draw_ms_max": median_and_max(stat("draw_ms", "max")),
-        "paint_ms_p95": median_and_max(stat("paint_ms", "p95")),
-        "present_ms_p95": median_and_max(stat("present_ms", "p95")),
-        "interval_ms_p95": median_and_max(stat("interval_ms", "p95")),
-        "interval_ms_max": median_and_max(stat("interval_ms", "max")),
-        "late_interval_share": if intervals > 0.0 { late / intervals } else { 0.0 },
-        "intervals": intervals,
-        "uploads": total("uploads"),
-        "upload_mib": total("upload_mib"),
-        "max_upload_mib_per_frame": kept.iter().filter_map(|r| number(&r["max_upload_mib_per_frame"])).fold(0.0, f64::max),
-        "deferred": total("deferred"),
-        "evicted": total("evicted"),
-        "atlas_mib_max_per_window": per_window.values().map(|v| v.iter().copied().fold(0.0, f64::max)).collect::<Vec<_>>(),
-        "exposure_ms_p95": median_and_max(stat("exposure_ms", "p95")),
-        "exposure_ms_max": median_and_max(stat("exposure_ms", "max")),
-        "exposed_tiles": stat("exposure_ms", "n").iter().sum::<f64>(),
-        "exposure_ms": percentiles(
-            &kept
-                .iter()
-                .flat_map(|r| r["exposure_raw_ms"].as_array().cloned().unwrap_or_default())
-                .filter_map(|v| v.as_f64())
-                .collect::<Vec<_>>()
-        ),
-        "sprite_ms_p95": median_and_max(stat("sprite_ms", "p95")),
-        "opens": opens.len(),
-        "first_preview_ms": percentiles(&opens.iter().map(|o| o.0).collect::<Vec<_>>()),
-        "first_complete_ms": percentiles(&opens.iter().map(|o| o.1).collect::<Vec<_>>()),
-        "compose_ms_p95": median_and_max(stat("compose_ms", "p95")),
-        "refine_ms": percentiles(&kept.iter().filter(|r| r["refine_ms"]["n"].as_u64() > Some(0)).filter_map(|r| number(&r["refine_ms"]["max"])).collect::<Vec<_>>()),
-        "upload_paint_ms_p95": median_and_max(stat("upload_paint_ms", "p95")),
+        "window": record["window"],
+        "paint_ms": stat("paint_ms"),
+        "draw_ms": stat("draw_ms"),
+        "present_ms": stat("present_ms"),
+        "input_to_paint_ms": stat("input_to_paint_ms"),
+        "refine_after_rest_ms": stat("refine_after_rest_ms"),
+        "exposure_ms": stat("exposure_ms"),
+        "first_preview_ms": record["first_preview_ms"],
+        "first_complete_ms": record["first_complete_ms"],
+        "peak_page_atlas_mib": record["peak_page_atlas_mib"],
     })
 }
 
@@ -259,6 +332,106 @@ mod tests {
         assert_eq!(summary["first_complete_ms"]["max"], 500.0);
         assert_eq!(summary["exposed_tiles"], 24.0);
         assert!(summary["compose_ms_p95"].is_null());
+        assert_eq!(summarize_probe(&records, 5)["late_interval_share"], 0.0);
+    }
+
+    #[test]
+    fn reader_summaries_keep_cold_and_run_wide_samples_by_window() {
+        let records = parse_lines(
+            r#"
+{"t":1,"window":0,"page_atlas_mib":2,"milestones":[["preview",900]],"exposure_raw_ms":[160]}
+{"t":6,"window":0,"page_atlas_mib":31.25,"draw_ms":{"n":5,"p95":3},"exposure_raw_ms":[12]}
+{"summary":true,"window":0,"draw_ms":{"n":40,"p95":7},"present_ms":{"n":40,"p95":0.4},"paint_ms":{"n":30,"p95":5},"input_to_paint_ms":{"n":6,"p95":15},"refine_after_rest_ms":{"n":3,"p95":30,"max":40},"exposure_ms":{"n":2,"p95":160},"first_preview_ms":[900],"first_complete_ms":[1100],"peak_page_atlas_mib":31.25}
+{"t":6,"window":1,"page_atlas_mib":3}
+{"summary":true,"window":1,"refine_after_rest_ms":{"n":0,"p50":0,"p95":0,"p99":0,"max":0},"exposure_ms":{"n":1,"p50":0,"p95":0,"p99":0,"max":0},"first_preview_ms":[950],"first_complete_ms":[]}
+"#,
+        )
+        .expect("reader probe JSONL");
+        let summary = summarize_probe(&records, 5);
+        let windows = &summary["reader_whole_run_by_window"];
+        assert_eq!(windows[0]["window"], 0);
+        assert_eq!(windows[0]["draw_ms"]["p95"], 7);
+        assert_eq!(windows[0]["present_ms"]["p95"], 0.4);
+        assert_eq!(windows[0]["paint_ms"]["p95"], 5);
+        assert_eq!(windows[0]["input_to_paint_ms"]["p95"], 15);
+        assert_eq!(windows[0]["refine_after_rest_ms"]["max"], 40);
+        assert_eq!(windows[0]["exposure_ms"]["p95"], 160);
+        assert_eq!(windows[0]["first_preview_ms"], json!([900]));
+        assert_eq!(windows[0]["first_complete_ms"], json!([1100]));
+        assert_eq!(windows[0]["peak_page_atlas_mib"], 31.25);
+        assert_eq!(windows[1]["window"], 1);
+        assert_eq!(windows[1]["first_preview_ms"], json!([950]));
+        assert_eq!(windows[1]["first_complete_ms"], json!([]));
+        assert_eq!(windows[1]["refine_after_rest_ms"], json!({"n": 0}));
+        assert_eq!(windows[1]["exposure_ms"]["p95"], 0);
+        assert!(windows[1]["draw_ms"].is_null());
+        assert_eq!(summary["reader_windows_missing_summary"], json!([]));
+        assert_eq!(
+            summary["reader_last_tick_by_window"],
+            json!({"0": 6, "1": 6})
+        );
+        assert!(summary.get("late_interval_share").is_none());
+        assert!(summary.get("opens").is_none());
+        assert!(summary.get("refine_ms").is_none());
+        assert!(summary.get("first_preview_ms").is_none());
+        assert_eq!(summary["exposure_ms"]["p95"], 12.0);
+    }
+
+    #[test]
+    fn unfinished_reader_windows_are_reported_without_fabricated_results() {
+        let records = parse_lines(
+            r#"
+{"t":1,"window":0,"page_atlas_mib":5}
+{"t":1,"window":1,"page_atlas_mib":3}
+{"summary":true,"window":0,"first_preview_ms":[900]}
+"#,
+        )
+        .expect("interrupted reader probe JSONL");
+        let summary = summarize_probe(&records, 5);
+        assert_eq!(summary["reader_windows_missing_summary"], json!([1]));
+        assert_eq!(
+            summary["reader_whole_run_by_window"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let summary = summarize_probe(&records[..2], 5);
+        assert_eq!(summary["reader_windows_missing_summary"], json!([0, 1]));
+        assert_eq!(
+            summary["reader_last_tick_by_window"],
+            json!({"0": 1, "1": 1})
+        );
+        assert_eq!(summary["reader_whole_run_by_window"], json!([]));
+        assert!(summary.get("late_interval_share").is_none());
+
+        let summary = summarize_probe(&records[..1], 5);
+        assert_eq!(summary["reader_windows_missing_summary"], json!([0]));
+        assert_eq!(summary["reader_last_tick_by_window"], json!({"0": 1}));
+    }
+
+    #[test]
+    fn an_early_window_close_is_visible_even_with_a_final_summary() {
+        let records = parse_lines(
+            r#"
+{"t":6,"window":0,"page_atlas_mib":5}
+{"t":2,"window":1,"page_atlas_mib":3}
+{"t":1,"window":0,"page_atlas_mib":2}
+{"summary":true,"window":1,"first_preview_ms":[950]}
+{"summary":true,"window":0,"first_preview_ms":[900]}
+"#,
+        )
+        .expect("reader probe JSONL with a closed window");
+        let summary = summarize_probe(&records, 5);
+        let windows = &summary["reader_whole_run_by_window"];
+        assert_eq!(windows[0]["window"], 0);
+        assert_eq!(windows[1]["window"], 1);
+        assert_eq!(summary["reader_windows_missing_summary"], json!([]));
+        assert_eq!(
+            summary["reader_last_tick_by_window"],
+            json!({"0": 6, "1": 2})
+        );
     }
 
     #[test]
