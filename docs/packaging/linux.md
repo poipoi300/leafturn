@@ -26,10 +26,10 @@ shells match windows to the launcher.
   the workspace `Cargo.toml`) must match. So must the `lt-app` binary, the media types, and a newest
   `<release>` equal to the workspace version.
 - **Flatpak manifest.** The `id`, `command` and `runtime` must match. `finish-args` must be exactly the
-  inventory's permissions, each with a reason. No `--filesystem=`, `--socket=x11`, session or system
-  bus, `--device=all`, `--talk-name=org.freedesktop.Flatpak`, `--allow=devel` or `--persist=` is
-  allowed. Every tarball file must be installed to `/app/<same path>`, every cargo command must use
-  `--locked`, and the module must list the generated `cargo-sources.json`.
+  inventory's permissions, each with a reason. No `--filesystem=`, `--share=network`, `--socket=x11`,
+  session or system bus, `--device=all`, `--talk-name=org.freedesktop.Flatpak`, `--allow=devel` or
+  `--persist=` is allowed. Every tarball file must be installed to `/app/<same path>`, every cargo
+  command must use `--locked`, and the module must list the generated `cargo-sources.json`.
 - **Formats.** The `still` extensions must equal the PNG and image providers' own lists, the `zip`
   extensions must equal `ZipOptions::default()`, and `cbr` goes to `lt-archive-worker`. A new decoder
   therefore cannot ship without a MIME type.
@@ -74,10 +74,11 @@ The file and folder dialogs are the portal's file chooser (GPUI's `prompt_for_pa
 sibling folder is asked for through `lt_platform::grant`.
 
 Warm activation uses a Unix-domain socket under
-`$XDG_RUNTIME_DIR/app/io.github.poipoi300.Leafturn`. Flatpak mounts that app-specific runtime
-directory into each invocation, so launches of the same profile can hand arguments to the
-running reader while keeping separate network namespaces. The manifest grants no host
-network access.
+`$XDG_RUNTIME_DIR/app/io.github.poipoi300.Leafturn` (which Flatpak 1.14+ exposes via the
+`$XDG_RUNTIME_DIR/app -> ../../flatpak/app` symlink to `/run/flatpak/app/io.github.poipoi300.Leafturn`).
+Flatpak mounts that app-specific runtime directory into each invocation, so launches of the same
+profile can hand arguments to the running reader while keeping separate network namespaces. The
+manifest grants no host network access.
 
 ## Signed tarball
 
@@ -209,14 +210,25 @@ dir>` runs everything below on the release binaries of build C. Sway runs in a p
 - **Inventory tests.** `cargo nextest run -p xtask` passes, including the inventory test, the
   tamper tests and the notices over the real workspace metadata.
 
+### Flatpak warm activation without `--share=network` (2026-12-16)
+
+Tested separately from `scripts/check-linux-release.sh` with Flatpak 1.18.6, bubblewrap 0.13.1, and
+`org.freedesktop.Platform//25.08` using the manifest's `finish-args` (`--share=ipc`,
+`--socket=wayland`, `--socket=fallback-x11`, `--device=dri`, `--socket=pulseaudio`). Two
+`flatpak run` launches of a probe calling `lt_platform::instance::claim` ran in distinct network
+and PID namespaces: the primary bound
+`/run/flatpak/app/io.github.poipoi300.Leafturn/inst-<hash>.sock` (mode `0600`, visible on the host
+under `$XDG_RUNTIME_DIR/app/io.github.poipoi300.Leafturn/`), the second launch delivered its
+arguments and exited 0, stale lock and socket files left by `flatpak kill` recovered cleanly, and
+long `$HOME` paths whose fallback config socket exceeds `sun_path` still succeeded.
+
 ## Still owed
 
-- **Flatpak build and install.** `flatpak` and `flatpak-builder` are not installed on this host.
-  `flatpak-builder` has not yet built the manifest, and the `rust-stable` extension's compiler has
-  not been checked against `rust-toolchain.toml`.
+- **Flatpak build and install.** `flatpak-builder` is not installed on this host, so it has not
+  yet built the manifest, checked the `rust-stable` SDK extension against `rust-toolchain.toml`, or
+  exercised full `lt-app` warm activation inside a `flatpak-builder` package.
 - **Portal grants in the sandbox.** Opening a document-portal file, granting a folder through the
-  file chooser, and revoking it need a Flatpak install with xdg-desktop-portal. So does warm
-  activation across two `flatpak run` instances.
+  file chooser, and revoking it need a Flatpak install of the full reader with xdg-desktop-portal.
 - **GNOME (Mutter) and KDE (KWin)**, Wayland and X11 sessions, including their fractional scaling
   and portal backends. Only wlroots (sway) was tested.
 - **A release build host** on the oldest supported glibc, and the tarball's floor measured there.
