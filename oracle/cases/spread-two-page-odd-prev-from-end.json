@@ -1,0 +1,23 @@
+{
+  "id": "spread-two-page-odd-prev-from-end",
+  "title": "Two-page mode on an odd book (right-to-left): pairing when walking backwards from LastPage compared to forward",
+  "layer": "command",
+  "books": ["odd-9.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "WidePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\odd-9.zip"] },
+    { "do": "command", "name": "LastPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" }
+  ]
+}

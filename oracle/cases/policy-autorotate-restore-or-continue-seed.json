@@ -1,0 +1,12 @@
+{
+  "id": "policy-autorotate-restore-or-continue-seed",
+  "title": "Paired seed session for policy-autorotate-restore-or-continue: set AutoRotate Left on book A and exit",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "setup": [],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] },
+    { "do": "command", "name": "ToggleIsAutoRotateLeft", "args": [true] },
+    { "do": "command", "name": "NextPage" }
+  ]
+}
