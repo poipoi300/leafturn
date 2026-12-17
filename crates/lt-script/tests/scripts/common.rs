@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use lt_command::{CommandId, ScriptEvent};
 use lt_script::{
-    Batch, Book, Call, CancelToken, Config, Coordinator, Grant, Limits, Operation, Outcome, Page,
-    Scalar, Script, ScriptHost, Setting, Snapshot, Trigger, ViewPage,
+    Batch, Book, Call, CancelToken, Config, Coordinator, Grant, IntegerRule, Limits, NumberRule,
+    Operation, Outcome, Page, Scalar, Script, ScriptHost, Setting, Snapshot, Trigger, ViewPage,
 };
 
 pub const BACKGROUND_TYPES: &[&str] = &["Black", "White", "Auto", "Check", "CheckDark", "Custom"];
@@ -23,12 +23,25 @@ pub const CUSTOM_SIZE_ASPECT_RATIOS: &[&str] = &[
     "View",
 ];
 
-/// Settings with their NeeView 46.3 types and defaults, as the settings
-/// schema describes them, with `changes` applied. Every change names one
-/// of these settings, so a misspelled path cannot leave the default in place.
+const SLIDESHOW_INTERVAL_RULE: NumberRule = match NumberRule::NEEVIEW_ROUND.with_min(0.1) {
+    Ok(rule) => rule,
+    Err(_) => panic!("valid slideshow interval rule"),
+};
+const SEARCH_HISTORY_SIZE_RULE: IntegerRule = match IntegerRule::NONE.with_min(0) {
+    Ok(rule) => rule,
+    Err(_) => panic!("valid search history size rule"),
+};
+
+/// Settings with their NeeView 46.3 types, defaults and setter rules, as the
+/// settings schema and config setters describe them, with `changes` applied.
+/// Every change names one of these settings, so a misspelled path cannot leave
+/// the default in place.
 pub fn config_with(changes: &[(&str, Setting)]) -> Config {
     let defaults = [
-        ("Archive.Media.Volume", Setting::Number(0.5)),
+        (
+            "Archive.Media.Volume",
+            Setting::number_with(0.5, NumberRule::NEEVIEW_ROUND),
+        ),
         (
             "Background.BackgroundType",
             Setting::Enum {
@@ -43,7 +56,10 @@ pub fn config_with(changes: &[(&str, Setting)]) -> Config {
                 members: PAGE_END_ACTIONS,
             },
         ),
-        ("BookSetting.BaseScale", Setting::Number(1.0)),
+        (
+            "BookSetting.BaseScale",
+            Setting::number_with(1.0, NumberRule::NEEVIEW_ROUND),
+        ),
         (
             "ImageCustomSize.AspectRatio",
             Setting::Enum {
@@ -58,8 +74,14 @@ pub fn config_with(changes: &[(&str, Setting)]) -> Config {
             "ImageResizeFilter.IsUnsharpMaskEnabled",
             Setting::Bool(false),
         ),
-        ("SlideShow.SlideShowInterval", Setting::Number(5.0)),
-        ("System.SearchHistorySize", Setting::Integer(8)),
+        (
+            "SlideShow.SlideShowInterval",
+            Setting::number_with(5.0, SLIDESHOW_INTERVAL_RULE),
+        ),
+        (
+            "System.SearchHistorySize",
+            Setting::integer_with(8, SEARCH_HISTORY_SIZE_RULE),
+        ),
         ("View.IsBaseScaleEnabled", Setting::Bool(true)),
     ];
     for (position, (path, _)) in changes.iter().enumerate() {
@@ -90,12 +112,33 @@ pub fn config() -> Config {
     config_with(&[])
 }
 
-/// [`snapshot`] with some settings changed.
+/// [`snapshot`] with some settings replaced outright (including any rules).
 pub fn snapshot_with(changes: &[(&str, Setting)]) -> Snapshot {
     Snapshot {
         config: Arc::new(config_with(changes)),
         ..snapshot()
     }
+}
+
+/// [`snapshot`] with initial boolean or real-number setting values changed in
+/// place while keeping each setting's NeeView 46.3 setter rule.
+pub fn snapshot_values(changes: &[(&str, Scalar)]) -> Snapshot {
+    let base = config();
+    let updated: Vec<(&str, Setting)> = changes
+        .iter()
+        .map(|(path, scalar)| {
+            let existing = base.get(path).expect("known test setting");
+            let replacement = match (existing, scalar) {
+                (Setting::Bool(_), Scalar::Bool(value)) => Setting::Bool(*value),
+                (Setting::Number { rule, .. }, Scalar::Number(value)) => {
+                    Setting::number_with(*value, *rule)
+                }
+                other => panic!("unsupported override for `{path}`: {other:?}"),
+            };
+            (*path, replacement)
+        })
+        .collect();
+    snapshot_with(&updated)
 }
 
 /// A ten-page archive with pages three and four on screen, the first of

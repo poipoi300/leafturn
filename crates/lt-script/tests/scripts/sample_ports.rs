@@ -9,7 +9,7 @@ use lt_script::{
 
 use crate::common::{
     CUSTOM_SIZE_ASPECT_RATIOS, PAGE_END_ACTIONS, Reader, probe, probe_approved, probe_in, snapshot,
-    snapshot_with,
+    snapshot_values, snapshot_with,
 };
 
 fn set(path: &str, value: Scalar) -> Operation {
@@ -35,14 +35,15 @@ fn failure(outcome: Outcome) -> String {
 fn a_volume_step_reads_its_own_write_to_clamp_it() {
     let source = include_str!("../fixtures/luau/MediaVolumeUp.luau");
     assert_grants(source, [Grant::Config]);
-    let loud = snapshot_with(&[("Archive.Media.Volume", Setting::Number(0.98))]);
+    let path = "Archive.Media.Volume";
+    let loud = snapshot_values(&[(path, Scalar::Number(0.98))]);
     assert_eq!(
         probe_in(loud, source, Vec::new(), Limits::default()),
         (
             Outcome::Completed { operations: 2 },
             vec![
-                set("Archive.Media.Volume", Scalar::Number(0.98 + 0.05)),
-                set("Archive.Media.Volume", Scalar::Number(1.0)),
+                set(path, Scalar::Number(1.03)),
+                set(path, Scalar::Number(1.0)),
             ]
         )
     );
@@ -50,7 +51,66 @@ fn a_volume_step_reads_its_own_write_to_clamp_it() {
         probe(source, Vec::new(), Limits::default()),
         (
             Outcome::Completed { operations: 1 },
-            vec![set("Archive.Media.Volume", Scalar::Number(0.5 + 0.05))]
+            vec![set(path, Scalar::Number(0.55))]
+        )
+    );
+    // 0.55 + 0.05 is 0.6000000000000001 in f64; NeeView's setter rounds to 0.6.
+    let mid = snapshot_values(&[(path, Scalar::Number(0.55))]);
+    assert_eq!(
+        probe_in(mid, source, Vec::new(), Limits::default()),
+        (
+            Outcome::Completed { operations: 1 },
+            vec![set(path, Scalar::Number(0.6))]
+        )
+    );
+    let read_back = format!(
+        "{source}\nassert(nv.Config.Archive.Media.Volume == 0.6)\n\
+         assert(tostring(nv.Config.Archive.Media.Volume) == '0.6')\n"
+    );
+    assert_eq!(
+        probe_in(
+            snapshot_values(&[(path, Scalar::Number(0.55))]),
+            &read_back,
+            Vec::new(),
+            Limits::default()
+        ),
+        (
+            Outcome::Completed { operations: 1 },
+            vec![set(path, Scalar::Number(0.6))]
+        )
+    );
+    // Raw 0.950004 + 0.05 = 1.000004 > 1.0, but read-back rounding yields 1.0 so
+    // the script does not emit a second clamping write.
+    let near_max = snapshot_values(&[(path, Scalar::Number(0.950_004))]);
+    assert_eq!(
+        probe_in(near_max, source, Vec::new(), Limits::default()),
+        (
+            Outcome::Completed { operations: 1 },
+            vec![set(path, Scalar::Number(1.0))]
+        )
+    );
+    // Two steps from 0.9: raw 0.9 + 0.05 + 0.05 = 1.0000000000000002 would trigger
+    // a spurious clamp write without rounding on each write.
+    let two_steps = "-- @grant config\n\
+        nv.Config.Archive.Media.Volume += 0.05\n\
+        assert(nv.Config.Archive.Media.Volume == 0.95)\n\
+        nv.Config.Archive.Media.Volume += 0.05\n\
+        if nv.Config.Archive.Media.Volume > 1.0 then\n\
+            nv.Config.Archive.Media.Volume = 1.0\n\
+        end\n";
+    assert_eq!(
+        probe_in(
+            snapshot_values(&[(path, Scalar::Number(0.9))]),
+            two_steps,
+            Vec::new(),
+            Limits::default()
+        ),
+        (
+            Outcome::Completed { operations: 2 },
+            vec![
+                set(path, Scalar::Number(0.95)),
+                set(path, Scalar::Number(1.0)),
+            ]
         )
     );
 }
@@ -62,11 +122,12 @@ fn volume_down_only_writes_a_clamp_after_crossing_zero() {
     let path = "Archive.Media.Volume";
     let zero = set(path, Scalar::Number(0.0));
     for (volume, expected) in [
+        (0.6, vec![set(path, Scalar::Number(0.55))]),
         (0.5, vec![set(path, Scalar::Number(0.45))]),
         (0.05, vec![zero.clone()]),
         (0.025, vec![set(path, Scalar::Number(-0.025)), zero]),
     ] {
-        let state = snapshot_with(&[(path, Setting::Number(volume))]);
+        let state = snapshot_values(&[(path, Scalar::Number(volume))]);
         assert_eq!(
             probe_in(state, source, Vec::new(), Limits::default()),
             (
@@ -107,16 +168,35 @@ fn page_end_action_cycles_its_members_and_reports_the_new_one() {
 fn a_slideshow_interval_reads_back_as_neeview_prints_it() {
     let source = include_str!("../fixtures/luau/SlideshowSpeedUp.luau");
     assert_grants(source, [Grant::Config, Grant::Message]);
+    let path = "SlideShow.SlideShowInterval";
     assert_eq!(
         probe(source, Vec::new(), Limits::default()),
         (
             Outcome::Completed { operations: 2 },
             vec![
-                set("SlideShow.SlideShowInterval", Scalar::Number(4.0)),
+                set(path, Scalar::Number(4.0)),
                 Operation::Message("Slideshow Interval = 4 sec.".to_owned()),
             ]
         )
     );
+    for (interval, expected, message) in [
+        (1.0, 0.1, "Slideshow Interval = 0.1 sec."),
+        (0.5, 0.1, "Slideshow Interval = 0.1 sec."),
+        (1.15, 0.15, "Slideshow Interval = 0.15 sec."),
+    ] {
+        let state = snapshot_values(&[(path, Scalar::Number(interval))]);
+        assert_eq!(
+            probe_in(state, source, Vec::new(), Limits::default()),
+            (
+                Outcome::Completed { operations: 2 },
+                vec![
+                    set(path, Scalar::Number(expected)),
+                    Operation::Message(message.to_owned()),
+                ]
+            ),
+            "interval {interval}"
+        );
+    }
 }
 
 #[test]
@@ -128,7 +208,7 @@ fn slowing_the_slideshow_reports_the_interval_it_just_wrote() {
         (5.0, 6.0, "Slideshow Interval = 6 sec."),
         (5.25, 6.25, "Slideshow Interval = 6.25 sec."),
     ] {
-        let state = snapshot_with(&[(path, Setting::Number(interval))]);
+        let state = snapshot_values(&[(path, Scalar::Number(interval))]);
         assert_eq!(
             probe_in(state, source, Vec::new(), Limits::default()),
             (
@@ -191,18 +271,20 @@ fn base_scale_steps_write_the_book_setting_only_while_base_scaling_is_on() {
     let up = include_str!("../fixtures/luau/BaseScaleUp.luau");
     let down = include_str!("../fixtures/luau/BaseScaleDown.luau");
     let path = "BookSetting.BaseScale";
-    // NeeView does not clamp a script's write, so 0.1 steps down to 0.
+    // NeeView rounds BaseScale to five decimal places without clamping, so 0.1
+    // steps down to 0 and 0.7 + 0.1 rounds cleanly to 0.8.
     for (source, scale, next) in [
-        (up, 1.5, 1.5 + 0.1),
-        (up, 0.7, 0.7 + 0.1),
-        (down, 1.5, 1.5 - 0.1),
+        (up, 1.5, 1.6),
+        (up, 0.7, 0.8),
+        (down, 1.5, 1.4),
+        (down, 0.3, 0.2),
         (down, 0.1, 0.0),
     ] {
         assert_grants(source, [Grant::Config]);
         for enabled in [true, false] {
-            let state = snapshot_with(&[
-                (path, Setting::Number(scale)),
-                ("View.IsBaseScaleEnabled", Setting::Bool(enabled)),
+            let state = snapshot_values(&[
+                (path, Scalar::Number(scale)),
+                ("View.IsBaseScaleEnabled", Scalar::Bool(enabled)),
             ]);
             let expected = if enabled {
                 vec![set(path, Scalar::Number(next))]
@@ -229,9 +311,9 @@ fn resetting_the_base_scale_ignores_whether_base_scaling_is_on() {
     assert_grants(source, [Grant::Config]);
     let path = "BookSetting.BaseScale";
     for enabled in [true, false] {
-        let state = snapshot_with(&[
-            (path, Setting::Number(1.7)),
-            ("View.IsBaseScaleEnabled", Setting::Bool(enabled)),
+        let state = snapshot_values(&[
+            (path, Scalar::Number(1.7)),
+            ("View.IsBaseScaleEnabled", Scalar::Bool(enabled)),
         ]);
         assert_eq!(
             probe_in(state, source, Vec::new(), Limits::default()),

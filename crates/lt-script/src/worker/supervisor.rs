@@ -511,6 +511,80 @@ mod tests {
     }
 
     #[test]
+    fn validate_operations_enforces_numeric_setting_rules() {
+        use crate::{IntegerRule, NumberRule};
+
+        let cancel = CancelToken::new();
+        let deadline = Deadline::new(TEST_WATCHDOG, &cancel).unwrap();
+        let snapshot = Snapshot {
+            config: Arc::new(
+                [
+                    (
+                        "Archive.Media.Volume".to_owned(),
+                        Setting::number_with(0.5, NumberRule::NEEVIEW_ROUND),
+                    ),
+                    (
+                        "SlideShow.SlideShowInterval".to_owned(),
+                        Setting::number_with(
+                            5.0,
+                            NumberRule::NEEVIEW_ROUND.with_bounds(0.1, 30.0).unwrap(),
+                        ),
+                    ),
+                    ("Plain.Number".to_owned(), Setting::number(1.0)),
+                    (
+                        "System.SearchHistorySize".to_owned(),
+                        Setting::integer_with(8, IntegerRule::NONE.with_bounds(0, 100).unwrap()),
+                    ),
+                    ("View.IsBaseScaleEnabled".to_owned(), Setting::Bool(false)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..Snapshot::default()
+        };
+        let grants = BTreeSet::from([Grant::Config]);
+
+        // Valid normalized effects pass validation.
+        let valid: Vec<WireOperation> = serde_json::from_str(
+            r#"[
+                {"SetConfig":{"path":"Archive.Media.Volume","value":{"Number":0.6}}},
+                {"SetConfig":{"path":"SlideShow.SlideShowInterval","value":{"Number":0.1}}},
+                {"SetConfig":{"path":"SlideShow.SlideShowInterval","value":{"Number":0.6}}},
+                {"SetConfig":{"path":"Plain.Number","value":{"Number":5e-324}}},
+                {"SetConfig":{"path":"System.SearchHistorySize","value":{"Integer":0}}},
+                {"SetConfig":{"path":"System.SearchHistorySize","value":{"Integer":100}}},
+                {"SetConfig":{"path":"View.IsBaseScaleEnabled","value":{"Bool":true}}}
+            ]"#,
+        )
+        .unwrap();
+        let validated = validate_operations(valid, &snapshot, &grants, 64, &deadline).unwrap();
+        assert_eq!(validated.len(), 7);
+
+        // Unrounded, out-of-bounds, -0.0, subnormal-when-rounded, and wrong-type effects are rejected.
+        for invalid in [
+            r#"{"SetConfig":{"path":"Archive.Media.Volume","value":{"Number":0.6000000000000001}}}"#,
+            r#"{"SetConfig":{"path":"Archive.Media.Volume","value":{"Number":5e-324}}}"#,
+            r#"{"SetConfig":{"path":"SlideShow.SlideShowInterval","value":{"Number":0.6000000000000001}}}"#,
+            r#"{"SetConfig":{"path":"SlideShow.SlideShowInterval","value":{"Number":0.05}}}"#,
+            r#"{"SetConfig":{"path":"SlideShow.SlideShowInterval","value":{"Number":30.1}}}"#,
+            r#"{"SetConfig":{"path":"SlideShow.SlideShowInterval","value":{"Number":-0.0}}}"#,
+            r#"{"SetConfig":{"path":"SlideShow.SlideShowInterval","value":{"Integer":1}}}"#,
+            r#"{"SetConfig":{"path":"Plain.Number","value":{"Number":-0.0}}}"#,
+            r#"{"SetConfig":{"path":"System.SearchHistorySize","value":{"Integer":-1}}}"#,
+            r#"{"SetConfig":{"path":"System.SearchHistorySize","value":{"Integer":101}}}"#,
+            r#"{"SetConfig":{"path":"System.SearchHistorySize","value":{"Number":1.0}}}"#,
+        ] {
+            let operations: Vec<WireOperation> =
+                serde_json::from_str(&format!("[{invalid}]")).unwrap();
+            assert_eq!(
+                validate_operations(operations, &snapshot, &grants, 64, &deadline),
+                Err(invalid_response()),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn oversized_snapshot_is_refused_before_spawn() {
         let worker = ScriptWorker::new("/no/worker").unwrap();
         let script = Script::new("Read", "").unwrap();

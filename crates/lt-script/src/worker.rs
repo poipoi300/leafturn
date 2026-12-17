@@ -252,4 +252,52 @@ mod tests {
         let bytes = encode(Response::Checked(Ok(())), RESPONSE_BYTES).unwrap();
         assert!(matches!(decode(&bytes), Ok(Response::Checked(Ok(())))));
     }
+
+    #[test]
+    fn request_decode_validates_numeric_setting_rules() {
+        let base = |config_json: &str| {
+            format!(
+                r#"{{"version":1,"body":{{"Run":{{"stem":"Read","source":"return","digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"grants":[],"book":null,"config":{config_json},"args":[],"limits":{{"memory":16777216,"time":{{"secs":1,"nanos":0}},"operations":256,"text":65536,"runs":64}}}}}}}}"#
+            )
+        };
+        let valid = base(
+            r#"{"A":{"Number":{"value":0.5,"rule":{"min":-0.0,"max":1.0,"decimal_places":5}}},"B":{"Integer":{"value":8,"rule":{"min":0,"max":100}}}}"#,
+        );
+        let Request::Run { config, .. } = decode::<OwnedRequest>(valid.as_bytes()).unwrap() else {
+            panic!("expected Run request");
+        };
+        match config.get("A").unwrap() {
+            OwnedSetting::Number { value, rule } => {
+                assert_eq!(*value, 0.5);
+                assert_eq!(rule.min().unwrap().to_bits(), 0.0_f64.to_bits());
+                assert_eq!(rule.max(), Some(1.0));
+                assert_eq!(rule.decimal_places(), Some(5));
+            }
+            _ => panic!("expected Number"),
+        }
+        match config.get("B").unwrap() {
+            OwnedSetting::Integer { value, rule } => {
+                assert_eq!(*value, 8);
+                assert_eq!(rule.min(), Some(0));
+                assert_eq!(rule.max(), Some(100));
+            }
+            _ => panic!("expected Integer"),
+        }
+
+        for malformed in [
+            r#"{"A":{"Number":{"value":0.5,"rule":{"min":2.0,"max":1.0,"decimal_places":5}}}}"#,
+            r#"{"A":{"Number":{"value":0.5,"rule":{"min":null,"max":null,"decimal_places":16}}}}"#,
+            r#"{"A":{"Number":{"value":0.5,"rule":{"min":null,"max":null,"decimal_places":5,"extra":1}}}}"#,
+            r#"{"A":{"Number":{"value":0.5,"rule":{"min":null,"max":null}}}}"#,
+            r#"{"B":{"Integer":{"value":8,"rule":{"min":10,"max":5}}}}"#,
+            r#"{"B":{"Integer":{"value":8,"rule":{"min":0,"max":10,"extra":1}}}}"#,
+            r#"{"B":{"Integer":{"value":8,"rule":{"min":0}}}}"#,
+        ] {
+            let frame = base(malformed);
+            assert!(
+                decode::<OwnedRequest>(frame.as_bytes()).is_err(),
+                "{malformed}"
+            );
+        }
+    }
 }
