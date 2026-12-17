@@ -403,6 +403,8 @@ fn a_page_pinned_for_the_reader_still_names_the_guard_of_its_tiles() {
     job.work.data = Arc::new(move |_| {
         Ok(DecodeOutput {
             page: LoadedPage {
+                animation: None,
+                vector: None,
                 name: "tiled".into(),
                 pixel_aspect: 1.0,
                 sprites: Arc::new(Tile(Arc::clone(&read))),

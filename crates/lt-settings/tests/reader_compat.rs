@@ -321,3 +321,45 @@ fn animation_switches_are_native_and_import_as_neeview_wrote_them() {
     );
     assert_eq!(imported(&json!({})).settings.image_standard(), on);
 }
+
+#[test]
+fn image_svg_is_enabled_round_trips_and_imports_from_neeview() {
+    use lt_settings::native::ImageSvgSettings;
+
+    let schema = Schema::neeview_46_3();
+    let flag = &schema.config["Image.Svg.IsEnabled"];
+    assert_eq!(flag.value.default, serde_json::Value::Bool(true));
+    assert!(flag.obsolete.is_none());
+
+    let on = ImageSvgSettings::default();
+    assert!(on.is_enabled);
+    assert_eq!(NativeSettings::default().image_svg, on);
+    let off = ImageSvgSettings { is_enabled: false };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    std::fs::write(
+        &path,
+        "schema_version = 1\n[Image.Svg]\n\
+         default_source = 'neeview-46.3-image-svg-config'\n\
+         IsEnabled = false\n",
+    )
+    .unwrap();
+    let LoadOutcome::Primary(loaded) = SettingsFile::new(&path).load().unwrap() else {
+        panic!("Image.Svg.IsEnabled must load");
+    };
+    assert_eq!(loaded.image_svg, off);
+    let svg = saved(&loaded)["Image"]["Svg"].clone();
+    assert_eq!(svg["IsEnabled"].as_bool(), Some(false));
+    let svg_default = saved(&NativeSettings::default())["Image"]["Svg"].clone();
+    assert_eq!(
+        svg_default.as_table().unwrap().keys().collect::<Vec<_>>(),
+        ["default_source"]
+    );
+
+    let plan = imported(&json!({ "Image": { "Svg": { "IsEnabled": false } } }));
+    assert_eq!(plan.settings.image_svg(), off);
+    assert!(plan.settings.values.contains_key("Image.Svg.IsEnabled"));
+    assert_eq!(reported(&plan, "Image.Svg.IsEnabled"), None);
+    assert_eq!(imported(&json!({})).settings.image_svg(), on);
+}

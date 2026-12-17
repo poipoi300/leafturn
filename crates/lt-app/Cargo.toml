@@ -36,6 +36,7 @@ lt-settings = { path = "../lt-settings", version = "0.1.0" }
 # reader to it.
 blocking = "~1.6.2"
 lt-provider-zip = { workspace = true, features = ["builder"] }
+lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 image = { workspace = true, features = ["jpeg", "png"] }
 tempfile = "3.27.0"
 lt-source.workspace = true

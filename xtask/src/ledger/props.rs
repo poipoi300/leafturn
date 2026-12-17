@@ -82,9 +82,9 @@ pub struct Property {
     pub enum_name: Option<String>,
     /// Whether the C# type is nullable.
     pub nullable: bool,
-    /// Default as JSON when the initialiser is a literal or an enum member.
+    /// Resolved default as JSON, including known constructor assignments.
     pub default: Option<Value>,
-    /// Initialiser text, or the getter expression when no field backs the property.
+    /// Source expression for the default, when available.
     pub default_expr: Option<String>,
     /// Serialiser treatment.
     pub json: JsonAccess,

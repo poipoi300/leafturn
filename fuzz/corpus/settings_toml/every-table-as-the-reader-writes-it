@@ -48,6 +48,9 @@ default_source = "neeview-46.3-history-config"
 [Image.Standard]
 default_source = "neeview-46.3-image-standard-config"
 
+[Image.Svg]
+default_source = "neeview-46.3-image-svg-config"
+
 [Look]
 default_source = "leafturn-1-look-config"
 

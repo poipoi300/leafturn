@@ -1,4 +1,5 @@
 use std::io::Read as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lt_format_api::{
@@ -1301,6 +1302,69 @@ fn a_gif_declares_the_extensions_the_decoder_gathers() {
     let icc = extension(0xff, ICC_NAME, &[255, 255, 10]);
     assert_eq!(with(&icc), plain + 510 + 1020);
     assert_eq!(with(&extension(0xfe, b"a comment", &[200])), plain);
+}
+
+#[test]
+fn the_reader_cap_refuses_gif_metadata_before_constructing_the_decoder() {
+    struct CountedHead {
+        bytes: Bytes,
+        starts: Arc<AtomicUsize>,
+    }
+
+    impl ByteSource for CountedHead {
+        fn len(&self) -> Option<u64> {
+            self.bytes.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+            if offset == 0 {
+                self.starts.fetch_add(1, Ordering::Relaxed);
+            }
+            self.bytes.read_at(offset, buf)
+        }
+    }
+
+    let xmp = extension(0xff, XMP_NAME, &vec![255; 32_768]);
+    let gif = fixtures::gif(4, 2, &even_frames(), None);
+    let file = [&gif[..19], &xmp, &gif[19..]].concat();
+    assert!(open(file.clone()).is_ok());
+    let starts = Arc::new(AtomicUsize::new(0));
+    let source = CountedHead {
+        bytes: Bytes(file),
+        starts: Arc::clone(&starts),
+    };
+    let result = AnimatedProvider::with_workspace_limit(8 << 20).open(Box::new(source));
+    assert!(matches!(
+        result,
+        Err(ProviderError::LimitExceeded(Limit::Memory))
+    ));
+    // The signature read and extension walk both start at the head. The
+    // pin and decoder must never read it again after refusal.
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn small_animations_open_with_the_readers_low_memory_workspace() {
+    let frames = even_frames();
+    for file in [
+        fixtures::gif(4, 2, &frames, None),
+        fixtures::apng(4, 2, &frames, 1, None),
+        fixtures::webp(4, 2, &frames, 1),
+    ] {
+        let limit = 24 << 20;
+        let mut measured = AnimatedProvider::with_workspace_limit(limit)
+            .describe_only()
+            .open(Box::new(Bytes(file.clone())))
+            .unwrap();
+        let mut session = AnimatedProvider::with_workspace_limit(limit)
+            .open(Box::new(Bytes(file)))
+            .unwrap();
+        let description = session.describe().unwrap();
+        assert_eq!(measured.describe().unwrap(), description);
+        assert!(description.peak_working_set <= limit);
+        assert_eq!(frame(&mut *measured, 1), Err(ProviderError::Unsupported));
+        assert!(!frame(&mut *session, 1).unwrap().is_empty());
+    }
 }
 
 /// A source that ends at `cut` bytes until it is told to hold all of them.

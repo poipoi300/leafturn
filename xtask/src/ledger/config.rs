@@ -1,5 +1,7 @@
 //! The upstream `Config` property tree as `UserSetting.json` serialises it.
 
+use serde_json::Value;
+
 use crate::csharp::{ScanError, SourceTree};
 
 use super::props::{self, Enums, JsonAccess, Kind, Property};
@@ -32,7 +34,35 @@ pub fn extract(tree: &SourceTree, enums: &mut Enums) -> Result<Vec<Node>, ScanEr
         &mut vec!["Config".to_owned()],
         &mut nodes,
     )?;
+    apply_constructor_defaults(&mut nodes);
     Ok(nodes)
+}
+
+fn apply_constructor_defaults(nodes: &mut [Node]) {
+    // NeeView 46.3 copies these defaults from a fresh ProcessImageSettings:
+    // https://github.com/neelabo/NeeView/blob/686a43362dc4b3c9f2ea014240dbba2d0e9fbcaa/NeeView/Config/ImageResizeFilterConfig.cs#L20-L30
+    // In MagicScaler 0.15.0, Sharpen starts true and the unset mask has Amount 0.
+    // An empty InnerSize yields ScaleRatio 0, so the mask getter takes the < 0.5 case.
+    // https://github.com/saucecontrol/PhotoSauce/blob/9af284f48de413e52e7b7aa7076fcaa3bc0d9d7c/src/MagicScaler/Core/ProcessImageSettings.cs#L146-L165
+    // https://github.com/saucecontrol/PhotoSauce/blob/9af284f48de413e52e7b7aa7076fcaa3bc0d9d7c/src/MagicScaler/Core/ProcessImageSettings.cs#L258-L267
+    // https://github.com/saucecontrol/PhotoSauce/blob/9af284f48de413e52e7b7aa7076fcaa3bc0d9d7c/src/MagicScaler/Utilities/SettingUtil.cs#L32-L35
+    for node in nodes {
+        let (value, expr) = match node.path.as_str() {
+            "ImageResizeFilter.IsUnsharpMaskEnabled" => (Value::from(true), "setting.Sharpen"),
+            "ImageResizeFilter.UnsharpMask.Amount" => {
+                (Value::from(40), "setting.UnsharpMask.Amount")
+            }
+            "ImageResizeFilter.UnsharpMask.Radius" => {
+                (Value::from(1.5), "setting.UnsharpMask.Radius")
+            }
+            "ImageResizeFilter.UnsharpMask.Threshold" => {
+                (Value::from(0), "setting.UnsharpMask.Threshold")
+            }
+            _ => continue,
+        };
+        node.property.default = Some(value);
+        node.property.default_expr = Some(expr.to_owned());
+    }
 }
 
 fn narrow(outer: JsonAccess, inner: JsonAccess) -> JsonAccess {
@@ -169,6 +199,59 @@ pub(crate) mod tests {
             Some("Title")
         );
         assert!(enums.contains_key("PageMode"));
+    }
+
+    #[test]
+    fn image_resize_filter_uses_constructor_defaults() {
+        let tree = SourceTree::from_texts([(
+            CONFIG,
+            r#"
+            public class Config {
+                [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
+                public ImageResizeFilterConfig ImageResizeFilter { get; set; } = new();
+            }
+            public class ImageResizeFilterConfig {
+                public bool IsEnabled { get; set; } = false;
+                public bool IsUnsharpMaskEnabled { get; set; }
+                public UnsharpMaskConfig UnsharpMask { get; set; } = new();
+            }
+            public class UnsharpMaskConfig {
+                public int Amount { get; set; } = 10;
+                public double Radius { get; set; } = 2.0;
+                public int Threshold { get; set; } = 3;
+            }
+            "#,
+        )]);
+        let nodes = extract(&tree, &mut Enums::new()).unwrap();
+        let default = |path: &str| {
+            let property = &nodes
+                .iter()
+                .find(|node| node.path == path)
+                .unwrap()
+                .property;
+            (property.default.clone(), property.default_expr.as_deref())
+        };
+        use serde_json::json;
+        assert_eq!(
+            default("ImageResizeFilter.IsUnsharpMaskEnabled"),
+            (Some(json!(true)), Some("setting.Sharpen"))
+        );
+        assert_eq!(
+            default("ImageResizeFilter.UnsharpMask.Amount"),
+            (Some(json!(40)), Some("setting.UnsharpMask.Amount"))
+        );
+        assert_eq!(
+            default("ImageResizeFilter.UnsharpMask.Radius"),
+            (Some(json!(1.5)), Some("setting.UnsharpMask.Radius"))
+        );
+        assert_eq!(
+            default("ImageResizeFilter.UnsharpMask.Threshold"),
+            (Some(json!(0)), Some("setting.UnsharpMask.Threshold"))
+        );
+        assert_eq!(
+            default("ImageResizeFilter.IsEnabled"),
+            (Some(json!(false)), Some("false"))
+        );
     }
 
     #[test]

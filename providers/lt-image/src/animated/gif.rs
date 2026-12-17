@@ -267,7 +267,10 @@ fn changed() -> ProviderError {
 /// Reads the logical screen, frame metadata and loop count. `None` when a
 /// truncated or damaged stream leaves fewer than two whole frames: the
 /// still provider then decides what to show.
-pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> {
+pub(super) fn scan(
+    source: &Shared,
+    workspace_limit: Option<u64>,
+) -> Result<Option<Animation>, ProviderError> {
     // The decoder gathers these as it opens, so a GIF whose buffers alone
     // pass the budget opens as a still before they are allocated.
     let walked = Extensions::walk(&mut source.reader());
@@ -277,7 +280,17 @@ pub(super) fn scan(source: &Shared) -> Result<Option<Animation>, ProviderError> 
         Some(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Some(error) => return Err(super::super::io_error(error)),
     }
-    if walked.peak().saturating_add(super::MARGIN) > super::MAX_WORKING_SET {
+    let extensions = walked.peak().saturating_add(super::MARGIN);
+    if let Some(limit) = workspace_limit {
+        let tables = super::scan_table_bytes::<FrameInfo>() + super::scan_table_bytes::<u64>();
+        if extensions
+            .saturating_add(tables)
+            .saturating_add(Pin::peak_bytes(walked.end))
+            > limit
+        {
+            return Err(ProviderError::LimitExceeded(lt_format_api::Limit::Memory));
+        }
+    } else if extensions > super::MAX_WORKING_SET {
         return Ok(None);
     }
     // Every decoder reads the bytes walked as they were, here too: the

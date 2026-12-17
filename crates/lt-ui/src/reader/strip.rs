@@ -21,7 +21,8 @@ use lt_core::{
     reading::Turn,
     spread::{PagePlacement, PagePortion},
     strip::{
-        DEFAULT_ESTIMATED_EXTENT, StripAxis, StripLayout, StripOrientation, scaled_page_extent,
+        DEFAULT_ESTIMATED_EXTENT, StripAxis, StripLayout, StripOrientation, StripPlacement,
+        scaled_page_extent,
     },
 };
 use lt_settings::native::StripSettings;
@@ -46,6 +47,10 @@ const PAGE_STEP_FRACTION: f64 = 0.85;
 /// Minimum and maximum strip zoom factors.
 const MIN_ZOOM: f64 = 0.25;
 const MAX_ZOOM: f64 = 8.0;
+
+fn clip_page(page: Rect, rounded_viewport: Rect) -> Rect {
+    page.round_edges().intersect(&rounded_viewport)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct StripDemand {
@@ -140,6 +145,50 @@ impl StripController {
             self.jumped_to = Some(anchor);
             self.layout = StripLayout::new(0, DEFAULT_ESTIMATED_EXTENT, self.gap * self.scale);
         }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn script_pages(
+        &self,
+        viewport: Rect,
+        order: ReadOrder,
+        now: Duration,
+    ) -> impl Iterator<Item = (usize, &str, (u32, u32))> {
+        let clipped_viewport = viewport.round_edges();
+        self.visible_placements(viewport, order, now)
+            .into_iter()
+            .filter_map(move |placement| {
+                let page = self.pages.get(&placement.index)?;
+                (!clip_page(placement.rect, clipped_viewport).is_empty()).then_some((
+                    placement.index,
+                    page.name.as_str(),
+                    page.native_size,
+                ))
+            })
+    }
+
+    fn visible_placements(
+        &self,
+        viewport: Rect,
+        order: ReadOrder,
+        now: Duration,
+    ) -> Vec<StripPlacement> {
+        let axis = self.axis(order);
+        let scroll = self.displayed_scroll(order, now);
+        let default_cross = axis.cross_extent(viewport) * self.zoom;
+        let mut range = self
+            .layout
+            .visible_range(scroll, axis.main_extent(viewport), 0.0);
+        range.end = range
+            .end
+            .min(range.start.saturating_add(MAX_RESIDENT_STRIP_PAGES));
+        self.layout
+            .placements(axis, viewport, scroll, range, |index| {
+                self.measured_sizes
+                    .get(&index)
+                    .and_then(|&size| scaled_page_extent(size, viewport, axis, self.zoom))
+                    .map_or(default_cross, |(_, cross)| cross)
+            })
     }
 
     fn estimated_extent(&self, viewport: Rect, order: ReadOrder) -> f64 {
@@ -509,6 +558,10 @@ impl ReaderView {
     fn scroll_strip(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.clear_overlap_cue();
         let reduced = self.transition(cx).is_zero();
+        // A scripted step settles here so the page-change event belongs
+        // to its batch, even when no new strip demand needs a loader answer.
+        #[cfg(any(target_os = "linux", test))]
+        let reduced = reduced || self.scripts.applying_batch();
         let glide_time = self.transforms.preferences.scroll_time(reduced);
         let now = self.transforms.now();
         let order = self.transforms.book.read_order;
@@ -672,6 +725,8 @@ impl ReaderView {
         let moved = self.scroll_strip(delta, window, cx);
         if !moved {
             self.end_of_book(turn, cx);
+            #[cfg(any(target_os = "linux", test))]
+            self.script_boundary(turn, window, cx);
         }
         moved
     }
@@ -861,10 +916,10 @@ impl ReaderView {
             let revision = self.strip_position_revision + 1;
             if self
                 .commands
-                .try_send(super::Navigation {
-                    intent: self.intent,
-                    command: Command::StripPosition { active, revision },
-                })
+                .try_send(super::Navigation::new(
+                    self.intent,
+                    Command::StripPosition { active, revision },
+                ))
                 .is_ok()
             {
                 self.strip_position_revision = revision;
@@ -872,6 +927,8 @@ impl ReaderView {
                 self.strip.reported_page = Some(active);
             }
         }
+        #[cfg(any(target_os = "linux", test))]
+        self.sync_strip_scripts(active != previous, window, cx);
     }
 
     fn follow_strip_page(&mut self, window: &mut Window) {
@@ -1095,8 +1152,6 @@ impl ReaderView {
         }
         let order = self.transforms.book.read_order;
         let now = self.transforms.now();
-        let axis = self.strip.axis(order);
-        let rendered_scroll = self.strip.displayed_scroll(order, now);
         if !self.strip.navigation_pending
             && (self.strip.viewport != Some(viewport) || self.strip.scale != scale)
         {
@@ -1113,33 +1168,14 @@ impl ReaderView {
             window.request_animation_frame();
         }
 
-        let zoom = self.strip.zoom;
-        let default_cross = axis.cross_extent(viewport) * zoom;
-        let viewport_main = axis.main_extent(viewport);
-        let mut range = self
-            .strip
-            .layout
-            .visible_range(rendered_scroll, viewport_main, 0.0);
-        range.end = range
-            .end
-            .min(range.start.saturating_add(MAX_RESIDENT_STRIP_PAGES));
-        let placements =
-            self.strip
-                .layout
-                .placements(axis, viewport, rendered_scroll, range, |index| {
-                    self.strip
-                        .measured_sizes
-                        .get(&index)
-                        .and_then(|&size| scaled_page_extent(size, viewport, axis, zoom))
-                        .map_or(default_cross, |(_, cross)| cross)
-                });
+        let placements = self.strip.visible_placements(viewport, order, now);
         self.strip.visible_indices.clear();
         let surface = self.appearance.surface();
         let clipped_viewport = viewport.round_edges();
 
         for placement in placements {
             self.strip.visible_indices.push(placement.index);
-            let clipped = placement.rect.round_edges().intersect(&clipped_viewport);
+            let clipped = clip_page(placement.rect, clipped_viewport);
             if clipped.is_empty() {
                 continue;
             }

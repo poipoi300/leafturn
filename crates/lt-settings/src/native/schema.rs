@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
 use super::{
-    FilmStripSettings, HistorySettings, ImageStandardSettings, LookSettings, LoupeSettings,
-    MIN_PDF_RENDER_SIZE, MouseSettings, NativeSettings, NestedArchiveSettings, PdfArchiveSettings,
-    SlideShowSettings, SliderSettings, StripSettings, effects,
+    FilmStripSettings, HistorySettings, ImageStandardSettings, ImageSvgSettings, LookSettings,
+    LoupeSettings, MIN_PDF_RENDER_SIZE, MouseSettings, NativeSettings, NestedArchiveSettings,
+    PdfArchiveSettings, SlideShowSettings, SliderSettings, StripSettings, effects,
 };
 use crate::neeview::schema::Schema;
 
@@ -61,15 +61,18 @@ const LOOK: &str = "Look";
 const LOOK_SOURCE: &str = "leafturn-1-look-config";
 const SLIDE_SHOW: &str = "SlideShow";
 const SLIDE_SHOW_SOURCE: &str = "neeview-46.3-slide-show-config";
-/// `[Image.Standard]`.
+/// `[Image.Standard]` and `[Image.Svg]`, nested under `[Image]`.
 const IMAGE_STANDARD: &str = "Image.Standard";
+const IMAGE_SVG: &str = "Image.Svg";
 const IMAGE: &str = "Image";
 const STANDARD: &str = "Standard";
+const SVG: &str = "Svg";
 const IMAGE_STANDARD_SOURCE: &str = "neeview-46.3-image-standard-config";
+const IMAGE_SVG_SOURCE: &str = "neeview-46.3-image-svg-config";
 const ARCHIVE: &str = "Archive";
 const ARCHIVE_SOURCE: &str = "neeview-46.3-archive-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 20] = [
+pub(super) const TABLES: [&str; 21] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -89,6 +92,7 @@ pub(super) const TABLES: [&str; 20] = [
     LOOK,
     SLIDE_SHOW,
     IMAGE_STANDARD,
+    IMAGE_SVG,
     ARCHIVE,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
@@ -209,9 +213,15 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         &mut issues,
     );
     let image_standard: ImageStandardValues = read_table(
-        take_image_standard(&mut document),
+        take_image_section(&mut document, STANDARD),
         IMAGE_STANDARD,
         IMAGE_STANDARD_SOURCE,
+        &mut issues,
+    );
+    let image_svg: ImageSvgValues = read_table(
+        take_image_section(&mut document, SVG),
+        IMAGE_SVG,
+        IMAGE_SVG_SOURCE,
         &mut issues,
     );
     let archive: ArchiveValues = read_table(
@@ -288,6 +298,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         scroll_overlap_cue: view.show_scroll_overlap_cue,
         slide_show: slide_show.settings(),
         image_standard: image_standard.0,
+        image_svg: image_svg.0,
         pdf: archive.pdf.settings(),
     })
 }
@@ -422,13 +433,22 @@ pub(crate) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
         ),
         (
             IMAGE.into(),
-            Value::Table(Table::from_iter([(
-                STANDARD.into(),
-                Value::Table(write_table(
-                    ImageStandardValues(settings.image_standard),
-                    IMAGE_STANDARD_SOURCE,
-                )?),
-            )])),
+            Value::Table(Table::from_iter([
+                (
+                    STANDARD.into(),
+                    Value::Table(write_table(
+                        ImageStandardValues(settings.image_standard),
+                        IMAGE_STANDARD_SOURCE,
+                    )?),
+                ),
+                (
+                    SVG.into(),
+                    Value::Table(write_table(
+                        ImageSvgValues(settings.image_svg),
+                        IMAGE_SVG_SOURCE,
+                    )?),
+                ),
+            ])),
         ),
         (
             ARCHIVE.into(),
@@ -471,6 +491,7 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         LOOK => Table::try_from(LookValues::of(settings)),
         SLIDE_SHOW => Table::try_from(SlideShowValues::of(settings)),
         IMAGE_STANDARD => Table::try_from(ImageStandardValues(settings.image_standard)),
+        IMAGE_SVG => Table::try_from(ImageSvgValues(settings.image_svg)),
         ARCHIVE => Table::try_from(ArchiveValues::of(settings)),
         _ => return None,
     };
@@ -589,6 +610,10 @@ pub(super) fn assign(
         IMAGE_STANDARD => {
             let ImageStandardValues(image_standard) = full.try_into().map_err(invalid)?;
             settings.image_standard = image_standard;
+        }
+        IMAGE_SVG => {
+            let ImageSvgValues(image_svg) = full.try_into().map_err(invalid)?;
+            settings.image_svg = image_svg;
         }
         HISTORY => {
             let history: HistoryValues = full.try_into().map_err(invalid)?;
@@ -799,17 +824,17 @@ fn image_width_alias(table: Option<Value>) -> Option<Value> {
     Some(Value::Table(table))
 }
 
-/// Takes `[Image.Standard]` out of the document. Other `Image` keys stay for
-/// the unknown-key report. An `Image` that is not a table is read in its
-/// place, so the issue names the table it should hold.
-fn take_image_standard(document: &mut Table) -> Option<Value> {
+/// Takes `[Image.<section>]` out of the document. Other `Image` keys stay
+/// for the unknown-key report. An `Image` that is not a table is read in its
+/// place on the first call, so the issue names the table it should hold.
+fn take_image_section(document: &mut Table, section: &str) -> Option<Value> {
     match document.remove(IMAGE)? {
         Value::Table(mut image) => {
-            let standard = image.remove(STANDARD);
+            let value = image.remove(section);
             if !image.is_empty() {
                 document.insert(IMAGE.into(), Value::Table(image));
             }
-            standard
+            value
         }
         other => Some(other),
     }
@@ -1602,6 +1627,18 @@ struct ImageStandardDef {
     is_animated_png_enabled: bool,
     #[serde(rename = "IsAnimatedWebpEnabled")]
     is_animated_webp_enabled: bool,
+}
+
+/// The `ImageSvgConfig` values the reader acts on.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct ImageSvgValues(#[serde(with = "ImageSvgDef")] ImageSvgSettings);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ImageSvgSettings")]
+struct ImageSvgDef {
+    #[serde(rename = "IsEnabled")]
+    is_enabled: bool,
 }
 
 /// The `PerformanceConfig` values the reader acts on.

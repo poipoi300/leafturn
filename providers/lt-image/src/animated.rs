@@ -59,6 +59,8 @@ const CHUNK: usize = 64 << 10;
 /// The animated-raster decoder for GIF, APNG and animated WebP.
 pub struct AnimatedProvider {
     info: ProviderInfo,
+    workspace_limit: Option<u64>,
+    describe_only: bool,
 }
 
 impl Default for AnimatedProvider {
@@ -70,6 +72,8 @@ impl Default for AnimatedProvider {
                 media: vec![MediaClass::AnimatedRaster],
                 extensions: ["gif", "png", "apng", "webp"].map(String::from).into(),
             },
+            workspace_limit: None,
+            describe_only: false,
         }
     }
 }
@@ -77,6 +81,23 @@ impl Default for AnimatedProvider {
 impl AnimatedProvider {
     /// Stable registry identifier.
     pub const ID: &'static str = "org.leafturn.image.animated";
+
+    /// Constructs a reader decoder for an admitted provider workspace.
+    #[must_use]
+    pub fn with_workspace_limit(bytes: u64) -> Self {
+        Self {
+            workspace_limit: Some(bytes.min(MAX_WORKING_SET)),
+            ..Self::default()
+        }
+    }
+
+    /// Scans the source under the same workspace limit and exposes its
+    /// description without allocating the canvas or opening a frame decoder.
+    #[must_use]
+    pub fn describe_only(mut self) -> Self {
+        self.describe_only = true;
+        self
+    }
 }
 
 /// An animated container.
@@ -121,18 +142,46 @@ impl FormatProvider for AnimatedProvider {
         let mut head = [0; 64];
         let read = source.read_at(0, &mut head)?;
         let container = Container::sniff(&head[..read]).ok_or(ProviderError::Unsupported)?;
+        self.check_scan_workspace(0)?;
         let source = Shared(Arc::new(Mutex::new(source)));
         let animation = match container {
-            Container::Gif => gif::scan(&source)?,
-            Container::Png => apng::scan(&source)?,
-            Container::Webp => webp::scan(&source)?,
+            Container::Gif => gif::scan(&source, self.workspace_limit)?,
+            Container::Png => {
+                self.check_scan_workspace(
+                    scan_table_bytes::<apng::ScanEntry>() + scan_table_bytes::<FrameInfo>(),
+                )?;
+                apng::scan(&source)?
+            }
+            Container::Webp => {
+                // The lossless walk retains only prefix tables for one sub-image.
+                // The EXIF copy and the two growing frame tables are the wider
+                // allocations. MARGIN covers those parser and reader buffers.
+                self.check_scan_workspace(
+                    scan_table_bytes::<webp::Bitstream>()
+                        + scan_table_bytes::<FrameInfo>()
+                        + super::MAX_METADATA_BYTES as u64,
+                )?;
+                webp::scan(&source)?
+            }
         };
         let Some(animation) = animation.filter(Animation::fits) else {
             return Err(ProviderError::Unsupported);
         };
+        let mut description = animation.description();
+        if let Some(limit) = self.workspace_limit {
+            if let Layout::Gif(_, pin) = &animation.layout {
+                description.peak_working_set += pin.bytes();
+            }
+            if description.peak_working_set > limit {
+                return Err(ProviderError::LimitExceeded(Limit::Memory));
+            }
+        }
+        if self.describe_only {
+            return Ok(Box::new(AnimationDescription(description)));
+        }
         let canvas = Canvas::new(animation.width, animation.height)?;
         Ok(Box::new(AnimatedSession {
-            description: animation.description(),
+            description,
             source,
             layout: animation.layout,
             frames: animation.frames,
@@ -142,6 +191,36 @@ impl FormatProvider for AnimatedProvider {
             scratch: Vec::new(),
         }))
     }
+}
+
+struct AnimationDescription(Description);
+
+impl Session for AnimationDescription {
+    fn describe(&mut self) -> Result<Description, ProviderError> {
+        Ok(self.0.clone())
+    }
+
+    fn decode(&mut self, _: &DecodeRequest, _: &mut dyn FrameSink) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+}
+
+impl AnimatedProvider {
+    fn check_scan_workspace(&self, heap: u64) -> Result<(), ProviderError> {
+        if self
+            .workspace_limit
+            .is_some_and(|limit| heap + MARGIN > limit)
+        {
+            return Err(ProviderError::LimitExceeded(Limit::Memory));
+        }
+        Ok(())
+    }
+}
+
+fn scan_table_bytes<T>() -> u64 {
+    // The walk can append one entry beyond MAX_FRAMES before refusing it.
+    // During that growth the MAX_FRAMES allocation and its double coexist.
+    (3 * MAX_FRAMES * size_of::<T>()) as u64
 }
 
 /// What a container scan found.

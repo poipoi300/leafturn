@@ -7265,58 +7265,55 @@ verified_on_platform = []
 id = "cfg.Image.Standard.IsAnimatedGifEnabled"
 source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P1"
-owner = "lt-format-host"
+owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAnimatedGifEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. The native settings hold the three switches under `[Image.Standard]`, and the importer reads them (RFC 0163). The reader does not play animations yet in Phase 2: it shows the first frame (`mode.PageContent.AnimatedStill`) whatever a switch says, so the rows stay pending until playback reaches the canvas."
-tests = []
+expected = "`Config.Image.Standard.IsAnimatedGifEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native `[Image.Standard]` switches round-trip sparsely, import from NeeView, appear in Settings -> View, and live-toggle playback (stopping and releasing atlas frames when disabled or under OS reduced motion)."
+tests = ["test:lt-settings::animation_switches_are_native_and_import_as_neeview_wrote_them", "test:lt-settings::native_animation_switches_are_sparse_and_nest_under_image", "test:lt-format-host::a_disabled_container_or_reduced_motion_shows_frame_zero_without_a_timer", "test:lt-ui::disabling_container_setting_or_reduced_motion_stops_and_releases_frames", "test:lt-app::animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Image.Standard.IsAnimatedPngEnabled"
 source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P1"
-owner = "lt-format-host"
+owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAnimatedPngEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. The native settings hold the three switches under `[Image.Standard]`, and the importer reads them (RFC 0163). The reader does not play animations yet in Phase 2: it shows the first frame (`mode.PageContent.AnimatedStill`) whatever a switch says, so the rows stay pending until playback reaches the canvas."
-tests = []
+expected = "`Config.Image.Standard.IsAnimatedPngEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native `[Image.Standard]` switches round-trip sparsely, import from NeeView, appear in Settings -> View, and live-toggle playback (stopping and releasing atlas frames when disabled or under OS reduced motion)."
+tests = ["test:lt-settings::animation_switches_are_native_and_import_as_neeview_wrote_them", "test:lt-settings::native_animation_switches_are_sparse_and_nest_under_image", "test:lt-format-host::a_disabled_container_or_reduced_motion_shows_frame_zero_without_a_timer", "test:lt-ui::disabling_container_setting_or_reduced_motion_stops_and_releases_frames", "test:lt-app::animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Image.Standard.IsAnimatedWebpEnabled"
 source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P1"
-owner = "lt-format-host"
+owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAnimatedWebpEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. The native settings hold the three switches under `[Image.Standard]`, and the importer reads them (RFC 0163). The reader does not play animations yet in Phase 2: it shows the first frame (`mode.PageContent.AnimatedStill`) whatever a switch says, so the rows stay pending until playback reaches the canvas."
-tests = []
+expected = "`Config.Image.Standard.IsAnimatedWebpEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native `[Image.Standard]` switches round-trip sparsely, import from NeeView, appear in Settings -> View, and live-toggle playback (stopping and releasing atlas frames when disabled or under OS reduced motion)."
+tests = ["test:lt-settings::animation_switches_are_native_and_import_as_neeview_wrote_them", "test:lt-settings::native_animation_switches_are_sparse_and_nest_under_image", "test:lt-format-host::a_disabled_container_or_reduced_motion_shows_frame_zero_without_a_timer", "test:lt-ui::disabling_container_setting_or_reduced_motion_stops_and_releases_frames", "test:lt-app::animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Image.Standard.IsAllFileSupported"
@@ -7340,20 +7337,19 @@ verified_on_platform = []
 id = "cfg.Image.Svg.IsEnabled"
 source = "NeeView/Config/ImageSvgConfig.cs"
 tier = "P1"
-owner = "lt-format-host"
+owner = "lt-app"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Svg.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+expected = "`Config.Image.Svg.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native `[Image.Svg] IsEnabled` (default true) round-trips, imports from NeeView, appears in Settings -> View and gates `SvgProvider` registration. Page and spread views render sharp SVGs across zoom levels without network access."
+tests = ["test:lt-settings::image_svg_is_enabled_round_trips_and_imports_from_neeview", "test:lt-image::only_bounded_embedded_rasters_load_and_nothing_is_fetched", "test:lt-format-host::a_vector_page_rerenders_sharply_at_larger_scale_and_keeps_intrinsic_size", "test:lt-ui::zoomed_vector_page_rerenders_sharply_and_keeps_intrinsic_layout", "test:lt-app::an_svg_page_is_charged_its_open_credit_and_renders_at_its_size", "test:lt-app::animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Image.Svg.SupportFileTypes"
@@ -7361,7 +7357,7 @@ source = "NeeView/Config/ImageSvgConfig.cs"
 tier = "P1"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Svg.SupportFileTypes` (FileTypeCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new FileTypeCollection(\".svg\")`."
+expected = "`Config.Image.Svg.SupportFileTypes` (FileTypeCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new FileTypeCollection(\".svg\")`. `SvgProvider` handles `.svg` by default; user-edited `FileTypeCollection` lists wait for the general file-type list converter (#6)."
 tests = []
 
 [rows.defaults]
@@ -14447,11 +14443,11 @@ source = "NeeView/Config/ImageResizeFilterConfig.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.ImageResizeFilter.IsUnsharpMaskEnabled` is a legacy key: read from older UserSetting.json files and never written; upstream default `false`."
+expected = "`Config.ImageResizeFilter.IsUnsharpMaskEnabled` is a legacy key: read from older UserSetting.json files and never written; upstream default `true`."
 tests = []
 
 [rows.defaults]
-default = false
+default = true
 json = "read"
 type = "bool"
 
@@ -25869,11 +25865,11 @@ source = "NeeView/Page/PageContentFactory.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "An animated GIF or WebP page shows its first frame as an ordinary still, as 46.3 does where it builds a page without animated images (`PageContentFactory`). The Phase 1 reader always builds pages that way. APNG is not covered until a fixture has one. The fixture's GIF and WebP carry a second, green frame, and the page decodes to the red and blue first frame."
-tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
+expected = "In page and spread views, animated GIF, APNG and animated WebP play on the host clock with accurate frame delays, disposal modes and finite loop counts, resting on their last frame and releasing atlas memory on navigation. Turning off a container's `Image.Standard.IsAnimated*Enabled` switch or enabling OS reduced motion shows the still image and schedules no playback timer. The still image is frame 0, or the default PNG image when an APNG provides a separate one. GIF, APNG and animated WebP play on the host clock with indexed or 3-slot ring residency and explicit atlas release. Reduced motion or a disabled switch keeps frame 0 or a separate APNG default image."
+tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::each_container_plays_its_frames_on_time_and_stops_after_its_plays", "test:lt-format-host::a_long_animation_rings_and_releases_its_frames_on_navigation", "test:lt-format-host::a_book_page_shows_it_animates_and_opens_one_session_to_play", "test:lt-ui::animated_page_plays_frames_on_schedule_and_rests_on_last_frame", "test:lt-ui::navigating_away_cancels_animation_and_releases_atlas_frames", "test:lt-ui::ring_residency_drops_evicted_frames_from_atlas", "test:lt-app::animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled"]
 
 [rows.defaults]
-animated_image_allowed = false
+animated_image_allowed = true
 
 [rows.status]
 input_accepted = true

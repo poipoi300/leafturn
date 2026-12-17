@@ -1157,6 +1157,8 @@ mod display {
                     || {
                         Ok((NonZeroUsize::MIN, |_| {
                             Ok(LoadedPage {
+                                animation: None,
+                                vector: None,
                                 pixel_aspect: 1.0,
                                 name: "Red".into(),
                                 sprites: Arc::new(LevelSprites::from_rgba(

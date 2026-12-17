@@ -28,7 +28,7 @@ use super::ReaderLaunch;
 use crate::{
     adjacent::{ActiveBooks, Status},
     routing::{Step, Target, plan},
-    stills,
+    stills_with_svg,
 };
 
 /// What an empty window says.
@@ -333,15 +333,23 @@ impl ReaderLaunch {
         }
         cx.update(|cx| match outcome {
             Ok(Siblings::Folder(folder)) => {
-                let picture = !active.is_dir() && is_page(&stills(self.still.clone()), &active);
+                let launch = self.edited(cx);
+                let picture = !active.is_dir()
+                    && is_page(
+                        &stills_with_svg(
+                            launch.still.clone(),
+                            launch.settings.image_svg.is_enabled,
+                        ),
+                        &active,
+                    );
                 if id == CommandId::ParentBook && picture {
                     let opening = Opening {
                         focus: active.file_name().map(OsString::from),
                         ..Opening::book(folder)
                     };
-                    Self::report(self.clone().replace_with(opening, window, cx));
+                    Self::report(launch.replace_with(opening, window, cx));
                 } else {
-                    self.open_adjacent(id, window, cx);
+                    launch.open_adjacent(id, window, cx);
                 }
             }
             Ok(Siblings::Declined) => {}
@@ -381,6 +389,56 @@ mod tests {
         image::RgbaImage::from_pixel(3, 3, image::Rgba([40, 80, 120, 255]))
             .save(path)
             .unwrap();
+    }
+
+    #[test]
+    fn parent_book_listing_uses_live_svg_setting() {
+        use lt_settings::native::catalog::{self, SettingValue};
+        use lt_ui::reader::settings::SettingsModel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        picture(&child.join("page.png"));
+        std::fs::write(
+            dir.path().join("parent.svg"),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#,
+        )
+        .unwrap();
+
+        let launch = ReaderLaunch::default();
+        let mut app = TestAppContext::single();
+        let model = app.update(|cx| SettingsModel::install(launch.settings.clone(), None, cx));
+        open(
+            &mut app,
+            &launch,
+            &request(OpenSource::Picker, &[&child], false),
+            Target::New,
+        );
+        let window = windows(&app).pop().unwrap();
+        settle(&mut app, window);
+        assert_eq!(
+            status(&app, window),
+            Some(Status::Open(child.canonicalize().unwrap()))
+        );
+
+        let setting = catalog::find("Image.Svg.IsEnabled").unwrap();
+        for enabled in [false, true] {
+            app.update(|cx| {
+                model.update(cx, |model, cx| {
+                    model
+                        .edit(setting, SettingValue::Bool(enabled), cx)
+                        .unwrap()
+                });
+                launch.open_adjacent(CommandId::ParentBook, window, cx);
+            });
+            settle(&mut app, window);
+            let expected = if enabled { dir.path() } else { &child };
+            assert_eq!(
+                status(&app, window),
+                Some(Status::Open(expected.canonicalize().unwrap()))
+            );
+        }
     }
 
     fn request(source: OpenSource, strings: &[&Path], new_window: bool) -> OpenRequest {

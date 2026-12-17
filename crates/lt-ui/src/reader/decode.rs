@@ -28,8 +28,8 @@ use lt_sched::still::{
     Subscription, Work,
 };
 
-use super::{LoadedPage, PageResult};
-use crate::page::render_image;
+use super::{LoadedPage, PageResult, animation::MotionPixels};
+use crate::page::{render_image, render_top_sprite};
 
 /// Raster requested from the still-image provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +38,17 @@ pub enum Quality {
     Preview,
     /// Native detail after both previews are drawable.
     Detail,
+    /// SVG raster at the requested long edge.
+    Scaled(u32),
+}
+
+impl DecodeKey {
+    pub(super) fn same_page(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.member == other.member
+            && self.provider == other.provider
+            && self.name == other.name
+    }
 }
 
 /// Admission policy for a decode request.
@@ -63,14 +74,14 @@ pub struct DecodeCredit {
 }
 
 impl DecodeCredit {
-    fn exceeds(self, reserved: Bytes) -> bool {
+    pub(super) fn exceeds(self, reserved: Bytes) -> bool {
         self.input > reserved.input
             || self
                 .scratch
                 .is_some_and(|scratch| scratch > reserved.scratch)
     }
 
-    fn merge(self, other: Self) -> Self {
+    pub(super) fn merge(self, other: Self) -> Self {
         Self {
             input: self.input.max(other.input),
             scratch: self.scratch.max(other.scratch),
@@ -328,16 +339,8 @@ pub(super) struct Decoded {
 
 impl Decoded {
     fn new(output: DecodeOutput) -> (Self, u64) {
-        let source = &output.page.sprites;
-        let level = source.pyramid().top_level();
-        let key = TileKey {
-            level,
-            col: 0,
-            row: 0,
-        };
-        let sprite = source.sprite(key);
-        let bytes = output.bytes + u64::from(sprite.width()) * u64::from(sprite.height()) * 4;
-        let top = (key, Arc::new(render_image(sprite)));
+        let top = render_top_sprite(output.page.sprites.as_ref());
+        let bytes = output.bytes + top.1.as_bytes(0).expect("sprite has a frame").len() as u64;
         (Self { output, top }, bytes)
     }
 }
@@ -347,12 +350,50 @@ enum ResourceKey {
     Page(Arc<DecodeKey>),
     Tile(Arc<DecodeKey>, TileKey),
     Thumbnail(Arc<ThumbnailKey>),
+    Motion(u64),
 }
 
 enum Pixels {
     Page(Box<Decoded>),
     /// A tile or a thumbnail: one image ready to draw.
     Tile(Arc<RenderImage>),
+    Motion(MotionPixels),
+}
+
+pub(super) type MotionWork =
+    Arc<dyn Fn(Arc<AtomicBool>) -> Result<(MotionPixels, u64), DecodeFailure> + Send + Sync>;
+
+struct MotionOwner {
+    id: u64,
+    inbox: WeakSender<Message>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for MotionOwner {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(inbox) = self.inbox.upgrade() {
+            let _ = inbox.try_send(Message::CloseMotion(self.id));
+        }
+    }
+}
+
+/// A private animation result. Drop its residency pin before invalidating
+/// the scheduler entry so the last holder returns the charge immediately.
+pub(crate) struct MotionLease {
+    pixels: Lease<Pixels>,
+    _owner: MotionOwner,
+}
+
+impl MotionLease {
+    pub(super) fn pixels(&self) -> &MotionPixels {
+        let Pixels::Motion(pixels) = &*self.pixels else {
+            unreachable!("animation result has animation pixels")
+        };
+        pixels
+    }
 }
 
 #[derive(Clone)]
@@ -628,6 +669,12 @@ enum Message {
         owner: u64,
         resource: ResourceKey,
     },
+    Motion {
+        owner: u64,
+        work: Work<Worker>,
+        reply: Sender<Result<Lease<Pixels>, DecodeFailure>>,
+    },
+    CloseMotion(u64),
     Complete(Box<WorkerCompletion>),
     /// The user asked to retry: reopen the mounts `owner` reads from.
     Retry(u64),
@@ -724,6 +771,8 @@ impl Client {
         });
         (
             Ok(LoadedPage {
+                animation: page.animation.clone(),
+                vector: page.vector.clone(),
                 name: page.name.clone(),
                 pixel_aspect: page.pixel_aspect,
                 sprites,
@@ -744,6 +793,52 @@ impl Decoded {
 }
 
 impl DecodeService {
+    pub(super) async fn motion(
+        &self,
+        work: Work<MotionWork>,
+        guard: Option<Arc<dyn ReadGuard>>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Arc<MotionLease>, DecodeFailure> {
+        let mut owner = MotionOwner {
+            id: self.owner(),
+            inbox: self.inbox.downgrade(),
+            cancel: Some(cancel),
+        };
+        let (reply, answer) = async_channel::bounded(1);
+        let Work {
+            data,
+            device,
+            service,
+            cpu,
+            bytes,
+        } = work;
+        let run = Arc::new(move |cancelled| {
+            data(cancelled).map(|(pixels, resident)| (Pixels::Motion(pixels), resident))
+        });
+        self.inbox
+            .try_send(Message::Motion {
+                owner: owner.id,
+                work: Work {
+                    data: Worker::new(device, guard, run),
+                    device,
+                    service,
+                    cpu,
+                    bytes,
+                },
+                reply,
+            })
+            .map_err(|_| DecodeFailure::Page("Decode service stopped".into()))?;
+        let pixels = answer
+            .recv()
+            .await
+            .map_err(|_| DecodeFailure::Page("Animation request was cancelled".into()))??;
+        owner.cancel = None;
+        Ok(Arc::new(MotionLease {
+            pixels,
+            _owner: owner,
+        }))
+    }
+
     pub fn shared(cx: &mut App, limits: Limits) -> Self {
         Self::start(cx, limits, MountPolicy::default())
     }
@@ -774,6 +869,7 @@ impl DecodeService {
                     hints: CreditHints::default(),
                     tiles: HashMap::new(),
                     thumbnails: HashMap::new(),
+                    motion: HashMap::new(),
                     inbox: replies.clone(),
                     reads: HashMap::new(),
                 };
@@ -894,6 +990,31 @@ impl DecodeService {
                             scheduler.cancel(Subscriber { owner, epoch: 0 }, &resource);
                             notices.thumbnails.remove(&(owner, resource));
                         }
+                        Message::Motion { owner, work, reply } => {
+                            let id = Subscriber { owner, epoch: 0 };
+                            scheduler.advance(id);
+                            notices.motion.insert(owner, reply);
+                            admit(
+                                &mut scheduler,
+                                &mut notices,
+                                id,
+                                ResourceKey::Motion(owner),
+                                Demand {
+                                    group: Group::VisibleRefinement,
+                                    deadline: start.elapsed(),
+                                    earliest: Duration::ZERO,
+                                    after: Vec::new(),
+                                    distance: 0,
+                                },
+                                work,
+                            );
+                        }
+                        Message::CloseMotion(owner) => {
+                            notices.motion.remove(&owner);
+                            notices.reads.remove(&owner);
+                            scheduler.close(owner);
+                            let _ = scheduler.invalidate(|key| *key == ResourceKey::Motion(owner));
+                        }
                         Message::Complete(completion) => {
                             watched.remove(&completion.attempt);
                             complete(&mut scheduler, &mut notices, *completion, start.elapsed());
@@ -959,6 +1080,9 @@ impl DecodeService {
                             } else {
                                 (data.run)(cancelled)
                             };
+                            // A frame worker can hold the session lease.
+                            // Release its captures before ending its attempt.
+                            drop(data);
                             finish(result);
                         };
                         if guard.is_some() {
@@ -982,7 +1106,9 @@ impl DecodeService {
                         }
                     }
                     while let Some((key, subscribers)) = scheduler
-                        .reject_pinned(dispatched_at, |key| matches!(key, ResourceKey::Page(_)))
+                        .reject_pinned(dispatched_at, |key| {
+                            matches!(key, ResourceKey::Page(_) | ResourceKey::Motion(_))
+                        })
                     {
                         for id in subscribers {
                             notices.notify(
@@ -1368,6 +1494,7 @@ struct Notices {
     windows: HashMap<u64, Sender<Ready>>,
     tiles: HashMap<(u64, ResourceKey), Sender<TilePixels>>,
     thumbnails: HashMap<(u64, ResourceKey), Sender<ThumbnailReply>>,
+    motion: HashMap<u64, Sender<Result<Lease<Pixels>, DecodeFailure>>>,
     inbox: WeakSender<Message>,
     /// The read buckets each window has asked for, which a retry reopens.
     reads: HashMap<u64, HashSet<Device>>,
@@ -1415,6 +1542,11 @@ impl Notices {
                     }));
                 }
             }
+            ResourceKey::Motion(owner) => {
+                if let Some(reply) = self.motion.remove(&owner) {
+                    let _ = reply.try_send(value);
+                }
+            }
         }
     }
 }
@@ -1439,6 +1571,7 @@ mod tests {
             windows: HashMap::from([(a.owner, send_a), (b.owner, send_b)]),
             tiles: HashMap::new(),
             thumbnails: HashMap::new(),
+            motion: HashMap::new(),
             inbox: inbox.downgrade(),
             reads: HashMap::new(),
         };
@@ -1600,6 +1733,7 @@ mod tests {
             windows: HashMap::from([(b.owner, send)]),
             tiles: HashMap::new(),
             thumbnails: HashMap::new(),
+            motion: HashMap::new(),
             inbox: inbox.downgrade(),
             reads: HashMap::new(),
         };

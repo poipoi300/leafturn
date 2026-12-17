@@ -980,7 +980,12 @@ pub(super) async fn run(
             .front()
             .is_some_and(|input| state.can_navigate(&input.command))
         {
-            let input = pending.pop_front().unwrap();
+            let mut input = pending.pop_front().unwrap();
+            // The outgoing playback's cached bytes can pin out the next
+            // preview. Wait until the cancelled actors drop their leases.
+            for retired in input.retired_animations.drain(..) {
+                let _ = retired.recv().await;
+            }
             let strip_window = matches!(input.command, Command::StripWindow { .. });
             match state.navigate(input, client.now(), &mut book) {
                 Navigated::Moved => {

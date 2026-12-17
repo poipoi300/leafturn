@@ -27,15 +27,19 @@ def write_fake_repo(tmp_path: Path, cargo_tools: str) -> Path:
     return tmp_path
 
 
-def install_fake_subprocess(monkeypatch, *, version_stdout: str = "", version_stderr: str = "", version_rc: int = 0, check_rc: int = 0):
+def install_fake_subprocess(
+    monkeypatch, *, version_stdout: str = "", version_stderr: str = "", version_rc: int = 0,
+    check_rcs: tuple[int, ...] = (0, 0),
+):
     calls: list[tuple[list[str], Path]] = []
+    check_results = iter(check_rcs)
 
     def fake_run(cmd, *, cwd, capture_output=False, text=False, check=False):
         calls.append((list(cmd), Path(cwd)))
         if list(cmd) == ["cargo", "deny", "--version"]:
             return subprocess.CompletedProcess(cmd, version_rc, stdout=version_stdout, stderr=version_stderr)
-        if list(cmd[:3]) == ["cargo", "deny", "check"]:
-            return subprocess.CompletedProcess(cmd, check_rc)
+        if list(cmd[:2]) == ["cargo", "deny"] and "check" in cmd:
+            return subprocess.CompletedProcess(cmd, next(check_results))
         raise AssertionError(f"unexpected command: {cmd!r}")
 
     monkeypatch.setattr(cargo_deny_gate.subprocess, "run", fake_run)
@@ -95,23 +99,51 @@ def test_run_gate_rejects_mismatched_version_before_running_check(tmp_path, monk
     assert calls == [(["cargo", "deny", "--version"], repo)]
 
 
-def test_run_gate_passes_and_forwards_extra_args_on_exact_match(tmp_path, monkeypatch):
+def test_run_gate_forwards_check_args_and_keeps_root_graph_output(tmp_path, monkeypatch):
     repo = write_fake_repo(tmp_path / "repo", "cargo-deny@0.22.3")
-    calls = install_fake_subprocess(monkeypatch, version_stdout="cargo-deny 0.22.3\n", check_rc=0)
+    calls = install_fake_subprocess(monkeypatch, version_stdout="cargo-deny 0.22.3\n")
 
-    rc = cargo_deny_gate.run_gate(["advisories"], root=repo)
+    rc = cargo_deny_gate.run_gate(["bans", "--graph", "graphs"], root=repo)
     assert rc == 0
     assert calls == [
         (["cargo", "deny", "--version"], repo),
-        (["cargo", "deny", "check", "advisories"], repo),
+        (
+            ["cargo", "deny", "--locked", "--manifest-path", "Cargo.toml",
+             "--config", "deny.toml", "check", "bans", "--graph", "graphs"],
+            repo,
+        ),
+        (
+            ["cargo", "deny", "--locked", "--manifest-path", "sdk/starter-wasm-plugin/Cargo.toml",
+             "--config", "deny.toml", "check", "bans"],
+            repo,
+        ),
     ]
 
 
-def test_run_gate_propagates_cargo_deny_check_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "graph_args",
+    [
+        ["-s", "-g", "graphs"],
+        ["-s", "--graph=graphs"],
+        ["-s", "-ggraphs"],
+        ["-s", "-g=graphs"],
+        ["-sg", "graphs"],
+        ["-sggraphs"],
+    ],
+)
+def test_sdk_check_keeps_other_options_when_graph_output_is_requested(graph_args):
+    assert cargo_deny_gate.without_graph_output(["bans", *graph_args, "--hide-inclusion-graph"]) == [
+        "bans", "-s", "--hide-inclusion-graph",
+    ]
+
+
+@pytest.mark.parametrize("check_rcs", [(1, 0), (0, 1)])
+def test_run_gate_propagates_either_cargo_deny_check_failure(tmp_path, monkeypatch, check_rcs):
     repo = write_fake_repo(tmp_path / "repo", "cargo-deny@0.22.3")
-    install_fake_subprocess(monkeypatch, version_stdout="cargo-deny 0.22.3\n", check_rc=1)
+    calls = install_fake_subprocess(monkeypatch, version_stdout="cargo-deny 0.22.3\n", check_rcs=check_rcs)
 
     assert cargo_deny_gate.run_gate(root=repo) == 1
+    assert len(calls) == 3
 
 
 def test_run_gate_reports_missing_cargo(tmp_path, monkeypatch, capsys):
