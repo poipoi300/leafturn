@@ -26,6 +26,8 @@ mod serve;
 pub use confine::{Allowances, confine, confine_with};
 #[cfg(target_os = "linux")]
 pub use coverage::keep_profile;
+#[cfg(all(target_os = "linux", coverage))]
+pub use coverage::profile_dir_fd;
 #[cfg(all(
     target_os = "linux",
     target_pointer_width = "64",

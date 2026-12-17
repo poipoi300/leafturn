@@ -259,6 +259,19 @@ mod tests {
                 assert_eq!(set_signal, -1);
                 assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
             }
+            // SAFETY: valid C strings and AT_FDCWD; denied by seccomp even in coverage builds.
+            let rename = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    c"a".as_ptr(),
+                    libc::AT_FDCWD,
+                    c"b".as_ptr(),
+                    libc::c_ulong::from(libc::RENAME_NOREPLACE),
+                )
+            };
+            assert_eq!(rename, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
             assert_eq!(
                 File::open(&path).unwrap_err().raw_os_error(),
                 Some(libc::EACCES)
