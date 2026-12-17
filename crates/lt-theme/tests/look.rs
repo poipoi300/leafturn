@@ -98,13 +98,17 @@ fn invalid_palettes_name_the_entry_and_the_reason() {
 
 #[test]
 fn checkerboard_squares_are_linted_like_black_and_white() {
-    // A translucent surface whose ink passes on black and white but not on
-    // the darker squares of the light checkerboard.
+    // This ink passes on black and white. The darker light-checkerboard
+    // square brings its contrast below the text minimum.
     let error = ThemeSet::load(&document(json!({
-        "leafturn": {"osd.background": "#80808000", "osd.foreground": "#9a9a9a"},
+        "leafturn": {
+            "viewer.background": "#000000",
+            "osd.background": "#00000000",
+            "osd.foreground": "#757575"
+        },
     })))
     .unwrap_err();
-    assert!(error.contains("contrast on"), "{error}");
+    assert!(error.contains("contrast on Check is"), "{error}");
     let theme = ReaderTheme::default();
     for (mode, checker) in [
         (BackgroundMode::Check, CHECK),

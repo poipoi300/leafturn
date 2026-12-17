@@ -826,6 +826,32 @@ input_accepted = true
 note = "Leafturn samples the outer perimeter of the displayed frame at the coarsest pyramid level available on the first decode. Transparent pixels have no weight, and facing spreads omit the interior spine. Sampling requires no additional decode and stays stable through quality refinement. The result settles after the page movement, blends in OKLab at the configured Background.AutoIntensity, and is clamped for chrome contrast."
 
 [[rules]]
+ids = ["mode.BackgroundType.Check", "mode.BackgroundType.CheckDark"]
+expected = "The reader accepts Check and CheckDark in native settings and paints the light or dark checkerboard through transparent page pixels, with 8-device-pixel squares at 1× and 2× scale."
+tests = [
+    "test:lt-settings::native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings",
+    "test:lt-theme::checkerboards_match_neeviews_brushes",
+    "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them",
+    "test:lt-ui::checkerboards_show_through_a_transparent_page_in_device_pixel_squares",
+]
+input_accepted = true
+behaviour_matches = true
+
+[[rules]]
+ids = ["mode.BackgroundType.Custom"]
+expected = "The reader accepts Custom in native settings and paints its configured colour behind the page. An image brush paints over that colour. Tiles repeat from the top left, a uniform image fits centred, and an image that cannot load falls back to light grey."
+tests = [
+    "test:lt-settings::native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings",
+    "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them",
+    "test:lt-theme::every_canvas_paints_its_configured_colour",
+    "test:lt-ui::an_image_tile_repeats_one_image_pixel_per_device_pixel_from_the_top_left",
+    "test:lt-ui::a_uniform_image_is_centred_over_the_custom_colour",
+    "test:lt-ui::an_image_that_cannot_load_paints_light_grey_and_says_why",
+]
+input_accepted = true
+behaviour_matches = true
+
+[[rules]]
 ids = ["cmd.SetBackgroundAuto"]
 tests = [
     "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them",
@@ -1247,6 +1273,15 @@ tier = "P2"
 [[rules]]
 ids = ["file.Themes/*.json"]
 owner = "lt-theme"
+expected = "Opening a NeeView.Theme/1.0.0 file explicitly in the reader resolves BasedOn, preserves palette references and opacity expressions, and reports token provenance. Profile staging lists theme files in directories and backup ZIPs, while applying a profile leaves its theme files in the source."
+tests = [
+    "test:lt-theme::references_and_opacities_are_kept_as_palette_expressions",
+    "test:lt-ui::a_watched_neeview_theme_reads_its_based_on_beside_it_and_names_its_lines",
+    "test:lt-settings::current_profile_stages_every_file_with_nothing_lost_but_the_search_history",
+    "test:lt-settings::a_backup_zip_stages_the_same_plan_as_the_directory",
+    "test:lt-settings::full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immutable",
+]
+input_accepted = true
 
 [[rules]]
 ids = ["file.Scripts/*.nvjs"]
@@ -1898,6 +1933,7 @@ note = "Native settings.toml, the toolbar toggle and the settings window offer S
 
 [[rules]]
 ids = ["cfg.Background.BackgroundType"]
+expected = "Native settings.toml round-trips Black, White, Auto, Check, CheckDark and Custom using NeeView's spellings. Leafturn defaults to its Themed canvas, while NeeView defaults to Black. The Settings window and reader commands change the active canvas. Profile import maps the NeeView setting when the user opts in to importing settings."
 tests = [
     "test:lt-settings::native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings",
     "test:lt-ui::settings_window_finds_settings_by_leafturn_and_neeview_names",
@@ -1905,12 +1941,41 @@ tests = [
     "test:lt-ui::toolbar_choices_reach_every_reader_and_persist",
     "test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity",
     "test:lt-ui::canvas_black_and_white_use_the_configured_colours",
+    "test:lt-ui::every_neeview_background_command_selects_its_canvas_and_the_toggle_steps_through_them",
+    "test:lt-settings::import_preserves_native_preferences_and_maps_supported_settings",
 ]
-note = "Native settings.toml keeps Black, White and Auto under NeeView's spellings. Leafturn's default canvas follows the theme (`Themed`, a Leafturn value) where upstream's is Black. `view.background.set`, which the command palette (#49) will offer, and the settings window change it in every open reader; the toolbar no longer has canvas buttons. Check, CheckDark and Custom, UserSetting.json import (#6) and a script `Config` map (#9) remain."
+input_accepted = true
+
+[[rules]]
+ids = ["cfg.Background.CustomBackground.Type"]
+expected = "Background.CustomBackground.Type is a native setting, defaults to SolidColor, and selects how the custom brush places the image. Settings exposes the brush type and the opted-in profile import maps it from UserSetting.json."
+tests = [
+    "test:lt-settings::the_custom_canvas_saves_sparsely_in_neeviews_nested_table",
+    "test:lt-settings::full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immutable",
+    "test:lt-ui::stretched_images_fill_fit_or_cover_the_canvas_centred",
+    "test:lt-ui::an_image_tile_repeats_one_image_pixel_per_device_pixel_from_the_top_left",
+]
+input_accepted = true
 
 [[rules]]
 ids = ["cfg.Background.CustomBackground.Color"]
-note = "Distinct from the colours of Leafturn's Black and White canvases (`Background.BlackColor` and `Background.WhiteColor`): upstream paints it only for `BackgroundType.Custom`, with the rest of `BrushSource` (`Type`, `ImageFileName`, default LightGray). Leafturn has no Custom canvas yet, so `Background.CustomBackground` is an unknown key in settings.toml."
+expected = "Background.CustomBackground.Color is the custom brush's base colour, defaulting to light grey. It is editable in Settings and persisted as #RRGGBB in settings.toml. The opted-in profile import accepts opaque sRGB colours from UserSetting.json."
+tests = [
+    "test:lt-settings::the_custom_canvas_saves_sparsely_in_neeviews_nested_table",
+    "test:lt-settings::full_redacted_nvzip_and_dir_apply_cleanly_and_are_idempotent_and_source_immutable",
+    "test:lt-theme::every_canvas_paints_its_configured_colour",
+    "test:lt-ui::a_uniform_image_is_centred_over_the_custom_colour",
+]
+input_accepted = true
+
+[[rules]]
+ids = ["cfg.Background.CustomBackground.ImageFileName"]
+expected = "Background.CustomBackground.ImageFileName is set in settings.toml. An empty string loads with no image path. The opted-in profile import maps the filename to a native absolute path."
+tests = [
+    "test:lt-settings::the_custom_canvas_saves_sparsely_in_neeviews_nested_table",
+    "test:lt-settings::repeat_resolves_only_the_pending_custom_background_image",
+]
+input_accepted = true
 
 # --- NeeView importer evidence --------------------------------------------
 # `input_accepted` here means the NeeView importer reads the file, setting or

@@ -6,7 +6,7 @@ use std::{num::NonZeroUsize, path::PathBuf};
 use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, WindowHandle};
 use lt_command::CommandId;
 use lt_raster::source::LevelSprites;
-use lt_theme::{CHECK, CHECK_DARK, ColorToken, CustomBackground};
+use lt_theme::{ColorToken, CustomBackground};
 
 use super::*;
 use crate::reader::{
@@ -185,13 +185,19 @@ fn checkerboards_show_through_a_transparent_page_in_device_pixel_squares() {
     if !cfg!(target_os = "linux") {
         return;
     }
+    let square = |x: u32, y: u32| usize::from(!(x / 8 + y / 8).is_multiple_of(2));
     for scale in [1.0, 2.0] {
         let (mut app, window) = transparent_reader(
             options(BackgroundMode::Check, CanvasColors::default()),
             scale,
         );
         for (x, y, color) in canvas_pixels(&mut app, window, scale) {
-            assert_eq!(color, CHECK.at(x, y), "Check at {scale}×, ({x}, {y})");
+            let shade = [0xF0, 0xF8][square(x, y)];
+            assert_eq!(
+                color,
+                [shade, shade, shade, 0xFF],
+                "Check at {scale}×, ({x}, {y})"
+            );
         }
         // NeeView's ToggleBackground moves on to the dark pattern.
         window
@@ -199,14 +205,15 @@ fn checkerboards_show_through_a_transparent_page_in_device_pixel_squares() {
                 let toggle = CommandId::ToggleBackground.spec().invocation(None).unwrap();
                 assert!(view.dispatch_background(toggle, cx));
                 assert_eq!(view.appearance.background, BackgroundMode::CheckDark);
-                assert_eq!(view.appearance.canvas(), CHECK_DARK.even);
+                assert_eq!(view.appearance.canvas(), [0x18, 0x18, 0x18, 0xFF]);
             })
             .unwrap();
         draw(&mut app, window);
         for (x, y, color) in canvas_pixels(&mut app, window, scale) {
+            let shade = [0x18, 0x1C][square(x, y)];
             assert_eq!(
                 color,
-                CHECK_DARK.at(x, y),
+                [shade, shade, shade, 0xFF],
                 "CheckDark at {scale}×, ({x}, {y})"
             );
         }
@@ -370,9 +377,10 @@ fn a_uniform_image_is_centred_over_the_custom_colour() {
     let shot = app.capture_screenshot(window.into()).unwrap();
     // 320 × 160, from y = 40 to 200: two 160-pixel squares side by side.
     assert_eq!(shot.get_pixel(60, 100).0, TILE[0]);
-    assert_eq!(shot.get_pixel(260, 150).0, TILE[1]);
-    // Above and below it, the custom colour.
-    assert_eq!(shot.get_pixel(100, 220).0, [10, 20, 160, 255]);
+    // Sample just inside and outside the lower edge. The toolbar covers the
+    // upper edge, and a top-aligned image would end at y = 160.
+    assert_eq!(shot.get_pixel(260, 196).0, TILE[1]);
+    assert_eq!(shot.get_pixel(260, 204).0, [10, 20, 160, 255]);
     assert_eq!(shot.get_pixel(300, 236).0, [10, 20, 160, 255]);
 }
 
