@@ -526,10 +526,9 @@ impl DocumentMetadata {
     #[must_use]
     pub fn resolve(&self, locator: &PageLocator) -> Resolution<PageHandle> {
         let matched = match &locator.occurrence.selector {
-            PageSelector::Member {
-                raw_name,
-                duplicate: 0,
-            } => parse_page_name(raw_name).filter(|&index| (index as usize) < self.order.len()),
+            PageSelector::Member { raw_name, .. } => {
+                parse_page_name(raw_name).filter(|&index| (index as usize) < self.order.len())
+            }
             _ => None,
         };
         if let Some(index) = matched {

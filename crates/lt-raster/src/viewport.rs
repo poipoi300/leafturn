@@ -149,7 +149,9 @@ impl<'a> SamplingLayer<'a> {
         // Vector/document pyramids extend up to a high zoom ceiling whose fine
         // tiles require worker calls; the synchronous compositor samples from
         // the finest level covered by the resident base image instead of
-        // synthesizing L0 sprites from it.
+        // synthesizing L0 sprites from it. Running this after the divide-cut
+        // loop intentionally prefers the resident base level over L0 synthesis
+        // on rotated or effected divided document pages.
         if layer.source.layout_size().is_some() {
             let top = pyramid.top_level();
             while level < top
@@ -267,5 +269,78 @@ impl Samples for CachedSprites<'_> {
                 image.pixel(sx + 1, sy + 1),
             ]
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use lt_core::pyramid::{Pyramid, TileGrid, TileKey};
+
+    use super::*;
+    use crate::compose::Filter;
+    use crate::source::TileRead;
+
+    struct LazyDocSource {
+        pyramid: Pyramid,
+        resident_level: u8,
+        sampled_min_level: Arc<AtomicU8>,
+    }
+
+    impl SpriteSource for LazyDocSource {
+        fn pyramid(&self) -> &Pyramid {
+            &self.pyramid
+        }
+
+        fn layout_size(&self) -> Option<(u32, u32)> {
+            Some((512, 512))
+        }
+
+        fn tile_read(&self, key: TileKey) -> Option<TileRead> {
+            (key.level < self.resident_level).then_some(TileRead {
+                input: 1,
+                scratch: 1,
+                volume: 0,
+                serial: true,
+            })
+        }
+
+        fn sprite(&self, key: TileKey) -> Bgra8Image {
+            self.sampled_min_level
+                .fetch_min(key.level, Ordering::Relaxed);
+            let edge = self.pyramid.grid().sprite_edge();
+            Bgra8Image::filled(edge, edge, [20, 40, 200, 255])
+        }
+    }
+
+    #[test]
+    fn synchronous_viewport_render_clamps_document_pyramid_to_resident_level() {
+        let pyramid = Pyramid::new(4096, 4096, TileGrid::DEFAULT);
+        let resident_level = 2; // 1024x1024
+        let sampled_min_level = Arc::new(AtomicU8::new(u8::MAX));
+        let source: Arc<dyn SpriteSource> = Arc::new(LazyDocSource {
+            pyramid,
+            resident_level,
+            sampled_min_level: Arc::clone(&sampled_min_level),
+        });
+        let layer = Layer {
+            source,
+            source_to_device: Affine::scale(1.0, 1.0),
+            crop: Rect::from_size(4096.0, 4096.0),
+        };
+        let image = render(
+            &[layer],
+            Rect::from_size(64.0, 64.0),
+            Filter::Nearest,
+            Resolution::Full,
+            NonZeroUsize::MIN,
+        );
+        assert_eq!(image.pixel(16, 16), [20, 40, 200, 255]);
+        assert!(
+            sampled_min_level.load(Ordering::Relaxed) >= resident_level,
+            "synchronous render must not sample fine uncached levels below {resident_level}"
+        );
     }
 }

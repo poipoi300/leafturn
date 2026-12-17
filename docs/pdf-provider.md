@@ -16,13 +16,16 @@ The contract additions are in [RFC 0160](rfcs/0160-document-provider-extensions.
 | `lt-pdf-worker` | same crate, `src/bin` | `lt_codec_worker::run(PdfProvider::default())`. Confined with Landlock, seccomp and `RLIMIT_AS`. |
 | Fixtures | [`providers/pdf-fixtures`](../providers/pdf-fixtures) | Valid and hostile PDFs built in code. No binary is checked in. |
 | Host side | [`lt_format_host::document`](../crates/lt-format-host/src/document.rs) | `Document`, `DocumentBook` (page order, labels, bookmarks) and NeeView's render-size rule. |
+| Reader integration | [`crates/lt-app/src/pdf.rs`](../crates/lt-app/src/pdf.rs) | `PdfBook`, lazy zoom-tile `DocumentSprites`, private `PdfThumbnails`, worker discovery and `OpenedBook` wiring. |
+| Outline UI | [`crates/lt-ui/src/reader/page_list.rs`](../crates/lt-ui/src/reader/page_list.rs) | Pages / Outline switcher in the page list, RTL-mirrored nesting and keyboard/AccessKit navigation. |
+| Settings & import | [`crates/lt-settings`](../crates/lt-settings/src/native/mod.rs) | `[Archive.Pdf]` sparse `settings.toml` persistence, Settings toggle and NeeView `UserSetting.json` import. |
 | PDFium recipe | [`packaging/pdfium`](../packaging/pdfium/pin.txt), [`scripts/fetch-pdfium.sh`](../scripts/fetch-pdfium.sh) | The pinned build and its checksums. |
 
 ## Choosing a backend
 
 `PdfProvider::from_environment()` reads `LT_PDF_BACKEND` (`auto`, `pdfium`, `hayro`) and
 `LT_PDFIUM_LIBRARY`. `auto`, the default, uses PDFium when its library loads
-and hayro otherwise, so a PDF book opens on any machine. `pdfium` insists: a
+and hayro otherwise. `pdfium` insists: a
 library that does not load stops the worker at startup instead of quietly
 rendering with hayro. A host passes the variables through `WorkerSpec::env`.
 `LT_PDFIUM_LIBRARY` names the one library to try; without it the worker looks
@@ -149,6 +152,9 @@ not run a PDF backend in the host process.
 
 ## Verifying
 
+`lt-app` looks for `lt-pdf-worker` next to its executable. Set
+`LEAFTURN_PDF_WORKER` to use a worker built or installed elsewhere.
+
 ```sh
 cargo nextest run --locked -p lt-pdf -p pdf-fixtures        # hayro always
 scripts/fetch-pdfium.sh                                      # then PDFium too
@@ -165,6 +171,9 @@ it first. `LT_PDFIUM_LIBRARY` points the tests at another copy.
   unsupported-platform message until their native worker sandboxes land.
 * Nested PDFs inside folders or archives are not expanded automatically; open
   the PDF file directly.
+* Zoom requests sharper tiles in the default viewport. The CPU compositor
+  used for rotated pages, effects, and nearest-neighbour sampling uses the
+  resident whole-page raster.
 * `Archive.Pdf.SupportFileTypes` and `Archive.Pdf.RenderSize` are configured in
   `settings.toml` or imported from NeeView's `UserSetting.json`; the settings
   window exposes `Archive.Pdf.IsEnabled` and has no list/size widget yet.

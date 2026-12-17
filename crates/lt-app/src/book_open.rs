@@ -108,7 +108,7 @@ impl std::fmt::Display for LaunchError {
 }
 
 /// A book as a window opens it.
-struct Loaded {
+pub(crate) struct Loaded {
     book: OpenedBook,
     /// The path the library keys the book by.
     root: PathBuf,
@@ -348,7 +348,7 @@ impl ReaderLaunch {
     }
 
     /// The books around `active`, in the order the commands use.
-    async fn listing(self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
+    pub(crate) async fn listing(self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
         let stills = stills(self.still.clone());
         AdjacentBooks::scan(
             &active,
@@ -427,7 +427,7 @@ impl ReaderLaunch {
 
     /// The settings as edited since launch, keeping this window's current
     /// book values for Continue.
-    fn edited(mut self, cx: &App) -> Self {
+    pub(crate) fn edited(mut self, cx: &App) -> Self {
         if let Some(model) = SettingsModel::global(cx) {
             let current = self.settings.current_book.clone();
             self.settings = model.read(cx).settings().clone();
@@ -570,7 +570,7 @@ impl ReaderLaunch {
     /// Opens the book at `path` with the settings the library remembers for
     /// it, and decides its first page: `reload`'s, else the picture `focus`
     /// names, else the one reading memory keeps.
-    fn load(
+    pub(crate) fn load(
         &self,
         path: &Path,
         reload: Option<StartPage>,

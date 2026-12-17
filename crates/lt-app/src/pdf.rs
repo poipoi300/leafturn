@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use lt_catalog::thumbnails::{ThumbnailCache, ThumbnailId};
@@ -23,12 +23,13 @@ use lt_core::{
     page_order::{PageHandle, PageOrder},
     pyramid::{Pyramid, TileGrid, TileKey},
 };
-use lt_format_api::{ColorInfo, Frame, PageGeometry, ProviderError, Region};
+use lt_format_api::{ColorInfo, Frame, PageGeometry, PixelFormat, ProviderError, Region};
 use lt_format_host::{
+    book::BookError,
     document::{
         Document, DocumentBook, DocumentListing, DocumentMetadata, DocumentOptions, PageTarget,
     },
-    registry::Registry,
+    registry::{OpenFailure, Registry},
 };
 use lt_raster::{
     color::{ColorMetadata, ColorPipeline},
@@ -62,10 +63,15 @@ const DETAIL_TARGET_EDGE: u32 = 2048;
 const PDF_TILE_SCRATCH: u64 = 2 * MIB;
 /// Poll step while waiting for a killed worker to finish its restart backoff.
 const RESTART_POLL: Duration = Duration::from_millis(25);
-/// Maximum wait before retrying once after `ProviderError::WorkerGone`.
-const RESTART_WAIT: Duration = Duration::from_millis(250);
 
 static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
+
+type RestartDeadline = Box<dyn Fn() -> Option<Instant> + Send + Sync>;
+
+struct PdfSession {
+    document: Mutex<Document>,
+    restart_eligible_at: RestartDeadline,
+}
 
 /// Builds [`DocumentOptions`] from persisted PDF settings and the active
 /// maximum source size limit.
@@ -82,7 +88,7 @@ pub(crate) fn document_options(
 
 /// An open PDF document book owned by one reader window.
 pub(crate) struct PdfBook {
-    document: Arc<Mutex<Document>>,
+    document: Arc<PdfSession>,
     meta: DocumentMetadata,
     options: DocumentOptions,
     provider_key: Arc<str>,
@@ -99,12 +105,23 @@ impl PdfBook {
     pub(crate) fn open_with(
         path: &Path,
         options: DocumentOptions,
-        register: impl FnOnce(&mut Registry) -> Result<(), String>,
+        register: impl FnOnce(&mut Registry) -> Result<RestartDeadline, String>,
     ) -> Result<Self, String> {
         let mut documents = Registry::default();
-        register(&mut documents)?;
-        let book = DocumentBook::open(path, &mut documents, options)
-            .map_err(|error| format!("Could not open PDF — {error}"))?;
+        let restart_eligible_at = register(&mut documents)?;
+        let book = match DocumentBook::open(path, &mut documents, options) {
+            Ok(book) => book,
+            Err(BookError::Open(OpenFailure::NoCandidate)) => {
+                if let Some((id, failure)) = documents.take_probe_failures().into_iter().next() {
+                    return Err(format!("Could not open PDF ({id}) — {failure}"));
+                }
+                return Err(format!(
+                    "Could not open PDF — {}",
+                    BookError::Open(OpenFailure::NoCandidate)
+                ));
+            }
+            Err(error) => return Err(format!("Could not open PDF — {error}")),
+        };
         let (document, meta) = book.split();
         let open_id = NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed);
         let provider_key: Arc<str> = format!(
@@ -115,7 +132,10 @@ impl PdfBook {
         )
         .into();
         Ok(Self {
-            document: Arc::new(Mutex::new(document)),
+            document: Arc::new(PdfSession {
+                document: Mutex::new(document),
+                restart_eligible_at,
+            }),
             meta,
             options,
             provider_key,
@@ -198,10 +218,11 @@ impl PdfBook {
             name: Arc::from(name.as_str()),
             quality,
         };
+        let seed_tile = TileGrid::DEFAULT.sprite_bytes();
         let output = match quality {
-            Quality::Preview => (4 * MIB).min(limits.decoded),
+            Quality::Preview => (4 * MIB + seed_tile).min(limits.decoded),
             Quality::Detail => detail
-                .map_or(DETAIL_FRAME_BYTES, |hint| hint.peak_output)
+                .map_or(DETAIL_FRAME_BYTES + seed_tile, |hint| hint.peak_output)
                 .min(limits.decoded),
         };
         let scratch = PDF_SCRATCH_CREDIT.min(limits.scratch);
@@ -215,7 +236,7 @@ impl PdfBook {
         let document = Arc::downgrade(&self.document);
         let options = self.options;
         let data = Arc::new(move |cancelled: Arc<AtomicBool>| {
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.load(Ordering::Acquire) {
                 return Err(DecodeFailure::Page("cancelled".into()));
             }
             let geometry = geometry_with_restart_retry(&document, page_index, &cancelled)
@@ -232,7 +253,7 @@ impl PdfBook {
                 &cancelled,
             )
             .map_err(DecodeFailure::Page)?;
-            let base = rgba_frame_to_bgra(frame)?;
+            let base = frame_to_bgra(frame)?;
             let bytes = base.as_bytes().len() as u64;
             let detail_hint = (quality == Quality::Preview && plan.detail_edge > plan.preview_edge)
                 .then(|| {
@@ -242,10 +263,11 @@ impl PdfBook {
                         input,
                         oriented_size: plan.layout_size,
                         frame_bytes: detail_bytes,
-                        peak_output: detail_bytes,
+                        peak_output: detail_bytes + TileGrid::DEFAULT.sprite_bytes(),
                         scratch,
                     }
                 });
+            let allow_view_tiles = detail_hint.is_none();
             let sprites = DocumentSprites::new(
                 document.clone(),
                 page_index,
@@ -254,6 +276,7 @@ impl PdfBook {
                 plan.ceiling_edge,
                 base,
                 volume,
+                allow_view_tiles,
             );
             Ok(DecodeOutput {
                 page: LoadedPage {
@@ -331,27 +354,38 @@ const fn largest_power_of_two_le(edge: u32) -> u32 {
 /// Largest edge whose scaled RGBA8 frame stays within `max_bytes`.
 fn max_edge_for_bytes(geometry: PageGeometry, max_bytes: u64) -> u32 {
     let max_pixels = (max_bytes / 4).max(1);
-    let long = u64::from(geometry.width.max(geometry.height)).max(1);
-    let short = u64::from(geometry.width.min(geometry.height)).max(1);
-    let squared = max_pixels.saturating_mul(long) / short;
-    let mut edge = squared
-        .isqrt()
-        .min(u64::from(geometry.max_edge.max(1)))
+    let mut low = 1_u32;
+    let mut high = u32::try_from(max_pixels)
+        .unwrap_or(u32::MAX)
+        .min(geometry.max_edge.max(1))
         .max(1);
-    while edge > 1 {
-        let candidate = u32::try_from(edge).unwrap_or(u32::MAX);
-        let (w, h) = geometry.scaled(candidate);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let (w, h) = geometry.scaled(mid);
         if u64::from(w) * u64::from(h) <= max_pixels {
-            break;
+            low = mid;
+        } else {
+            high = mid - 1;
         }
-        edge -= 1;
     }
-    u32::try_from(edge).unwrap_or(u32::MAX)
+    low
 }
 
-/// Converts an RGBA8 worker [`Frame`] into a [`Bgra8Image`].
-fn rgba_frame_to_bgra(frame: Frame) -> Result<Bgra8Image, DecodeFailure> {
+/// Converts an RGBA8 or BGRA8 worker [`Frame`] into a [`Bgra8Image`].
+fn frame_to_bgra(frame: Frame) -> Result<Bgra8Image, DecodeFailure> {
     let (width, height) = (frame.shape.width, frame.shape.height);
+    if width == 0 || height == 0 {
+        return Err(DecodeFailure::Page("frame has zero dimensions".into()));
+    }
+    let swap_rb = match frame.shape.format {
+        PixelFormat::Rgba8 => true,
+        PixelFormat::Bgra8 => false,
+        other => {
+            return Err(DecodeFailure::Page(format!(
+                "unsupported PDF frame format {other:?}"
+            )));
+        }
+    };
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
@@ -361,7 +395,9 @@ fn rgba_frame_to_bgra(frame: Frame) -> Result<Bgra8Image, DecodeFailure> {
     }
     let mut bgra = frame.pixels;
     for px in bgra.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
+        if swap_rb {
+            px.swap(0, 2);
+        }
         px[3] = 255;
     }
     Ok(Bgra8Image::from_raw(width, height, bgra))
@@ -369,24 +405,30 @@ fn rgba_frame_to_bgra(frame: Frame) -> Result<Bgra8Image, DecodeFailure> {
 
 /// Lazy zoom-responsive pyramid backed by a confined PDF document worker.
 struct DocumentSprites {
-    document: Weak<Mutex<Document>>,
+    document: Weak<PdfSession>,
     page_index: u32,
     geometry: PageGeometry,
     layout_size: (u32, u32),
     pyramid: Pyramid,
     base: Bgra8Image,
     read: TileRead,
+    allow_view_tiles: bool,
 }
 
 impl DocumentSprites {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor bundles page geometry, base raster, and tile-read metadata"
+    )]
     fn new(
-        document: Weak<Mutex<Document>>,
+        document: Weak<PdfSession>,
         page_index: u32,
         geometry: PageGeometry,
         layout_size: (u32, u32),
         ceiling_edge: u32,
         base: Bgra8Image,
         volume: u64,
+        allow_view_tiles: bool,
     ) -> Self {
         let (max_w, max_h) = geometry.scaled(ceiling_edge);
         let pyramid = Pyramid::new(max_w, max_h, TileGrid::DEFAULT);
@@ -404,15 +446,21 @@ impl DocumentSprites {
             pyramid,
             base,
             read,
+            allow_view_tiles,
         }
     }
 
     fn preview_covers(&self, key: TileKey) -> bool {
-        if key.level == self.pyramid.top_level() {
+        if !self.allow_view_tiles || key.level == self.pyramid.top_level() {
             return true;
         }
         let level = self.pyramid.level(key.level);
-        level.width <= self.base.width() && level.height <= self.base.height()
+        let edge = level
+            .width
+            .max(level.height)
+            .clamp(1, self.geometry.max_edge);
+        let (scaled_w, scaled_h) = self.geometry.scaled(edge);
+        scaled_w <= self.base.width() && scaled_h <= self.base.height()
     }
 }
 
@@ -463,7 +511,7 @@ impl SpriteSource for DocumentSprites {
         key: TileKey,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Bgra8Image, String> {
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
         if self.preview_covers(key) {
@@ -511,8 +559,8 @@ impl SpriteSource for DocumentSprites {
     }
 }
 
-/// Copies an RGBA8 `window` frame into a gutter-padded `sprite_edge²` BGRA8
-/// sprite, replicating the nearest edge pixel outside `[x0..x1) × [y0..y1)`.
+/// Copies an RGBA8 or BGRA8 `window` frame into a gutter-padded `sprite_edge²`
+/// BGRA8 sprite, replicating the nearest edge pixel outside `[x0..x1) × [y0..y1)`.
 fn assemble_sprite(
     frame: &Frame,
     tile_x: u32,
@@ -521,12 +569,21 @@ fn assemble_sprite(
     sprite_edge: u32,
     window: Region,
 ) -> Result<Bgra8Image, String> {
-    if frame.shape.width != window.width || frame.shape.height != window.height {
+    if window.width == 0
+        || window.height == 0
+        || frame.shape.width != window.width
+        || frame.shape.height != window.height
+    {
         return Err(format!(
             "PDF view frame {}x{} did not match requested {}x{}",
             frame.shape.width, frame.shape.height, window.width, window.height
         ));
     }
+    let swap_rb = match frame.shape.format {
+        PixelFormat::Rgba8 => true,
+        PixelFormat::Bgra8 => false,
+        other => return Err(format!("unsupported PDF view frame format {other:?}")),
+    };
     let expected = (window.width as usize)
         .checked_mul(window.height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
@@ -549,9 +606,15 @@ fn assemble_sprite(
             let sx = usize::try_from(px - x_min).expect("clamped x fits usize");
             let src = (sy * src_w + sx) * 4;
             let dst = row_dst + (lx as usize) * 4;
-            out[dst] = frame.pixels[src + 2];
-            out[dst + 1] = frame.pixels[src + 1];
-            out[dst + 2] = frame.pixels[src];
+            if swap_rb {
+                out[dst] = frame.pixels[src + 2];
+                out[dst + 1] = frame.pixels[src + 1];
+                out[dst + 2] = frame.pixels[src];
+            } else {
+                out[dst] = frame.pixels[src];
+                out[dst + 1] = frame.pixels[src + 1];
+                out[dst + 2] = frame.pixels[src + 2];
+            }
             out[dst + 3] = 255;
         }
     }
@@ -560,7 +623,7 @@ fn assemble_sprite(
 
 /// Private thumbnails for PDF pages (filmstrip and page-slider preview).
 struct PdfThumbnails {
-    document: Weak<Mutex<Document>>,
+    document: Weak<PdfSession>,
     meta: DocumentMetadata,
     provider_key: Arc<str>,
     cache: Option<Arc<ThumbnailCache>>,
@@ -604,10 +667,11 @@ impl ThumbnailSource for PdfThumbnails {
         };
         let input = PDF_INPUT_CREDIT.min(limits.input);
         let output = (2 * MIB).min(limits.decoded);
-        let scratch = (2 * MIB).min(limits.scratch).min(
+        let beyond = output.saturating_add(scale.scratch);
+        let scratch = (2 * MIB).min(limits.scratch.saturating_sub(beyond)).min(
             limits
                 .prefetch
-                .saturating_sub(input + output + scale.scratch + scale.output),
+                .saturating_sub(input.saturating_add(beyond).saturating_add(scale.output)),
         );
         let source = Source::<()>::Decode(DecodeCost {
             input,
@@ -626,7 +690,7 @@ impl ThumbnailSource for PdfThumbnails {
             {
                 return Ok(image);
             }
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.load(Ordering::Acquire) {
                 return Err(DecodeFailure::Page("cancelled".into()));
             }
             let geometry = geometry_with_restart_retry(&document, page_index, &cancelled)
@@ -665,46 +729,48 @@ impl ThumbnailSource for PdfThumbnails {
     }
 }
 
-/// Calls `op` on the locked [`Document`], retrying once after a short backoff
-/// if the worker died and is restarting (`ProviderError::WorkerGone`).
+/// Calls `op` on the locked document, retrying once at the supervisor's
+/// restart deadline. Waiting keeps neither the document nor its lock alive.
 fn call_with_restart_retry<T>(
-    document: &Weak<Mutex<Document>>,
+    document: &Weak<PdfSession>,
     cancelled: &Arc<AtomicBool>,
     mut op: impl FnMut(&mut Document) -> Result<T, ProviderError>,
 ) -> Result<T, String> {
     for attempt in 0..2 {
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
-        let result = {
-            let Some(doc) = document.upgrade() else {
+        let restart_at = {
+            let Some(session) = document.upgrade() else {
                 return Err("The PDF document was closed".into());
             };
-            let mut guard = doc
+            let mut guard = session
+                .document
                 .lock()
                 .expect("PDF document lock is never held across a panic");
-            op(&mut guard)
-        };
-        match result {
-            Ok(value) => return Ok(value),
-            Err(ProviderError::WorkerGone) if attempt == 0 => {
-                let mut waited = Duration::ZERO;
-                while waited < RESTART_WAIT {
-                    if cancelled.load(Ordering::Relaxed) {
-                        return Err("cancelled".into());
-                    }
-                    std::thread::sleep(RESTART_POLL);
-                    waited += RESTART_POLL;
-                }
+            let result = op(&mut guard);
+            if attempt != 0 || !matches!(result, Err(ProviderError::WorkerGone)) {
+                return result.map_err(|error| error.to_string());
             }
-            Err(error) => return Err(error.to_string()),
+            (session.restart_eligible_at)().ok_or_else(|| ProviderError::WorkerGone.to_string())?
+        };
+        while Instant::now() < restart_at {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            if document.strong_count() == 0 {
+                return Err("The PDF document was closed".into());
+            }
+            std::thread::sleep(
+                RESTART_POLL.min(restart_at.saturating_duration_since(Instant::now())),
+            );
         }
     }
     unreachable!("loop returns on attempt 1")
 }
 
 fn geometry_with_restart_retry(
-    document: &Weak<Mutex<Document>>,
+    document: &Weak<PdfSession>,
     page_index: u32,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<PageGeometry, String> {
@@ -712,7 +778,7 @@ fn geometry_with_restart_retry(
 }
 
 fn render_with_restart_retry(
-    document: &Weak<Mutex<Document>>,
+    document: &Weak<PdfSession>,
     page_index: u32,
     target: PageTarget,
     cancelled: &Arc<AtomicBool>,
@@ -724,7 +790,7 @@ fn render_with_restart_retry(
 mod pack {
     use lt_format_host::registry::Registry;
 
-    pub(super) fn register(_documents: &mut Registry) -> Result<(), String> {
+    pub(super) fn register(_documents: &mut Registry) -> Result<super::RestartDeadline, String> {
         Err(super::unsupported_platform_error())
     }
 }
@@ -751,22 +817,31 @@ mod pack {
     /// and 512² zoom tiles without eating 25% of the worker's 1 GiB `RLIMIT_AS`.
     const WORKER_ARENA_BYTES: u64 = 32 << 20;
 
-    static SHARED: Mutex<Option<(PathBuf, Option<PathBuf>, WorkerProvider)>> = Mutex::new(None);
+    #[derive(Clone, PartialEq, Eq)]
+    struct WorkerKey {
+        program: PathBuf,
+        library: Option<PathBuf>,
+        backend: Option<OsString>,
+    }
 
-    pub(super) fn register(documents: &mut Registry) -> Result<(), String> {
+    static SHARED: Mutex<Option<(WorkerKey, WorkerProvider)>> = Mutex::new(None);
+
+    pub(super) fn register(documents: &mut Registry) -> Result<super::RestartDeadline, String> {
         let program = program(
             std::env::var_os("LEAFTURN_PDF_WORKER"),
             std::env::current_exe(),
         )?;
         let library = std::env::var_os("LT_PDFIUM_LIBRARY").map(PathBuf::from);
-        let worker = shared_worker(&program, library.as_deref())?;
+        let backend = std::env::var_os("LT_PDF_BACKEND");
+        let worker = shared_worker(&program, library.as_deref(), backend.as_deref())?;
         documents
             .register(Registration {
-                provider: Box::new(worker),
+                provider: Box::new(worker.clone()),
                 executor: Executor::Worker,
                 priority: 0,
             })
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(move || worker.restart_eligible_at()))
     }
 
     pub(super) fn program(
@@ -791,14 +866,20 @@ mod pack {
     pub(super) fn shared_worker(
         program: &Path,
         library: Option<&Path>,
+        backend: Option<&std::ffi::OsStr>,
     ) -> Result<WorkerProvider, String> {
+        let key = WorkerKey {
+            program: program.to_owned(),
+            library: library.map(Path::to_owned),
+            backend: backend.map(std::ffi::OsStr::to_owned),
+        };
         let mut cache = SHARED
             .lock()
             .expect("PDF worker cache lock is never held across a panic");
-        if let Some((cached_path, cached_lib, worker)) = cache.as_ref()
-            && cached_path == program
-            && cached_lib.as_deref() == library
+        if let Some((cached_key, worker)) = cache.as_ref()
+            && *cached_key == key
         {
+            // Reopening a book must preserve the supervisor's failure budget.
             return Ok(worker.clone());
         }
         let mut spec = WorkerSpec::new(program.to_owned());
@@ -806,17 +887,17 @@ mod pack {
         if let Some(library) = library {
             spec.env.push(("LT_PDFIUM_LIBRARY".into(), library.into()));
         }
+        if let Some(backend) = backend {
+            spec.env
+                .push(("LT_PDF_BACKEND".into(), backend.to_os_string()));
+        }
         let worker = WorkerProvider::start(spec).map_err(|error| {
             format!(
                 "Could not start the PDF pack at {} — {error}",
                 program.display()
             )
         })?;
-        *cache = Some((
-            program.to_owned(),
-            library.map(Path::to_owned),
-            worker.clone(),
-        ));
+        *cache = Some((key, worker.clone()));
         Ok(worker)
     }
 }
@@ -831,6 +912,13 @@ mod tests {
     };
     use lt_format_host::registry::{Executor, Registration};
     use std::sync::atomic::AtomicUsize;
+
+    /// Recorded decode/view calls and fault injection handles for [`FakePdfProvider`].
+    pub(crate) struct FakePdfSpy {
+        pub(crate) views: Arc<Mutex<Vec<PageView>>>,
+        pub(crate) scaled: Arc<Mutex<Vec<(u32, u32)>>>,
+        pub(crate) fail_first_view_gone: Arc<AtomicUsize>,
+    }
 
     /// Scripted in-process PDF document provider for cross-platform reader tests.
     pub(crate) struct FakePdfProvider {
@@ -848,12 +936,7 @@ mod tests {
             pages: Vec<(u32, u32)>,
             max_edge: u32,
             outline: Vec<OutlineEntry>,
-        ) -> (
-            Self,
-            Arc<Mutex<Vec<PageView>>>,
-            Arc<Mutex<Vec<(u32, u32)>>>,
-            Arc<AtomicUsize>,
-        ) {
+        ) -> (Self, FakePdfSpy) {
             let views = Arc::default();
             let scaled = Arc::default();
             let gone = Arc::new(AtomicUsize::new(0));
@@ -872,9 +955,11 @@ mod tests {
                     recorded_scaled: Arc::clone(&scaled),
                     fail_first_view_gone: Arc::clone(&gone),
                 },
-                views,
-                scaled,
-                gone,
+                FakePdfSpy {
+                    views,
+                    scaled,
+                    fail_first_view_gone: gone,
+                },
             )
         }
     }
@@ -951,6 +1036,7 @@ mod tests {
                 format: PixelFormat::Rgba8,
                 alpha: AlphaMode::Opaque,
                 frames: Vec::new(),
+                plays: lt_format_api::PlayCount::ONCE,
                 page_count: u32::try_from(self.pages.len()).unwrap(),
                 orientation: 0,
                 icc_profile: None,
@@ -960,6 +1046,7 @@ mod tests {
                     scaled: true,
                     region: true,
                 },
+                vector: false,
                 peak_working_set: 0,
             })
         }
@@ -1028,7 +1115,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_sample_pdf(dir.path());
         // Include a 300x602 aspect ratio that tests Pyramid::level vs PageGeometry::scaled rounding.
-        let (provider, views, scaled, gone) = FakePdfProvider::new(
+        let (provider, spy) = FakePdfProvider::new(
             vec![(595, 842), (300, 602), (800, 600)],
             32_768,
             vec![
@@ -1044,7 +1131,14 @@ mod tests {
                 },
             ],
         );
+        let FakePdfSpy {
+            views,
+            scaled,
+            fail_first_view_gone: gone,
+        } = spy;
         let options = document_options(&PdfArchiveSettings::default(), None);
+        let eligible_at = Arc::new(Mutex::new(None));
+        let deadline = Arc::clone(&eligible_at);
         let book = PdfBook::open_with(&path, options, |registry| {
             registry
                 .register(Registration {
@@ -1052,7 +1146,8 @@ mod tests {
                     executor: Executor::Builtin,
                     priority: 0,
                 })
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            Ok(Box::new(move || *deadline.lock().unwrap()))
         })
         .unwrap();
 
@@ -1077,7 +1172,12 @@ mod tests {
         let hint = preview.detail.expect("preview asks for 2048px base detail");
         assert_eq!(hint.oriented_size, (763, 1080));
 
-        // Detail renders ONE whole-page base image; coarse levels cover without calling decode_view.
+        // Detail renders ONE whole-page base image; coarse levels (including A4 L4 1448x2048
+        // vs base 1447x2048) cover without calling decode_view, and the byte lease includes +1 MiB seed tile.
+        assert!(
+            hint.peak_output >= hint.frame_bytes + TileGrid::DEFAULT.sprite_bytes(),
+            "detail lease must include the 1 MiB seed tile"
+        );
         let detail_job = book
             .job(
                 0,
@@ -1091,20 +1191,27 @@ mod tests {
         assert!(detail.detail.is_none());
         let pyramid = detail.page.sprites.pyramid();
         assert_eq!(pyramid.height(), 32_768);
-        let top = TileKey {
-            level: pyramid.top_level(),
-            col: 0,
-            row: 0,
-        };
-        assert!(detail.page.sprites.tile_read(top).is_none());
-        let _ = detail
-            .page
-            .sprites
-            .decode_sprite(top, &Arc::new(AtomicBool::new(false)))
-            .unwrap();
+        for level in [pyramid.top_level(), 4] {
+            let key = TileKey {
+                level,
+                col: 0,
+                row: 0,
+            };
+            assert!(
+                detail.page.sprites.tile_read(key).is_none(),
+                "level {level} must be covered by the 2048px base render"
+            );
+            let _ = detail
+                .page
+                .sprites
+                .decode_sprite(key, &Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        }
         assert!(views.lock().unwrap().is_empty());
 
         // Zooming into Level 2 (8192px) triggers PageTarget::View, and retries cleanly after WorkerGone.
+        let second_restart = Instant::now() + Duration::from_millis(400);
+        *eligible_at.lock().unwrap() = Some(second_restart);
         gone.store(1, Ordering::Relaxed);
         let zoom_key = TileKey {
             level: 2,
@@ -1117,6 +1224,7 @@ mod tests {
             .sprites
             .decode_sprite(zoom_key, &Arc::new(AtomicBool::new(false)))
             .unwrap();
+        assert!(Instant::now() >= second_restart);
         assert_eq!(
             (sprite.width(), sprite.height()),
             (
@@ -1134,7 +1242,7 @@ mod tests {
         let narrow_job = book
             .job(
                 1,
-                Quality::Preview,
+                Quality::Detail,
                 None,
                 DecodeUrgency::Visible,
                 Limits::default(),
@@ -1192,6 +1300,35 @@ mod tests {
 
         // Dropping the book drops Document immediately; stale sprites fail cleanly rather than pinning the worker.
         let sprites = detail.page.sprites;
+        // Cancelled jobs and tight thumbnail scratch budgets stay within scheduler limits.
+        let cancelled_job = book
+            .job(
+                0,
+                Quality::Preview,
+                None,
+                DecodeUrgency::Visible,
+                Limits::default(),
+            )
+            .unwrap();
+        assert!((cancelled_job.work.data)(Arc::new(AtomicBool::new(true))).is_err());
+        let tight = Limits {
+            scratch: 24 * MIB,
+            ..Limits::default()
+        };
+        let tight_policy = ThumbnailPolicy::new(1024, 80);
+        let tight_thumb = thumbs.job(handle, tight_policy, None, tight).unwrap();
+        assert!(
+            tight_thumb.work.bytes.scratch <= tight.scratch,
+            "thumbnail scratch {} must fit tight limit {}",
+            tight_thumb.work.bytes.scratch,
+            tight.scratch
+        );
+        let uncached_handle = book.order().request(1).unwrap().handle();
+        let cancelled_thumb = thumbs
+            .job(uncached_handle, policy, None, Limits::low_memory())
+            .unwrap();
+        assert!((cancelled_thumb.work.data)(Arc::new(AtomicBool::new(true))).is_err());
+
         drop(book);
         assert!(
             sprites
@@ -1200,6 +1337,169 @@ mod tests {
                 .contains("closed")
         );
         assert!(unsupported_platform_error().contains("Linux"));
+
+        // Edge-case helpers: power-of-two floor, ceiling clamp, extreme aspect binary search, frame validation.
+        assert_eq!(largest_power_of_two_le(0), 1);
+        assert_eq!(largest_power_of_two_le(1), 1);
+        assert_eq!(largest_power_of_two_le(32_768), 32_768);
+        let tiny_ceiling = PageGeometry {
+            width: 595,
+            height: 842,
+            max_edge: 512,
+        };
+        let clamped_plan = PageRenderPlan::new(tiny_ceiling, DocumentOptions::default());
+        assert_eq!(clamped_plan.ceiling_edge, 512);
+        assert_eq!(clamped_plan.layout_size.1, 512);
+        let extreme = PageGeometry {
+            width: 1,
+            height: u32::MAX,
+            max_edge: u32::MAX,
+        };
+        assert!(
+            max_edge_for_bytes(extreme, DETAIL_FRAME_BYTES)
+                <= u32::try_from(DETAIL_FRAME_BYTES / 4).unwrap()
+        );
+
+        let bgra_frame = Frame {
+            shape: FrameShape {
+                width: 2,
+                height: 2,
+                format: PixelFormat::Bgra8,
+                alpha: AlphaMode::Opaque,
+            },
+            pixels: vec![10, 20, 30, 0, 10, 20, 30, 0, 10, 20, 30, 0, 10, 20, 30, 0],
+        };
+        let converted = frame_to_bgra(bgra_frame.clone()).unwrap();
+        assert_eq!(converted.pixel(0, 0), [10, 20, 30, 255]);
+        let assembled = assemble_sprite(
+            &bgra_frame,
+            0,
+            0,
+            0,
+            2,
+            Region {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(assembled.pixel(0, 0), [10, 20, 30, 255]);
+
+        let zero_frame = Frame {
+            shape: FrameShape {
+                width: 0,
+                height: 2,
+                format: PixelFormat::Rgba8,
+                alpha: AlphaMode::Opaque,
+            },
+            pixels: Vec::new(),
+        };
+        assert!(frame_to_bgra(zero_frame).is_err());
+        let bad_fmt = Frame {
+            shape: FrameShape {
+                width: 1,
+                height: 1,
+                format: PixelFormat::Rgba16,
+                alpha: AlphaMode::Opaque,
+            },
+            pixels: vec![0; 8],
+        };
+        assert!(frame_to_bgra(bad_fmt.clone()).is_err());
+        assert!(
+            assemble_sprite(
+                &bad_fmt,
+                0,
+                0,
+                0,
+                2,
+                Region {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+            )
+            .is_err()
+        );
+        let short_frame = Frame {
+            shape: FrameShape {
+                width: 2,
+                height: 2,
+                format: PixelFormat::Rgba8,
+                alpha: AlphaMode::Opaque,
+            },
+            pixels: vec![0; 4],
+        };
+        assert!(frame_to_bgra(short_frame.clone()).is_err());
+        assert!(
+            assemble_sprite(
+                &short_frame,
+                0,
+                0,
+                0,
+                2,
+                Region {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            assemble_sprite(
+                &bgra_frame,
+                0,
+                0,
+                0,
+                2,
+                Region {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 2,
+                },
+            )
+            .is_err()
+        );
+
+        // Probe failures surface directly instead of "no provider recognises the source".
+        struct FailingProbeProvider(ProviderInfo);
+        impl FormatProvider for FailingProbeProvider {
+            fn info(&self) -> &ProviderInfo {
+                &self.0
+            }
+            fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+                Err(ProviderError::WorkerGone)
+            }
+            fn open(&mut self, _: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+                Err(ProviderError::WorkerGone)
+            }
+        }
+        let err = PdfBook::open_with(&path, options, |registry| {
+            registry
+                .register(Registration {
+                    provider: Box::new(FailingProbeProvider(ProviderInfo {
+                        id: "test.failing-pdf".into(),
+                        version: "0.1.0".into(),
+                        media: vec![MediaClass::Document],
+                        extensions: vec!["pdf".into()],
+                    })),
+                    executor: Executor::Builtin,
+                    priority: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(Box::new(|| None))
+        })
+        .err()
+        .expect("probe failure must error");
+        assert!(
+            err.contains("test.failing-pdf"),
+            "probe failure should name provider instead of NoCandidate: {err}"
+        );
     }
 
     #[test]
@@ -1211,8 +1511,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = write_sample_pdf(dir.path());
-        let (provider, views, _, _) = FakePdfProvider::new(
-            vec![(595, 842), (842, 595), (595, 842)],
+        let (provider, spy) = FakePdfProvider::new(
+            vec![(595, 842), (612, 792), (595, 842)],
             32_768,
             vec![
                 OutlineEntry {
@@ -1227,6 +1527,7 @@ mod tests {
                 },
             ],
         );
+        let FakePdfSpy { views, scaled, .. } = spy;
         let options = document_options(&PdfArchiveSettings::default(), None);
         let book = PdfBook::open_with(&path, options, |registry| {
             registry
@@ -1235,12 +1536,14 @@ mod tests {
                     executor: Executor::Builtin,
                     priority: 0,
                 })
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            Ok(Box::new(|| None))
         })
         .unwrap();
 
         // Reading memory records and resumes PDF pages by entry name and locator.
         let mut opened = crate::OpenedBook::Pdf(Box::new(book));
+        assert_eq!(opened.name(0).as_deref(), Some("001.png"));
         let lib_path = dir.path().join("library.sqlite");
         let library = crate::remember::Library::open(&lib_path, true).unwrap();
         let shown = lt_ui::reader::Shown {
@@ -1272,7 +1575,7 @@ mod tests {
         assert_eq!(resumed.map(|s| s.index), Some(2));
 
         let count = std::num::NonZeroUsize::new(opened.count()).unwrap();
-        let reader_book = crate::ReaderBook {
+        let mut reader_book = crate::ReaderBook {
             book: opened,
             policy: lt_format_host::still::StillPolicy::default(),
             provider: Arc::from("test.fake-pdf"),
@@ -1283,6 +1586,14 @@ mod tests {
             thumbnails: None,
             title: None,
         };
+        assert_eq!(
+            lt_ui::reader::ScheduledBook::sort(
+                &mut reader_book,
+                lt_core::book_setting::PageSortMode::FileName,
+                0
+            ),
+            None
+        );
 
         let mut app = gpui_kit::TestAppContext::single();
         let window = app.update(|cx| {
@@ -1327,11 +1638,22 @@ mod tests {
                 .unwrap()
         };
 
-        // File Info reports the RenderSize-floored layout size (763x1080), not the 32768 ceiling.
+        // File Info reports the RenderSize-floored layout size (763x1080), not the 32768 ceiling,
+        // and Detail refinement (2048px) completes through DecodeService without tripping the byte lease.
         let info = file_info(&mut app);
         assert_eq!(info.len(), 1);
         assert_eq!((info[0].width, info[0].height), (763, 1080));
         assert_eq!(info[0].name, "001.png");
+        assert!(
+            scaled.lock().unwrap().contains(&(0, 2048)),
+            "A4 page must complete its 2048px Quality::Detail decode through DecodeService: {:?}",
+            scaled.lock().unwrap()
+        );
+        assert!(
+            views.lock().unwrap().is_empty(),
+            "unzoomed A4 view must not fire View tiles: {:?}",
+            views.lock().unwrap()
+        );
 
         // Zooming in triggers crisp PageTarget::View tile renders past the 2048px base image.
         for _ in 0..8 {
@@ -1350,11 +1672,17 @@ mod tests {
             "zooming a PDF page in the reader must request high-DPI View tiles, saw max edge {max_zoom_edge}"
         );
 
-        // Page navigation advances to 002.png.
+        // Page navigation advances to 002.png (US Letter 612x792: >3 MiB preview + 1 MiB seed tile).
         app.simulate_keystrokes(window.into(), "pagedown");
         draw(&mut app);
         let after_turn = file_info(&mut app);
         assert_eq!(after_turn[0].name, "002.png");
+        assert_eq!((after_turn[0].width, after_turn[0].height), (835, 1080));
+        assert!(
+            scaled.lock().unwrap().contains(&(1, 2048)),
+            "US Letter page must pass preview and detail leases: {:?}",
+            scaled.lock().unwrap()
+        );
 
         // Page list shows the PDF outline and jumps to Chapter 2 (003.png).
         app.simulate_keystrokes(window.into(), "p right down enter");
@@ -1362,10 +1690,10 @@ mod tests {
         let after_outline = file_info(&mut app);
         assert_eq!(after_outline[0].name, "003.png");
 
-        // Settings control PDF support: IsEnabled, SupportFileTypes, and folder-named-.pdf safety.
+        // Settings control PDF support: live SettingsModel toggle, adjacent-book listing,
+        // SupportFileTypes, load dispatch, and folder-named-.pdf safety.
         let settings_path = dir.path().join("settings.toml");
         let mut settings = NativeSettings::default();
-        settings.pdf.is_enabled = false;
         lt_settings::native::SettingsFile::new(&settings_path)
             .save(&settings)
             .unwrap();
@@ -1376,6 +1704,70 @@ mod tests {
                 settings_path.as_os_str(),
                 "sample.pdf".as_ref(),
             ])
+            .unwrap();
+        let enabled_launch = crate::ReaderLaunch::from_args(&args).unwrap();
+        assert!(enabled_launch.supports(&path));
+        // This metadata-only fixture must reach PDF dispatch even when no pack is installed.
+        let error = enabled_launch.load(&path, None, None).err().unwrap();
+        assert!(
+            error.starts_with("Could not open PDF")
+                || error.contains("the PDF pack")
+                || error == unsupported_platform_error(),
+            "{error}"
+        );
+
+        // Adjacent-book listing includes sibling PDFs while enabled, and skips them after a live
+        // SettingsModel toggle of Archive.Pdf.IsEnabled to false.
+        let peer_folder = dir.path().join("000_folder");
+        std::fs::create_dir(&peer_folder).unwrap();
+        let list_adjacent = |app: &mut gpui_kit::TestAppContext,
+                             launch: crate::ReaderLaunch,
+                             active: std::path::PathBuf| {
+            let slot = Arc::new(Mutex::new(None));
+            let writer = Arc::clone(&slot);
+            app.background_executor
+                .spawn(async move {
+                    *writer.lock().unwrap() = Some(launch.listing(active).await);
+                })
+                .detach();
+            app.run_until_parked();
+            slot.lock().unwrap().take().unwrap().unwrap()
+        };
+        let enabled_adjacent = list_adjacent(&mut app, enabled_launch.clone(), peer_folder.clone());
+        assert!(
+            enabled_adjacent
+                .books()
+                .iter()
+                .any(|entry| entry.name() == std::ffi::OsStr::new("sample.pdf")),
+            "enabled PDF should appear in adjacent-book listing"
+        );
+        let live_disabled_launch = app.update(|cx| {
+            let model = lt_ui::reader::settings::SettingsModel::install(settings.clone(), None, cx);
+            let toggle = lt_settings::native::catalog::find("Archive.Pdf.IsEnabled").unwrap();
+            model.update(cx, |model, cx| {
+                model
+                    .edit(
+                        toggle,
+                        lt_settings::native::catalog::SettingValue::Bool(false),
+                        cx,
+                    )
+                    .unwrap();
+            });
+            enabled_launch.clone().edited(cx)
+        });
+        assert!(!live_disabled_launch.supports(&path));
+        let disabled_adjacent = list_adjacent(&mut app, live_disabled_launch, peer_folder);
+        assert!(
+            disabled_adjacent
+                .books()
+                .iter()
+                .all(|entry| entry.name() != std::ffi::OsStr::new("sample.pdf")),
+            "disabled PDF must be excluded from adjacent-book listing"
+        );
+
+        settings.pdf.is_enabled = false;
+        lt_settings::native::SettingsFile::new(&settings_path)
+            .save(&settings)
             .unwrap();
         let disabled_launch = crate::ReaderLaunch::from_args(&args).unwrap();
         assert!(!disabled_launch.supports(&path));
@@ -1418,9 +1810,13 @@ mod tests {
         );
         assert!(pack::program(None, Err(std::io::Error::other("no exe"))).is_err());
         assert!(
-            pack::shared_worker(&worker, Some(Path::new("/nonexistent/libpdfium.so")))
-                .unwrap_err()
-                .contains("Could not start the PDF pack")
+            pack::shared_worker(
+                &worker,
+                Some(Path::new("/nonexistent/libpdfium.so")),
+                Some(std::ffi::OsStr::new("hayro")),
+            )
+            .unwrap_err()
+            .contains("Could not start the PDF pack")
         );
         assert!(unsupported_platform_error().contains("Linux"));
     }

@@ -278,6 +278,7 @@ fn repeated_failures_disable_the_worker_for_the_session() {
     let stats = worker.stats();
     assert!(stats.disabled, "{stats:?}");
     assert_eq!(stats.spawns, 4);
+    assert_eq!(worker.restart_eligible_at(), None);
     assert_eq!(
         worker.probe(&Mode::Tile.source(), None),
         Err(ProviderError::WorkerGone)

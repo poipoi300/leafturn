@@ -532,6 +532,21 @@ fn document_book_exposes_listing_outline_and_resolves_page_locators() {
     let loc2 = book.locator(handle2).unwrap();
     assert_eq!(book.resolve(&loc2), Resolution::Exact(handle2));
 
+    let dup_loc = PageLocator {
+        root: book.root().clone(),
+        occurrence: OccurrenceLocator {
+            selector: PageSelector::Member {
+                raw_name: Arc::from(b"003.png".as_slice()),
+                duplicate: 1,
+            },
+            evidence: PageEvidence::Member {
+                size: None,
+                digest: None,
+            },
+        },
+    };
+    assert_eq!(book.resolve(&dup_loc), Resolution::Changed);
+
     let missing_loc = PageLocator {
         root: book.root().clone(),
         occurrence: OccurrenceLocator {
