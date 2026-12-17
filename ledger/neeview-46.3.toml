@@ -14450,11 +14450,11 @@ source = "NeeView/Config/ImageResizeFilterConfig.cs"
 tier = "P2"
 owner = "lt-raster"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.ImageResizeFilter.IsUnsharpMaskEnabled` is a legacy key: read from older UserSetting.json files and never written; upstream default `false`."
+expected = "`Config.ImageResizeFilter.IsUnsharpMaskEnabled` is a legacy key: read from older UserSetting.json files and never written; upstream default `true`."
 tests = []
 
 [rows.defaults]
-default = false
+default = true
 json = "read"
 type = "bool"
 
