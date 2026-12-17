@@ -164,7 +164,7 @@ pub(super) fn uses_profile_files(args: &ArgMatches, profile: &PlatformProfile) -
         || same_profile_file(library, &profile.library_path())
 }
 
-fn same_profile_file(left: &Path, right: &Path) -> bool {
+pub(super) fn same_profile_file(left: &Path, right: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -173,6 +173,15 @@ fn same_profile_file(left: &Path, right: &Path) -> bool {
         {
             return true;
         }
+    }
+    #[cfg(windows)]
+    if let (Ok(left), Ok(right)) = (
+        lt_source::FileSource::path_stamp(left),
+        lt_source::FileSource::path_stamp(right),
+    ) && left.id.is_some()
+        && left.id == right.id
+    {
+        return true;
     }
 
     let resolve = |path: &Path| {

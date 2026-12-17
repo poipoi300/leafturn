@@ -274,6 +274,20 @@ fn regular_file(
     Ok(file)
 }
 
+/// Opens a standalone NeeView save file, refusing links and special files.
+pub fn open_save_file(path: &Path) -> Result<std::fs::File, SourceError> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = Dir::open_ambient_dir(parent, ambient_authority())
+        .map_err(|error| source_io(parent, error))?;
+    let name = Path::new(path.file_name().ok_or_else(|| SourceError::FileType {
+        path: path.to_owned(),
+    })?);
+    regular_file(&directory, name, path)
+}
+
 fn count_entry(seen: &mut usize, limits: Limits) -> Result<(), SourceError> {
     if *seen == limits.entries {
         return Err(SourceError::TooManyEntries {
@@ -307,16 +321,7 @@ impl Profile {
         let profile = if metadata.is_dir() {
             Self::from_directory(path)?
         } else if metadata.is_file() {
-            let parent = path
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let directory = Dir::open_ambient_dir(parent, ambient_authority())
-                .map_err(|error| source_io(parent, error))?;
-            let name = Path::new(path.file_name().ok_or_else(|| SourceError::FileType {
-                path: path.to_owned(),
-            })?);
-            let file = regular_file(&directory, name, path)?;
+            let file = open_save_file(path)?;
             let source = FileSource::from_file(file).map_err(|error| source_io(path, error))?;
             Self::from_zip_source(&source)?
         } else {

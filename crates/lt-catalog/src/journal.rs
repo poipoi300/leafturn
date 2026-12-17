@@ -792,7 +792,9 @@ fn start_file(
     true
 }
 
-pub(crate) fn now() -> Timestamp {
+/// The current UTC time in the catalog's 100 ns units since the Unix epoch.
+#[must_use]
+pub fn now() -> Timestamp {
     let ticks = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() / 100);

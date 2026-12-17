@@ -25,7 +25,8 @@ use super::{
 };
 use crate::neeview::schema::Schema;
 
-const VERSION: i64 = 1;
+/// The schema version of native `settings.toml`.
+pub const SCHEMA_VERSION: i64 = 1;
 const VERSION_KEY: &str = "schema_version";
 pub(super) const SOURCE_KEY: &str = "default_source";
 const SYSTEM: &str = "System";
@@ -109,7 +110,7 @@ pub enum DecodeError {
     #[error("invalid TOML: {0}")]
     Syntax(#[source] toml::de::Error),
     /// The schema version is absent, has the wrong type or is unsupported.
-    #[error("expected settings schema_version {VERSION}, found {0:?}")]
+    #[error("expected settings schema_version {SCHEMA_VERSION}, found {0:?}")]
     Version(Option<Value>),
     /// One or more tables or values failed validation.
     #[error("invalid settings: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
@@ -157,7 +158,7 @@ pub enum EncodeError {
 pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     let mut document: Table = toml::from_str(text).map_err(DecodeError::Syntax)?;
     let version = document.remove(VERSION_KEY);
-    if version.as_ref().and_then(Value::as_integer) != Some(VERSION) {
+    if version.as_ref().and_then(Value::as_integer) != Some(SCHEMA_VERSION) {
         return Err(DecodeError::Version(version));
     }
 
@@ -337,7 +338,7 @@ pub(crate) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     let archive = ArchiveValues::of(settings);
     validate_archive(&archive)?;
     let document = Table::from_iter([
-        (VERSION_KEY.into(), Value::Integer(VERSION)),
+        (VERSION_KEY.into(), Value::Integer(SCHEMA_VERSION)),
         (
             SYSTEM.into(),
             Value::Table(write_table(SystemValues::of(settings), SYSTEM_SOURCE)?),

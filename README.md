@@ -65,7 +65,8 @@ in the same reader, and **Ctrl+Shift+O** opens a folder. Use **Cmd** on macOS.
 ## Opening books
 
 `lt-app [--new-window] [--] BOOK...` opens folders, images and archives, and
-`file://` URIs. Put `--` before a name that starts with `-`. Leafturn keeps
+`file://` URIs. Put `--` before a name that starts with `-` or is `library`.
+Leafturn keeps
 one running program per profile: a second launch hands its books to the first
 and exits. The first book opens in the window you used last, and each other
 opens in a window of its own; `--new-window` opens every book in a new window,
@@ -86,6 +87,29 @@ guidance for legacy scripts, including how they run, their Luau replacements
 and required grants. The source files stay in the NeeView profile or backup.
 See [the scripting RFC](docs/rfcs/0009-luau-scripting.md#importing-nvjs) for the
 report limits.
+
+## Managing the library
+
+Use `lt-app library --native --help` for the library commands. Select
+`--native`, `--portable` or `--profile DIR` before the command. An explicit
+directory holds both the database and the settings. `search QUERY`,
+`bookmarks [--parent FOLDER_ID]` and `playlists` list existing records.
+`bookmark-folder NAME --apply` prints the folder ID, which you can pass to
+`bookmark-add BOOK --parent FOLDER_ID --apply`.
+
+`playlist-import SOURCE.NVPLS NAME.NVPLS --apply` keeps repeated entries in
+their original order. `--replace` replaces the existing entries and clears
+their saved page marks. `playlist-export NAME.NVPLS DESTINATION.NVPLS --apply`
+writes a new file.
+
+`backup-export BACKUP.ZIP --apply` saves the library, settings, keymap,
+active workspace selection, recovery copies and NeeView import state in a
+new ZIP. Close the reader before exporting or changing its library, including
+reader sessions launched with independent settings and library paths. Choose
+a parent directory you control, then restore into a new directory
+with `lt-app library --profile NEW_DIR backup-restore BACKUP.ZIP --apply`.
+The restore checks the ZIP and SQLite snapshot and applies pending migrations
+before placing the files.
 
 ## Page order
 
