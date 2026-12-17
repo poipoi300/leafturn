@@ -678,11 +678,21 @@ fn tampered_releases_are_refused() {
     };
 
     let mut altered = good.clone();
-    altered[0].1 = 0o700;
-    altered[2].2 = b"[Desktop Entry]\n".to_vec();
-    altered[1].2.clear();
-    let last = altered.len() - 1;
-    altered[last].2 = b"not notices".to_vec();
+    // Pick each file by name: the inventory grows as helpers are added.
+    let at = |files: &[(String, u32, Vec<u8>)], suffix: &str| {
+        files
+            .iter()
+            .position(|(path, _, _)| path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("the release has no {suffix}"))
+    };
+    let app = at(&altered, "bin/lt-app");
+    altered[app].1 = 0o700;
+    let desktop = at(&altered, ".desktop");
+    altered[desktop].2 = b"[Desktop Entry]\n".to_vec();
+    let archive = at(&altered, "bin/lt-archive-worker");
+    altered[archive].2.clear();
+    let notices = at(&altered, "THIRD-PARTY-NOTICES.txt");
+    altered[notices].2 = b"not notices".to_vec();
     altered.push(("bin/stray".to_owned(), 0o755, b"x".to_vec()));
     altered.retain(|(path, _, _)| !path.ends_with("LICENSE-MIT"));
     let out = release(altered, false);
