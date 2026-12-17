@@ -608,12 +608,31 @@ fn parse_pdf_file_types(raw: &str) -> Option<Vec<String>> {
     use crate::native::PdfArchiveSettings;
 
     let mut result = Vec::new();
-    for entry in raw.split(';') {
-        let trimmed = entry.trim().trim_start_matches('.');
-        if trimmed.is_empty() {
+    let mut remaining = raw;
+    while !remaining.is_empty() {
+        // NeeView quotes file extensions that contain its list separator.
+        let (entry, tail) = if let Some(quoted) = remaining.trim_start().strip_prefix('"') {
+            let (entry, after_quote) = quoted.split_once('"')?;
+            let after_quote = after_quote.trim_start();
+            let tail = if after_quote.is_empty() {
+                ""
+            } else {
+                after_quote.strip_prefix(';')?
+            };
+            (entry, tail)
+        } else {
+            remaining.split_once(';').unwrap_or((remaining, ""))
+        };
+        remaining = tail;
+        let entry = entry.trim();
+        if entry.is_empty() {
             continue;
         }
-        let canonical = format!(".{}", trimmed.to_lowercase());
+        if entry.contains('"') {
+            return None;
+        }
+        let rest = entry.strip_prefix('.').unwrap_or(entry);
+        let canonical = format!(".{}", rest.to_lowercase());
         if !PdfArchiveSettings::is_canonical_extension(&canonical) {
             return None;
         }
@@ -627,7 +646,7 @@ fn parse_pdf_file_types(raw: &str) -> Option<Vec<String>> {
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "finite values are rounded and clamped into u32 range before casting"
+    reason = "finite values are checked against [0.0, u32::MAX] after rounding before casting"
 )]
 fn parse_pdf_render_size(raw: &str) -> Option<(u32, u32)> {
     let mut parts = raw.split(',');
@@ -641,8 +660,12 @@ fn parse_pdf_render_size(raw: &str) -> Option<(u32, u32)> {
     {
         return None;
     }
-    let to_u32 = |value: f64| value.round().clamp(0.0, f64::from(u32::MAX)) as u32;
-    Some((to_u32(width), to_u32(height)))
+    let width = width.round();
+    let height = height.round();
+    if width > f64::from(u32::MAX) || height > f64::from(u32::MAX) {
+        return None;
+    }
+    Some((width as u32, height as u32))
 }
 
 fn read_view_transforms(staged: &StagedSettings) -> TransformPreferences {
@@ -1674,6 +1697,17 @@ mod tests {
         assert_eq!(native.pdf.support_file_types, [".pdf", ".xpdf"]);
         assert_eq!(native.pdf.render_size, (256, 2561));
 
+        let quoted = make_plan(json!({ "SupportFileTypes": "\".pdf;scan\";.xpdf" }));
+        let (native, declined) =
+            apply_settings_to_native(&quoted.settings, true, &NativeSettings::default());
+        assert!(declined.is_empty(), "{declined:?}");
+        assert_eq!(native.pdf.support_file_types, [".pdf;scan", ".xpdf"]);
+        assert_eq!(
+            NativeSettings::from_toml(&native.to_toml().unwrap()).unwrap(),
+            native
+        );
+        assert!(native.pdf.matches(std::path::Path::new("book.PDF;SCAN")));
+
         // Invalid opaque values are declined cleanly and keep NeeView defaults.
         let bad = make_plan(json!({
             "SupportFileTypes": ".pdf;bad/ext",
@@ -1703,5 +1737,41 @@ mod tests {
         assert_eq!(native.pdf.support_file_types, [".pdf"]);
         assert_eq!(native.pdf.render_size, DEFAULT_PDF_RENDER_SIZE);
         assert_eq!(declined.len(), 2);
+
+        // Empty SupportFileTypes string validly clears the list, while bare/double dots decline.
+        let empty = make_plan(json!({ "SupportFileTypes": "" }));
+        let (native, declined) =
+            apply_settings_to_native(&empty.settings, true, &NativeSettings::default());
+        assert!(declined.is_empty(), "{declined:?}");
+        assert!(native.pdf.support_file_types.is_empty());
+
+        for bad_types in [".", "..pdf", ".pdf;.", "\".pdf;scan", "\".pdf\"junk"] {
+            let plan = make_plan(json!({ "SupportFileTypes": bad_types }));
+            let (native, declined) =
+                apply_settings_to_native(&plan.settings, true, &NativeSettings::default());
+            assert_eq!(native.pdf.support_file_types, [".pdf"], "{bad_types:?}");
+            assert!(
+                declined
+                    .iter()
+                    .any(|d| d.at == "Config.Archive.Pdf.SupportFileTypes"),
+                "{bad_types:?}: {declined:?}"
+            );
+        }
+
+        for bad_size in ["-10, 1080", "NaN, 1080", "1920, 1080, 1", "1e20, 1080"] {
+            let plan = make_plan(json!({ "RenderSize": bad_size }));
+            let (native, declined) =
+                apply_settings_to_native(&plan.settings, true, &NativeSettings::default());
+            assert_eq!(
+                native.pdf.render_size, DEFAULT_PDF_RENDER_SIZE,
+                "{bad_size:?}"
+            );
+            assert!(
+                declined
+                    .iter()
+                    .any(|d| d.at == "Config.Archive.Pdf.RenderSize"),
+                "{bad_size:?}: {declined:?}"
+            );
+        }
     }
 }

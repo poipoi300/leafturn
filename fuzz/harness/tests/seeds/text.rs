@@ -11,7 +11,9 @@ use std::path::Path;
 use lt_core::book_setting::{AutoRotate, BookSetting, PageMode, PageSortMode, ReadOrder};
 use lt_core::notice::ShowMessageStyle;
 use lt_core::reading::PageEndAction;
-use lt_settings::native::{FilmStripSettings, HistorySettings, NativeSettings, SliderSettings};
+use lt_settings::native::{
+    FilmStripSettings, HistorySettings, NativeSettings, PdfArchiveSettings, SliderSettings,
+};
 use lt_theme::{BackgroundMode, ThemeType};
 
 use crate::Seeds;
@@ -103,6 +105,10 @@ pub(crate) fn settings(seeds: &mut Seeds<'_>) {
         loading_style: ShowMessageStyle::TinyIconOnly,
         history: HistorySettings {
             is_save_history: false,
+        },
+        pdf: PdfArchiveSettings {
+            render_size: (2560, 1440),
+            ..PdfArchiveSettings::default()
         },
         film_strip: FilmStripSettings { image_width: 128.0 },
         slider: SliderSettings {

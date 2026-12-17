@@ -410,12 +410,10 @@ impl PdfArchiveSettings {
             return false;
         };
         !rest.is_empty()
-            && rest.chars().all(|c| {
-                !c.is_whitespace()
-                    && !c.is_control()
-                    && !c.is_uppercase()
-                    && !matches!(c, '.' | '/' | '\\' | ';')
-            })
+            && rest.to_lowercase() == rest
+            && rest
+                .chars()
+                .all(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '.' | '/' | '\\'))
     }
 
     /// Whether `path` matches an enabled PDF file extension.
@@ -427,6 +425,9 @@ impl PdfArchiveSettings {
         let Some(extension) = path.extension().and_then(std::ffi::OsStr::to_str) else {
             return false;
         };
+        if extension.is_empty() {
+            return false;
+        }
         let lower = extension.to_lowercase();
         self.support_file_types.iter().any(|candidate| {
             let candidate = candidate.strip_prefix('.').unwrap_or(candidate);

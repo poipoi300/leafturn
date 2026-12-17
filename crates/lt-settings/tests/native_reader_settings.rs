@@ -1452,8 +1452,12 @@ fn native_pdf_archive_settings_are_sparse_validated_and_match_extensions() {
     assert_eq!(defaults.pdf.support_file_types, [".pdf"]);
     assert_eq!(defaults.pdf.render_size, DEFAULT_PDF_RENDER_SIZE);
     assert!(defaults.pdf.matches(std::path::Path::new("book.PDF")));
+    assert!(defaults.pdf.matches(std::path::Path::new(".hidden.pdf")));
+    assert!(!defaults.pdf.matches(std::path::Path::new(".pdf")));
     assert!(!defaults.pdf.matches(std::path::Path::new("book.cbz")));
     assert!(!defaults.pdf.matches(std::path::Path::new("noext")));
+    assert!(!defaults.pdf.matches(std::path::Path::new("file.")));
+    assert!(!PdfArchiveSettings::is_canonical_extension(".\u{01C5}"));
 
     // Sparse default output emits `[Archive]` with only `default_source`.
     let default_doc: Table = defaults.to_toml().unwrap().parse().unwrap();
@@ -1465,11 +1469,13 @@ fn native_pdf_archive_settings_are_sparse_validated_and_match_extensions() {
     assert!(!archive.contains_key("Pdf"));
 
     // Custom values round-trip and emit only changed leaves.
-    let mut custom = NativeSettings::default();
-    custom.pdf = PdfArchiveSettings {
-        is_enabled: false,
-        support_file_types: vec![".pdf".into(), ".xpdf".into()],
-        render_size: (2560, 1440),
+    let custom = NativeSettings {
+        pdf: PdfArchiveSettings {
+            is_enabled: false,
+            support_file_types: vec![".pdf".into(), ".xpdf".into(), ".p\"df".into()],
+            render_size: (2560, 1440),
+        },
+        ..NativeSettings::default()
     };
     assert!(!custom.pdf.matches(std::path::Path::new("book.pdf")));
     let encoded = custom.to_toml().unwrap();
@@ -1528,6 +1534,9 @@ fn native_pdf_archive_settings_are_sparse_validated_and_match_extensions() {
             "{body:?}: {issues:?}"
         );
     }
+
+    // Unknown keys inside `[Archive.Pdf]` are rejected cleanly.
+    assert!(NativeSettings::from_toml(&format!("{archive_head}Unknown = true\n")).is_err());
 
     // Encode also rejects invalid in-memory values.
     let mut invalid = NativeSettings::default();

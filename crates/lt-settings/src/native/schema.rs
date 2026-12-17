@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
 use super::{
-    FilmStripSettings, HistorySettings, ImageStandardSettings, LookSettings, LoupeSettings, MIN_PDF_RENDER_SIZE,
-    MouseSettings, NativeSettings, NestedArchiveSettings, PdfArchiveSettings, SlideShowSettings,
-    SliderSettings, StripSettings, effects,
+    FilmStripSettings, HistorySettings, ImageStandardSettings, LookSettings, LoupeSettings,
+    MIN_PDF_RENDER_SIZE, MouseSettings, NativeSettings, NestedArchiveSettings, PdfArchiveSettings,
+    SlideShowSettings, SliderSettings, StripSettings, effects,
 };
 use crate::neeview::schema::Schema;
 
@@ -69,7 +69,7 @@ const IMAGE_STANDARD_SOURCE: &str = "neeview-46.3-image-standard-config";
 const ARCHIVE: &str = "Archive";
 const ARCHIVE_SOURCE: &str = "neeview-46.3-archive-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 19] = [
+pub(super) const TABLES: [&str; 20] = [
     CURRENT,
     DEFAULT,
     POLICY,
