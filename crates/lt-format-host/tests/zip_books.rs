@@ -45,7 +45,7 @@ fn local_zip(path: &Path, options: &ZipOptions) -> Book {
     Book::open_zip(path, stills(), options).unwrap()
 }
 
-fn fixture(members: impl IntoIterator<Item = (MemberSpec<'static>, &'static [u8])>) -> Vec<u8> {
+fn fixture<'a>(members: impl IntoIterator<Item = (MemberSpec<'a>, &'a [u8])>) -> Vec<u8> {
     let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
     for (spec, bytes) in members {
         zip.add(spec, bytes).unwrap();
@@ -1082,4 +1082,270 @@ fn a_member_refused_for_credit_is_not_fetched_again_on_resubmission() {
         assert!(decode(10 << 20, 128 << 20).is_ok());
         assert!(link.bytes() > fetched, "{storage:?}");
     }
+}
+
+#[test]
+fn a_remote_book_seeks_a_distant_page_before_listing_the_directory() {
+    use lt_core::locator::DecodeMember;
+    use lt_format_host::book::{CodecInputBudget, DecodeBudget, DecodeQuality};
+    use lt_source::{Link, LinkProfile};
+    use std::sync::atomic::AtomicBool;
+
+    fn required(_: &str, _: &[u8], _: u64, _: bool) -> u64 {
+        10 << 20
+    }
+
+    let mut names: Vec<String> = (0..20_000).map(|n| format!("page-{n:07}.png")).collect();
+    // A member that is not a page, in name order among the pages.
+    names.insert(10_001, "page-0010000.txt".to_owned());
+    let members = names
+        .iter()
+        .map(|name| (MemberSpec::stored(name.as_bytes()), PNG));
+    let bytes = fixture(members);
+    assert!(locate_directory(bytes.as_slice()).unwrap().size > 1 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.cbz");
+    fs::write(&path, &bytes).unwrap();
+
+    let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let mut book = Book::open_zip(&path, stills(), &shaped_options(&link)).unwrap();
+    let opened = link.reads().len();
+    let page = book.seek_page(b"page-0015000.png", 0).unwrap().unwrap();
+    // One window of the directory: the end record's span already holds its tail.
+    let sought = &link.reads()[opened..];
+    assert_eq!(sought.len(), 1, "{sought:?}");
+    assert!(book.count() < 20_000, "the listing is not finished");
+    assert_eq!(page.name(), "page-0015000.png");
+    assert!(page.serial());
+    assert!(matches!(
+        page.member(),
+        Some(DecodeMember::Provider {
+            provider,
+            occurrence: PageSelector::Member { raw_name, duplicate: 0 },
+        })
+            if provider.starts_with("org.leafturn.zip@") && &**raw_name == b"page-0015000.png"
+    ));
+
+    // Refused for credit, then resubmitted: the member is fetched once.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let budget = |reserved| DecodeBudget {
+        codec_input: Some(CodecInputBudget { reserved, required }),
+        ..DecodeBudget::default()
+    };
+    let refused = page
+        .decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            budget(1 << 20),
+            Arc::clone(&cancelled),
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(refused, BookError::InputRequired(_)),
+        "{refused:?}"
+    );
+    let fetched = link.bytes();
+    let decoded = page
+        .decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            budget(10 << 20),
+            Arc::clone(&cancelled),
+        )
+        .unwrap();
+    assert_eq!(decoded.frame.shape.width, 41);
+    assert_eq!(link.bytes(), fetched, "the member is held, not refetched");
+
+    assert!(book.seek_page(b"page-0010000.txt", 0).unwrap().is_none());
+    assert!(book.seek_page(b"page-0015000.png", 1).unwrap().is_none());
+    assert!(book.seek_page(b"missing.png", 0).unwrap().is_none());
+
+    // Once listed, the page comes from the index and is named by its slot.
+    assert!(book.finish_listing().unwrap());
+    let listed = book.seek_page(b"page-0015000.png", 0).unwrap().unwrap();
+    assert_eq!(listed.member(), Some(&DecodeMember::ZipSlot(15_001)));
+    assert_eq!(book.decode(15_000).unwrap().frame.shape.width, 41);
+    assert!(book.seek_page(b"page-0010000.txt", 0).unwrap().is_none());
+    assert!(book.seek_page(b"page-0015000.png", 1).unwrap().is_none());
+}
+
+#[test]
+fn only_a_built_in_zip_seeks_a_page_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("page.png"), PNG).unwrap();
+    let book = Book::open_folder(dir.path(), stills(), &FolderOptions::default()).unwrap();
+    assert!(book.seek_page(b"page.png", 0).unwrap().is_none());
+}
+
+#[test]
+fn seek_page_handles_local_large_zips_directories_shift_jis_and_revision_changes() {
+    use lt_format_host::book::{DecodeBudget, DecodeQuality};
+
+    let mut names: Vec<Vec<u8>> = (0..8_000_u32)
+        .map(|n| format!("page-{n:06}.png").into_bytes())
+        .collect();
+    // A directory entry and an unflagged Shift-JIS filename containing a 0x5C
+    // trail byte (`表` = 0x95 0x5C, not a path separator) placed after ASCII prefix.
+    names.insert(5_000, b"page-004999/".to_vec());
+    let sjis_name = b"page-005000_\x95\x5c.png".to_vec();
+    names.insert(5_002, sjis_name.clone());
+    let bytes = fixture(names.iter().map(|name| {
+        let mut spec = MemberSpec::stored(name.as_slice());
+        spec.utf8_flag = false;
+        (spec, PNG)
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local-large.cbz");
+    fs::write(&path, &bytes).unwrap();
+
+    let options = ZipOptions {
+        names: NamePolicy::Auto {
+            fallback: Encoding::for_label(b"shift_jis").unwrap(),
+        },
+        ..ZipOptions::default()
+    };
+    let book = Book::open_zip(&path, stills(), &options).unwrap();
+    // Local RandomAccess large ZIP sought before finish_listing decodes whole.
+    let page = book.seek_page(b"page-006000.png", 0).unwrap().unwrap();
+    let decoded = page
+        .decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            DecodeBudget::default(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+    assert_eq!(decoded.frame.shape.width, 41);
+
+    // Directory entries are skipped.
+    assert!(book.seek_page(b"page-004999/", 0).unwrap().is_none());
+
+    // Shift-JIS non-UTF-8 entry under Auto falls back to Shift-JIS instead of U+FFFD.
+    let sjis_page = book.seek_page(&sjis_name, 0).unwrap().unwrap();
+    assert_eq!(sjis_page.name(), "page-005000_表.png");
+
+    // Archive modified on disk triggers BookError::Changed.
+    let mut modified = bytes;
+    modified.push(0);
+    fs::write(&path, &modified).unwrap();
+    assert!(matches!(
+        book.seek_page(b"page-006000.png", 0),
+        Err(BookError::Changed)
+    ));
+}
+
+#[test]
+fn aliased_local_header_offsets_do_not_reuse_held_refused_bytes() {
+    use lt_format_host::book::{CodecInputBudget, DecodeBudget, DecodeQuality};
+    use lt_source::{Link, LinkProfile};
+    use std::sync::atomic::AtomicBool;
+
+    fn required(_: &str, _: &[u8], _: u64, _: bool) -> u64 {
+        10 << 20
+    }
+
+    // Build a small ZIP with two central-directory entries aliasing the exact
+    // same local header offset: entry 0 is valid, entry 1 is marked encrypted.
+    let single = fixture([(MemberSpec::stored(b"a.png"), PNG)]);
+    let crc = lt_provider_zip::ZipIndex::open(&single, DEFAULT_INDEX_BUDGET)
+        .unwrap()
+        .get(0)
+        .unwrap()
+        .entry
+        .crc32;
+    let mut raw = Vec::new();
+    let len = u32::try_from(PNG.len()).unwrap();
+    let name_a = b"a.png";
+    let name_b = b"b.png";
+    // Local file header for a.png at offset 0.
+    raw.extend_from_slice(b"PK\x03\x04");
+    raw.extend_from_slice(&20_u16.to_le_bytes());
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+    raw.extend_from_slice(&0_u32.to_le_bytes());
+    raw.extend_from_slice(&crc.to_le_bytes());
+    raw.extend_from_slice(&len.to_le_bytes());
+    raw.extend_from_slice(&len.to_le_bytes());
+    raw.extend_from_slice(&u16::try_from(name_a.len()).unwrap().to_le_bytes());
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+    raw.extend_from_slice(name_a);
+    raw.extend_from_slice(PNG);
+
+    let cd_offset = u32::try_from(raw.len()).unwrap();
+    for (name, flags) in [(name_a.as_slice(), 0_u16), (name_b.as_slice(), 1_u16)] {
+        raw.extend_from_slice(b"PK\x01\x02");
+        raw.extend_from_slice(&45_u16.to_le_bytes());
+        raw.extend_from_slice(&20_u16.to_le_bytes());
+        raw.extend_from_slice(&flags.to_le_bytes());
+        raw.extend_from_slice(&0_u16.to_le_bytes());
+        raw.extend_from_slice(&0_u32.to_le_bytes());
+        raw.extend_from_slice(&crc.to_le_bytes());
+        raw.extend_from_slice(&len.to_le_bytes());
+        raw.extend_from_slice(&len.to_le_bytes());
+        raw.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        raw.extend_from_slice(&0_u16.to_le_bytes());
+        raw.extend_from_slice(&0_u16.to_le_bytes());
+        raw.extend_from_slice(&0_u16.to_le_bytes());
+        raw.extend_from_slice(&0_u16.to_le_bytes());
+        raw.extend_from_slice(&0_u32.to_le_bytes());
+        raw.extend_from_slice(&0_u32.to_le_bytes()); // both alias offset 0
+        raw.extend_from_slice(name);
+    }
+    let cd_size = u32::try_from(raw.len()).unwrap() - cd_offset;
+    raw.extend_from_slice(b"PK\x05\x06");
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+    raw.extend_from_slice(&2_u16.to_le_bytes());
+    raw.extend_from_slice(&2_u16.to_le_bytes());
+    raw.extend_from_slice(&cd_size.to_le_bytes());
+    raw.extend_from_slice(&cd_offset.to_le_bytes());
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aliased.cbz");
+    fs::write(&path, &raw).unwrap();
+
+    let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let mut book = Book::open_zip(&path, stills(), &shaped_options(&link)).unwrap();
+    book.finish_listing().unwrap();
+    let page_a = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let page_b = book.page_decode(book.order().request(1).unwrap()).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let small_budget = DecodeBudget {
+        codec_input: Some(CodecInputBudget {
+            reserved: 1 << 20,
+            required,
+        }),
+        ..DecodeBudget::default()
+    };
+    let big_budget = DecodeBudget {
+        codec_input: Some(CodecInputBudget {
+            reserved: 10 << 20,
+            required,
+        }),
+        ..DecodeBudget::default()
+    };
+
+    // Entry A is fetched and held on credit refusal.
+    assert!(matches!(
+        page_a.decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            small_budget,
+            Arc::clone(&cancelled)
+        ),
+        Err(BookError::InputRequired(_))
+    ));
+    // Entry B aliases offset 0 but is encrypted; it must NOT reuse A's held bytes.
+    assert!(matches!(
+        page_b.decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            big_budget,
+            Arc::clone(&cancelled)
+        ),
+        Err(BookError::Zip(ZipError::PasswordRequired)
+            | BookError::Provider(ProviderError::PasswordRequired))
+    ));
 }

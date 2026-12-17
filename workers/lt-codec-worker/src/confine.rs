@@ -8,7 +8,12 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(coverage)]
+use std::os::fd::{BorrowedFd, RawFd};
+
 use landlock::{ABI, Access, AccessFs, AccessNet, LandlockStatus, Ruleset, RulesetAttr, Scope};
+#[cfg(coverage)]
+use landlock::{PathBeneath, RulesetCreatedAttr};
 use lt_format_api::wire::Confinement;
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -86,11 +91,13 @@ pub struct Allowances {
 /// `tgkill` only within this process (`abort` signals itself), `prctl` for
 /// thread naming and profile writes in coverage builds, `openat` only when
 /// Landlock guards the filesystem (libraries that probe files then fail
-/// with Landlock's `EACCES`), and whatever `allowances` grant.
+/// with Landlock's `EACCES`), scoped `renameat2` in coverage builds for
+/// atomic profile publishing, and whatever `allowances` grant.
 fn allow_list(
     pid: u32,
     landlock: bool,
     allowances: Allowances,
+    #[cfg(coverage)] profile_dir: Option<RawFd>,
 ) -> Result<BpfProgram, seccompiler::Error> {
     let mut rules = serving_rules()?;
     let own_process =
@@ -123,6 +130,36 @@ fn allow_list(
         ],
     );
     if landlock {
+        #[cfg(coverage)]
+        if let Some(raw_dir) = profile_dir.and_then(|fd| u64::try_from(fd).ok()) {
+            // Landlock grants MakeReg on the coverage directory for atomic
+            // rename publishing; block creation flags on openat so a worker
+            // cannot create arbitrary files there.
+            let create_flags = libc::O_CREAT | (libc::O_TMPFILE & !libc::O_DIRECTORY);
+            rules.insert(
+                libc::SYS_openat,
+                vec![SeccompRule::new(vec![SeccompCondition::new(
+                    2,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::MaskedEq(u64::from(create_flags.cast_unsigned())),
+                    0,
+                )?])?],
+            );
+            let eq_dword = |arg, value| {
+                SeccompCondition::new(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value)
+            };
+            rules.insert(
+                libc::SYS_renameat2,
+                vec![SeccompRule::new(vec![
+                    eq_dword(0, raw_dir)?,
+                    eq_dword(2, raw_dir)?,
+                    eq_dword(4, u64::from(libc::RENAME_NOREPLACE))?,
+                ])?],
+            );
+        } else {
+            rules.insert(libc::SYS_openat, Vec::new());
+        }
+        #[cfg(not(coverage))]
         rules.insert(libc::SYS_openat, Vec::new());
     }
     if allowances.duplicate {
@@ -185,17 +222,40 @@ pub fn confine() -> Confinement {
     confine_with(Allowances::default())
 }
 
-/// [`confine`] with the extra `allowances` a worker needs.
-#[must_use]
-pub fn confine_with(allowances: Allowances) -> Confinement {
-    crate::coverage::keep_profile();
-    let mut achieved = Confinement::default();
+fn restrict_landlock(
+    #[cfg(coverage)] profile_dir: Option<RawFd>,
+) -> Result<landlock::RestrictionStatus, landlock::RulesetError> {
     let ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(LANDLOCK_ABI))
         .and_then(|ruleset| ruleset.handle_access(AccessNet::from_all(LANDLOCK_ABI)))
         .and_then(|ruleset| ruleset.scope(Scope::from_all(LANDLOCK_ABI)))
-        .and_then(|ruleset| ruleset.create())
-        .and_then(|ruleset| ruleset.restrict_self());
+        .and_then(|ruleset| ruleset.create());
+    #[cfg(coverage)]
+    let ruleset = match (ruleset, profile_dir) {
+        (Ok(ruleset), Some(dirfd)) => {
+            // SAFETY: `dirfd` stays open until `.fini_array` in coverage builds.
+            let dir = unsafe { BorrowedFd::borrow_raw(dirfd) };
+            ruleset.add_rule(PathBeneath::new(
+                dir,
+                AccessFs::RemoveFile | AccessFs::MakeReg,
+            ))
+        }
+        (ruleset, _) => ruleset,
+    };
+    ruleset.and_then(|ruleset| ruleset.restrict_self())
+}
+
+/// [`confine`] with the extra `allowances` a worker needs.
+#[must_use]
+pub fn confine_with(allowances: Allowances) -> Confinement {
+    crate::coverage::keep_profile();
+    #[cfg(coverage)]
+    let profile_dir = crate::coverage::profile_dir_fd();
+    let mut achieved = Confinement::default();
+    let ruleset = restrict_landlock(
+        #[cfg(coverage)]
+        profile_dir,
+    );
     if let Ok(status) = ruleset {
         achieved.no_new_privs = status.no_new_privs;
         if let LandlockStatus::Available { effective_abi, .. } = status.landlock {
@@ -205,7 +265,15 @@ pub fn confine_with(allowances: Allowances) -> Confinement {
     if achieved.no_new_privs {
         let installed = no_clone3()
             .and_then(|program| seccompiler::apply_filter(&program))
-            .and_then(|()| allow_list(std::process::id(), achieved.landlock_abi >= 1, allowances))
+            .and_then(|()| {
+                allow_list(
+                    std::process::id(),
+                    achieved.landlock_abi >= 1,
+                    allowances,
+                    #[cfg(coverage)]
+                    profile_dir,
+                )
+            })
             .and_then(|program| seccompiler::apply_filter(&program));
         achieved.seccomp = installed.is_ok();
     }
@@ -362,14 +430,23 @@ mod tests {
         // Read before confining: getppid is not on the allow-list.
         // SAFETY: getppid has no preconditions.
         let parent = unsafe { libc::getppid() };
-        let (open, foreign) = std::thread::spawn(move || {
+        let (open, foreign, rename) = std::thread::spawn(move || {
             // SAFETY: integer arguments only.
             assert_eq!(
                 unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
                 0
             );
+            #[cfg(coverage)]
+            let synthetic_dir: RawFd = 42;
             seccompiler::apply_filter(
-                &allow_list(std::process::id(), false, Allowances::default()).unwrap(),
+                &allow_list(
+                    std::process::id(),
+                    false,
+                    Allowances::default(),
+                    #[cfg(coverage)]
+                    Some(synthetic_dir),
+                )
+                .unwrap(),
             )
             .unwrap();
             let open = std::fs::File::open(file.path())
@@ -377,10 +454,24 @@ mod tests {
                 .map_err(|error| error.raw_os_error());
             // SAFETY: signal 0 only checks permission; nothing is delivered.
             let foreign = unsafe { libc::syscall(libc::SYS_tgkill, parent, parent, 0) };
-            (
-                open,
-                (foreign, std::io::Error::last_os_error().raw_os_error()),
-            )
+            let foreign = (foreign, std::io::Error::last_os_error().raw_os_error());
+            #[cfg(coverage)]
+            let rename_dir = libc::c_long::from(synthetic_dir);
+            #[cfg(not(coverage))]
+            let rename_dir = libc::c_long::from(libc::AT_FDCWD);
+            // SAFETY: valid C strings; denied without Landlock even for a matching dirfd.
+            let rename = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    rename_dir,
+                    c"a".as_ptr(),
+                    rename_dir,
+                    c"b".as_ptr(),
+                    libc::c_ulong::from(libc::RENAME_NOREPLACE),
+                )
+            };
+            let rename = (rename, std::io::Error::last_os_error().raw_os_error());
+            (open, foreign, rename)
         })
         .join()
         .unwrap();
@@ -389,6 +480,11 @@ mod tests {
             foreign,
             (-1, Some(libc::EPERM)),
             "seccomp alone refuses tgkill outside this process"
+        );
+        assert_eq!(
+            rename,
+            (-1, Some(libc::EPERM)),
+            "seccomp alone refuses renameat2 without Landlock"
         );
     }
 
@@ -439,5 +535,200 @@ mod tests {
             )
         });
         assert_eq!((metadata, read), (true, false));
+    }
+
+    #[test]
+    fn profile_publish_rename_is_scoped_and_only_in_coverage_builds() {
+        #[cfg(not(coverage))]
+        {
+            let denied = in_confined_thread(|confinement| {
+                assert!(confinement.seccomp, "{confinement:?}");
+                // SAFETY: valid C strings and AT_FDCWD; denied outside coverage builds.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        libc::AT_FDCWD,
+                        c"a".as_ptr(),
+                        libc::AT_FDCWD,
+                        c"b".as_ptr(),
+                        libc::c_ulong::from(libc::RENAME_NOREPLACE),
+                    )
+                };
+                (rc, std::io::Error::last_os_error().raw_os_error())
+            });
+            assert_eq!(denied, (-1, Some(libc::EPERM)));
+        }
+
+        #[cfg(coverage)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let existing = dir.path().join("existing.txt");
+            std::fs::write(&existing, b"secret").unwrap();
+            std::fs::write(dir.path().join("staged.part"), b"data").unwrap();
+            let dir_c = CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+            // SAFETY: `dir_c` is a valid C string for an existing directory.
+            let dirfd = unsafe {
+                libc::open(
+                    dir_c.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(dirfd >= 0);
+            let existing_clone = existing.clone();
+            let result = std::thread::spawn(move || {
+                let status = restrict_landlock(Some(dirfd)).unwrap();
+                assert!(status.no_new_privs);
+                seccompiler::apply_filter(&no_clone3().unwrap()).unwrap();
+                seccompiler::apply_filter(
+                    &allow_list(std::process::id(), true, Allowances::default(), Some(dirfd))
+                        .unwrap(),
+                )
+                .unwrap();
+
+                let raw = libc::c_ulong::from(u32::try_from(dirfd).unwrap());
+                let noreplace = libc::c_ulong::from(libc::RENAME_NOREPLACE);
+                let rename = |old_d: libc::c_long,
+                              old: &std::ffi::CStr,
+                              new_d: libc::c_long,
+                              new: &std::ffi::CStr,
+                              flags: libc::c_ulong| {
+                    // SAFETY: valid C strings and descriptor arguments.
+                    let rc = unsafe {
+                        libc::syscall(
+                            libc::SYS_renameat2,
+                            old_d,
+                            old.as_ptr(),
+                            new_d,
+                            new.as_ptr(),
+                            flags,
+                        )
+                    };
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error().raw_os_error())
+                    }
+                };
+                let open_create = |path: &std::ffi::CStr, flags: libc::c_int| {
+                    // SAFETY: valid C string and directory fd.
+                    let fd =
+                        unsafe { libc::openat(dirfd, path.as_ptr(), flags, 0o600 as libc::c_uint) };
+                    if fd >= 0 {
+                        // SAFETY: fd was returned by openat.
+                        unsafe {
+                            let _ = libc::close(fd);
+                        }
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error().raw_os_error())
+                    }
+                };
+
+                let open_existing = std::fs::File::open(&existing_clone)
+                    .map(drop)
+                    .map_err(|e| e.raw_os_error());
+                let create_rdonly = open_create(c"created", libc::O_CREAT | libc::O_RDONLY);
+                let create_accmode3 = open_create(c"created", libc::O_CREAT | 3);
+                let create_tmpfile = open_create(c".", libc::O_TMPFILE | libc::O_RDWR);
+                let bad_flags = rename(
+                    raw.cast_signed(),
+                    c"staged.part",
+                    raw.cast_signed(),
+                    c"staged.profraw",
+                    0,
+                );
+                let bad_oldfd = rename(
+                    libc::AT_FDCWD.into(),
+                    c"staged.part",
+                    raw.cast_signed(),
+                    c"staged.profraw",
+                    noreplace,
+                );
+                let bad_newfd = rename(
+                    raw.cast_signed(),
+                    c"staged.part",
+                    libc::AT_FDCWD.into(),
+                    c"staged.profraw",
+                    noreplace,
+                );
+                let cross_sub = rename(
+                    raw.cast_signed(),
+                    c"staged.part",
+                    raw.cast_signed(),
+                    c"sub/staged.profraw",
+                    noreplace,
+                );
+                let escape_up = rename(
+                    raw.cast_signed(),
+                    c"staged.part",
+                    raw.cast_signed(),
+                    c"../staged.profraw",
+                    noreplace,
+                );
+                let ok_publish = rename(
+                    raw.cast_signed(),
+                    c"staged.part",
+                    raw.cast_signed(),
+                    c"staged.profraw",
+                    noreplace,
+                );
+                (
+                    open_existing,
+                    create_rdonly,
+                    create_accmode3,
+                    create_tmpfile,
+                    bad_flags,
+                    bad_oldfd,
+                    bad_newfd,
+                    cross_sub,
+                    escape_up,
+                    ok_publish,
+                )
+            })
+            .join()
+            .unwrap();
+            // SAFETY: `dirfd` is owned by this test.
+            unsafe {
+                let _ = libc::close(dirfd);
+            }
+            assert_eq!(
+                result.0,
+                Err(Some(libc::EACCES)),
+                "open existing file denied by Landlock"
+            );
+            assert_eq!(
+                result.1,
+                Err(Some(libc::EPERM)),
+                "openat(O_CREAT|O_RDONLY) denied"
+            );
+            assert_eq!(result.2, Err(Some(libc::EPERM)), "openat(O_CREAT|3) denied");
+            assert_eq!(
+                result.3,
+                Err(Some(libc::EPERM)),
+                "openat(O_TMPFILE|O_RDWR) denied"
+            );
+            assert!(!dir.path().join("created").exists());
+            assert_eq!(result.4, Err(Some(libc::EPERM)), "flags=0 denied");
+            assert_eq!(result.5, Err(Some(libc::EPERM)), "wrong olddirfd denied");
+            assert_eq!(result.6, Err(Some(libc::EPERM)), "wrong newdirfd denied");
+            assert_eq!(
+                result.7,
+                Err(Some(libc::EXDEV)),
+                "cross-subdir rename denied without Refer"
+            );
+            assert_eq!(
+                result.8,
+                Err(Some(libc::EACCES)),
+                "parent escape denied by Landlock"
+            );
+            assert_eq!(result.9, Ok(()), "scoped RENAME_NOREPLACE succeeds");
+            assert!(dir.path().join("staged.profraw").exists());
+            assert!(!dir.path().join("staged.part").exists());
+        }
     }
 }

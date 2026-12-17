@@ -10,7 +10,7 @@ use super::*;
 use crate::source::Medium;
 use lt_provider_zip::{
     DEFAULT_INDEX_BUDGET, Encoding, EntryView, NameEncoding, NameKey, NamePolicy, ZipError,
-    ZipIndex, decode_name, locate_directory,
+    ZipIndex, decode_name, locate_directory, seek_by_name,
 };
 use lt_source::{Cached, SpanCache};
 
@@ -417,6 +417,59 @@ impl ZipBook {
                 )
             });
         target.resolve(root, candidates)
+    }
+
+    /// The page that is occurrence `duplicate` of `raw_name`. Before the
+    /// listing is finished it is found by bounded windows of the directory
+    /// (see [`seek_by_name`]), reading through the spans the opening kept;
+    /// the windows join those spans until the listing is finished. Names are
+    /// decoded as the listing so far decides, which a finished listing under
+    /// `Auto` can still change. None for a name that is not a page.
+    pub(super) fn seek_page(
+        &self,
+        root: &RootLocator,
+        stills: &Registry,
+        raw_name: &[u8],
+        duplicate: u32,
+    ) -> Result<Option<PageDecode>, BookError> {
+        let exclusions = &FolderOptions::default().exclusions;
+        if self.complete {
+            let slot = (0..self.index.len())
+                .filter(|&slot| self.index.raw_name(slot) == Some(raw_name))
+                .nth(usize::try_from(duplicate).expect("a u32 fits a usize"));
+            return Ok(slot
+                .filter(|&slot| {
+                    let entry = self.index.get(slot).expect("slot is within the index");
+                    is_page(stills, exclusions, entry, self.encoding)
+                })
+                .map(|slot| self.page_decode(root, slot)));
+        }
+        self.check_revision(root)?;
+        let cached = Cached::new(self.source.local(), &self.cache);
+        let found = seek_by_name(reads(&self.source, &cached), raw_name, duplicate);
+        self.check_revision(root)?;
+        let Some(entry) = found? else {
+            return Ok(None);
+        };
+        let encoding = match self.policy {
+            NamePolicy::Auto { fallback }
+                if !entry.name_is_utf8() && std::str::from_utf8(&entry.name).is_err() =>
+            {
+                NameEncoding::Legacy(fallback)
+            }
+            _ => self.encoding,
+        };
+        let label = label_of(&entry.name, entry.name_is_utf8(), encoding).into_owned();
+        if entry.is_directory(encoding) || !archive_page(stills, exclusions, &label) {
+            return Ok(None);
+        }
+        Ok(Some(PageDecode::zip_entry(
+            root.clone(),
+            label,
+            Arc::clone(&self.source),
+            entry,
+            duplicate,
+        )))
     }
 
     pub(super) fn page_decode(&self, root: &RootLocator, slot: usize) -> PageDecode {

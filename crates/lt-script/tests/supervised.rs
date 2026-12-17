@@ -621,3 +621,148 @@ fn step_wise_supervised_runs_recheck_review_and_skip_cancelled_spawns() {
         Outcome::Failed(ScriptError::Cancelled)
     );
 }
+
+#[cfg(all(target_os = "linux", coverage))]
+#[test]
+fn confined_script_worker_publishes_complete_profiles_and_hides_truncated_ones() {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "lt-script-cov-publish-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let pattern = dir.0.join("script-%p-%10m.profraw");
+
+    let with_suffix = |root: &Path, suffix: &str| -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(|e| {
+                let path = e.ok()?.path();
+                path.file_name()?
+                    .to_string_lossy()
+                    .ends_with(suffix)
+                    .then_some(path)
+            })
+            .collect();
+        found.sort();
+        found
+    };
+
+    // 1. A confined lt-script-worker killed mid-write (SIGXFSZ at 4096 bytes)
+    //    never publishes a partial `.profraw`.
+    let mut killed_cmd = Command::new(env!("CARGO_BIN_EXE_lt-script-worker"));
+    killed_cmd
+        .env_clear()
+        .env("LLVM_PROFILE_FILE", &pattern)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: `sigaction` and `setrlimit` are async-signal-safe and configure
+    // only this child before exec.
+    unsafe {
+        killed_cmd.pre_exec(|| {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            if libc::sigaction(libc::SIGXFSZ, &raw const action, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let limit = libc::rlimit {
+                rlim_cur: 4096,
+                rlim_max: 4096,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut killed = killed_cmd.spawn().unwrap();
+    {
+        let mut input = killed.stdin.take().unwrap();
+        input.write_all(CHECK_REQUEST).unwrap();
+    }
+    let killed_status = killed.wait().unwrap();
+    assert_eq!(killed_status.signal(), Some(libc::SIGXFSZ));
+    assert!(with_suffix(&dir.0, ".profraw").is_empty());
+    let parts = with_suffix(&dir.0, ".profraw.part");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(std::fs::metadata(&parts[0]).unwrap().len(), 4096);
+
+    // 2. A healthy confined lt-script-worker in the same directory publishes a
+    //    valid `.profraw` that llvm-profdata merges cleanly.
+    let mut clean = Command::new(env!("CARGO_BIN_EXE_lt-script-worker"))
+        .env_clear()
+        .env("LLVM_PROFILE_FILE", &pattern)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = clean.stdin.take().unwrap();
+        input.write_all(CHECK_REQUEST).unwrap();
+    }
+    assert!(clean.wait().unwrap().success());
+    let profraws = with_suffix(&dir.0, ".profraw");
+    assert_eq!(profraws.len(), 1);
+    assert!(std::fs::metadata(&profraws[0]).unwrap().len() > 4096);
+
+    let profdata = std::env::var_os("LLVM_PROFDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            if let Ok(out) = Command::new(rustc)
+                .args(["--print", "target-libdir"])
+                .output()
+                && out.status.success()
+            {
+                let candidate = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+                    .join("../bin/llvm-profdata");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+            PathBuf::from("llvm-profdata")
+        });
+    let merged = dir.0.join("merged.profdata");
+    let merge = Command::new(&profdata)
+        .args(["merge", "-sparse"])
+        .args(&profraws)
+        .arg("-o")
+        .arg(&merged)
+        .output()
+        .unwrap();
+    assert!(
+        merge.status.success(),
+        "merge failed: {}",
+        String::from_utf8_lossy(&merge.stderr)
+    );
+    let show = Command::new(&profdata)
+        .args(["show", "--all-functions", "--counts"])
+        .arg(&merged)
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    let report = String::from_utf8_lossy(&show.stdout);
+    let total_count = report
+        .lines()
+        .find_map(|line| line.strip_prefix("Total count:"))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .expect("merged script-worker profile reports Total count");
+    assert!(
+        total_count > 0,
+        "merged script-worker profile should record positive counts: {report}"
+    );
+}

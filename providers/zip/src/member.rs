@@ -7,7 +7,7 @@ use lt_source::{ByteSource, ReadAtCursor, SeekClass, Window, read_exact_at};
 use std::io::{self, BufReader, Read};
 
 const LOCAL_SIGNATURE: [u8; 4] = *b"PK\x03\x04";
-const LOCAL_FIXED_LEN: usize = 30;
+pub(crate) const LOCAL_FIXED_LEN: usize = 30;
 const COMPRESSED_BUFFER: usize = 64 * 1024;
 /// How far past its expected end the first read of a remote member may reach.
 /// A local extra field often runs longer than the central one (more
@@ -67,48 +67,8 @@ impl ZipIndex {
         source: &S,
         ordinal: usize,
     ) -> Result<MemberLocation, ZipError> {
-        let (entry, method, length) = self.member_entry(source, ordinal)?;
-        let mut header = [0_u8; LOCAL_FIXED_LEN];
-        read_exact_at(source, entry.header_offset, &mut header)
-            .map_err(|error| ZipError::from_io(error, "local file header"))?;
-        local_location(&header, &entry, method, length)
-    }
-
-    /// The directory's view of entry `ordinal`, checked before its local
-    /// header is read: its method, and the source length its spans must fit.
-    fn member_entry<S: ByteSource + ?Sized>(
-        &self,
-        source: &S,
-        ordinal: usize,
-    ) -> Result<(RawEntry<'_>, Method, u64), ZipError> {
         let view = self.get(ordinal).expect("ordinal is within the index");
-        let entry = view.entry;
-        if view.is_encrypted() || entry.method == 99 {
-            return Err(ZipError::PasswordRequired);
-        }
-        let method = match entry.method {
-            0 => Method::Stored,
-            8 => Method::Deflate,
-            other => {
-                return Err(ZipError::Unsupported(format!("compression method {other}")));
-            }
-        };
-        if method == Method::Stored && entry.compressed_size != entry.uncompressed_size {
-            return Err(ZipError::Corrupt("stored member sizes differ"));
-        }
-        let length = source
-            .len()
-            .ok_or_else(|| ZipError::Unsupported("ZIP needs a source of known length".into()))?;
-        if entry
-            .header_offset
-            .checked_add(LOCAL_FIXED_LEN as u64)
-            .is_none_or(|end| end > length)
-        {
-            return Err(ZipError::Corrupt(
-                "local file header lies past the end of the archive",
-            ));
-        }
-        Ok((entry, method, length))
+        locate_raw_member(source, &view.entry, false)
     }
 
     /// Opens entry `ordinal` as a reader of its uncompressed bytes.
@@ -163,51 +123,139 @@ impl ZipIndex {
         ordinal: usize,
         block: usize,
     ) -> Result<MemberReader<'s, S>, ZipError> {
-        let (entry, method, length) = self.member_entry(source, ordinal)?;
-        let (location, stored) = if source.seek_class() == SeekClass::Sequential {
-            // Every read costs a round trip, so the local header arrives with
-            // the first block of data instead of costing a read of its own.
-            let expected_end =
-                (LOCAL_FIXED_LEN as u64 + entry.name.len() as u64 + LOCAL_EXTRA_SLACK)
-                    .checked_add(entry.compressed_size)
-                    .and_then(|span| entry.header_offset.checked_add(span))
-                    .map_or(length, |end| end.min(length));
-            let mut blocks = Blocks::new(source, block.max(1), entry.header_offset, expected_end);
-            let mut header = [0_u8; LOCAL_FIXED_LEN];
-            blocks
-                .read_exact(&mut header)
-                .map_err(|error| ZipError::from_io(error, "local file header"))?;
-            let location = local_location(&header, &entry, method, length)?;
-            blocks.narrow(
-                location.data_offset,
-                location.data_offset + location.compressed_size,
-            );
-            (location, Stored::Blocks(blocks))
-        } else {
-            let mut header = [0_u8; LOCAL_FIXED_LEN];
-            read_exact_at(source, entry.header_offset, &mut header)
-                .map_err(|error| ZipError::from_io(error, "local file header"))?;
-            let location = local_location(&header, &entry, method, length)?;
-            let window = Window::new(source, location.data_offset, location.compressed_size)
-                .map_err(|error| ZipError::from_io(error, "member data"))?;
-            (location, Stored::Cursor(ReadAtCursor::new(window)))
-        };
-        let body = match location.method {
-            Method::Stored => Body::Stored(stored),
-            Method::Deflate => Body::Deflate(Box::new(DeflateDecoder::new(
-                BufReader::with_capacity(COMPRESSED_BUFFER, TagSource(stored)),
-            ))),
-        };
-        let crc32 = entry.crc32;
-        Ok(MemberReader {
-            body,
-            hasher: Hasher::new(),
-            produced: 0,
-            expected_size: location.uncompressed_size,
-            expected_crc: crc32,
-            state: State::Reading,
-        })
+        let view = self.get(ordinal).expect("ordinal is within the index");
+        open_raw_member_in_blocks(source, &view.entry, block, false)
     }
+}
+
+/// Checks a central-directory entry's flags, method and header bounds before
+/// its local file header is read.
+fn check_member_entry<S: ByteSource + ?Sized>(
+    source: &S,
+    entry: &RawEntry<'_>,
+) -> Result<(Method, u64), ZipError> {
+    if (entry.flags & 1) != 0 || entry.method == 99 {
+        return Err(ZipError::PasswordRequired);
+    }
+    let method = match entry.method {
+        0 => Method::Stored,
+        8 => Method::Deflate,
+        other => {
+            return Err(ZipError::Unsupported(format!("compression method {other}")));
+        }
+    };
+    if method == Method::Stored && entry.compressed_size != entry.uncompressed_size {
+        return Err(ZipError::Corrupt("stored member sizes differ"));
+    }
+    let length = source
+        .len()
+        .ok_or_else(|| ZipError::Unsupported("ZIP needs a source of known length".into()))?;
+    if entry
+        .header_offset
+        .checked_add(LOCAL_FIXED_LEN as u64)
+        .is_none_or(|end| end > length)
+    {
+        return Err(ZipError::Corrupt(
+            "local file header lies past the end of the archive",
+        ));
+    }
+    Ok((method, length))
+}
+
+pub(crate) fn locate_raw_member<S: ByteSource + ?Sized>(
+    source: &S,
+    entry: &RawEntry<'_>,
+    verify_local_name: bool,
+) -> Result<MemberLocation, ZipError> {
+    let (method, length) = check_member_entry(source, entry)?;
+    if verify_local_name {
+        if entry
+            .header_offset
+            .checked_add(LOCAL_FIXED_LEN as u64 + entry.name.len() as u64)
+            .is_none_or(|end| end > length)
+        {
+            return Err(ZipError::Corrupt(
+                "local file header lies past the end of the archive",
+            ));
+        }
+        let mut buf = vec![0_u8; LOCAL_FIXED_LEN + entry.name.len()];
+        read_exact_at(source, entry.header_offset, &mut buf)
+            .map_err(|error| ZipError::from_io(error, "local file header"))?;
+        let header: &[u8; LOCAL_FIXED_LEN] = buf[..LOCAL_FIXED_LEN]
+            .try_into()
+            .expect("header slice is 30 bytes");
+        let location = local_location(header, entry, method, length)?;
+        let local_name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+        if local_name_len != entry.name.len() || &buf[LOCAL_FIXED_LEN..] != entry.name {
+            return Err(ZipError::Corrupt("local and central file names differ"));
+        }
+        return Ok(location);
+    }
+    let mut header = [0_u8; LOCAL_FIXED_LEN];
+    read_exact_at(source, entry.header_offset, &mut header)
+        .map_err(|error| ZipError::from_io(error, "local file header"))?;
+    local_location(&header, entry, method, length)
+}
+
+pub(crate) fn open_raw_member_in_blocks<'s, S: ByteSource + ?Sized>(
+    source: &'s S,
+    entry: &RawEntry<'_>,
+    block: usize,
+    verify_local_name: bool,
+) -> Result<MemberReader<'s, S>, ZipError> {
+    let (method, length) = check_member_entry(source, entry)?;
+    let (location, stored) = if source.seek_class() == SeekClass::Sequential {
+        // Every read costs a round trip, so the local header arrives with
+        // the first block of data instead of costing a read of its own.
+        let expected_end = (LOCAL_FIXED_LEN as u64 + entry.name.len() as u64 + LOCAL_EXTRA_SLACK)
+            .checked_add(entry.compressed_size)
+            .and_then(|span| entry.header_offset.checked_add(span))
+            .map_or(length, |end| end.min(length));
+        let mut blocks = Blocks::new(source, block.max(1), entry.header_offset, expected_end);
+        let mut header = [0_u8; LOCAL_FIXED_LEN];
+        blocks
+            .read_exact(&mut header)
+            .map_err(|error| ZipError::from_io(error, "local file header"))?;
+        let location = local_location(&header, entry, method, length)?;
+        if verify_local_name {
+            let local_name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+            if local_name_len != entry.name.len() {
+                return Err(ZipError::Corrupt("local and central file names differ"));
+            }
+            let mut local_name = vec![0_u8; local_name_len];
+            blocks
+                .read_exact(&mut local_name)
+                .map_err(|error| ZipError::from_io(error, "local file header"))?;
+            if local_name != entry.name {
+                return Err(ZipError::Corrupt("local and central file names differ"));
+            }
+        }
+        blocks.narrow(
+            location.data_offset,
+            location.data_offset + location.compressed_size,
+        );
+        (location, Stored::Blocks(blocks))
+    } else {
+        let location = locate_raw_member(source, entry, verify_local_name)?;
+        let window = Window::new(source, location.data_offset, location.compressed_size)
+            .map_err(|error| ZipError::from_io(error, "member data"))?;
+        (location, Stored::Cursor(ReadAtCursor::new(window)))
+    };
+    let body = match location.method {
+        Method::Stored => Body::Stored(stored),
+        Method::Deflate => Body::Deflate(Box::new(DeflateDecoder::new(BufReader::with_capacity(
+            COMPRESSED_BUFFER,
+            TagSource(stored),
+        )))),
+    };
+    Ok(MemberReader {
+        body,
+        hasher: Hasher::new(),
+        produced: 0,
+        expected_size: location.uncompressed_size,
+        expected_crc: entry.crc32,
+        state: State::Reading,
+    })
 }
 
 type Compressed<'s, S> = DeflateDecoder<BufReader<TagSource<Stored<'s, S>>>>;

@@ -8,7 +8,9 @@ use lt_format_api::{
     AlphaMode, ByteSource, DecodeRequest, DecodeTarget, Description, ExpectedSize, Frame, FrameBuf,
     FrameShape, FrameSink, Limit, OutputContract, PixelFormat, ReadError, SampledRegionLimits,
 };
-use lt_provider_zip::ZipIndex;
+use lt_provider_zip::{MemberReader, SeekEntry, SeekPath, ZipError, ZipIndex, ZipProvider};
+
+use crate::source::HeldMemberKey;
 
 use super::solid_spool::SolidSpool;
 use super::*;
@@ -100,11 +102,60 @@ impl RegionDecode {
     }
 }
 
+/// The member of a built-in ZIP that a page reads.
+enum ZipMember {
+    /// A row of the book's directory index.
+    Slot { index: Arc<ZipIndex>, slot: usize },
+    /// An entry found by bounded directory windows, before the listing named it.
+    Sought(Box<SeekEntry>),
+}
+
+impl ZipMember {
+    /// Central-directory identity of this member for holding refused bytes.
+    fn held_key(&self) -> HeldMemberKey {
+        match self {
+            Self::Slot { index, slot } => {
+                let entry = index.get(*slot).expect("slot is within the index").entry;
+                HeldMemberKey {
+                    header_offset: entry.header_offset,
+                    flags: entry.flags,
+                    method: entry.method,
+                    crc32: entry.crc32,
+                    compressed_size: entry.compressed_size,
+                    uncompressed_size: entry.uncompressed_size,
+                    raw_name: Arc::from(entry.name),
+                    local_name_verified: false,
+                }
+            }
+            Self::Sought(entry) => HeldMemberKey {
+                header_offset: entry.header_offset,
+                flags: entry.flags,
+                method: entry.method,
+                crc32: entry.crc32,
+                compressed_size: entry.compressed_size,
+                uncompressed_size: entry.uncompressed_size,
+                raw_name: Arc::from(entry.name.as_slice()),
+                local_name_verified: entry.path() == SeekPath::Windowed,
+            },
+        }
+    }
+
+    fn open_in_blocks<'s, S: lt_source::ByteSource + ?Sized>(
+        &self,
+        source: &'s S,
+        block: usize,
+    ) -> Result<MemberReader<'s, S>, ZipError> {
+        match self {
+            Self::Slot { index, slot } => index.open_member_in_blocks(source, *slot, block),
+            Self::Sought(entry) => entry.open_member_in_blocks(source, block),
+        }
+    }
+}
+
 enum Input {
     Zip {
         source: Arc<FileSource>,
-        index: Arc<ZipIndex>,
-        slot: usize,
+        member: ZipMember,
     },
     Archive {
         source: Arc<FileSource>,
@@ -227,11 +278,39 @@ impl PageDecode {
             root,
             input: Input::Zip {
                 source,
-                index,
-                slot,
+                member: ZipMember::Slot { index, slot },
             },
             member: Some(DecodeMember::ZipSlot(slot as u64)),
             size,
+            name,
+        }
+    }
+
+    /// A page of a ZIP found by [`lt_provider_zip::seek_by_name`] as occurrence
+    /// `duplicate` of its raw name. Its slot is not known, so it is named by
+    /// that occurrence, as a provider names its members.
+    pub(super) fn zip_entry(
+        root: RootLocator,
+        name: String,
+        source: Arc<FileSource>,
+        entry: SeekEntry,
+        duplicate: u32,
+    ) -> Self {
+        let member = DecodeMember::Provider {
+            provider: Arc::from(format!("{}@{}", ZipProvider::ID, ZipProvider::VERSION)),
+            occurrence: PageSelector::Member {
+                raw_name: Arc::from(entry.name.as_slice()),
+                duplicate,
+            },
+        };
+        Self {
+            root,
+            size: entry.uncompressed_size,
+            input: Input::Zip {
+                source,
+                member: ZipMember::Sought(Box::new(entry)),
+            },
+            member: Some(member),
             name,
         }
     }
@@ -477,11 +556,7 @@ impl PageDecode {
                     decode,
                 )
             }
-            Input::Zip {
-                source,
-                index,
-                slot,
-            } => {
+            Input::Zip { source, member } => {
                 self.validate()?;
                 // Reading the member goes through a flag check, so a cancel is
                 // seen at every read of the source, not only between output chunks.
@@ -492,11 +567,8 @@ impl PageDecode {
                 // A member the reader refused for want of credit is held for its
                 // resubmission, so the retry costs no second fetch of the member.
                 let sequential = source.seek_class() == lt_source::SeekClass::Sequential;
-                let held = if sequential {
-                    source.take_refused(*slot)
-                } else {
-                    None
-                };
+                let held_key = sequential.then(|| member.held_key());
+                let held = held_key.as_ref().and_then(|key| source.take_refused(key));
                 let bytes = if let Some(held) = held {
                     held
                 } else {
@@ -506,7 +578,7 @@ impl PageDecode {
                     } else {
                         ARCHIVE_CHUNK
                     };
-                    let mut reader = index.open_member_in_blocks(&guarded, *slot, chunk)?;
+                    let mut reader = member.open_in_blocks(&guarded, chunk)?;
                     let len = usize::try_from(self.size).expect("member size is bounded");
                     let mut bytes = vec![0; len];
                     for chunk in bytes.chunks_mut(chunk) {
@@ -519,13 +591,13 @@ impl PageDecode {
                 };
                 let result =
                     self.decode_memory(stills, budget, cancelled, Arc::clone(&bytes), decode);
-                if sequential
+                if let Some(key) = held_key
                     && matches!(
                         result,
                         Err(BookError::InputRequired(_) | BookError::ScratchRequired(_))
                     )
                 {
-                    source.keep_refused(*slot, bytes);
+                    source.keep_refused(key, bytes);
                 }
                 result
             }

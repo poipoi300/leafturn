@@ -177,7 +177,8 @@ pub struct Seek {
     pub target: Target,
     /// Opening the book: end record and the first rows.
     pub open: Phase,
-    /// Reading the rest of the directory so the page can be found.
+    /// Finding the page in the directory: the windows a lookup by name reads,
+    /// or the rest of the listing.
     pub directory: Phase,
     /// Fetching the page's member.
     pub member: Phase,
@@ -187,6 +188,9 @@ pub struct Seek {
     pub listing_wall: Duration,
     /// Wall-clock decode of the preview, which the link does not model.
     pub decode_wall: Duration,
+    /// The longest edge of the preview decoded, which tells the full-size
+    /// page that was asked for from the one-pixel fillers around it.
+    pub preview_edge: u32,
 }
 
 impl Seek {
@@ -240,11 +244,17 @@ fn phase(link: &Link, from: &mut (usize, Duration)) -> Phase {
     phase
 }
 
-/// Opens `archive` cold on a link and decodes the preview of `target`.
+fn preview_edge(page: &DecodedPage) -> u32 {
+    page.frame.shape.width.max(page.frame.shape.height)
+}
+
+/// Opens `archive` cold on a link and decodes the preview of `target`,
+/// finding it by its member's name as a reader resuming a remembered page
+/// would ([`Book::seek_page`]), before the listing is finished.
 ///
 /// # Errors
 ///
-/// Any book or decode failure.
+/// Any book or decode failure, and [`BookError::Empty`] if the name is not found.
 pub fn distant_seek(
     archive: &Archive,
     profile: LinkProfile,
@@ -268,20 +278,17 @@ pub fn distant_seek_chunked(
     let options = shaped(&link, chunk);
     let mut mark = (0, Duration::ZERO);
     let opening = Instant::now();
-    let mut book = Book::open_zip(&archive.path, stills(), &options)?;
+    let book = Book::open_zip(&archive.path, stills(), &options)?;
     let open_wall = opening.elapsed();
     let open = phase(&link, &mut mark);
     let listing = Instant::now();
-    book.finish_listing()?;
-    let request = book
-        .order()
-        .request(target.ordinal)
+    let page = book
+        .seek_page(archive.member_name(target).as_bytes(), 0)?
         .ok_or(BookError::Empty)?;
-    let page = book.page_decode(request)?;
     let listing_wall = listing.elapsed();
     let directory = phase(&link, &mut mark);
     let started = Instant::now();
-    decode_as_the_reader(&page, &Arc::new(AtomicBool::new(false)))?;
+    let decoded = decode_as_the_reader(&page, &Arc::new(AtomicBool::new(false)))?;
     let decode_wall = started.elapsed();
     let member = phase(&link, &mut mark);
     Ok(Seek {
@@ -292,6 +299,7 @@ pub fn distant_seek_chunked(
         open_wall,
         listing_wall,
         decode_wall,
+        preview_edge: preview_edge(&decoded),
     })
 }
 
@@ -347,7 +355,7 @@ pub fn first_page(
     let listing_wall = listed.elapsed();
     let directory = phase(&link, &mut mark);
     let started = Instant::now();
-    decode_as_the_reader(&page, &Arc::new(AtomicBool::new(false)))?;
+    let decoded = decode_as_the_reader(&page, &Arc::new(AtomicBool::new(false)))?;
     let decode_wall = started.elapsed();
     let member = phase(&link, &mut mark);
     let shown = book.locator(request.handle());
@@ -362,6 +370,7 @@ pub fn first_page(
             open_wall,
             listing_wall,
             decode_wall,
+            preview_edge: preview_edge(&decoded),
         },
         settled: shown.is_some() && book.locator(first.handle()) == shown,
     })
@@ -454,7 +463,7 @@ pub fn evict_cache(path: &std::path::Path) -> bool {
 }
 
 /// Opens `archive` and decodes the preview of `target` from the file itself,
-/// metering the bytes read.
+/// found by name as [`distant_seek`] finds it, metering the bytes read.
 ///
 /// # Errors
 ///
@@ -474,16 +483,11 @@ pub fn direct_seek(archive: &Archive, target: Target) -> Result<Direct, BookErro
         ..ZipOptions::default()
     };
     let started = Instant::now();
-    let mut book = Book::open_zip(&archive.path, stills(), &options)?;
-    book.finish_listing()?;
-    let request = book
-        .order()
-        .request(target.ordinal)
+    let book = Book::open_zip(&archive.path, stills(), &options)?;
+    let page = book
+        .seek_page(archive.member_name(target).as_bytes(), 0)?
         .ok_or(BookError::Empty)?;
-    decode_as_the_reader(
-        &book.page_decode(request)?,
-        &Arc::new(AtomicBool::new(false)),
-    )?;
+    decode_as_the_reader(&page, &Arc::new(AtomicBool::new(false)))?;
     let elapsed = started.elapsed();
     let bytes = meter
         .lock()
@@ -630,6 +634,7 @@ mod tests {
                 ordinal: 0,
                 member_span: 0,
             }],
+            format: crate::fixture::Format::Png,
         };
         assert!(!first(&archive, PageOrdering::FileName, Listing::Prefix).settled);
         assert!(first(&archive, PageOrdering::FileName, Listing::Complete).settled);
@@ -679,5 +684,52 @@ mod tests {
         assert_eq!(percentile(&samples, 50), 5);
         assert_eq!(percentile(&samples, 95), 10);
         assert_eq!(percentile(&samples, 0), 1);
+    }
+
+    #[test]
+    fn a_distant_page_of_a_large_directory_is_found_by_one_window_and_decodes_whole() {
+        use lt_provider_zip::SMALL_DIRECTORY_BYTES;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (label, spec) in [
+            ("png", ArchiveSpec::png(10_000, vec![0, 7_421], 512)),
+            (
+                "jpeg",
+                ArchiveSpec {
+                    filler: 0,
+                    ..ArchiveSpec::gate(10_000, vec![0, 7_421])
+                },
+            ),
+        ] {
+            let archive = build(&dir.path().join(format!("{label}.zip")), &spec).unwrap();
+            assert!(archive.directory.size > SMALL_DIRECTORY_BYTES);
+            let target = archive.targets[1];
+
+            let seek = distant_seek(&archive, LinkProfile::SHARE_40MS_20MIB, target).unwrap();
+            assert_eq!(seek.open.reads, 3, "{label}");
+            // The end record's span holds the directory's tail; one window finds the page.
+            assert_eq!(seek.directory.reads, 1, "{label}: {:?}", seek.directory);
+            assert!(seek.directory.bytes <= 64 << 10, "{label}");
+            assert_eq!(seek.preview_edge, spec.edge.min(1024), "{label}");
+            assert!(seek.link_time() <= FIRST_PREVIEW_P95, "{label}");
+
+            // The same pixels as the page of a finished listing.
+            let mut listed =
+                Book::open_zip(&archive.path, stills(), &ZipOptions::default()).unwrap();
+            listed.finish_listing().unwrap();
+            let request = listed.order().request(target.ordinal).unwrap();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let expected =
+                decode_as_the_reader(&listed.page_decode(request).unwrap(), &cancelled).unwrap();
+            let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+            let book =
+                Book::open_zip(&archive.path, stills(), &shaped(&link, REMOTE_READ)).unwrap();
+            let page = book
+                .seek_page(archive.member_name(target).as_bytes(), 0)
+                .unwrap()
+                .unwrap();
+            let actual = decode_as_the_reader(&page, &cancelled).unwrap();
+            assert_eq!(actual.frame, expected.frame, "{label}");
+        }
     }
 }

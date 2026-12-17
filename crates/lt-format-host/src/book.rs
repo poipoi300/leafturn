@@ -900,6 +900,38 @@ impl Book {
         }
     }
 
+    /// The page of a built-in ZIP that is occurrence `duplicate` (counted in
+    /// directory order) of the member named `raw_name`, as a [`PageLocator`]'s
+    /// `PageSelector::Member` names it, without finishing the listing.
+    ///
+    /// A large directory is searched by bounded windows when its names are in
+    /// byte order and scanned otherwise ([`lt_provider_zip::seek_by_name`]
+    /// says what a windowed result rests on). Before the listing is finished
+    /// the page stands outside the book's order, named by its provider
+    /// occurrence (`DecodeMember::Provider`), and its name is decoded with the
+    /// encoding resolved so far (falling back under `NamePolicy::Auto` if this
+    /// entry itself is unflagged non-UTF-8; a later finished listing under
+    /// `Auto` can still switch unflagged names). Once listed, the page comes
+    /// from the index and is named by its `DecodeMember::ZipSlot`. Returns
+    /// `Ok(None)` for a book that is not a built-in ZIP and for a name that is
+    /// not a page.
+    ///
+    /// # Errors
+    ///
+    /// Returns a directory read or revision error. Member validation
+    /// (encryption, compression method, local header name check, size limits)
+    /// happens when the returned [`PageDecode`] is decoded.
+    pub fn seek_page(
+        &self,
+        raw_name: &[u8],
+        duplicate: u32,
+    ) -> Result<Option<PageDecode>, BookError> {
+        let Contents::Zip(zip) = &self.contents else {
+            return Ok(None);
+        };
+        zip.seek_page(&self.root, &self.stills, raw_name, duplicate)
+    }
+
     /// Heap bytes reserved for ZIP directory columns and traversal slots.
     #[must_use]
     pub fn zip_metadata_bytes(&self) -> Option<usize> {

@@ -2,16 +2,16 @@ use crate::error::ZipError;
 use crate::location::{DirectoryLocation, MIN_ENTRY_LEN, le16, le32, le64};
 use lt_source::{ByteSource, MAX_READ_AT, SeekClass, read_exact_at};
 
-const ENTRY_SIGNATURE: [u8; 4] = *b"PK\x01\x02";
+pub(crate) const ENTRY_SIGNATURE: [u8; 4] = *b"PK\x01\x02";
 const FIXED_LEN: usize = MIN_ENTRY_LEN;
 /// Bytes requested per read; one entry may need more (name, extra and comment can each reach 64 KiB).
-const WINDOW: usize = 64 * 1024;
+pub(crate) const WINDOW: usize = 64 * 1024;
 /// How much a window grows after each read on a source where every read costs
 /// a round trip. The first window stays small, so a book whose first rows are
 /// all that is wanted does not wait for a megabyte, and the directory is then
 /// read in a handful of round trips. A window never reaches past the
 /// directory, so growth fetches no byte the directory does not hold.
-const REMOTE_GROWTH: usize = 4;
+pub(crate) const REMOTE_GROWTH: usize = 4;
 const ZIP64_EXTRA_ID: u16 = 1;
 
 /// One central-directory entry, borrowed from the iterator's window.
@@ -166,7 +166,11 @@ impl<'a, S: ByteSource + ?Sized> EntryIter<'a, S> {
     }
 }
 
-fn parse_entry(entry: &[u8], name_len: usize, extra_len: usize) -> Result<RawEntry<'_>, ZipError> {
+pub(crate) fn parse_entry(
+    entry: &[u8],
+    name_len: usize,
+    extra_len: usize,
+) -> Result<RawEntry<'_>, ZipError> {
     let mut compressed = u64::from(le32(entry, 20));
     let mut uncompressed = u64::from(le32(entry, 24));
     let mut disk = le16(entry, 34);

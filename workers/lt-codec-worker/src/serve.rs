@@ -332,6 +332,7 @@ pub fn run(mut provider: impl FormatProvider) -> ExitCode {
     // SAFETY: the supervisor placed the connected socket on WORKER_FD and
     // announced it through WORKER_FD_ENV; nothing else owns that number.
     let channel = Channel::new(UnixStream::from(unsafe { OwnedFd::from_raw_fd(WORKER_FD) }));
+    crate::coverage::keep_profile();
     let info = provider.info().clone();
     let result =
         handshake(&channel, &info).and_then(|mut arena| serve(&mut provider, &channel, &mut arena));

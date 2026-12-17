@@ -101,6 +101,16 @@ pub struct Archive {
     pub directory: DirectoryLocation,
     /// The full-size pages, in ordinal order.
     pub targets: Vec<Target>,
+    /// How the pages are encoded, which their names carry.
+    pub format: Format,
+}
+
+impl Archive {
+    /// The raw name of `target`'s member, as a remembered page names it.
+    #[must_use]
+    pub fn member_name(&self, target: Target) -> String {
+        name(target.ordinal, self.format)
+    }
 }
 
 fn name(ordinal: usize, format: Format) -> String {
@@ -226,6 +236,7 @@ pub fn build(path: &Path, spec: &ArchiveSpec) -> io::Result<Archive> {
         len,
         directory,
         targets: spans,
+        format: spec.format,
     })
 }
 

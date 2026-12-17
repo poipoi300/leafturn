@@ -9,6 +9,9 @@ const ZIP64_LOCATOR_LEN: usize = 20;
 const ZIP64_RECORD_SIGNATURE: [u8; 4] = *b"PK\x06\x06";
 const ZIP64_RECORD_LEN: usize = 56;
 
+/// Largest tail span [`locate_directory`] reads when searching for the end record.
+pub(crate) const EOCD_WINDOW_LEN: u64 = (EOCD_LEN + MAX_COMMENT) as u64;
+
 /// The smallest a central-directory entry can be.
 pub(crate) const MIN_ENTRY_LEN: usize = 46;
 

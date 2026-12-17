@@ -4,14 +4,15 @@
 measure a 40 ms round trip or a read that never returns. This report does both through the product ZIP path
 (`lt-format-host` book → `lt-provider-zip` → a `ByteSource`), and records what the measurements forced into
 the product. Issue [#34](https://github.com/poipoi300/leafturn/issues/34); the breakdown of a cold
-1,000,000-entry seek and the first-page lane are [#102](https://github.com/poipoi300/leafturn/issues/102).
+1,000,000-entry seek, the first-page lane and bounded-window central-directory seeking are
+[#102](https://github.com/poipoi300/leafturn/issues/102).
 
 ## What is simulated and what is real
 
 | Lane | Medium | Real or simulated |
 | --- | --- | --- |
 | Shaped share | `lt_source::ShapedSource` over a local file, billed to a `Link` | **Simulated.** Each read costs one 40 ms round trip plus `bytes / 20 MiB/s` on a virtual clock. No jitter, reads of at most 1 MiB, one read in flight (pessimistic for a real share, where round trips overlap). Link time is exact and replays identically; the wall-clock work of opening, listing and decoding is measured and added. |
-| Local disk | the file itself, with `posix_fadvise(DONTNEED)` requested before each seek | **Real file, eviction unverified.** NVMe behind ntfs3 (`/mnt/windows`). The advice succeeds without proof that the pages left the cache, and `drop_caches` needs root, so this is "eviction requested", not a verified cold read. On tmpfs the harness reports "not evicted". |
+| Local disk | the file itself, with `posix_fadvise(DONTNEED)` requested before each seek | **Real file, eviction unverified.** NVMe behind ext4 (`/dev/nvme1n1p3`). The advice succeeds without proof that the pages left the cache, and `drop_caches` needs root, so this is "eviction requested", not a verified cold read. On tmpfs the harness reports "not evicted". |
 | Interruptible mount | a gate the harness holds shut; a waiting read returns when the harness interrupts it | Simulated. |
 | Uninterruptible mount | the same gate, ignoring the interrupt | Simulated. |
 | Kernel-blocked mount | `read(2)` on a `UnixStream` whose peer says nothing | **Real kernel block.** The thread sits in the syscall; no flag wakes it. Ended by shutting the peer down. |
@@ -24,33 +25,38 @@ it did not make):
   archive) with a 218 KiB directory. Twelve of the members, at seeded ordinals in the back three quarters,
   are real noise JPEGs at quality 90; the others are 1 MiB of filler that is never decoded.
 - **Scaling rows:** stored noise PNGs of about 1 MiB among one-pixel PNGs, with 10,000, 100,000 and
-  1,000,000 directory entries, to show how the directory dominates.
+  1,000,000 directory entries, to show how the directory behaves as entry counts grow.
 
-A seek is a cold `Book::open_zip`, `finish_listing` and a preview decode of one of the twelve pages. A
-first-page open is a cold `Book::open_zip` and a preview decode of page 0 (a full-size page in every fixture),
-either from the rows the opening read, as the reader shows it, or after `finish_listing`.
+A distant seek is a cold `Book::open_zip`, followed by `Book::seek_page` for one of the twelve pages by raw
+member name (`(raw_name, 0)`, matching a remembered `PageSelector::Member`) before `finish_listing`, and a
+preview decode through the reader's credit and retry path. Internally, `lt_provider_zip::seek_by_name` scans
+central directories up to `SMALL_DIRECTORY_BYTES` (320 KiB) with `EntryIter` and searches larger byte-ordered
+directories by bounded windows. A first-page open is a cold `Book::open_zip` and a preview decode of page 0
+(a full-size page in every fixture), either from the rows the opening read, as the reader shows it, or after
+`finish_listing`.
 
 Reproduce: `cargo run --release -p lt-spike-c-remote-zip --bin remote-zip -- --scratch <dir on the disk under test> --entries 10000,100000,1000000 --samples 12 --edge 1024 --grace-ms 250`.
 `cargo nextest run -p lt-spike-c-remote-zip` asserts the gate fixture's bytes and time (with small fillers, so
-the archive is not gigabytes), the cancel bound for stored and deflated members, and every blocked-mount
-outcome, using the model's virtual time and a zero grace.
+the archive is not gigabytes), bounded-window seeks on larger directories (including pixel-exact equality with
+a finished listing), the cancel bound for stored and deflated members, and every blocked-mount outcome, using
+the model's virtual time and a zero grace.
 
 ## Setup
 
-AMD Ryzen 9 9950X3D (32 threads), Linux 7.3 (zen), release build, one machine. Not a PLAN §12 reference
-machine. Each seek ran once per sampled page; PLAN asks for at least 50 repeats of short cold opens, so the
-p95 here is over 12 distinct pages, not a repeat distribution. Each first-page lane is 12 cold opens of the
-same page.
+AMD Ryzen 9 9950X3D (16 cores, 32 threads), Linux 7.3.8-zen1-1-zen (`x86_64`), `rustc 1.100.0`, release build,
+one machine. Not a PLAN §12 reference machine. Each seek ran once per sampled page; PLAN asks for at least 50
+repeats of short cold opens, so the p95 here is over 12 distinct pages, not a repeat distribution. Each
+first-page lane is 12 cold opens of the same page.
 
-The #102 numbers (every table under [Results](#results) except the local-disk lane) come from 12 runs of the
-reproduce command with `--entries 10000,100000,1000000`, fixtures on tmpfs, 1-minute load average 1.3–2.9:
-6 runs of the commit that adds the breakdown (`e804f04`; the measured build also had an unreachable
-empty-read guard in `Blocks::read`, removed since) and 6 of the same tree with the member change
-(`e44d49d`) reverted, in ABBA order. Link milliseconds replay exactly; the wall-clock share varies by a few
-milliseconds between runs (up to 100 ms for the million-name sort). Every link-time difference below is the
-same in all 12 runs, and every cold p95 shift is significant by a two-sided permutation rank-sum test
-(p = 0.002, ranges disjoint) except the million-entry file-name lane (p = 0.06), whose sort noise is larger
-than the 40 ms. The first #34 run had a load average of 28–32.
+Every current table under [Results](#results) comes from 5 cold runs of `./target/release/remote-zip --scratch target/bench-scratch --entries 10000,100000,1000000 --samples 12 --edge 1024 --grace-ms 250` on NVMe ext4
+(`/dev/nvme1n1p3`), 1-minute load average 9.5–12.3 (background compilation/rendering ran during runs 1–3 and
+resumed late in run 5; run 4 was quiet throughout); run 4 (the median run across the primary metrics) is
+tabulated and 5-run medians and ranges are noted alongside. The historical full-directory rows in the breakdown come from 12 earlier ABBA runs on the
+same machine (6 runs of `e804f04` and 6 with `e44d49d` reverted, load average 1.3–2.9). Link milliseconds replay
+identically across runs; wall-clock CPU varies by at most a couple of milliseconds on quiet bounded-window paths
+and by ~20–95 ms on the million-name whole-directory sort under background load. Against the 6 full-directory
+runs, bounded-window cold p95 at 10k, 100k and 1M entries shifts with disjoint ranges (`p = 0.0043` by a
+two-sided exact permutation Mann–Whitney U test).
 
 ## Pass criteria (from the issue and PLAN §12)
 
@@ -95,13 +101,17 @@ member is 34 round trips and a 6 MiB directory 98.
   member had been fetched, and the resubmitted job fetched it again (a review measured 2,464,415 bytes against
   1,802,565 allowed for one JPEG, and 9.9 MB against 5.4 MB for a progressive one needing both retries). On a sequential
   source the host now keeps the refused members, four at most per book and the oldest dropped first, for the jobs
-  that follow, and drops each when used. The bytes are the member's own but outside the scheduler's leases while they
-  wait, so they are leased from a process-wide range pool (`lt_source::RANGE_POOL`, 16 MiB for all books and span
-  caches together); a member the pool cannot spare is fetched again, after the book's own older members have been
-  rotated out to make room. A retry that never comes leaves its member until the book closes or later refusals push
-  it out. Beside the scheduler's 64 MiB of input credit this lets the reader hold up to 16 MiB more input-class memory
-  than PLAN §4.4's 64 MiB; charging held members to a lease needs the reader's loop (#98) and is open. The harness decodes the way the reader does: the
-  same credit functions, a 22 MiB scratch workspace and 4 MiB frame, and resubmission for each refusal.
+  that follow, and drops each when used. Held members are keyed by central-directory extraction identity
+  (local header offset, flags, method, CRC-32, sizes, raw name and local-name verification state) so both
+  indexed and window-sought decodes reuse held bytes without allowing aliased offsets to skip validation.
+  The bytes are the member's own but outside the scheduler's leases while they wait, so they are leased from a
+  process-wide range pool (`lt_source::RANGE_POOL`, 16 MiB for all books and span caches together); a member the
+  pool cannot spare is fetched again, after the book's own older members have been rotated out to make room. A
+  retry that never comes leaves its member until the book closes or later refusals push it out. Beside the
+  scheduler's 64 MiB of input credit this lets the reader hold up to 16 MiB more input-class memory than PLAN
+  §4.4's 64 MiB; charging held members to a lease needs the reader's loop (#98) and is open. The harness decodes
+  the way the reader does: the same credit functions, a 22 MiB scratch workspace and 4 MiB frame, and resubmission
+  for each refusal.
 - **A cancel is seen at every read of a member**, not only between 512 KiB output chunks. A deflated member takes
   several input reads to fill one chunk and acknowledged a cancel after 129 ms; it now stops within one read.
 - **A ZIP on a network mount takes the mount's single read slot** (`PageDecode::serial`), so a seek and the
@@ -125,8 +135,23 @@ The 512 KiB choice is the sweep below: a smaller chunk acknowledges a cancel soo
   fixed 512 KiB buffer). The first block may reach `LOCAL_EXTRA_SLACK` (1 KiB) past a member whose local
   extra field is shorter than expected, so a member that fits one read stays one read when the local extra
   field is longer than the directory's.
-- **Nothing else was overhead worth cutting.** The breakdown below puts the rest of the non-transfer time in
-  round trips the link model charges for each 1 MiB read, and 80 ms in CPU work at a million entries.
+- **A cold named seek into a large byte-ordered directory probes bounded windows instead of transferring every
+  entry.** Up to `SMALL_DIRECTORY_BYTES` (320 KiB: the 64 KiB opening window plus `EntryIter`'s 256 KiB second
+  window, covering `PLAN §12`'s 218 KiB gate archive), `lt_provider_zip::seek_by_name` scans with `EntryIter`
+  (at most one extra read) and validates every entry up front. Above 320 KiB, `seek_by_name` reuses the cached
+  opening prefix and end-record tail spans (`SpanCache`, zero extra reads when the end-record window holds at
+  least 4 KiB of the directory tail, widening backward up to 256 KiB for oversized trailing entries or long
+  archive comments) and runs a lower-bound byte-order name search over the central directory: mixed-radix
+  interpolation (base 10 across aligned ASCII digit positions, base 256 elsewhere) alternating with bisection
+  whenever a probe fails to halve the remaining span, fetching 64 KiB windows (widening to 256 KiB only when
+  a single entry exceeds 64 KiB). Window resynchronization runs in linear time over the window buffer, accepting
+  only a contiguous `PK\x01\x02` chain whose header fields, record boundaries and non-overlapping local spans
+  all hold, and checking byte order inside every window and across bounds; `SeekEntry::open_member_in_blocks`
+  cross-checks the local file header's filename inside the member's first block read at zero extra round trips.
+  Any unsorted, irregular or inconclusive directory falls back automatically to `EntryIter` scanning so `None`
+  is always exact. `lt-format-host` exposes this seam as `Book::seek_page(raw_name, duplicate)` before
+  `finish_listing`, reusing the book's `SpanCache`, revision checks, cancellation guard and credit-retry hold
+  pool.
 
 ## Results
 
@@ -134,33 +159,47 @@ The 512 KiB choice is the sweep below: a smaller chunk acknowledges a cancel soo
 
 Simulated link: 40 ms round trip, 20 MiB/s, reads of at most 1024 KiB; time is virtual, decode is wall-clock.
 
-| fixture | entries | directory KiB | member KiB | seeks | directory prefetch read KiB | member read KiB | total read KiB (max) | allowance KiB (min) | reads (open/dir/member) | cold p50 ms | cold p95 ms | prefetched p95 ms | bytes | cold p95 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| PLAN §12: stored JPEG pages | 3600 | 218 | 1030 | 12 | 346 | 1031 | 1377 | 1760 | 3/1/3 | 359 | 360 | 182 | pass | pass |
-| scaling: stored PNG pages | 10000 | 605 | 1025 | 12 | 733 | 1025 | 1759 | 2143 | 3/2/3 | 409 | 409 | 172 | pass | pass |
-| scaling: stored PNG pages | 100000 | 6055 | 1025 | 12 | 6183 | 1025 | 7208 | 7592 | 3/7/3 | 882 | 882 | 172 | pass | pass |
-| scaling: stored PNG pages | 1000000 | 60547 | 1025 | 12 | 60675 | 1025 | 61700 | 62084 | 3/60/3 | 5738 | 5739 | 172 | pass | over 1.5 s |
+| fixture | entries | directory KiB | member KiB | seeks | open + dir read KiB | member read KiB | total read KiB (max) | allowance KiB (min) | reads (open/dir/member) | directory reads (max) | preview edge px | cold p50 ms | cold p95 ms | prefetched p95 ms | bytes | cold p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| PLAN §12: stored JPEG pages | 3600 | 218 | 1030 | 12 | 346 | 1031 | 1377 | 1760 | 3/1/3 | 1 | 1024 | 359 | 360 | 182 | pass | pass |
+| scaling: stored PNG pages | 10000 | 605 | 1025 | 12 | 256 | 1025 | 1281 | 2143 | 3/1/3 | 1 | 1024 | 345 | 345 | 172 | pass | pass |
+| scaling: stored PNG pages | 100000 | 6055 | 1025 | 12 | 256 | 1025 | 1281 | 7592 | 3/1/3 | 1 | 1024 | 345 | 345 | 172 | pass | pass |
+| scaling: stored PNG pages | 1000000 | 60547 | 1025 | 12 | 256 | 1025 | 1281 | 62084 | 3/1/3 | 1 | 1024 | 345 | 345 | 172 | pass | pass |
 
-One run of the after side; the medians of the 6 runs' cold p95 are 360, 409, 882 and 5,733 ms, against 400,
-449, 921 and 5,773 ms before the member change.
+Across the 5 runs, the cold p50 medians are **359 ms** (range 359–360 ms) on `PLAN §12` and **345 ms**
+(345–345 ms in all 5 runs) at 10k, 100k and 1M entries; the cold p95 medians are **360 ms** (range 360–372 ms)
+on `PLAN §12` and **345 ms** (345–347, 345–354 and 345–345 ms) at 10k, 100k and 1M entries, against 360, 409,
+882 and 5,733 ms when waiting for the full directory (and 400, 449, 921 and 5,773 ms before the member-block
+change). Prefetched p95 medians are **183 ms** (range 182–187 ms) on `PLAN §12` and **172 ms** (172–174,
+172–181 and 172–173 ms) at 10k, 100k and 1M entries. Every sampled page decoded at **1024 px** preview edge
+(confirming full target pages rather than 1-pixel fillers) with **directory reads (max) = 1** across all 12
+distant targets in every run.
 
-Bytes: every seek stays inside the allowance, with at least 383 KiB to spare at every size. The reader spends
-about 130 KiB more than the member and the directory need: the registry's 64 KiB head probe and the end
-record's 64 KiB window, each once.
+Bytes: every seek stays well inside the allowance. On `PLAN §12` (218 KiB ≤ 320 KiB), scanning the whole
+directory spends 1,377 KiB against 1,760 KiB allowed (383 KiB headroom). Above 320 KiB, opening and locating
+the distant entry spend **256 KiB** regardless of archive size (three 64 KiB opening reads — format head probe,
+end record window, first directory window — plus one 64 KiB target directory window), bringing the
+1,000,000-entry total read from 61,700 KiB down to **1,281 KiB** against a 62,084 KiB allowance.
 
-Time: the gate fixture passes at **360 ms** cold p95 (182 ms once the directory is already fetched). The
-100,000-entry directory (6 MiB) passes at 882 ms. A **cold** distant seek into a 1,000,000-entry archive (60 MiB
-of directory) takes 5.7 s, because it waits for the whole directory; the breakdown below says where that goes.
-The *prefetched* column is the seek once the directory is in: 172–182 ms. The reader already lists the
-directory in the background after opening (`finish_listing`); keeping that prefetch ahead of a jump is what
-holds the gate at a million entries.
+Time: **every size passes the 1.5 s cold distant seek gate on the simulated reference share**, holding
+**345 ms** cold p95 from 10,000 through 1,000,000 entries (4.3× headroom under 1,500 ms). Once the full
+directory has been prefetched in the background, a distant seek costs only the three member reads plus decode:
+172–183 ms.
+
+Note on name distribution: the Spike C fixtures name entries `page-{ordinal:07}.ext` — byte-ordered and
+uniformly spaced — which is the 1-probe best case for mixed-radix interpolation. On heavily skewed byte-ordered directories (e.g. quadratic name gaps tested in `lt-provider-zip`), alternating
+bisection bounds the lookup to `2 * log2(directory / 64 KiB)` (~20 probes, ≤ 22 directory reads including end
+record and head asserted in unit tests at 1M entries).
+Archives whose central directory is not in raw byte order (including unpadded natural order such as
+`page-2.png` before `page-10.png`) fall back to `EntryIter` full scanning and still pay full-directory transfer
+(> 1.5 s at 1M entries).
 
 ### Where a cold distant seek's time goes
 
 The median cold seek of each fixture. Link phases are `reads / round-trip ms / transfer ms`, where the
 round-trip share is 40 ms per read and the transfer share the rest; CPU columns are wall-clock.
 
-Before the member change (`e804f04` with `e44d49d` reverted):
+Before the member change (`e804f04` with `e44d49d` reverted, full-directory listing):
 
 | fixture | entries | open | directory | member | round trips ms | transfer ms | open CPU ms | listing CPU ms | decode ms | total ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -169,7 +208,7 @@ Before the member change (`e804f04` with `e44d49d` reverted):
 | scaling: stored PNG pages | 100000 | 3 / 120 / 9 | 7 / 280 / 293 | 4 / 160 / 50 | 560 | 352 | 0.1 | 6.4 | 1.8 | 920 |
 | scaling: stored PNG pages | 1000000 | 3 / 120 / 9 | 60 / 2400 / 2953 | 4 / 160 / 50 | 2680 | 3013 | 0.1 | 70.2 | 2.0 | 5765 |
 
-After (`e804f04`):
+With member-block reads and full-directory listing (`e804f04`):
 
 | fixture | entries | open | directory | member | round trips ms | transfer ms | open CPU ms | listing CPU ms | decode ms | total ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -178,56 +217,62 @@ After (`e804f04`):
 | scaling: stored PNG pages | 100000 | 3 / 120 / 9 | 7 / 280 / 293 | 3 / 120 / 50 | 520 | 352 | 0.1 | 7.7 | 1.9 | 882 |
 | scaling: stored PNG pages | 1000000 | 3 / 120 / 9 | 60 / 2400 / 2953 | 3 / 120 / 50 | 2640 | 3013 | 0.1 | 82.8 | 2.2 | 5738 |
 
-The million-entry seek, before → after:
+With bounded-window directory seek via `Book::seek_page` (current, run 4):
 
-| share | before ms | after ms | what it is |
-| --- | --- | --- | --- |
-| Directory transfer | 2,953 | 2,953 | 60,547 KiB at 20 MiB/s |
-| Directory round trips | 2,400 | 2,400 | 60 reads: windows of 64 KiB (opening), 256 KiB, then 1 MiB, the most one read takes |
-| Opening | 129 | 129 | 3 reads: the registry's 64 KiB head probe, the end record's window, the directory's first window |
-| Member | 210 | 170 | 4 reads (local header, then 3 × 512 KiB) → 3 (header with the first block) |
-| CPU | 72 | 85 | listing 70 → 83 ms (the same code; it ran 69–85 ms across the runs of both sides), decode 2, opening 0.1 |
-| **Total** | **5,765** | **5,738** | the 5.8 s of #34; the median cold p95 over 6 runs is 5,773 → 5,733 ms |
+| fixture | entries | open | directory | member | round trips ms | transfer ms | open CPU ms | listing CPU ms | decode ms | total ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| PLAN §12: stored JPEG pages | 3600 | 3 / 120 / 9 | 1 / 40 / 8 | 3 / 120 / 50 | 280 | 67 | 0.1 | 0.1 | 11.5 | 359 |
+| scaling: stored PNG pages | 10000 | 3 / 120 / 9 | 1 / 40 / 3 | 3 / 120 / 50 | 280 | 63 | 0.1 | 0.1 | 1.9 | 345 |
+| scaling: stored PNG pages | 100000 | 3 / 120 / 9 | 1 / 40 / 3 | 3 / 120 / 50 | 280 | 63 | 0.1 | 0.1 | 1.9 | 345 |
+| scaling: stored PNG pages | 1000000 | 3 / 120 / 9 | 1 / 40 / 3 | 3 / 120 / 50 | 280 | 63 | 0.1 | 0.1 | 1.9 | 345 |
 
-So the 2.8 s beyond the directory's transfer was 2.68 s of round trips (67 reads at 40 ms) and about 75 ms of
-CPU. The CPU split comes from timing the same steps on the local file (7 runs, release): `ZipIndex::open`
-parses the million rows in 34 ms, the listing's filtering and order (`finish_listing`) adds 46 ms, and a
-file-name sort another 145 ms. None of it is worth a change against 5.7 s: removing all of it would save
-1.4%. The 40 ms the member change cut was the only round trip the reader spent that the bytes did not force.
+The million-entry seek across the three stages:
 
-The 60 directory round trips are the model's: it takes at most 1 MiB per read, the product's own
-`lt_source::MAX_READ_AT`, with one read in flight. A real SMB or NFS client keeps several reads in flight, so
-on a real share the directory's round trips would overlap; that is #99's measurement. Even with every round
-trip removed, the transfer alone (2.95 s for the directory) misses 1.5 s.
+| share | before ms | full dir ms | windowed ms | what changed |
+| --- | --- | --- | --- | --- |
+| Directory transfer | 2,953 | 2,953 | 3 | 60,547 KiB full directory → one 64 KiB target window at 20 MiB/s (−2,950 ms) |
+| Directory round trips | 2,400 | 2,400 | 40 | 60 directory reads → 1 window read, reusing cached opening head/tail spans (−2,360 ms) |
+| Opening | 129 | 129 | 129 | 3 reads: the registry's 64 KiB head probe, the end record's window, the directory's first window |
+| Member | 210 | 170 | 170 | 4 reads → 3 reads (local header + filename cross-check in block 0, then 2 × 512 KiB) |
+| CPU | 72 | 85 | 2 | 83 ms full-directory parse/order → 0.1 ms window resync + 1.9 ms decode |
+| **Total** | **5,765** | **5,738** | **345** | 5-run cold p95 median **345 ms** (range 345–345 ms), down from 5,733 ms |
+
+Full-directory listing spent 5.35 s moving 59.1 MiB (`60,547 KiB`) across 60 serial reads (2.95 s of transfer
+alone, already past 1.5 s even if an SMB or NFS client overlapped every round trip) plus ~80 ms parsing and
+ordering all one million rows (`ZipIndex::open` 34 ms, `finish_listing` 46 ms). Bounded-window seeking removes
+59 of the 60 directory reads, 59.07 MiB (`60,483 KiB`) of directory transfer and the full-directory parse from
+the critical path of a cold named seek, leaving 7 reads total (280 ms of round trips, 63 ms of transfer and
+2 ms of CPU).
 
 ### First page on the shaped share
 
 | fixture | entries | order | opens | reads (open/dir/member) | read KiB | round trips ms | transfer ms | CPU ms (open/listing/decode, median) | cold p50 ms | cold p95 ms | same page once listed | cold p95 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| PLAN §12: stored JPEG pages | 3600 | entry (opening prefix) | 12 | 3/0/3 | 1222 | 240 | 60 | 0.1 / 0.0 / 11.9 | 312 | 312 | yes | pass |
-| PLAN §12: stored JPEG pages | 3600 | file name (opening prefix) | 12 | 3/0/3 | 1222 | 240 | 60 | 0.1 / 0.0 / 11.7 | 311 | 312 | yes | pass |
-| PLAN §12: stored JPEG pages | 3600 | file name (whole directory) | 12 | 3/1/3 | 1376 | 280 | 67 | 0.1 / 0.8 / 11.6 | 360 | 360 | yes | pass |
-| scaling: stored PNG pages | 10000 | entry (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.1 / 0.0 / 1.8 | 301 | 301 | yes | pass |
-| scaling: stored PNG pages | 10000 | file name (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.1 / 0.0 / 1.9 | 301 | 301 | yes | pass |
-| scaling: stored PNG pages | 10000 | file name (whole directory) | 12 | 3/2/3 | 1759 | 320 | 86 | 0.1 / 2.2 / 1.8 | 410 | 410 | yes | pass |
-| scaling: stored PNG pages | 100000 | entry (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.1 / 0.0 / 1.9 | 301 | 301 | yes | pass |
+| PLAN §12: stored JPEG pages | 3600 | entry (opening prefix) | 12 | 3/0/3 | 1222 | 240 | 60 | 0.1 / 0.0 / 11.5 | 311 | 311 | yes | pass |
+| PLAN §12: stored JPEG pages | 3600 | file name (opening prefix) | 12 | 3/0/3 | 1222 | 240 | 60 | 0.1 / 0.0 / 11.5 | 311 | 312 | yes | pass |
+| PLAN §12: stored JPEG pages | 3600 | file name (whole directory) | 12 | 3/1/3 | 1376 | 280 | 67 | 0.1 / 0.8 / 11.5 | 360 | 360 | yes | pass |
+| scaling: stored PNG pages | 10000 | entry (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.1 / 0.0 / 1.9 | 301 | 301 | yes | pass |
+| scaling: stored PNG pages | 10000 | file name (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.1 / 0.0 / 1.9 | 301 | 302 | yes | pass |
+| scaling: stored PNG pages | 10000 | file name (whole directory) | 12 | 3/2/3 | 1759 | 320 | 86 | 0.1 / 2.2 / 1.9 | 410 | 410 | yes | pass |
+| scaling: stored PNG pages | 100000 | entry (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.1 / 0.0 / 1.9 | 301 | 302 | yes | pass |
 | scaling: stored PNG pages | 100000 | file name (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.1 / 0.0 / 1.9 | 301 | 301 | yes | pass |
 | scaling: stored PNG pages | 100000 | file name (whole directory) | 12 | 3/7/3 | 7208 | 520 | 352 | 0.1 / 21.9 / 2.0 | 896 | 897 | yes | pass |
 | scaling: stored PNG pages | 1000000 | entry (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.1 / 0.0 / 2.0 | 302 | 302 | yes | pass |
-| scaling: stored PNG pages | 1000000 | file name (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.1 / 0.0 / 2.0 | 302 | 302 | yes | pass |
-| scaling: stored PNG pages | 1000000 | file name (whole directory) | 12 | 3/60/3 | 61700 | 2640 | 3013 | 0.2 / 238.4 / 2.4 | 5894 | 5975 | yes | over 1.5 s |
+| scaling: stored PNG pages | 1000000 | file name (opening prefix) | 12 | 3/0/3 | 1217 | 240 | 59 | 0.2 / 0.0 / 2.0 | 302 | 302 | yes | pass |
+| scaling: stored PNG pages | 1000000 | file name (whole directory) | 12 | 3/60/3 | 61700 | 2640 | 3013 | 0.1 / 220.5 / 2.1 | 5875 | 5881 | yes | over 1.5 s |
 
-One run of the after side; across the 6 runs the median cold p95 of the entry-order first page is 302 ms at
-a million entries (342 ms before the member change), and of the whole-directory file-name lane 5,881 ms
-(5,928 before).
+Across the 5 runs, the cold p95 median of the opening-prefix first page is **312 ms** (range 311–314 ms) in
+entry order and **312 ms** (312–314 ms) in file-name order on `PLAN §12`, **301–302 ms** at 10k and 100k
+entries, and **302 ms** at 1,000,000 entries (302–302 ms in entry order, 302–304 ms in file-name prefix order);
+the whole-directory file-name comparator lane at 1,000,000 entries has a 5-run cold p95 median of **5,904 ms**
+(range 5,880–5,976 ms).
 
 **The reader already shows the first page without the directory.** `Book::open_zip` reads the end record and
 the directory's first window, keeps the first hundred rows once one of them is a page
 (`ZipIndex::open_prefix_until`), and publishes them as the book's order; `finish_listing` reads the rest later
 and keeps the page shown, whose handle is its directory ordinal. The reader (`lt-ui` `ReadState`) sorts that
 prefix as the book's settings ask, shows its first page, and only then lists the rest. A cold first page is
-therefore six reads whatever the directory's size: **302 ms at a million entries**, against 1.5 s. The 5.8 s
-of #34 is the distant seek, which lists the whole directory first by construction.
+therefore six reads whatever the directory's size: **302 ms at a million entries**, against 1.5 s.
 
 The exact semantics hold. Entry order's first page is the directory's first page row, which the prefix holds,
 and every fixture's completed listing starts on the same occurrence (*same page once listed*). Duplicate names
@@ -236,36 +281,35 @@ share it) needs only the rows before it. Two cases can change after the full lis
 #102: under the `Auto` name policy a later invalid UTF-8 name can switch every unflagged name to the legacy
 code page, which can change which rows are pages; and in file-name order the first name of the prefix need not
 be the first of the book. In both the reader keeps the page it shows and moves it to its place in the completed
-order (`a_prefix_that_misses_the_first_name_is_not_settled` measures the second). A first page that must be the
-book's first by name needs the whole directory: the *whole directory* lane, 5.9 s at a million entries.
+order (`a_prefix_that_misses_the_first_name_is_not_settled` measures the second). A first page that must be
+proven globally first by name before showing anything still requires the whole directory: the *whole directory*
+comparator lane, 5.90 s at a million entries.
 
-**A distant seek cannot stop at its page in a useful way.** In entry order the page at ordinal *k* needs only
-the directory through row *k*. On the million-entry fixture (62 bytes a row) that is 1.79 s for the nearest
-sampled page (ordinal 263,743), 4.6 s for the median one and 5.6 s for the farthest, by the link model; the
-gate holds only up to ordinal 208,000, the first fifth of the book. A remembered page also has to be resolved
-against the whole listing (an ambiguous name, `RestoreOrDefaultReset`'s last frame), which is why
-`remember::start` completes it. So the seek keeps waiting for the directory.
+**Why distant seeks jump by window instead of streaming to ordinal *k*.** Streaming `EntryIter` from entry 0 and
+stopping at ordinal *k* still transfers `k × 62` bytes on the million-entry fixture: 1.79 s for the nearest
+sampled page (ordinal 263,743), 4.6 s for the median one and 5.6 s for the farthest, holding 1.5 s only in the
+first fifth of the book (up to ordinal ~208,000). Bounded-window probing (`seek_by_name`) instead jumps
+straight to the target name's region in `[cd_offset, cd_offset + cd_size)`, paying 43 ms (one 64 KiB read) on
+uniformly named byte-ordered directories and falling back to `EntryIter` when a directory is unsorted or its
+windows cannot locate the requested occurrence.
 
 ### Cancellation on a source that returns
 
 | members | chunk KiB | member fetch ms | cancels raised | ack median ms | ack worst ms |
 | --- | --- | --- | --- | --- | --- |
-| stored | 64 | 770 | 154 | 22 | 43 |
-| stored | 128 | 450 | 90 | 23 | 45 |
-| stored | 256 | 290 | 58 | 24 | 52 |
-| stored | 512 | 210 | 42 | 29 | 64 |
-| deflated | 512 | 210 | 42 | 29 | 64 |
+| stored | 64 | 730 | 146 | 22 | 43 |
+| stored | 128 | 410 | 82 | 23 | 45 |
+| stored | 256 | 250 | 50 | 24 | 52 |
+| stored | 512 | 170 | 34 | 29 | 64 |
+| deflated | 512 | 170 | 34 | 29 | 64 |
 
 A read in flight cannot be interrupted, so a cancel is acknowledged when the current read returns: at most
 `round trip + chunk / bandwidth`. At the shipped 512 KiB chunk that bound is **65 ms** (40 ms plus 25 ms of
-transfer); the sampled worst is 64 ms, for stored and deflated members alike. The table is the #34 run; with
-the local header read in the first block, each member fetch here is one read shorter (730, 410, 250, 170
-and 170 ms) and the acknowledgement columns are unchanged. Chunks of 64 and 128 KiB bring the
-stored members' acknowledgement under 50 ms (43 and 45 ms sampled) and cost 770 and 450 ms instead of 210 ms for
-a 1 MiB page. A deflated member read the decoder's 512 KiB input buffer, a constant, when this table was
-measured; since #102 it reads the configured chunk like a stored one (pinned by
-`a_remote_member_reads_its_local_header_with_its_first_block`, not re-measured here), so a 128 KiB policy
-would hold for both methods.
+transfer); the sampled worst is 64 ms, for stored and deflated members alike (identical across all 5 runs).
+With the local header read in the first block, a 1 MiB member fetch at 512 KiB is 170 ms (three reads). Chunks
+of 64 and 128 KiB bring the acknowledgement under 50 ms (43 and 45 ms sampled) at the cost of 730 and 410 ms
+instead of 170 ms per 1 MiB page; deflated members read the same configured blocks as stored ones
+(`a_remote_member_reads_its_local_header_with_its_first_block`).
 In [#157](https://github.com/poipoi300/leafturn/issues/157), the maintainer kept the shipped 512 KiB reads
 and adopted a remote ZIP cancel budget of **within one read, ≤ 65 ms at the reference share**.
 The 128 KiB reads needed for the solid-group target of ≤ 50 ms would make a page fetch 2.4× as slow
@@ -304,11 +348,13 @@ healthy device is kept when only one subscriber's mount is quarantined.
 
 | entries | seeks | page cache before each seek | max bytes read KiB | p50 ms | p95 ms |
 | --- | --- | --- | --- | --- | --- |
-| 10000 | 12 | eviction requested (posix_fadvise DONTNEED; residency not verified) | 1951 | 7 | 20 |
+| 10000 | 12 | eviction requested (posix_fadvise DONTNEED; residency not verified) | 1537 | 4 | 10 |
 
-The same seek reads the same 1,951 KiB (a local file is not cached, so the end record and first window are read
-twice) and returns within the milliseconds in the table. The page cache was requested to be evicted, not verified;
-the point is only that the local path is not the constraint, the share profile is.
+Across the 5 runs on NVMe ext4, p50 median is **4 ms** (range 4–14 ms) and p95 median is **10 ms** (range
+6–21 ms), reading at most 1,537 KiB per seek (a local `RandomAccess` file does not keep a `SpanCache`, so
+opening plus `seek_by_name`'s head/tail/target windows and the 1,025 KiB member read 512 KiB of metadata rather
+than the entire 605 KiB directory). Page-cache eviction is requested rather than verified; the point is only
+that the local path is not the constraint, the share profile is.
 
 ## What NeeView 46.3 does here (read from source, commit `686a433`)
 
@@ -320,7 +366,8 @@ the point is only that the local path is not the constraint, the share profile i
 - `ZipArchive.OpenStreamInnerAsync` calls `ZipFile.Open(path)` per member (see
   [Spike C](c-archives.md#reference-behaviour-what-neeview-463-does-read-from-source-commit-686a433)), which
   parses the whole central directory again. On a share NeeView therefore pays directory plus member bytes for
-  every page; Leafturn pays that once for the first distant seek and the member alone afterwards.
+  every page; Leafturn pays one bounded directory window on a cold distant named jump and the member alone once
+  background listing finishes.
 - NeeView has no stuck-mount handling in the source read: a blocked read blocks its worker. The quarantine
   here is an addition, not parity; no `archive.ZipArchive` row asks for it.
 
@@ -331,27 +378,22 @@ the Windows captures of #19 (replayed under #80).
 
 | Criterion | Result |
 | --- | --- |
-| 1. Bytes ≤ member + directory + 512 KiB | **Pass** on PLAN's fixture (1,377 KiB against 1,760) and at 10k, 100k and 1M entries; ≥ 383 KiB headroom, measured through the reader's credit and retry path. |
-| 2. p95 first preview ≤ 1.5 s | **First page: pass at every size**, 302 ms at 1M entries (312 ms on PLAN's fixture), in entry order and in the reader's file-name order. **Distant seek: pass** on PLAN's fixture (360 ms) and at 10k (409 ms) and 100k (882 ms) entries; **fails cold at 1M entries** (5.7 s, of which 2.95 s is the directory's transfer and 2.40 s its round trips), passes prefetched (172 ms). A cold distant seek, or a first page that must be the first by name, into a directory whose transfer alone passes 1.5 s needs a stated budget: proposed below. Simulated link. |
-| 3. Cancel acknowledgement | At the reference share with 512 KiB reads, the approved budget is within one read and ≤ 65 ms for stored and deflated members (64 ms worst sampled). Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
+| 1. Bytes ≤ member + directory + 512 KiB | **Pass** on PLAN's fixture (1,377 KiB against 1,760) and at 10k, 100k and 1M entries (1,281 KiB read against 2,143, 7,592 and 62,084 KiB allowed), measured through `Book::seek_page` and the reader's credit and retry path. |
+| 2. p95 first preview ≤ 1.5 s | **Pass at every size for both cold first page and cold distant named seek** on the simulated reference share. **First page:** 312 ms on PLAN's fixture and 302 ms at 1M entries (opening prefix, entry and file-name order). **Distant seek:** 360 ms cold p95 median on PLAN's fixture (359 ms p50) and **345 ms** cold p50/p95 median at 10k, 100k and 1M entries (172–183 ms prefetched p95), holding the ≤ 1.5 s target at 1,000,000 entries without waiting for the 59.1 MiB (`60,547 KiB`) central directory. Only the comparator lane that demands a global file-name sort before showing page 0 (*file name, whole directory*) pays full-directory transfer (5.90 s median at 1M entries). |
+| 3. Cancel acknowledgement | At the reference share with 512 KiB reads, the approved budget (#157) is within one read and ≤ 65 ms for stored and deflated members (64 ms worst sampled). Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
 | 4. `blocked_zip_mount_keeps_foreground_work_available_elsewhere` | **Pass.** |
 
-### Proposed budget for directories larger than the gate (for sign-off on #102)
+### Cold distant-seek budget (#102)
 
-The first page of a book meets 1.5 s on the reference share whatever the directory's size. A cold distant
-seek, and a first page that must be the book's first by name, wait for the whole directory, so on the
-reference share they cost about
-
-    3 + ⌈directory ÷ 1 MiB⌉ + ⌈(page + 1 KiB) ÷ 512 KiB⌉ round trips of 40 ms
-    + (directory + page + 128 KiB) ÷ 20 MiB/s + listing CPU
-
-which is 5.7 s (distant seek) and 5.9 s (first page by name) at a million entries. Each MiB of directory
-adds about 91 ms (a 40 ms round trip and 51 ms of transfer), so the formula crosses 1.5 s near 12 MiB of
-directory, about 200,000 short-named entries (100,000 measured at 882 ms). Proposal: keep PLAN §12's 1.5 s for
-the first page at any size, and for a cold distant seek into a directory of up to 12 MiB; above that, budget a
-cold distant seek by the formula (5.7 s at a million entries), and hold the prefetched seek (172 ms) to 1.5 s.
-The roadmap moved from PLAN.md to issues, so the budget needs the maintainer's sign-off on #102; this report
-does not approve it.
+Maintainer direction on #102 keeps PLAN §12's **≤ 1.5 s p95 cold distant seek budget across all archive sizes**,
+including 1,000,000-entry archives on the 40 ms / 20 MiB/s share, rather than relaxing the target above 12 MiB of
+central directory. Bounded-window name seeking (`lt_provider_zip::seek_by_name` through `Book::seek_page`)
+meets that budget at **345 ms** cold p95 (7 reads, 256 KiB of opening + directory I/O) on byte-ordered
+directories while falling back cleanly to `EntryIter` scanning on small (≤ 320 KiB), unsorted or inconclusive
+layouts. `Book::seek_page` resolves a known `(raw_name, duplicate)` member occurrence (such as a remembered
+page resume via `PageSelector::Member`), not an arbitrary unknown ordinal before the listing finishes; wiring
+`lt-app` (`remember::start` / `book_open.rs` / `ReaderBook`) and `lt-ui` (`ReadState` / `ScheduledBook`) to
+call `Book::seek_page` ahead of `Book::finish_listing` remains open on #102.
 
 ## Not measured
 
@@ -367,23 +409,31 @@ does not approve it.
 - **Verified cold NVMe.** `drop_caches` was not available and residency was not checked.
 - **NeeView on a share:** needs the Windows captures of #19 (and the replay of #80).
 - **What the reader's quarantine does not watch.** Only the reads of a ZIP on a network mount are watched: they
-  share one serial bucket, so a read in flight is that execution's. Opening a book, finishing its listing and `page.validate()`'s `stat` calls read the
-  mount outside the decode service; a mount that is dead then holds that call until it answers, and the window
-  can still be closed or replaced. Pages of a folder on a mount decode in this process and have no read guard;
-  archives read through their own workers and have none either. A loose image on a mount is not watched either. A reload that arrives before the stall limit
-  (or after an open that failed) finds nothing quarantined to retry, so its page is refused with the notice once
-  the stuck read is quarantined, and a second reload retries. The stall limit is a choice, not a measurement: a
-  wanted page's read may wait 5 s before the mount is called blocked (a slow link must not read as a dead one),
-  against the 250 ms grace after a cancel; both are `MountPolicy` fields, with the 50 ms poll. A region tile
-  stuck on a mount is quarantined with its page, and is not announced until the reader turns to a page.
-- **Repeats.** 12 distinct pages per fixture, not 50 cold repeats; 12 cold opens per first-page lane.
-- **The local-disk lane after #102.** The local path still reads a member's header separately, so the table is
-  the #34 run's; the #102 runs used tmpfs, where eviction cannot be requested.
+  share one serial bucket, so a read in flight is that execution's. Opening a book, finishing its listing,
+  `Book::seek_page` directory reads and `page.validate()`'s `stat` calls read the mount outside the decode
+  service; a mount that is dead then holds that call until it answers, and the window can still be closed or
+  replaced. Pages of a folder on a mount decode in this process and have no read guard; archives read through
+  their own workers and have none either. A loose image on a mount is not watched either. A reload that arrives
+  before the stall limit (or after an open that failed) finds nothing quarantined to retry, so its page is
+  refused with the notice once the stuck read is quarantined, and a second reload retries. The stall limit is a
+  choice, not a measurement: a wanted page's read may wait 5 s before the mount is called blocked (a slow link
+  must not read as a dead one), against the 250 ms grace after a cancel; both are `MountPolicy` fields, with the
+  50 ms poll. A region tile stuck on a mount is quarantined with its page, and is not announced until the reader
+  turns to a page.
+- **Skewed or unsorted 1M-entry shares.** The Spike C scaling fixtures use uniformly spaced byte-ordered names
+  (`page-{ordinal:07}.ext`); skewed byte-ordered directories are covered by `lt-provider-zip` unit tests (≤ 22
+  directory reads including end record and head asserted at 1M entries), and unsorted directories fall back to
+  full scanning.
+- **Repeats.** 12 distinct pages per fixture, not 50 cold repeats; 12 cold opens per first-page lane, repeated
+  across 5 benchmark runs.
 
 ## Follow-ups
 
 Open work from this report is tracked in GitHub issues (reader mount quarantine landed in #98):
 
 - Real SMB share and Windows UNC verification: #99.
-- Cold 1M-entry remote ZIPs: the first page does not wait for the directory (302 ms); the budget for a cold
-  distant seek into a larger directory awaits sign-off on #102.
+- Cold 1M-entry remote ZIPs (#102): `lt-provider-zip` (`seek_by_name`), `lt-format-host` (`Book::seek_page`)
+  and `lt-spike-c-remote-zip` hold both cold first-page preview (302 ms) and cold distant named seeks (345 ms)
+  well within 1.5 s on the simulated reference share; wiring cold remembered-page resume in `lt-app`
+  (`remember::start`, `book_open.rs`, `ReaderBook`) and `lt-ui` (`ReadState`, `ScheduledBook`) ahead of
+  `Book::finish_listing` is the remaining reader integration step.
