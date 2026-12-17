@@ -1,24 +1,24 @@
 # Linux packaging
 
-Leafturn ships two Linux artifacts. [`packaging/linux/release.toml`](../../packaging/linux/release.toml)
-is the inventory for both. It lists the artifact names, what each holds, the file modes, the signature
-and checksum files, the licence notices, the Flatpak permissions and the formats the desktop entry
-advertises.
+[`packaging/linux/release.toml`](../../packaging/linux/release.toml) defines the two Linux packages.
+It lists the artifact names, what each holds, the file modes, the signature and checksum files, the
+licence notices, the Flatpak permissions and the formats the desktop entry advertises.
 
 | Artifact | Status | What it is |
 | --- | --- | --- |
 | Flatpak `io.github.poipoi300.Leafturn` | Primary | Sandboxed install. Files and folders come in through the document and file chooser portals. |
-| `leafturn-<version>-x86_64-linux.tar.gz` | Offered | Signed tarball laid out as an install prefix, for systems without Flatpak. |
-| AppImage | Not offered for the MVP | The Flatpak and the tarball cover every user. A third format would need its own signing and update path. |
+| `leafturn-<version>-x86_64-linux.tar.gz` | Secondary | Signed tarball laid out as an install prefix, for systems without Flatpak. |
+| AppImage | Not offered for the MVP | A third format would need its own signing and update path. |
 
 The app ID `io.github.poipoi300.Leafturn` is `lt_platform::APP_ID`. The desktop entry, the AppStream
-`<id>`, the Flatpak `id`, the Wayland `app_id` of every window and the X11 `WM_CLASS` all use it, so
-shells match windows to the launcher.
+`<id>`, the Flatpak `id`, the reader’s Wayland `app_id` and the reader’s X11 `WM_CLASS` all use it, so
+shells match reader windows to the launcher.
 
 ## What the checks hold
 
-`test:xtask::linux_release_inventory_matches_signed_reader_artifacts` (also run by
-`cargo run -p xtask -- linux-check`) fails when any of the following drift:
+`test:xtask::linux_release_inventory_matches_signed_reader_artifacts` covers the following checks.
+`cargo run --locked -p xtask -- linux-check` checks the installation metadata without building a
+tarball.
 
 - **Desktop entry.** `Exec=lt-app %U`, `TryExec`, `Icon` and `StartupWMClass` must match the app ID.
   `MimeType` must equal the inventory's formats, in order.
@@ -103,10 +103,12 @@ The tarball is deterministic: members are sorted, owners are root, every time is
 (or `--mtime`), and the gzip header carries no time or name. A release directory holds exactly four
 files: the tarball, `SHA256SUMS`, and an ASCII-armoured detached signature (`.asc`) of each.
 
+Build the binaries in `target/release` using the [locked-build recipe](#locked-build-recipe), then
+package and verify them:
+
 ```sh
-cargo build --locked --release --bin lt-app --bin lt-archive-worker
-cargo run -p xtask -- linux-package --bin-dir target/release --out dist --key <release key fingerprint>
-cargo run -p xtask -- linux-verify dist --fingerprint <release key fingerprint> --install <empty prefix>
+cargo run --locked -p xtask -- linux-package --bin-dir target/release --out dist --key <release key fingerprint>
+cargo run --locked -p xtask -- linux-verify dist --fingerprint <release key fingerprint> --install <empty prefix>
 ```
 
 A user verifies and installs it with standard tools:
@@ -135,102 +137,82 @@ distribution it promises to support. That build host is not chosen yet (see belo
 only when GnuPG's status output holds exactly one `NEWSIG`, one `GOODSIG` and one `VALIDSIG` whose
 primary-key field is that fingerprint, and no `REVKEYSIG`, `KEYREVOKED`, `EXPKEYSIG`, `KEYEXPIRED`,
 `EXPSIG`, `SIGEXPIRED`, `BADSIG`, `ERRSIG`, `NODATA` or `UNEXPECTED`. The smoke script applies the same
-rule to plain `gpg --verify`. Every `gpg` call puts `--` before file paths. The project's release key has not been created yet, so no fingerprint is
-published here. Everything below was verified with a throwaway key made for each run. That proves the
-chain from build to installed reader, not the release identity.
+rule to plain `gpg --verify`. Every `gpg` call puts `--` before file paths. The release fingerprint is pending. The tarball and Flatpak checks below used disposable test
+identities.
 
 ## Locked-build recipe
 
-The programs are built from a clean export of one commit with the toolchain in
-`rust-toolchain.toml`. The machine's own cargo configuration (sccache wrapper, mold linker,
-incremental builds) is switched off with environment variables:
+Use the [reproducible build recipe](../reproducible-builds.md) for a release build. It pins the Rust
+toolchain and dependencies, seeds `const-random`, and uses `xtask repro-env` to set path remaps and
+the commit timestamp. To compare two clean builds from different checkout paths, run:
 
 ```sh
-git archive <commit> | tar -x -C <clean source dir>
-cd <clean source dir>
-export SOURCE_DATE_EPOCH=$(git -C <repo> log -1 --format=%ct <commit>)
-export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= RUSTFLAGS= CARGO_INCREMENTAL=0
-export CONST_RANDOM_SEED=leafturn-<commit>
-export CARGO_TARGET_DIR=<fresh empty directory>
-cargo build --locked --release --bin lt-app --bin lt-archive-worker
+cargo run --locked -p xtask -- repro-check --rev <commit> --jobs 4 --work-dir <fresh directory>
 ```
 
-`CONST_RANDOM_SEED` is needed because `zed-xim`, which GPUI's X11 input method uses, enables
-`ahash`'s `compile-time-rng` feature. `const-random` then writes a fresh 64-byte seed into
-`lt-app`'s `.rodata` on every build, unless the variable fixes it. Runtime hash seeding still comes
-from the operating system. The Flatpak manifest sets the variable too.
+On 2026-12-17 UTC, two clean x86-64 Arch Linux builds of
+[`37e15422`](https://github.com/poipoi300/leafturn/commit/37e1542258f97998b78d2f52e22441ab74f1f1c3)
+with Rust 1.100.0 and GNU ld 2.47 matched byte for byte. The checkout paths were 61 and 81 characters
+long. `repro-check` and a separate `cmp` and SHA-256 comparison agreed on all three executables:
 
-### Measured reproducibility (2026-11-25)
+| Executable | Bytes | SHA-256 in both builds |
+| --- | ---: | --- |
+| `lt-app` | 55,910,080 | `ab9fd42a27c68b482c0c47f0bec5d7e74a0b732f85438b731fc6c44c4f91beff` |
+| `lt-archive-worker` | 1,053,184 | `0d157ccad011c85038811bbf3651d63ac3b0179e334f8a1009306879589b470d` |
+| `lt-media-worker` | 1,065,584 | `a0007caf7f4f0b83d3b84d1a3b2059c50ceaae472b81d0597ba0ba9eaaf48025` |
 
-All builds were clean, from commit `1e29f87f2beb414b8a2f574295a3d4abb82ebd9a`, with rustc
-1.100.0 (0ef1bc386 2026-11-09) on x86_64 Arch Linux. Each took about 60 s.
+The tarball inventory includes the first two executables. These hashes describe the measured Linux
+toolchain and target. See the recipe for the scope of the reproducibility claim.
 
-| Builds | `lt-app` SHA-256 | `lt-archive-worker` SHA-256 | Same? |
-| --- | --- | --- | --- |
-| A, same path, no seed | `aba8aecd66cd48f5533e232ed865a6c0fb52f2960c77cefca1f38c65732d2e39` | `7233e7107d631e446f315797b2b79e35087f341f339093e6ea8dca8fd96b59cc` | |
-| B, same path, no seed | `176fc5ade71f1dbd47811d28970b9976cd5ac443204d686892fd7410aaf96de7` | `7233e710…59cc` | `lt-app` differs, worker identical |
-| C, same path, seeded | `f065e5b1d010a3379505248e28de8803a12886460f6aeea316eff561841d30f0` | `7233e710…59cc` | |
-| D, same path, seeded | `f065e5b1d010a3379505248e28de8803a12886460f6aeea316eff561841d30f0` | `7233e710…59cc` | identical to C |
-| E, other source and target path, seeded | `b6576c707ccf332bc8d49e060725f9efa5e401ba117d48c3b379c93d8fc9e709` | `7233e710…59cc` | `lt-app` differs from C |
+## Test results from 2026-12-17 UTC
 
-Builds A and B differ only in two copies of the 64-byte `const-random` seed in `.rodata` and,
-following from that, `.note.gnu.build-id`. With the seed fixed, two clean builds at the same paths are
-bit-identical. A build from another directory is not: `lt-app` embeds absolute paths, including the
-build user's `~/.cargo/registry` (1,398 strings) and the target directory. Leafturn therefore does
-**not** claim reproducible builds yet. Path-independent builds (`--remap-path-prefix` or
-`trim-paths`, and a reproducibility check in release CI) are tracked in
-[#183](https://github.com/poipoi300/leafturn/issues/183). Remapping is also needed so release
-binaries do not carry the builder's home directory.
+### Signed tarball
 
-## Verified on this host (2026-11-25)
+Run [`scripts/check-linux-release.sh`](../../scripts/check-linux-release.sh) `<bin dir> <empty output
+dir>` to verify a signed tarball and launch both display paths. It uses a disposable key and clean
+install prefixes. Headless sway and the reader run with a private runtime directory and home. The
+smoke creates the same dismissal marker as **Skip for Now** in its temporary XDG data directory so
+the installed reader can open the supplied folder. It disables audio and verifies that the Xwayland
+server serves the private runtime. The separate
+[`first_run_dismissal_opens_the_book_and_is_remembered`](../../crates/lt-app/tests/x11.rs#L927) test
+starts with an empty profile, dismisses the wizard, and checks that the reader remembers the choice.
 
-[`scripts/check-linux-release.sh`](../../scripts/check-linux-release.sh) `<bin dir> <empty output
-dir>` runs everything below on the release binaries of build C. Sway runs in a private
-`XDG_RUNTIME_DIR` and `HOME` under `/dev/shm`. The reader runs under `env -i`, and each launch's
-`/proc/<pid>/environ` is checked, so nothing reached the desktop session.
+On `37e15422`, the original smoke verified and installed the signed tarball, then timed out while the
+fresh profile showed the import wizard. A second run dismissed the wizard with Escape inside the
+private compositor. Both `xtask linux-verify` and `gpg --verify` accepted the test signer,
+`sha256sum --check --strict` passed, and the clean-prefix installations from `xtask` and `tar`
+matched. The modes, notices, desktop entry, AppStream metadata and shared libraries passed their
+checks.
 
-- **Signed tarball smoke.** The script packages the binaries with a throwaway ed25519 key. It
-  verifies with `xtask linux-verify --fingerprint`, then again with plain `gpg --verify` under the
-  same strict status rule and `sha256sum --check --strict`. It installs with
-  `tar --strip-components=1` into a clean prefix and diffs that against xtask's install. All modes
-  match the inventory, the licence notices equal the repository's, `desktop-file-validate` and
-  `appstreamcli validate` pass, and `ldd` finds every library.
-- **Native Wayland: headless sway 1.12 (wlroots 0.20.2), output scale 1.5.** The installed `lt-app`
-  opens the folder in a window with `app_id` `io.github.poipoi300.Leafturn`. A second launch passes
-  the CBZ as a `file://` URI, as `%U` does. It exits 0 in 2 ms, still with one reader process, and
-  the selected window turns to `pages.cbz`. A `--new-window` launch adds a second window. GPUI
-  receives `wp_fractional_scale_v1.preferred_scale(180)` (1.5) and creates 1350×1080 buffers for its
-  900×720 logical window, so the page renders at the fractional scale instead of being upscaled.
-- **X11: Xwayland 24.1.15 on the same sway, output scale 1, `GPUI_X11_SCALE_FACTOR=1.5`.** The same
-  folder, CBZ hand-off and `--new-window` sequence passes: the second launch exits 0 in 3 ms, and the
-  windows carry `WM_CLASS` `io.github.poipoi300.Leafturn`. X11 has no per-window fractional scale,
-  and Xwayland under sway draws X clients at scale 1. The fixed-scale equivalent is
-  `GPUI_X11_SCALE_FACTOR` (or `Xft.dpi`, 144 for 1.5). With it the 900×720 window maps at 1350×1080
-  and matches the Wayland screenshot.
-- **Inventory tests.** `cargo nextest run -p xtask` passes, including the inventory test, the
-  tamper tests and the notices over the real workspace metadata.
+- **Native Wayland:** headless sway 1.12 at scale 1.5 opened the 12-page folder, handed a `file://`
+  CBZ to the running reader and opened a second window with `--new-window`. The reader reported
+  `app_id` `io.github.poipoi300.Leafturn`. GPUI received `preferred_scale(180)` and produced
+  1350 × 1080 buffers for a 900 × 720 logical window.
+- **X11:** Xwayland 24.1.15 on the same sway, with output scale 1 and `GPUI_X11_SCALE_FACTOR=1.5`,
+  passed the same folder, CBZ and second-window sequence. The reader had `WM_CLASS`
+  `io.github.poipoi300.Leafturn` and mapped a 1350 × 1080 window. `Xft.dpi` at 144 is another way
+  to set this fixed X11 scale.
 
-### Flatpak warm activation without `--share=network` (2026-12-16)
+### Flatpak
 
-Tested separately from `scripts/check-linux-release.sh` with Flatpak 1.18.6, bubblewrap 0.13.1, and
-`org.freedesktop.Platform//25.08` using the manifest's `finish-args` (`--share=ipc`,
-`--socket=wayland`, `--socket=fallback-x11`, `--device=dri`, `--socket=pulseaudio`). Two
-`flatpak run` launches of a probe calling `lt_platform::instance::claim` ran in distinct network
-and PID namespaces: the primary bound
-`/run/flatpak/app/io.github.poipoi300.Leafturn/inst-<hash>.sock` (mode `0600`, visible on the host
-under `$XDG_RUNTIME_DIR/app/io.github.poipoi300.Leafturn/`), the second launch delivered its
-arguments and exited 0, stale lock and socket files left by `flatpak kill` recovered cleanly, and
-long `$HOME` paths whose fallback config socket exceeds `sun_path` still succeeded.
+The checked-in manifest at `37e15422` built with flatpak-builder 1.4.12 and the Freedesktop SDK
+25.08 Rust extension (Rust 1.98.1). The standalone builds used the repository’s pinned Rust 1.100.0.
+Flatpak 1.18.6 verified the exported commit with a one-day test key and installed it into a
+disposable user installation. The reader ran on headless sway with native Wayland and Xwayland
+fallback. Both display paths opened a granted folder, handed off a CBZ to one running reader and
+opened a second window with `--new-window`. Xwayland mapped the reader at 1350 × 1080 with the same
+fixed 1.5 scale. The Flatpak binaries required `GLIBC_2.39` for `lt-app` and `GLIBC_2.34` for
+`lt-archive-worker` inside the runtime.
 
-## Still owed
+The GTK portal’s file and directory pickers granted a CBZ and a folder. The sandbox could read both
+through the portal and the file digests matched. The direct host paths were inaccessible. Revoking
+the picker grants and separate read-only document grants denied subsequent reads. The earlier
+[Flatpak warm activation probe](https://github.com/poipoi300/leafturn/pull/297) also covered stale
+socket recovery and long home paths without granting host network access.
 
-- **Flatpak build and install.** `flatpak-builder` is not installed on this host, so it has not
-  yet built the manifest, checked the `rust-stable` SDK extension against `rust-toolchain.toml`, or
-  exercised full `lt-app` warm activation inside a `flatpak-builder` package.
-- **Portal grants in the sandbox.** Opening a document-portal file, granting a folder through the
-  file chooser, and revoking it need a Flatpak install of the full reader with xdg-desktop-portal.
-- **GNOME (Mutter) and KDE (KWin)**, Wayland and X11 sessions, including their fractional scaling
-  and portal backends. Only wlroots (sway) was tested.
-- **A release build host** on the oldest supported glibc, and the tarball's floor measured there.
-- **The release signing key** and its published fingerprint.
-- **Flathub metadata**: screenshots in the metainfo.
+## Remaining release verification
+
+Publish the release key fingerprint and verify a production-signed artifact on a clean supported
+target. Choose the oldest supported glibc build target and measure the tarball’s compatibility floor
+there. The desktop matrix still needs physical display tests and GNOME (Mutter) and KDE (KWin)
+Wayland and X11 checks, including scaling and portal runs. The Flathub metainfo still needs screenshots.
