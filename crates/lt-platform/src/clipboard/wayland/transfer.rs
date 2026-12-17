@@ -101,25 +101,29 @@ mod tests {
         let now = Instant::now();
         let mut transfer = Transfer::start(writer.into(), Arc::clone(&data), now).unwrap();
         assert_eq!(transfer.deadline(), now + STALL);
+        // Nobody reads yet, so the first write fills the pipe whatever the
+        // scheduler does once the reader starts.
+        let mut progress = transfer.advance(now);
+        assert_eq!(
+            progress,
+            Progress::Waiting,
+            "a 1 MiB payload must overflow the pipe buffer"
+        );
         let collector = std::thread::spawn(move || {
             let mut received = Vec::new();
             reader.read_to_end(&mut received).unwrap();
             received
         });
-        let mut waits = 0;
-        while transfer.advance(Instant::now()) == Progress::Waiting {
-            waits += 1;
+        while progress == Progress::Waiting {
             let mut fds = [rustix::event::PollFd::new(
                 &transfer,
                 rustix::event::PollFlags::OUT,
             )];
             rustix::event::poll(&mut fds, None).unwrap();
+            progress = transfer.advance(Instant::now());
         }
+        assert_eq!(progress, Progress::Done);
         drop(transfer);
-        assert!(
-            waits > 0,
-            "a 1 MiB payload must overflow the pipe buffer at least once"
-        );
         assert_eq!(collector.join().unwrap(), &*data);
     }
 
