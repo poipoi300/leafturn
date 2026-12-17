@@ -72,6 +72,8 @@ fn present(session: &MediaSession, mut done: impl FnMut(&FrameLease) -> bool) {
 
 const CLIP: &str = "size=640x360 fps=30 duration=20 audio=48000x2";
 
+/// `.config/nextest.toml` runs this test alone so parallel workspace tests
+/// cannot starve the presenter loop and skew its 5% due-drop check.
 #[test]
 fn frames_arrive_in_order_and_the_audio_clock_paces_them() {
     let session = MediaSession::start(&spec(), &source(CLIP), caps(true), sink()).unwrap();
