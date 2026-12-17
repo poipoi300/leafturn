@@ -465,6 +465,17 @@ pub(crate) fn animations(seeds: &mut Seeds<'_>) {
         declaring(0x7FFF_FFFF),
     );
     seeds.rejected("apng-actl-claims-u32-max-frames", declaring(u32::MAX));
+    // Ancillary control chunks whose CRC fails are skipped by `png`: a bad
+    // `acTL` leaves a still, and a bad third `fcTL` stops the walk while
+    // keeping the two frames before it playable.
+    let mut bad_actl = fixtures::apng(4, 4, &frames[..2], 0, None);
+    let at = find(&bad_actl, b"acTL", 0);
+    bad_actl[at + 15] ^= 0xFF;
+    seeds.rejected("apng-actl-bad-crc", bad_actl);
+    let mut bad_fctl = fixtures::apng(4, 4, &frames, 0, None);
+    let at = find(&bad_fctl, b"fcTL", 2);
+    bad_fctl[at + 33] ^= 0xFF;
+    seeds.accepted("apng-third-fctl-bad-crc", bad_fctl);
     // Canvases past the working set are left to the still provider. The
     // logical screen, after `GIF89a`.
     let mut screen = fixtures::gif(4, 4, &frames[..2], Some(0));

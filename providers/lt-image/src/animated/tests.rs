@@ -300,17 +300,19 @@ fn a_separate_apng_default_image_is_not_a_frame() {
     );
 }
 
-/// Rewrites a field of the `index`th `fcTL` payload.
+/// Rewrites a field of the `index`th `fcTL` payload and updates its CRC.
 fn patch_fctl(png: &mut [u8], index: usize, at: usize, bytes: &[u8]) {
-    let start = png
+    let kind_at = png
         .windows(4)
         .enumerate()
         .filter(|(_, window)| window == b"fcTL")
         .nth(index)
         .unwrap()
-        .0
-        + 4;
+        .0;
+    let start = kind_at + 4;
     png[start + at..start + at + bytes.len()].copy_from_slice(bytes);
+    let crc = crc32fast::hash(&png[kind_at..start + 26]);
+    png[start + 26..start + 30].copy_from_slice(&crc.to_be_bytes());
 }
 
 #[test]
@@ -370,14 +372,14 @@ fn a_second_ihdr_is_refused_and_frames_decode_on_the_priced_canvas() {
 }
 
 /// A 1 by 1 APNG of `count` frames whose `acTL` declares `declared`, for
-/// the scan alone: the CRCs are not computed and the image data is not
-/// valid.
+/// the scan alone: control CRCs are valid and the image data is not.
 fn apng_of(count: u32, declared: u32) -> Vec<u8> {
     let chunk = |kind: &[u8; 4], payload: &[u8]| {
         let mut out = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
         out.extend_from_slice(kind);
         out.extend_from_slice(payload);
-        out.extend_from_slice(&[0; 4]);
+        let crc = crc32fast::hash(&out[4..]);
+        out.extend_from_slice(&crc.to_be_bytes());
         out
     };
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -467,6 +469,190 @@ fn an_actl_the_decoder_ignores_leaves_the_png_a_still() {
     }
 }
 
+/// Byte offset of the CRC for the `index`th chunk of `kind`.
+fn chunk_crc_at(png: &[u8], kind: &[u8; 4], index: usize) -> usize {
+    let mut at = 8;
+    let mut seen = 0;
+    loop {
+        let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        if &png[at + 4..at + 8] == kind {
+            if seen == index {
+                return at + 8 + len;
+            }
+            seen += 1;
+        }
+        at += 12 + len;
+    }
+}
+
+fn corrupt_chunk_crc(png: &mut [u8], kind: &[u8; 4], index: usize) {
+    let at = chunk_crc_at(png, kind, index);
+    png[at + 3] ^= 0xFF;
+}
+
+#[test]
+fn an_actl_with_a_bad_crc_counts_as_absent() {
+    let frames = disposal_frames();
+    let apng = fixtures::apng(4, 2, &frames, 0, None);
+    let mut bad = apng.clone();
+    corrupt_chunk_crc(&mut bad, b"acTL", 0);
+    // `png 0.18.1` skips the bad-CRC ancillary `acTL` and sees a still.
+    let reader = png::Decoder::new(std::io::Cursor::new(&bad))
+        .read_info()
+        .unwrap();
+    assert!(reader.info().animation_control().is_none());
+    assert!(matches!(open(bad), Err(ProviderError::Unsupported)));
+
+    // A bad-CRC `acTL` before a valid one still animates, as does a bad-CRC
+    // `acTL` after a valid one before `IDAT`.
+    let at = apng
+        .windows(4)
+        .position(|window| window == b"acTL")
+        .unwrap()
+        - 4;
+    let mut bad_actl = apng[at..at + 20].to_vec();
+    bad_actl[19] ^= 0xFF;
+    for (label, file) in [
+        (
+            "bad acTL before valid acTL",
+            [&apng[..at], &bad_actl, &apng[at..]].concat(),
+        ),
+        (
+            "valid acTL before bad acTL",
+            [&apng[..at + 20], &bad_actl, &apng[at + 20..]].concat(),
+        ),
+    ] {
+        let mut session = open(file).unwrap_or_else(|err| panic!("{label}: {err:?}"));
+        assert_eq!(session.describe().unwrap().frames.len(), frames.len());
+        plays_as_expected(&mut *session, 4, 2, &frames);
+    }
+
+    // A bad-CRC `acTL`, then the default frame's `fcTL`, then a valid `acTL`
+    // before `IDAT`, also animates in `png 0.18.1`.
+    let idat = apng
+        .windows(4)
+        .position(|window| window == b"IDAT")
+        .unwrap()
+        - 4;
+    let valid_actl = &apng[at..at + 20];
+    let reordered = [
+        &apng[..at],
+        &bad_actl,
+        &apng[at + 20..idat],
+        valid_actl,
+        &apng[idat..],
+    ]
+    .concat();
+    let mut session = open(reordered).unwrap();
+    assert_eq!(session.describe().unwrap().frames.len(), frames.len());
+    plays_as_expected(&mut *session, 4, 2, &frames);
+}
+
+#[test]
+fn an_fctl_with_a_bad_crc_stops_the_walk_and_keeps_earlier_frames_whole() {
+    let frames = disposal_frames();
+    let apng = fixtures::apng(4, 2, &frames, 0, None);
+
+    // Establish what `png 0.18.1` does on `fdAT` after a skipped bad-CRC
+    // `fcTL`: frame 0 and frame 1 decode cleanly, then frame 2's `fdAT`
+    // fails with `UnexpectedRestartOfDataChunkSequence`.
+    let mut bad_third = apng.clone();
+    corrupt_chunk_crc(&mut bad_third, b"fcTL", 2);
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&bad_third))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    assert!(reader.next_frame(&mut buf).is_ok(), "frame 0 decodes");
+    assert!(reader.next_frame(&mut buf).is_ok(), "frame 1 decodes");
+    let err = reader.next_frame(&mut buf).unwrap_err();
+    assert!(
+        err.to_string().contains("Unexpected restart"),
+        "unexpected png error on fdAT after bad-CRC fcTL: {err}"
+    );
+
+    // Scan stops at the bad-CRC third `fcTL` and keeps the two frames before it.
+    let mut session = open(bad_third).unwrap();
+    assert_eq!(session.describe().unwrap().frames.len(), 2);
+    plays_as_expected(&mut *session, 4, 2, &frames[..2]);
+
+    // Same for a separate default image: the two frames before the third
+    // `fcTL` stay playable.
+    let mut sep_bad_third = fixtures::apng(4, 2, &frames, 0, Some(RED));
+    corrupt_chunk_crc(&mut sep_bad_third, b"fcTL", 2);
+    let mut session = open(sep_bad_third).unwrap();
+    assert_eq!(session.describe().unwrap().frames.len(), 2);
+    plays_as_expected(&mut *session, 4, 2, &frames[..2]);
+
+    // A bad-CRC `fcTL` on frame 0 or frame 1 leaves fewer than two frames,
+    // so the file opens as a still.
+    for index in [0, 1] {
+        let mut bad = apng.clone();
+        corrupt_chunk_crc(&mut bad, b"fcTL", index);
+        assert!(
+            matches!(open(bad), Err(ProviderError::Unsupported)),
+            "bad fcTL {index} must open as a still"
+        );
+    }
+
+    // Even if a bit flip in the third `fcTL` also corrupts `dispose_op`, the
+    // bad CRC takes precedence so the two whole frames before it still play.
+    let mut bad_payload = apng.clone();
+    let fctl2 = bad_payload
+        .windows(4)
+        .enumerate()
+        .filter(|(_, window)| window == b"fcTL")
+        .nth(2)
+        .unwrap()
+        .0
+        + 4;
+    bad_payload[fctl2 + 24] = 7;
+    let mut session = open(bad_payload).unwrap();
+    assert_eq!(session.describe().unwrap().frames.len(), 2);
+    plays_as_expected(&mut *session, 4, 2, &frames[..2]);
+
+    // A valid `fcTL` with no `fdAT`, followed by a bad-CRC `fcTL`, must not
+    // keep the data-less frame.
+    let mut without_fdat2 = apng.clone();
+    let fdat2_start = without_fdat2
+        .windows(4)
+        .enumerate()
+        .filter(|(_, window)| window == b"fdAT")
+        .nth(1)
+        .unwrap()
+        .0
+        - 4;
+    let fdat2_len = u32::from_be_bytes(
+        without_fdat2[fdat2_start..fdat2_start + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    without_fdat2.drain(fdat2_start..fdat2_start + 12 + fdat2_len);
+    corrupt_chunk_crc(&mut without_fdat2, b"fcTL", 3);
+    let mut session = open(without_fdat2).unwrap();
+    assert_eq!(session.describe().unwrap().frames.len(), 2);
+    plays_as_expected(&mut *session, 4, 2, &frames[..2]);
+
+    // An `eXIf` chunk after the last kept frame's data and before the bad-CRC
+    // `fcTL` is never read by the decoder and must not inflate the working set.
+    let mut plain_two = apng.clone();
+    corrupt_chunk_crc(&mut plain_two, b"fcTL", 2);
+    let base_ws = working_set(plain_two.clone());
+    let with_exif = png_with(&plain_two, b"fcTL", 2, b"eXIf", 1 << 20);
+    assert_eq!(working_set(with_exif), base_ws);
+}
+
+#[test]
+fn a_truncated_fctl_crc_keeps_earlier_frames_whole() {
+    let frames = disposal_frames();
+    let mut file = fixtures::apng(4, 2, &frames, 0, None);
+    let crc_at = chunk_crc_at(&file, b"fcTL", 2);
+    file.truncate(crc_at + 3);
+
+    let mut session = open(file).unwrap();
+    assert_eq!(session.describe().unwrap().frames.len(), 2);
+    plays_as_expected(&mut *session, 4, 2, &frames[..2]);
+}
+
 #[test]
 fn apngs_past_the_frame_cap_open_as_stills() {
     let cap = u32::try_from(MAX_FRAMES).unwrap();
@@ -492,13 +678,9 @@ fn apngs_past_the_frame_cap_open_as_stills() {
         .position(|window| window == b"acTL")
         .unwrap()
         - 4;
-    let second = [
-        &[0, 0, 0, 8][..],
-        b"acTL",
-        &[0, 0, 0, 2, 0, 0, 0, 0],
-        &[0; 4],
-    ]
-    .concat();
+    let mut second = [&[0, 0, 0, 8][..], b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]].concat();
+    let crc = crc32fast::hash(&second[4..]);
+    second.extend_from_slice(&crc.to_be_bytes());
     let doubled = [&file[..actl + 20], &second, &file[actl + 20..]].concat();
     assert_eq!(frames(doubled), Err(ProviderError::Unsupported));
 }
