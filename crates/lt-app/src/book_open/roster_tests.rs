@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 use lt_catalog::journal::JournalConfig;
 use lt_command::{Background, BookState, CommandId, Stretch, WindowState};
 use lt_core::book_setting::{PageMode, PageSortMode, ReadOrder};
@@ -23,6 +23,7 @@ use lt_ui::reader::ReaderView;
 use super::ReaderLaunch;
 use crate::{
     adjacent::{ActiveBooks, Status},
+    reader_window::ReaderWindow,
     remember::Library,
 };
 
@@ -172,7 +173,7 @@ enum Answer {
 
 struct Session {
     app: TestAppContext,
-    reader: WindowHandle<ReaderView>,
+    reader: ReaderWindow,
     library: Library,
     /// The commands run so far, in order.
     ran: Vec<CommandId>,
