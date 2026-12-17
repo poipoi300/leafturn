@@ -5757,6 +5757,7 @@ dependencies = [
  "lt-platform",
  "lt-raster",
  "lt-sched",
+ "lt-script",
  "lt-settings",
  "lt-theme",
  "notify",

@@ -347,6 +347,8 @@ impl ReaderView {
         self.loupe.exit();
         self.pinch.reset();
         self.stop_slideshow_for_close();
+        #[cfg(any(target_os = "linux", test))]
+        self.detach_scripts();
         self.clear_overlap_cue();
         self.release_strip_pages(window, cx);
         self.transforms.compositor.clear(window);
