@@ -12,7 +12,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use lt_core::page_order::{PageGeneration, PageHandle, PageListing, PageOrder};
+use lt_core::locator::{
+    OccurrenceLocator, PageEvidence, PageLocator, PageSelector, Resolution, RootLocator,
+};
+use lt_core::page_order::{OutlineItem, PageGeneration, PageHandle, PageListing, PageOrder};
 use lt_format_api::{
     ByteSource, DecodeRequest, DecodeTarget, Description, FormatProvider, Frame, FrameBuf, Limit,
     MAX_OUTLINE_PAGE, MediaClass, OutlineEntry, OutputContract, PageGeometry, PageView,
@@ -434,19 +437,144 @@ pub fn register_pdf_worker(
 /// A PDF, or another paged document, as a book.
 pub struct DocumentBook {
     document: Document,
+    meta: DocumentMetadata,
+}
+
+/// Immutable page-table, outline, and locator metadata for an open [`DocumentBook`].
+#[derive(Clone, Debug)]
+pub struct DocumentMetadata {
+    root: RootLocator,
     generation: PageGeneration,
     order: PageOrder,
     bookmarks: Vec<Bookmark>,
+    outline: Arc<[OutlineItem]>,
     provider: String,
+}
+
+impl DocumentMetadata {
+    /// The file root and observed filesystem stamp.
+    #[must_use]
+    pub const fn root(&self) -> &RootLocator {
+        &self.root
+    }
+
+    /// The provider that opened the book.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// The pages in reading order.
+    #[must_use]
+    pub const fn order(&self) -> &PageOrder {
+        &self.order
+    }
+
+    /// Number of pages in the document.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.order.len()
+    }
+
+    /// The immutable page list with its labels and outline.
+    #[must_use]
+    pub fn listing(&self) -> DocumentListing {
+        DocumentListing {
+            order: self.order.clone(),
+            generation: self.generation,
+            outline: Arc::clone(&self.outline),
+        }
+    }
+
+    /// The bookmarks, parents before their children.
+    #[must_use]
+    pub fn bookmarks(&self) -> &[Bookmark] {
+        &self.bookmarks
+    }
+
+    /// The page a handle names, if it belongs to this book.
+    #[must_use]
+    pub fn page_index(&self, handle: PageHandle) -> Option<u32> {
+        self.generation
+            .slot(handle)
+            .and_then(|slot| u32::try_from(slot).ok())
+    }
+
+    /// The entry label at an ordinal in the current order.
+    #[must_use]
+    pub fn name(&self, index: usize) -> Option<String> {
+        self.label(self.order.request(index)?.handle())
+    }
+
+    /// The entry label of a live handle from this book.
+    #[must_use]
+    pub fn label(&self, handle: PageHandle) -> Option<String> {
+        Some(page_name(self.page_index(handle)?))
+    }
+
+    /// The durable locator for a live page handle.
+    #[must_use]
+    pub fn locator(&self, handle: PageHandle) -> Option<PageLocator> {
+        let index = self.page_index(handle)?;
+        Some(PageLocator {
+            root: self.root.clone(),
+            occurrence: occurrence_for(index),
+        })
+    }
+
+    /// Reconciles a saved locator against this document's pages.
+    #[must_use]
+    pub fn resolve(&self, locator: &PageLocator) -> Resolution<PageHandle> {
+        let matched = match &locator.occurrence.selector {
+            PageSelector::Member {
+                raw_name,
+                duplicate: 0,
+            } => parse_page_name(raw_name).filter(|&index| (index as usize) < self.order.len()),
+            _ => None,
+        };
+        if let Some(index) = matched {
+            let occ = occurrence_for(index);
+            locator.resolve(
+                &self.root,
+                std::iter::once((self.generation.handle(index), &occ)),
+            )
+        } else {
+            locator.resolve(
+                &self.root,
+                std::iter::empty::<(PageHandle, &OccurrenceLocator)>(),
+            )
+        }
+    }
+}
+
+fn occurrence_for(index: u32) -> OccurrenceLocator {
+    OccurrenceLocator {
+        selector: PageSelector::Member {
+            raw_name: Arc::from(page_name(index).into_bytes()),
+            duplicate: 0,
+        },
+        evidence: PageEvidence::Member {
+            size: None,
+            digest: None,
+        },
+    }
+}
+
+fn parse_page_name(raw: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let stem = text.strip_suffix(".png")?;
+    let one_based = stem.parse::<u64>().ok()?;
+    let index = u32::try_from(one_based.checked_sub(1)?).ok()?;
+    (page_name(index) == text).then_some(index)
 }
 
 impl std::fmt::Debug for DocumentBook {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("DocumentBook")
-            .field("provider", &self.provider)
-            .field("pages", &self.order.len())
-            .field("bookmarks", &self.bookmarks.len())
+            .field("provider", &self.meta.provider)
+            .field("pages", &self.meta.order.len())
+            .field("bookmarks", &self.meta.bookmarks.len())
             .finish_non_exhaustive()
     }
 }
@@ -465,6 +593,10 @@ impl DocumentBook {
     ) -> Result<Self, BookError> {
         let path = path.canonicalize()?;
         let file = Arc::new(FileSource::open(&path)?);
+        let root = RootLocator {
+            path: path.clone(),
+            stamp: file.stamp(),
+        };
         let name = path.file_name().and_then(std::ffi::OsStr::to_str);
         let (candidate, session) =
             documents.open(name, || Box::new(SharedFile(Arc::clone(&file))))?;
@@ -475,7 +607,7 @@ impl DocumentBook {
         let generation = PageGeneration::fresh();
         let order = PageOrder::new(generation, (0..document.page_count()).collect());
         // A damaged outline must not keep the book from opening.
-        let bookmarks = document
+        let bookmarks: Vec<Bookmark> = document
             .outline()
             .unwrap_or_default()
             .into_iter()
@@ -485,48 +617,97 @@ impl DocumentBook {
                 page: entry.page.map(|page| generation.handle(page)),
             })
             .collect();
+        let outline: Arc<[OutlineItem]> = bookmarks
+            .iter()
+            .map(|bookmark| OutlineItem {
+                title: bookmark.title.clone(),
+                depth: bookmark.depth,
+                page: bookmark.page,
+            })
+            .collect();
         Ok(Self {
             document,
-            generation,
-            order,
-            bookmarks,
-            provider: candidate.id,
+            meta: DocumentMetadata {
+                root,
+                generation,
+                order,
+                bookmarks,
+                outline,
+                provider: candidate.id,
+            },
         })
+    }
+
+    /// Splits the open book into its mutable [`Document`] and immutable [`DocumentMetadata`].
+    #[must_use]
+    pub fn split(self) -> (Document, DocumentMetadata) {
+        (self.document, self.meta)
+    }
+
+    /// The file root and observed filesystem stamp.
+    #[must_use]
+    pub const fn root(&self) -> &RootLocator {
+        self.meta.root()
     }
 
     /// The provider that opened the book.
     #[must_use]
     pub fn provider(&self) -> &str {
-        &self.provider
+        self.meta.provider()
     }
 
     /// The pages in reading order.
     #[must_use]
     pub const fn order(&self) -> &PageOrder {
-        &self.order
+        self.meta.order()
     }
 
-    /// The immutable page list with its labels.
+    /// Number of pages in the document.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.meta.count()
+    }
+
+    /// The immutable page list with its labels and outline.
     #[must_use]
     pub fn listing(&self) -> DocumentListing {
-        DocumentListing {
-            order: self.order.clone(),
-            generation: self.generation,
-        }
+        self.meta.listing()
     }
 
     /// The bookmarks, parents before their children.
     #[must_use]
     pub fn bookmarks(&self) -> &[Bookmark] {
-        &self.bookmarks
+        self.meta.bookmarks()
     }
 
     /// The page a handle names, if it belongs to this book.
     #[must_use]
     pub fn page_index(&self, handle: PageHandle) -> Option<u32> {
-        self.generation
-            .slot(handle)
-            .and_then(|slot| u32::try_from(slot).ok())
+        self.meta.page_index(handle)
+    }
+
+    /// The entry label at an ordinal in the current order.
+    #[must_use]
+    pub fn name(&self, index: usize) -> Option<String> {
+        self.meta.name(index)
+    }
+
+    /// The entry label of a live handle from this book.
+    #[must_use]
+    pub fn label(&self, handle: PageHandle) -> Option<String> {
+        self.meta.label(handle)
+    }
+
+    /// The durable locator for a live page handle.
+    #[must_use]
+    pub fn locator(&self, handle: PageHandle) -> Option<PageLocator> {
+        self.meta.locator(handle)
+    }
+
+    /// Reconciles a saved locator against this document's pages.
+    #[must_use]
+    pub fn resolve(&self, locator: &PageLocator) -> Resolution<PageHandle> {
+        self.meta.resolve(locator)
     }
 
     /// The document, for geometry and rendering.
@@ -541,11 +722,12 @@ pub fn page_name(index: u32) -> String {
     format!("{:03}.png", u64::from(index) + 1)
 }
 
-/// The labels of a document's pages.
+/// The labels and outline of a document's pages.
 #[derive(Clone, Debug)]
 pub struct DocumentListing {
     order: PageOrder,
     generation: PageGeneration,
+    outline: Arc<[OutlineItem]>,
 }
 
 impl PageListing for DocumentListing {
@@ -556,6 +738,10 @@ impl PageListing for DocumentListing {
     fn label(&self, handle: PageHandle) -> Option<Cow<'_, str>> {
         let slot = self.generation.slot(handle)?;
         Some(Cow::Owned(page_name(u32::try_from(slot).ok()?)))
+    }
+
+    fn outline(&self) -> &[OutlineItem] {
+        &self.outline
     }
 }
 

@@ -41,7 +41,7 @@ fn help_prints_the_invocation_and_controls() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(
         help.contains(
-            "lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7|file.tar|file.cbt|file.lha|file.lzh>..."
+            "lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7|file.tar|file.cbt|file.lha|file.lzh|file.pdf>..."
         )
     );
     for flag in [
@@ -75,8 +75,8 @@ fn help_prints_the_invocation_and_controls() {
 fn missing_extra_and_unsupported_arguments_exit_with_usage() {
     for args in [
         &[][..],
-        &["a.cbz", "book.pdf"],
-        &["book.pdf"],
+        &["a.cbz", "book.txt"],
+        &["book.txt"],
         &["--no-zip", "book.cbz"],
         &["--zip-extension", "book", "book.zip"],
         &["--recursive"],
@@ -112,15 +112,15 @@ fn invalid_native_settings_fail_before_opening_a_window() {
 #[test]
 fn a_name_that_starts_with_a_dash_is_a_book_after_the_separator() {
     // Without `--` it is an option, which clap refuses.
-    let output = run(&["-x.pdf"]);
+    let output = run(&["-x.txt"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
     // After it, it is a path, and a path that is not a book is named.
-    let output = run(&["--", "-x.pdf"]);
+    let output = run(&["--", "-x.txt"]);
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("-x.pdf") && stderr.contains("Usage:"),
+        stderr.contains("-x.txt") && stderr.contains("Usage:"),
         "{stderr}"
     );
 }
@@ -148,15 +148,15 @@ fn an_address_that_is_not_a_local_file_is_refused_with_its_reason() {
 
 #[test]
 fn new_window_takes_on_or_off_and_nothing_else() {
-    let output = run(&["--new-window=sometimes", "book.pdf"]);
+    let output = run(&["--new-window=sometimes", "book.txt"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("possible values"));
     // Valid spellings reach the book check, which refuses this one.
     for flag in ["--new-window", "-n", "--new-window=on", "--new-window=off"] {
-        let output = run(&[flag, "book.pdf"]);
+        let output = run(&[flag, "book.txt"]);
         assert_eq!(output.status.code(), Some(2), "{flag}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("book.pdf"),
+            String::from_utf8_lossy(&output.stderr).contains("book.txt"),
             "{flag}"
         );
     }
