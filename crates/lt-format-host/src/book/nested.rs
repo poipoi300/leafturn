@@ -24,9 +24,11 @@ use lt_format_api::{
     ReadError, Session,
 };
 use lt_provider_zip::{Method, NameEncoding, NamePolicy, ZipError, ZipIndex, ZipProvider};
+#[cfg(unix)]
+use lt_source::SpooledFile;
 use lt_source::{
     AncestryBudget, BudgetSource, ByteSource as LocalByteSource, FolderSnapshot, SeekClass, Spool,
-    SpoolError, SpooledFile, Window, extract_budget_limit,
+    SpoolError, Window, extract_budget_limit,
 };
 use regex::RegexSet;
 
@@ -245,6 +247,7 @@ pub(super) fn open_folder(
                 Arc::new(LocalFileRef(Arc::clone(&file_source)));
             let result = expander.open_archive_source(
                 source_dyn,
+                #[cfg(unix)]
                 BackingFd::File(Arc::clone(&file_source)),
                 &rel_display,
                 1,
@@ -339,6 +342,7 @@ pub(super) fn open_archive_file(
     let source_dyn: Arc<dyn LocalByteSource> = Arc::new(LocalFileRef(Arc::clone(&source)));
     expander.open_archive_source(
         source_dyn,
+        #[cfg(unix)]
         BackingFd::File(Arc::clone(&source)),
         &name,
         0,
@@ -518,6 +522,7 @@ pub(super) fn open_provider_listed(
     Ok((nested, expander.pages))
 }
 
+#[cfg(unix)]
 #[derive(Clone)]
 enum BackingFd {
     None,
@@ -552,7 +557,7 @@ impl Expander<'_> {
     fn open_archive_source(
         &mut self,
         source: Arc<dyn LocalByteSource>,
-        backing_fd: BackingFd,
+        #[cfg(unix)] backing_fd: BackingFd,
         name_hint: &str,
         depth: u32,
         from_spool: bool,
@@ -575,6 +580,7 @@ impl Expander<'_> {
             || {
                 Box::new(BudgetApiSource {
                     inner: Arc::clone(&source_for_open),
+                    #[cfg(unix)]
                     backing_fd: backing_fd.clone(),
                     budget: Arc::clone(&budget),
                     budget_hit: Arc::clone(&hit_for_open),
@@ -700,18 +706,20 @@ impl Expander<'_> {
                 let location = index
                     .locate_member(&meta_source, entry.ordinal)
                     .map_err(from_zip_error)?;
-                let (child_source, child_fd, child_from_spool) = match location.method {
+                #[cfg(unix)]
+                let child_fd;
+                let (child_source, child_from_spool) = match location.method {
                     Method::Stored => {
                         let window = Window::new(
                             Arc::clone(&source),
                             location.data_offset,
                             location.compressed_size,
                         )?;
-                        (
-                            Arc::new(window) as Arc<dyn LocalByteSource>,
-                            BackingFd::None,
-                            from_spool,
-                        )
+                        #[cfg(unix)]
+                        {
+                            child_fd = BackingFd::None;
+                        }
+                        (Arc::new(window) as Arc<dyn LocalByteSource>, from_spool)
                     }
                     Method::Deflate => {
                         let comp_source = BudgetSource::new(
@@ -726,11 +734,11 @@ impl Expander<'_> {
                             .spool
                             .spool_reader(&mut reader, &self.budget)
                             .map_err(map_spool_zip_error)?;
-                        (
-                            Arc::new(spooled.clone()) as Arc<dyn LocalByteSource>,
-                            BackingFd::Spooled(spooled),
-                            true,
-                        )
+                        #[cfg(unix)]
+                        {
+                            child_fd = BackingFd::Spooled(spooled.clone());
+                        }
+                        (Arc::new(spooled) as Arc<dyn LocalByteSource>, true)
                     }
                 };
                 let mut child_steps = container_steps.clone();
@@ -742,6 +750,7 @@ impl Expander<'_> {
                 child_decode.push(DecodeMember::ZipSlot(entry.ordinal as u64));
                 match self.open_archive_source(
                     child_source,
+                    #[cfg(unix)]
                     child_fd,
                     &member_label,
                     depth + 1,
@@ -990,7 +999,9 @@ impl Expander<'_> {
                 let spooled = self
                     .spool
                     .spool_reader(&mut bytes.as_slice(), &self.budget)?;
-                let child_source: Arc<dyn LocalByteSource> = Arc::new(spooled.clone());
+                #[cfg(unix)]
+                let child_fd = BackingFd::Spooled(spooled.clone());
+                let child_source: Arc<dyn LocalByteSource> = Arc::new(spooled);
                 let mut child_steps = container_steps.clone();
                 child_steps.push(ContainerStep::Member {
                     raw_name: Arc::clone(&raw_name),
@@ -1006,7 +1017,8 @@ impl Expander<'_> {
                 });
                 match self.open_archive_source(
                     child_source,
-                    BackingFd::Spooled(spooled),
+                    #[cfg(unix)]
+                    child_fd,
                     &name,
                     depth + 1,
                     true,
@@ -1199,6 +1211,7 @@ impl LocalByteSource for ZipPromotionSource {
 /// [`BudgetLimit`] when exhausted.
 struct BudgetApiSource {
     inner: Arc<dyn LocalByteSource>,
+    #[cfg(unix)]
     backing_fd: BackingFd,
     budget: Arc<AncestryBudget>,
     budget_hit: Arc<Mutex<Option<BudgetLimit>>>,
