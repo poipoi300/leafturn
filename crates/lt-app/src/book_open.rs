@@ -55,6 +55,8 @@ mod reading_mvp_tests;
 mod rebind_tests;
 #[cfg(test)]
 mod remote_resume_tests;
+#[cfg(test)]
+mod roster_tests;
 pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
