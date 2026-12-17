@@ -12,7 +12,7 @@ use lt_sched::{still::Limits, thumbnail::ThumbnailBudget};
 use lt_ui::reader::{DecodeCredit, DecodeFailure, Quality, ThumbnailSource as _};
 
 use super::{BookThumbnails, Reserved, open_cache};
-use crate::{MIB, OpenOptions, open, still_version, stills};
+use crate::{MIB, OpenOptions, StillProviders, open, still_version, stills};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -45,7 +45,7 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
     let source = BookThumbnails {
         reader: book.page_reader(),
         policy,
-        svg_enabled: true,
+        providers: StillProviders::builtin(true),
         provider: still_version(&StillPolicy::default()),
         cache: Some(Arc::clone(&cache)),
     };
@@ -176,7 +176,7 @@ fn disabling_svg_also_disables_its_cached_thumbnail() {
         reader: book.page_reader(),
         provider: still_version(&policy),
         policy,
-        svg_enabled: true,
+        providers: StillProviders::builtin(true),
         cache: open_cache(&temp.path().join("cache"), Limits::default()),
     };
     let page = book.order().request(0).unwrap().handle();
@@ -194,7 +194,7 @@ fn disabling_svg_also_disables_its_cached_thumbnail() {
     (admitted.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
     assert_eq!(source.cache.as_ref().unwrap().stats().unwrap().entries, 1);
     let disabled = BookThumbnails {
-        svg_enabled: false,
+        providers: StillProviders::builtin(false),
         ..source
     };
     assert!(matches!(run(&disabled, page), Err(DecodeFailure::Page(_))));

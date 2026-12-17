@@ -265,6 +265,39 @@ pub struct Review {
     pub grant: Grant,
 }
 
+impl Review {
+    /// A short code for exactly this review: its provider ID, payload hash
+    /// and grant. A tool that shows a review in one step and applies it in
+    /// another asks for the code back, so the user accepts what was shown
+    /// even if the plugin's files changed in between.
+    #[must_use]
+    pub fn code(&self) -> String {
+        let media: Vec<_> = self
+            .grant
+            .media()
+            .iter()
+            .map(|class| super::capability::media_name(*class))
+            .collect();
+        let capabilities: Vec<_> = self
+            .grant
+            .capabilities()
+            .iter()
+            .map(|capability| capability.name())
+            .collect();
+        let text = format!(
+            "leafturn-plugin-review-v1\n{}\n{}\n{}\n{}\n{}",
+            self.id,
+            self.hash,
+            media.join(","),
+            capabilities.join(","),
+            self.grant.memory_mib()
+        );
+        let mut code = PayloadHash::of(text.as_bytes()).to_string();
+        code.truncate(32);
+        code
+    }
+}
+
 /// A provider "Open with" may choose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenWithChoice {
@@ -595,6 +628,25 @@ impl PluginManager {
     #[must_use]
     pub fn approval(&self, id: &str) -> Option<&Approval> {
         self.state.approvals.get(id)
+    }
+
+    /// Every recorded approval by provider ID, including those whose plugin
+    /// is no longer found.
+    pub fn approvals(&self) -> impl Iterator<Item = (&str, &Approval)> {
+        self.state
+            .approvals
+            .iter()
+            .map(|(id, approval)| (id.as_str(), approval))
+    }
+
+    /// What the payload that runs for `id` may do: its grant while it is
+    /// enabled, or the approved grant while an update waits. `None` when
+    /// nothing runs for it.
+    #[must_use]
+    pub fn active_grant(&self, id: &str) -> Option<Grant> {
+        self.status(id)
+            .and_then(|status| self.active(status))
+            .map(|active| active.grant)
     }
 
     /// Active plugins below `signed`, which a banner keeps on screen, each

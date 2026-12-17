@@ -1619,3 +1619,44 @@ fn shadowed_and_conflicting_directories_stay_visible() {
     );
     assert_eq!(manager.scan().conflicts.len(), 1);
 }
+
+#[test]
+fn a_review_code_names_exactly_one_hash_and_grant() {
+    let review = Review {
+        id: "org.example.a".into(),
+        hash: PayloadHash::of(b"a"),
+        grant: Grant::new([MediaClass::Still], [Capability::Clock], 256),
+    };
+    let code = review.code();
+    assert_eq!(code.len(), 32);
+    assert!(code.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(review.clone().code(), code, "stable");
+    for other in [
+        Review {
+            id: "org.example.b".into(),
+            ..review.clone()
+        },
+        Review {
+            hash: PayloadHash::of(b"b"),
+            ..review.clone()
+        },
+        Review {
+            grant: Grant::new([MediaClass::Still], [], 256),
+            ..review.clone()
+        },
+        Review {
+            grant: Grant::new(
+                [MediaClass::Still, MediaClass::Archive],
+                [Capability::Clock],
+                256,
+            ),
+            ..review.clone()
+        },
+        Review {
+            grant: Grant::new([MediaClass::Still], [Capability::Clock], 512),
+            ..review.clone()
+        },
+    ] {
+        assert_ne!(other.code(), code, "{other:?}");
+    }
+}

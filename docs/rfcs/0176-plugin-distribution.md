@@ -216,9 +216,11 @@ unsigned and the banner names it.
 A signature by a key Leafturn does not trust, whatever its form, leaves the
 plugin at its unsigned level and says so. A signature by a trusted key that
 does not verify or is legacy (not prehashed), an unreadable signature file,
-or a trusted signature over a manifest without `sha256` blocks the plugin. Until the Wasm worker can confine itself (#174),
-user-wasm components run in process like signed ones; Spike D measured every
-runaway case survived there.
+or a trusted signature over a manifest without `sha256` blocks the plugin.
+Wasm components, user-wasm or signed, run in the reader's process within
+their memory grant; Spike D measured every runaway case survived there. The
+confined Linux Wasm worker (#174) is not yet the executor for plugins
+(#332).
 
 ## Review and updates
 
@@ -322,8 +324,8 @@ A field that does not belong to the type fails. The host renders each
 setting, checks every edit against its type and bounds, and stores values in
 `plugins.toml`. A stored value the schema no longer accepts is ignored and
 reported, and the default applies. Handing values to a running provider
-needs an `lt:format` addition, tracked with the pre-freeze WIT updates in
-#174.
+needs an `lt:format` addition, which the frozen `lt:format@1` lacks
+(#335).
 
 ## "Open with"
 
@@ -410,14 +412,75 @@ apply to a third party: identity, pure probes, deterministic decodes that
 match pinned frame hashes, and typed failures on truncated and empty input
 that leave the provider working.
 
+## The reader
+
+A reader launch with a profile searches each `--plugin-dir`, then
+`plugins/` in the profile's data directory (beside the program in portable
+mode, where no user directory is searched), then the system directory. The
+store is `plugin-store/` in the data directory and `plugins.toml` sits beside
+`settings.toml`. A launch without a profile, whose `--settings` and
+`--library` name files of their own, finds and runs no plugin.
+
+A launch only reads the plugin directories, so that the books named on its
+command line may be a plugin's type. It starts plugins only once it is the
+program that will run and holds the profile lock: a launch that hands its
+books to a running program, or is refused, runs no plugin. A launch given
+`--plugin-dir` never hands off, since the running program would open its
+books without those plugins: it takes the profile lock first, so it is
+refused while another reader holds the profile, and otherwise becomes the
+program that later launches hand their books to.
+
+Each active plugin whose grant is still images alone starts once, and every
+registry the reader builds shares that instance, after the built-in
+providers; the reader starts no other plugin (#333). On an equal score a
+first-party provider outranks a plugin, including the SVG, scene and video
+page providers that run as workers on Linux, so a plugin takes a page from
+them only by scoring strictly higher or by an "Open with" choice.
+A registry keeps each provider's identity beside it, so asking what a registry handles never waits
+for a plugin call in progress, and a plugin that panics is not called again.
+Because the instance is shared, a trap or deadline that restarts a Wasm
+plugin ends the open session of every page it serves, not only the one that
+failed. Decoded pages are cached under the started plugins' IDs and payload
+hashes, so a page is not reused from another set of plugins. While an
+unsigned plugin runs, each reader window shows a banner under its toolbar
+naming each one's name, ID and level; the ID is always shown because the
+name is the plugin's own text. Wherever a front end shows text from a
+plugin's files, its folder name or its own answers, such as an error or the
+ID it reports, control, bidirectional and invisible formatting characters
+are written as `\u{…}` escapes. If `plugins.toml` does not load, the reader
+reports it, starts no plugin and leaves the file as it is. A plugin that fails to start is reported and
+skipped. Native workers run on 64-bit x86 and Arm Linux, confined before
+exec; elsewhere they are blocked (#175).
+
+`lt-app plugins (--profile DIR | --native | --portable) [--plugin-dir DIR]...`
+manages plugins without the reader:
+
+- `list` prints each plugin's ID, version, level and whether it runs, and
+  each approval whose plugin is no longer found;
+- `show ID` prints what the plugin manager window shows: ID, version, level,
+  signature, payload kind and size, SHA-256, license, folder and root, the
+  request, for an update what changed since approval, and the problems that
+  block it. Unless the plugin already runs as shown, it ends with a review
+  code: 32 hexadecimal digits of the SHA-256 of the ID, payload hash and
+  grant;
+- `enable ID --review CODE` enables the plugin, or accepts its update, only
+  if the code matches the plugin as it is now, so a plugin that changed after
+  `show` is refused;
+- `disable ID` turns it off and keeps its approval, and `forget ID` drops it.
+
+The changing commands take the profile lock, so they never write
+`plugins.toml` while a reader runs, and take effect from the reader's next
+start. The plugin manager window, "Open with" pins, other media classes and
+changes without a restart are #333.
+
 ## Not in this RFC
 
-- Wiring the manager into `lt-app`: the `--plugin-dir` option, startup
-  discovery, and sharing loaded providers across the registries a reader
-  builds.
-- Enabling native workers by default after confinement is available on the
-  other supported platforms (#175).
-- An HTTPS index source and download staging.
-- Delivering setting values to providers (#174).
-- Confined Wasm workers (#174) and native workers on macOS and Windows
-  (#175).
+- The plugin manager window in the reader, applying "Open with" pins, plugins
+  for other media classes and stopping a revoked plugin without a restart
+  (#333).
+- Confined Wasm workers for plugins (#332), and native workers on macOS and
+  Windows (#175).
+- An HTTPS index source and download staging (#334).
+- Delivering setting values to providers (#335).
+- The per-page cost of probing every enabled plugin, and thumbnail keys
+  without the provider set (#336).

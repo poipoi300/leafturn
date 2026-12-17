@@ -290,7 +290,7 @@ fn a_new_plugin_is_off_and_its_page_shows_the_exact_payload_and_request() {
     let tree = app.tree(window);
     assert_eq!(
         tree.names(Role::Status),
-        ["Unsigned plugins are running: Netpbm images (Unsigned Wasm)"]
+        ["Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm)"]
     );
     assert_eq!(
         tree.names(Role::Button),
@@ -350,7 +350,7 @@ fn an_update_waits_with_what_it_adds_while_the_approved_version_runs() {
     );
     let update = PayloadHash::of(b"payload two");
     assert_eq!(
-        pending_lines(&pending),
+        pending.pending_lines(),
         [
             format!("New payload: SHA-256 {update}, replacing the approved {approved}"),
             "Memory from 256 to 512 MiB".to_owned(),
@@ -959,17 +959,17 @@ fn an_update_whose_approved_payload_is_gone_runs_nothing() {
         plugin: Some(detail),
     };
     assert_eq!(
-        activation_label(&status.activation),
+        status.activation.label(),
         "Update waiting for review; nothing runs"
     );
     assert_eq!(
-        pending_lines(&status),
+        status.pending_lines(),
         [
             "Approved as Unsigned native; the update is Signed",
             "The approved version is gone or cannot run here, so nothing runs until you accept the update"
         ]
     );
-    let facts = facts(&status);
+    let facts = status.facts();
     assert!(facts.contains(&("Signature", "Signed by Example Co".into())));
     assert!(facts.contains(&("Payload", "native worker, 3 bytes".into())));
     assert!(
@@ -977,6 +977,6 @@ fn an_update_whose_approved_payload_is_gone_runs_nothing() {
             .iter()
             .any(|(label, _)| *label == "Authors" || *label == "Homepage")
     );
-    assert_eq!(activation_label(&Activation::Blocked), "Blocked");
+    assert_eq!(Activation::Blocked.label(), "Blocked");
     assert_eq!(Typed::of(&SettingKind::Bool), None);
 }

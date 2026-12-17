@@ -27,7 +27,7 @@ use super::{ReaderLaunch, ReaderWindow};
 use crate::{
     adjacent::{ActiveBooks, ReloadPage, Status},
     routing::{Step, Target, plan},
-    stills_with_svg,
+    stills_with,
 };
 
 /// What an empty window says.
@@ -336,10 +336,7 @@ impl ReaderLaunch {
                 let launch = self.edited(cx);
                 let picture = !active.is_dir()
                     && is_page(
-                        &stills_with_svg(
-                            launch.still.clone(),
-                            launch.settings.image_svg.is_enabled,
-                        ),
+                        &stills_with(launch.still.clone(), &launch.still_providers()),
                         &active,
                     );
                 if id == CommandId::ParentBook && picture {

@@ -1,7 +1,8 @@
 //! Provider registration, probing and deterministic selection (PLAN §6.2).
 //!
-//! Candidates order by user pin, probe score, user priority, built-in before
-//! plugin, then provider ID, so the choice is stable across machines and
+//! Candidates order by user pin, probe score, user priority, first-party
+//! before a shared plugin, built-in before any other executor, then provider
+//! ID, so the choice is stable across machines and
 //! registration orders. Priority is a user setting, never provider-declared:
 //! a plugin overtakes a built-in only by scoring strictly higher or by an
 //! explicit user choice.
@@ -11,7 +12,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use lt_format_api::{
-    ByteSource, FormatProvider, MAX_PROBE_HEAD, MediaClass, ProbeResult, ProviderError, Session,
+    ByteSource, FormatProvider, MAX_PROBE_HEAD, MediaClass, ProbeResult, ProviderError,
+    ProviderInfo, Session,
 };
 use lt_provider_zip::{NamePolicy, ZipProvider};
 
@@ -36,6 +38,57 @@ pub struct Registration {
     pub executor: Executor,
     /// User priority; higher wins after score.
     pub priority: i32,
+}
+
+/// A registered provider: its identity, read once and kept beside the lock
+/// its calls take, so asking what it handles never waits for a call.
+#[derive(Clone)]
+struct Entry {
+    info: ProviderInfo,
+    registration: Arc<Mutex<Registration>>,
+    /// A plugin, which a first-party provider outranks on a tie however
+    /// either runs.
+    plugin: bool,
+}
+
+impl Entry {
+    fn new(registration: Registration, plugin: bool) -> Self {
+        Self {
+            info: registration.provider.info().clone(),
+            registration: Arc::new(Mutex::new(registration)),
+            plugin,
+        }
+    }
+}
+
+/// One plugin instance that several registries share: each calls the
+/// same instance, one call at a time. On a tie it ranks after every
+/// provider registered with [`Registry::register`], including the
+/// first-party ones that run as workers.
+#[derive(Clone)]
+pub struct SharedProvider(Entry);
+
+impl SharedProvider {
+    /// Shares `registration`.
+    #[must_use]
+    pub fn new(registration: Registration) -> Self {
+        Self(Entry::new(registration, true))
+    }
+
+    /// The provider's identity, as it reported it when shared.
+    #[must_use]
+    pub fn info(&self) -> &ProviderInfo {
+        &self.0.info
+    }
+}
+
+impl std::fmt::Debug for SharedProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("SharedProvider")
+            .field(&self.0.info.id)
+            .finish()
+    }
 }
 
 /// Which "Open with" choice ranks a candidate, strongest last.
@@ -63,6 +116,8 @@ pub struct Candidate {
     pub priority: i32,
     /// How it runs.
     pub executor: Executor,
+    /// Whether it is a shared plugin rather than a first-party provider.
+    pub plugin: bool,
 }
 
 impl Candidate {
@@ -71,6 +126,7 @@ impl Candidate {
             Reverse(self.pinned),
             Reverse(self.probe.score),
             Reverse(self.priority),
+            self.plugin,
             self.executor != Executor::Builtin,
             self.id.as_str(),
         )
@@ -83,6 +139,10 @@ pub enum RegistryError {
     /// Two providers claim one ID; neither is chosen silently.
     #[error("provider {0} is already registered")]
     Duplicate(String),
+    /// A shared provider panicked during an earlier call, so its state
+    /// cannot be trusted and no registry takes it again.
+    #[error("provider {0} stopped after it panicked")]
+    Poisoned(String),
 }
 
 /// Why no provider opened a source.
@@ -115,7 +175,7 @@ pub(crate) enum OpenAttempt<E> {
 pub struct Registry {
     /// Extension, source size and presentation settings for still images.
     pub still_policy: crate::still::StillPolicy,
-    entries: BTreeMap<String, Arc<Mutex<Registration>>>,
+    entries: BTreeMap<String, Entry>,
     pins: BTreeMap<String, String>,
     book_pin: Option<String>,
     probe_failures: Vec<(String, ProviderError)>,
@@ -162,15 +222,8 @@ impl Registry {
             entries: self
                 .entries
                 .iter()
-                .filter_map(|(id, entry)| {
-                    let registration = entry.lock().expect("provider lock");
-                    registration
-                        .provider
-                        .info()
-                        .media
-                        .contains(&MediaClass::Archive)
-                        .then(|| (id.clone(), Arc::clone(entry)))
-                })
+                .filter(|(_, entry)| entry.info.media.contains(&MediaClass::Archive))
+                .map(|(id, entry)| (id.clone(), entry.clone()))
                 .collect(),
             still_policy: self.still_policy.clone(),
             pins: self.pins.clone(),
@@ -186,8 +239,7 @@ impl Registry {
     pub(crate) fn archive_extensions(&self) -> Vec<String> {
         let mut extensions = Vec::new();
         for entry in self.entries.values() {
-            let registration = entry.lock().expect("provider lock");
-            let info = registration.provider.info();
+            let info = &entry.info;
             if info.media.contains(&MediaClass::Archive) {
                 extensions.extend(info.extensions.iter().cloned());
             }
@@ -201,11 +253,31 @@ impl Registry {
     ///
     /// [`RegistryError::Duplicate`] when the ID is taken.
     pub fn register(&mut self, registration: Registration) -> Result<(), RegistryError> {
-        let id = registration.provider.info().id.clone();
+        let entry = Entry::new(registration, false);
+        let id = entry.info.id.clone();
         if self.entries.contains_key(&id) {
             return Err(RegistryError::Duplicate(id));
         }
-        self.entries.insert(id, Arc::new(Mutex::new(registration)));
+        self.entries.insert(id, entry);
+        Ok(())
+    }
+
+    /// Adds a provider that other registries share. Adding it never waits
+    /// for a call in progress.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Duplicate`] when the ID is taken, and
+    /// [`RegistryError::Poisoned`] when a call into it panicked.
+    pub fn register_shared(&mut self, provider: &SharedProvider) -> Result<(), RegistryError> {
+        let id = &provider.0.info.id;
+        if provider.0.registration.is_poisoned() {
+            return Err(RegistryError::Poisoned(id.clone()));
+        }
+        if self.entries.contains_key(id) {
+            return Err(RegistryError::Duplicate(id.clone()));
+        }
+        self.entries.insert(id.clone(), provider.0.clone());
         Ok(())
     }
 
@@ -229,11 +301,11 @@ impl Registry {
         self.book_pin = id.map(str::to_owned);
     }
 
-    /// The registered provider with `id`.
+    /// The registered provider with `id`, unless a call into it panicked.
     pub fn provider_mut(&mut self, id: &str) -> Option<MutexGuard<'_, Registration>> {
         self.entries
             .get(id)
-            .map(|entry| entry.lock().expect("provider lock"))
+            .and_then(|entry| entry.registration.lock().ok())
     }
 
     /// Probe failures since the last call, for "Open with" diagnostics.
@@ -249,8 +321,7 @@ impl Registry {
         }
         let added = media == MediaClass::Still && self.still_policy.added(extension);
         self.entries.values().any(|entry| {
-            let registration = entry.lock().expect("provider lock");
-            let info = registration.provider.info();
+            let info = &entry.info;
             info.media.contains(&media)
                 && (added
                     || info
@@ -271,7 +342,13 @@ impl Registry {
         let extension_pin = extension.and_then(|ext| self.pins.get(&ext.to_ascii_lowercase()));
         let mut candidates = Vec::new();
         for (id, entry) in &self.entries {
-            let mut registration = entry.lock().expect("provider lock");
+            // A provider that panicked in a call, here or through another
+            // registry sharing it, is not called again.
+            let Ok(mut registration) = entry.registration.lock() else {
+                self.probe_failures
+                    .push((id.clone(), ProviderError::WorkerGone));
+                continue;
+            };
             match registration.provider.probe(head, name_hint) {
                 // An excluded image extension excludes its animations too.
                 Ok(probe)
@@ -294,6 +371,7 @@ impl Registry {
                         },
                         priority: registration.priority,
                         executor: registration.executor,
+                        plugin: entry.plugin,
                     })
                 }
                 Ok(_) => {}
@@ -338,9 +416,14 @@ impl Registry {
         head.truncate(read);
         let mut last = OpenFailure::NoCandidate;
         for candidate in self.candidates(&head, name_hint) {
-            let mut registration = self
-                .provider_mut(&candidate.id)
-                .expect("candidates come from entries");
+            // It panicked in another thread since it was probed.
+            let Some(mut registration) = self.provider_mut(&candidate.id) else {
+                last = OpenFailure::Provider {
+                    id: candidate.id,
+                    error: ProviderError::WorkerGone,
+                };
+                continue;
+            };
             match open(&candidate, &head, &mut *registration.provider, source()) {
                 Ok(session) => return Ok((candidate, session)),
                 Err(OpenAttempt::Provider(ProviderError::Unsupported)) => {
@@ -456,6 +539,67 @@ mod tests {
     }
 
     #[test]
+    fn registries_share_one_instance_and_refuse_a_taken_or_poisoned_one() {
+        let shared = SharedProvider::new(fake("org.example.a", 40, Executor::Wasm, 0));
+        assert_eq!(shared.info().id, "org.example.a");
+        assert_eq!(format!("{shared:?}"), "SharedProvider(\"org.example.a\")");
+        let mut first = Registry::default();
+        let mut second = Registry::default();
+        first.register_shared(&shared).unwrap();
+        second.register_shared(&shared).unwrap();
+        assert_eq!(order(&mut first, None), ["org.example.a"]);
+        // A change made through one registry is the other's instance too.
+        first.provider_mut("org.example.a").unwrap().priority = 7;
+        assert_eq!(second.candidates(&[0; 4], None)[0].priority, 7);
+        assert_eq!(
+            first.register_shared(&shared),
+            Err(RegistryError::Duplicate("org.example.a".into()))
+        );
+        let mut taken = Registry::default();
+        taken
+            .register(fake("org.example.a", 1, Executor::Builtin, 0))
+            .unwrap();
+        assert_eq!(
+            taken.register_shared(&shared),
+            Err(RegistryError::Duplicate("org.example.a".into()))
+        );
+
+        // A call in progress holds the instance. Adding it to another
+        // registry and asking what it handles do not take that lock, or this
+        // thread, which holds it, would wait for itself forever.
+        let busy = shared.0.registration.lock().unwrap();
+        let mut third = Registry::default();
+        third.register_shared(&shared).unwrap();
+        assert!(!third.supports_extension(MediaClass::Still, "png"));
+        assert!(third.archive_extensions().is_empty());
+        assert_eq!(third.archive_snapshot().entries.len(), 0);
+        drop(busy);
+
+        let panicked = shared.clone();
+        std::thread::spawn(move || {
+            let _held = panicked.0.registration.lock().unwrap();
+            panic!("a provider call panicked");
+        })
+        .join()
+        .unwrap_err();
+        let error = Registry::default().register_shared(&shared).unwrap_err();
+        assert_eq!(error, RegistryError::Poisoned("org.example.a".into()));
+        assert_eq!(
+            error.to_string(),
+            "provider org.example.a stopped after it panicked"
+        );
+        // Registries that already hold it stop calling it.
+        assert!(first.provider_mut("org.example.a").is_none());
+        assert!(first.candidates(&[0; 4], None).is_empty());
+        assert_eq!(
+            first.take_probe_failures(),
+            [("org.example.a".to_owned(), ProviderError::WorkerGone)]
+        );
+        let opened = first.open(None, || Box::new(MemorySource(vec![0; 4].into())));
+        assert_eq!(opened.err(), Some(OpenFailure::NoCandidate));
+    }
+
+    #[test]
     fn selection_is_independent_of_registration_order() {
         let specs = [
             ("b.plugin", 50, Executor::Wasm, 0),
@@ -481,6 +625,43 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(order(&mut registry, None), expected);
+        }
+    }
+
+    #[test]
+    fn first_party_workers_keep_a_tie_against_plugins_and_lose_to_a_higher_score() {
+        // The SVG, scene and video page providers run as workers on Linux.
+        for first_party in [
+            "org.leafturn.image.svg",
+            "org.leafturn.scene",
+            "org.leafturn.media.ffmpeg",
+        ] {
+            let mut registry = Registry::default();
+            registry
+                .register(fake(first_party, 100, Executor::Worker, 0))
+                .unwrap();
+            // Both sort first by ID, and one even claims the built-in executor.
+            for (plugin, executor) in [
+                ("com.example.pages", Executor::Wasm),
+                ("com.example.builtin", Executor::Builtin),
+            ] {
+                registry
+                    .register_shared(&SharedProvider::new(fake(plugin, 100, executor, 0)))
+                    .unwrap();
+            }
+            assert_eq!(
+                order(&mut registry, None),
+                [first_party, "com.example.builtin", "com.example.pages"]
+            );
+            registry
+                .register_shared(&SharedProvider::new(fake(
+                    "com.example.better",
+                    101,
+                    Executor::Wasm,
+                    0,
+                )))
+                .unwrap();
+            assert_eq!(order(&mut registry, None)[0], "com.example.better");
         }
     }
 

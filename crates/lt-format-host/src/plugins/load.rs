@@ -20,8 +20,9 @@ use super::capability::{Grant, media_name};
 use super::manager::{Activation, PluginManager};
 use super::manifest::PluginKind;
 use super::store::{Store, StoreError};
+use super::trust::TrustLevel;
 use crate::CallDeadlines;
-use crate::registry::{Executor, Registration, Registry};
+use crate::registry::{Executor, Registration, Registry, SharedProvider};
 #[cfg(feature = "wasm")]
 use crate::wasm::{GuestLimits, WasmConfig, WasmRuntime};
 
@@ -66,6 +67,88 @@ pub enum PluginError {
     /// The registry refused it.
     #[error("{0}")]
     Registry(String),
+}
+
+/// One plugin started for the whole application. Every registry the
+/// application builds shares this instance, so the payload is read from the
+/// store, re-hashed and started once, not once per page.
+#[derive(Clone, Debug)]
+pub struct StartedPlugin {
+    /// Display name, from its manifest.
+    pub name: String,
+    /// The payload that runs.
+    pub hash: PayloadHash,
+    /// The trust level of the payload that runs.
+    pub trust: TrustLevel,
+    /// The started provider, which reports the manifest's ID and extensions.
+    pub provider: SharedProvider,
+}
+
+impl StartedPlugin {
+    /// Provider ID.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.provider.info().id
+    }
+}
+
+/// The plugins an application started, in provider ID order.
+#[derive(Clone, Debug, Default)]
+pub struct RunningPlugins(Vec<StartedPlugin>);
+
+impl RunningPlugins {
+    /// The started plugins.
+    #[must_use]
+    pub fn plugins(&self) -> &[StartedPlugin] {
+        &self.0
+    }
+
+    /// Whether nothing started.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Adds every started plugin to `registry`, after its built-in
+    /// providers, returning those it refused and why. One whose ID a
+    /// built-in already holds, or that panicked, is left out.
+    pub fn register_into(&self, registry: &mut Registry) -> Vec<(String, PluginError)> {
+        self.0
+            .iter()
+            .filter_map(|started| {
+                registry
+                    .register_shared(&started.provider)
+                    .err()
+                    .map(|error| {
+                        (
+                            started.id().to_owned(),
+                            PluginError::Registry(error.to_string()),
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    /// `id@sha256` for each started plugin, joined with `;`: what decodes
+    /// cached under one set of plugins must not be reused under another.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        self.0
+            .iter()
+            .map(|started| format!("{}@{}", started.id(), started.hash))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    /// What the persistent banner says while unsigned plugins run.
+    #[must_use]
+    pub fn banner(&self) -> Option<String> {
+        super::present::banner(
+            self.0
+                .iter()
+                .map(|started| (started.name.as_str(), started.id(), started.trust)),
+        )
+    }
 }
 
 /// A started plugin held to its grant.
@@ -359,6 +442,40 @@ impl PluginManager {
         })
     }
 
+    /// Starts once, for every registry the application builds, each active
+    /// plugin whose running grant `serves` accepts, returning those that
+    /// failed and why. A plugin `serves` refuses is not started at all.
+    #[must_use]
+    pub fn start_active(
+        &self,
+        loader: &Loader,
+        serves: impl Fn(&Grant) -> bool,
+    ) -> (RunningPlugins, Vec<(String, PluginError)>) {
+        let mut running = Vec::new();
+        let mut failures = Vec::new();
+        for status in self.statuses() {
+            if status.plugin.is_none() {
+                continue;
+            }
+            let Some(active) = self.active(status) else {
+                continue;
+            };
+            if !serves(&active.grant) {
+                continue;
+            }
+            match self.load(&status.id, loader) {
+                Ok(registration) => running.push(StartedPlugin {
+                    name: status.name.clone(),
+                    hash: active.hash,
+                    trust: active.trust,
+                    provider: SharedProvider::new(registration),
+                }),
+                Err(error) => failures.push((status.id.clone(), error)),
+            }
+        }
+        (RunningPlugins(running), failures)
+    }
+
     /// Starts every active plugin into `registry`, returning those that
     /// failed and why.
     pub fn register_active(
@@ -366,20 +483,9 @@ impl PluginManager {
         registry: &mut Registry,
         loader: &Loader,
     ) -> Vec<(String, PluginError)> {
-        self.statuses()
-            .iter()
-            .filter(|status| status.plugin.is_some() && status.is_active())
-            .filter_map(|status| {
-                self.load(&status.id, loader)
-                    .and_then(|registration| {
-                        registry
-                            .register(registration)
-                            .map_err(|error| PluginError::Registry(error.to_string()))
-                    })
-                    .err()
-                    .map(|error| (status.id.clone(), error))
-            })
-            .collect()
+        let (running, mut failures) = self.start_active(loader, |_| true);
+        failures.extend(running.register_into(registry));
+        failures
     }
 }
 
