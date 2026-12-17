@@ -32,13 +32,13 @@ lt-sched = { path = "../lt-sched", version = "0.1.0" }
 # Verifies minisign signatures of plugin manifests and the plugin index; it
 # has no dependencies of its own.
 minisign-verify = "0.3.0"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.11.1"
 tempfile = { version = "3.27.0", optional = true }
 thiserror = "2.0.21"
 toml = "1.1.2"
-wasmtime = { version = "50.0.2", optional = true, default-features = false, features = ["anyhow", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
+wasmtime = { version = "50.0.4", optional = true, default-features = false, features = ["anyhow", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
@@ -60,7 +60,7 @@ lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
 tempfile = "3.27.0"
-wasmtime = { version = "50.0.2", default-features = false, features = ["wat"] }
+wasmtime = { version = "50.0.4", default-features = false, features = ["wat"] }
 
 [lints]
 workspace = true
