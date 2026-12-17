@@ -133,15 +133,21 @@ only while it has focus.
 `app.quick-open` opens a switcher over four sources, in this order: recent
 books (newest first), bookmarks, playlists, and the pages of the open book.
 
-The reader does not read the library. Recent books come from `HistoryHost`,
-which the history panel already uses. Bookmarks and playlists come from a new
-`QuickOpenHost` the application installs: `items` lists them and `open` opens
-one once the reader has finished updating. Each item has a collection, the
-library's key, a name, a detail line, and why it cannot be opened, if it
-cannot. Pages come from the page listing, and are named `Page N` when the book
-has none. The application wires `QuickOpenHost` once bookmarks and playlists
-have a library to list, which is
-[#165](https://github.com/poipoi300/leafturn/issues/165)'s.
+The application installs `QuickOpenHost` when it opens the profile library.
+The host flushes the history journal and takes a background snapshot on a
+read-only connection to that library. It lists bookmark placements in tree
+order and entries in playlist order. The playlist name is part of an entry's
+detail, so a query can find entries by playlist as well as by name. Each
+placement and entry keeps its catalog key, including repeated entries for
+the same page. Current pages come from the page listing, and are named
+`Page N` when the book has none. They remain searchable during the snapshot.
+
+Selecting a book prepares it and checks its opening preview using the
+reader's normal opening rules. A playlist page mark opens the confirmed book
+at the occurrence its locator identifies in the current page order. Targets without a confirmed
+place remain in the results with a refusal. The prepared book replaces the
+reader only while the originating selection is current. Escape discards an
+unfinished selection.
 
 **Ranking.** An entry matches when the query's letters occur in its name in
 order, ignoring case, spaces and punctuation, or when each word does. An exact

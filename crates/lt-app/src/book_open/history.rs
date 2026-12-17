@@ -51,7 +51,7 @@ impl HistoryHost for RecentBooks {
 
 /// How the panel shows a book the library remembers. A book with a
 /// confirmed path is missing when nothing is there now.
-fn row(remembered: Remembered) -> RecentBook {
+pub(super) fn row(remembered: Remembered) -> RecentBook {
     let Remembered {
         entry,
         book,
@@ -91,7 +91,7 @@ fn row(remembered: Remembered) -> RecentBook {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(super) fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -100,7 +100,7 @@ fn file_name(path: &Path) -> String {
 
 /// The last component of a NeeView location, which may use either
 /// separator and end in one, or the whole spelling when it has none.
-fn legacy_name(spelling: &str) -> String {
+pub(super) fn legacy_name(spelling: &str) -> String {
     spelling
         .trim_end_matches(['\\', '/'])
         .rsplit(['\\', '/'])

@@ -16,6 +16,7 @@ use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, 
 use lt_command::InputSettings;
 use lt_command::{CommandId, DisabledReason, ToggleMode};
 use lt_core::book_setting::PageSortMode;
+use lt_core::locator::{PageLocator, Resolution};
 use lt_format_host::{
     adjacent::{AdjacentBooks, AdjacentError, AdjacentLimits},
     book::{FolderOptions, is_page},
@@ -33,8 +34,8 @@ use lt_settings::{
     native::{LoadError, LoadOutcome, NativeSettings, SettingsFile},
 };
 use lt_ui::reader::{
-    BaseScaleChanged, PathsDropped, ReaderOptions, ReaderView, SpreadShiftChanged, StartPage,
-    ThemeSource,
+    BaseScaleChanged, OpeningPreview, PathsDropped, ReaderOptions, ReaderView, SpreadShiftChanged,
+    StartPage, ThemeSource,
     settings::{SettingEdited, SettingsModel},
 };
 
@@ -46,6 +47,7 @@ mod history;
 mod palette;
 #[cfg(test)]
 mod quarantine_tests;
+mod quick_open;
 #[cfg(test)]
 mod rebind_tests;
 #[cfg(test)]
@@ -126,6 +128,15 @@ pub(crate) struct Loaded {
     start: Option<StartPage>,
     /// Provisional remembered ZIP page waiting for `finish_listing`.
     pending: Option<Box<remember::PendingResume>>,
+}
+
+/// A book ready for the scheduler, before it belongs to a window.
+struct Prepared {
+    count: NonZeroUsize,
+    root: PathBuf,
+    folder: Option<PathBuf>,
+    reader: ReaderBook,
+    preview: Option<OpeningPreview>,
 }
 
 impl ReaderLaunch {
@@ -261,6 +272,7 @@ impl ReaderLaunch {
         lt_ui::reader::install_command_host(palette::PaletteCommands(self.clone()), cx);
         if self.library.is_some() {
             lt_ui::reader::install_history_host(history::RecentBooks(self.clone()), cx);
+            lt_ui::reader::install_quick_open_host(quick_open::LibraryItems(self.clone()), cx);
         }
     }
 
@@ -405,8 +417,18 @@ impl ReaderLaunch {
     /// or an empty window. The outgoing book is saved and keeps its settings
     /// and view, so a book that fails to open leaves a window that works.
     fn replace_with(
+        self,
+        opening: Opening,
+        handle: WindowHandle<ReaderView>,
+        cx: &mut impl AppContext,
+    ) -> gpui_kit::Result<()> {
+        self.replace_prepared(opening, None, handle, cx)
+    }
+
+    fn replace_prepared(
         mut self,
         opening: Opening,
+        prepared: Option<Prepared>,
         handle: WindowHandle<ReaderView>,
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
@@ -419,7 +441,7 @@ impl ReaderLaunch {
             self.theme = reader.theme_source();
             let theme_file = reader.theme_file().map(Path::to_path_buf);
             window.replace_root(cx, |window, cx| {
-                let mut next = self.reader_for(opening, window, cx);
+                let mut next = self.reader_with(opening, prepared, window, cx);
                 next.inherit_book_transform(previous);
                 if let Some(file) = theme_file {
                     next.attach_theme_file(file, cx);
@@ -477,6 +499,16 @@ impl ReaderLaunch {
         window: &mut Window,
         cx: &mut Context<ReaderView>,
     ) -> ReaderView {
+        self.reader_with(opening, None, window, cx)
+    }
+
+    fn reader_with(
+        self,
+        opening: Opening,
+        prepared: Option<Prepared>,
+        window: &mut Window,
+        cx: &mut Context<ReaderView>,
+    ) -> ReaderView {
         let Opening {
             path,
             start: reload,
@@ -505,9 +537,10 @@ impl ReaderLaunch {
             });
         })
         .detach();
+        let prepared_language = prepared.as_ref().map(|_| self.filename_language(reload));
         let this = self.edited(cx);
-        let (progress, position) =
-            ActiveBooks::record(id, &path, this.filename_language(reload), cx);
+        let filename_language = prepared_language.unwrap_or_else(|| this.filename_language(reload));
+        let (progress, position) = ActiveBooks::record(id, &path, filename_language, cx);
         let theme = this.theme.clone();
         let options = this.options();
         let journal = this.library.as_ref().map(remember::Library::handle);
@@ -536,7 +569,7 @@ impl ReaderLaunch {
         } else {
             title(&path)
         };
-        let mut reader = ReaderView::with_scheduled_loader(
+        let mut reader = ReaderView::with_scheduled_preview_loader(
             window_title,
             options,
             this.book.decode,
@@ -545,44 +578,19 @@ impl ReaderLaunch {
                     Some(Refusal::Empty) => Err((Status::Empty, flow::EMPTY.to_owned())),
                     Some(Refusal::Failed(message)) => Err((Status::Failed, message)),
                     None => (|| {
-                        this.openable(&path).map_err(|error| error.to_string())?;
-                        let svg_enabled = this.settings.image_svg.is_enabled;
-                        let provider = still_version_with_svg(&this.still, svg_enabled);
-                        let (loaded, folder) = match this.picture_folder(&path) {
-                            Some((folder, loaded)) => (loaded, Some(folder)),
-                            None => (this.load(&path, reload, focus.as_deref())?, None),
-                        };
-                        let Loaded {
-                            book,
-                            root,
-                            opened,
-                            start,
-                            pending,
-                        } = loaded;
-                        let count = if pending.is_some() {
-                            NonZeroUsize::MIN
-                        } else {
-                            NonZeroUsize::new(book.count())
-                                .ok_or("This folder has no supported image pages")?
-                        };
-                        Ok((
+                        let Prepared {
                             count,
                             root,
-                            folder.clone(),
-                            ReaderBook {
-                                book,
-                                policy: this.still,
-                                svg_enabled,
-                                provider,
-                                initial: Some(opened),
-                                start,
-                                journal: reports,
-                                position,
-                                thumbnails: this.thumbnails.clone(),
-                                title: folder.as_deref().map(title),
-                                pending,
-                            },
-                        ))
+                            folder,
+                            mut reader,
+                            preview,
+                        } = match prepared {
+                            Some(prepared) => prepared,
+                            None => this.prepare_book(&path, reload, focus.as_deref(), None)?,
+                        };
+                        reader.journal = reports;
+                        reader.position = position;
+                        Ok((count, root, folder, reader, preview))
                     })()
                     .map_err(|error: String| (Status::Failed, error)),
                 };
@@ -591,10 +599,10 @@ impl ReaderLaunch {
                     .lock()
                     .expect("status lock is never held across a panic");
                 match opened {
-                    Ok((count, root, folder, book)) => {
+                    Ok((count, root, folder, book, preview)) => {
                         report.status = Status::Open(root);
                         report.folder = folder;
-                        Ok((count, book))
+                        Ok((count, book, preview))
                     }
                     Err((outcome, error)) => {
                         report.status = outcome;
@@ -609,6 +617,57 @@ impl ReaderLaunch {
         reader
     }
 
+    fn prepare_book(
+        &self,
+        path: &Path,
+        reload: Option<ReloadPage>,
+        focus: Option<&OsStr>,
+        locator: Option<&PageLocator>,
+    ) -> Result<Prepared, String> {
+        self.openable(path).map_err(|error| error.to_string())?;
+        let (loaded, folder) = match locator {
+            Some(locator) => (self.load_with(path, reload, focus, Some(locator))?, None),
+            None => match self.picture_folder(path) {
+                Some((folder, loaded)) => (loaded, Some(folder)),
+                None => (self.load(path, reload, focus)?, None),
+            },
+        };
+        let Loaded {
+            book,
+            root,
+            opened,
+            start,
+            pending,
+        } = loaded;
+        let count = if pending.is_some() {
+            NonZeroUsize::MIN
+        } else {
+            NonZeroUsize::new(book.count()).ok_or("This folder has no supported image pages")?
+        };
+        let svg_enabled = self.settings.image_svg.is_enabled;
+        let provider = still_version_with_svg(&self.still, svg_enabled);
+        let window_title = folder.as_deref().map(title);
+        Ok(Prepared {
+            count,
+            root,
+            folder,
+            preview: None,
+            reader: ReaderBook {
+                book,
+                policy: self.still.clone(),
+                svg_enabled,
+                provider,
+                initial: Some(opened),
+                start,
+                journal: None,
+                position: Default::default(),
+                thumbnails: self.thumbnails.clone(),
+                title: window_title,
+                pending,
+            },
+        })
+    }
+
     /// Opens the book at `path` with the settings the library remembers for
     /// it, and decides its first page: `reload`'s, else the picture `focus`
     /// names, else the one reading memory keeps.
@@ -617,6 +676,16 @@ impl ReaderLaunch {
         path: &Path,
         reload: Option<ReloadPage>,
         focus: Option<&OsStr>,
+    ) -> Result<Loaded, String> {
+        self.load_with(path, reload, focus, None)
+    }
+
+    fn load_with(
+        &self,
+        path: &Path,
+        reload: Option<ReloadPage>,
+        focus: Option<&OsStr>,
+        locator: Option<&PageLocator>,
     ) -> Result<Loaded, String> {
         let filename_language = self.filename_language(reload);
         let mut book = if !path.is_dir()
@@ -664,8 +733,20 @@ impl ReaderLaunch {
         {
             opened.single_first_page = shifted;
         }
-        let (start, pending) = match (reload, focus) {
-            (Some(reload), _) => {
+        let (start, pending) = match (locator, reload, focus) {
+            (Some(locator), _, _) => {
+                remember::settle(&mut book, &opened)?;
+                let handle = match book.resolve(locator) {
+                    Resolution::Exact(handle) | Resolution::Recovered(handle) => handle,
+                    _ => return Err("The saved playlist page could not be located".into()),
+                };
+                let index = book
+                    .order()
+                    .ordinal(handle)
+                    .ok_or("The saved playlist page is outside the current listing")?;
+                (Some(StartPage { index, half: None }), None)
+            }
+            (None, Some(reload), _) => {
                 // The page was counted in the order of a completed, sorted
                 // listing.
                 opened.sort_mode = reload.sort_mode;
@@ -676,18 +757,19 @@ impl ReaderLaunch {
                 }
                 (Some(start), None)
             }
-            (None, Some(name)) => (remember::focus(&mut book, name, &opened)?, None),
-            (None, None) => match remember::start(&mut book, remembered.as_ref(), policy, &opened)?
-            {
-                remember::StartOutcome::Settled(start) => (start, None),
-                remember::StartOutcome::Provisional(pending) => (
-                    Some(StartPage {
-                        index: 0,
-                        half: pending.half,
-                    }),
-                    Some(pending),
-                ),
-            },
+            (None, None, Some(name)) => (remember::focus(&mut book, name, &opened)?, None),
+            (None, None, None) => {
+                match remember::start(&mut book, remembered.as_ref(), policy, &opened)? {
+                    remember::StartOutcome::Settled(start) => (start, None),
+                    remember::StartOutcome::Provisional(pending) => (
+                        Some(StartPage {
+                            index: 0,
+                            half: pending.half,
+                        }),
+                        Some(pending),
+                    ),
+                }
+            }
         };
         if start.is_none()
             && filename_language.is_some()

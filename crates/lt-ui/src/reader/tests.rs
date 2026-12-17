@@ -5276,6 +5276,7 @@ mod loading_placeholder {
                         4.try_into().unwrap(),
                         options,
                         book,
+                        None,
                         client,
                         commands,
                         completed,

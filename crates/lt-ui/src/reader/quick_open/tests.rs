@@ -91,22 +91,62 @@ struct Desk {
     opened: Opened,
     broken: bool,
     refuse: Rc<Cell<bool>>,
+    delay: std::time::Duration,
+    snapshot_delay: std::time::Duration,
 }
 
 impl QuickOpenHost for Desk {
-    fn items(&self, _: &App) -> Result<Vec<QuickOpenItem>, String> {
-        if self.broken {
-            return Err("no\u{7}library".into());
+    fn snapshot(&self, cx: &App) -> Task<QuickOpenLibrary> {
+        let snapshot = QuickOpenLibrary {
+            recent: history::library(cx).map_or_else(|| Ok(Vec::new()), |host| host.recent(cx)),
+            items: if self.broken {
+                Err("no\u{7}library".into())
+            } else {
+                Ok(self.items.clone())
+            },
+        };
+        if self.snapshot_delay.is_zero() {
+            Task::ready(snapshot)
+        } else {
+            let ready = cx.background_executor().timer(self.snapshot_delay);
+            cx.background_executor().spawn(async move {
+                ready.await;
+                snapshot
+            })
         }
-        Ok(self.items.clone())
     }
 
-    fn open(&self, item: &QuickOpenItem, _: AnyWindowHandle, _: &mut App) -> Result<(), String> {
-        if self.refuse.get() {
-            return Err("the bookmark is stale".into());
+    fn prepare(
+        &self,
+        selection: QuickOpenSelection,
+        window: AnyWindowHandle,
+        cx: &mut App,
+    ) -> Task<Result<QuickOpenCommit, String>> {
+        let commit: QuickOpenCommit = match selection {
+            QuickOpenSelection::Recent(book) => {
+                let host = history::library(cx).unwrap();
+                Box::new(move |cx| host.reopen(&book, window, cx))
+            }
+            QuickOpenSelection::Item(item) => {
+                if self.refuse.get() {
+                    return Task::ready(Err("the bookmark is stale".into()));
+                }
+                let opened = self.opened.clone();
+                Box::new(move |_| {
+                    opened.0.borrow_mut().push(item.key);
+                    Ok(())
+                })
+            }
+        };
+        if self.delay.is_zero() {
+            Task::ready(Ok(commit))
+        } else {
+            let ready = cx.background_executor().timer(self.delay);
+            cx.spawn(async move |_| {
+                ready.await;
+                Ok(commit)
+            })
         }
-        self.opened.0.borrow_mut().push(item.key);
-        Ok(())
     }
 }
 
@@ -358,11 +398,14 @@ fn enter_jumps_to_a_page_and_opens_a_book_or_an_item_through_the_application() {
 
     // A click opens the row under the pointer, as Enter does.
     window.simulate_keystroke("ctrl-g");
-    window.update(|view, window, cx| view.click_quick_open(2, window, cx));
+    window
+        .update(|view, window, cx| view.click_quick_open(RowKey(Category::History, 3), window, cx));
     settle(&mut app, &mut window);
     assert_eq!(*shelf.opened.0.borrow(), [1, 3]);
     window.simulate_keystroke("ctrl-g");
-    window.update(|view, window, cx| view.click_quick_open(99, window, cx));
+    window.update(|view, window, cx| {
+        view.click_quick_open(RowKey(Category::History, 99), window, cx)
+    });
     assert!(is_open(&window), "no such row");
     window.simulate_keystroke("ctrl-g");
     assert!(!is_open(&window), "the shortcut closes it");
@@ -732,6 +775,92 @@ fn quick_open_colours_come_from_theme_tokens_and_pass_wcag() {
     }
 }
 
+#[test]
+fn navigation_and_escape_discard_unfinished_selections() {
+    let mut app = TestApp::new();
+    let desk = Desk {
+        delay: std::time::Duration::from_secs(1),
+        ..desk()
+    };
+    app.update(|cx| install_quick_open_host(desk.clone(), cx));
+    let mut window = open(&mut app, true);
+    window.simulate_keystroke("ctrl-g");
+    assert_eq!(rows(&window).0[0].category, Category::Bookmark);
+    assert_eq!(rows(&window).0[1].category, Category::Playlist);
+    window.simulate_keystrokes("enter down");
+    app.advance_clock(desk.delay);
+    settle(&mut app, &mut window);
+    assert!(desk.opened.0.borrow().is_empty());
+    assert_eq!(rows(&window).1, 1);
+    assert!(is_open(&window));
+
+    window.simulate_keystroke("escape");
+    window.simulate_keystroke("ctrl-g");
+    window.simulate_input("Berserk");
+    window.simulate_keystroke("enter");
+    assert!(window.read(|view, _| view.quick_open.session.as_ref().unwrap().opening.is_some()));
+
+    window.simulate_keystrokes("escape ctrl-g");
+    window.simulate_input("Favourite");
+    app.advance_clock(desk.delay);
+    settle(&mut app, &mut window);
+    assert!(desk.opened.0.borrow().is_empty());
+    assert_eq!(query(&window), "Favourite");
+    assert!(is_open(&window));
+
+    window.simulate_keystroke("enter");
+    app.advance_clock(desk.delay);
+    settle(&mut app, &mut window);
+    assert_eq!(*desk.opened.0.borrow(), [11]);
+    assert!(!is_open(&window));
+}
+
+#[test]
+fn a_library_snapshot_keeps_the_page_selected_with_the_keyboard() {
+    let mut app = TestApp::new();
+    let desk = Desk {
+        snapshot_delay: std::time::Duration::from_secs(1),
+        ..desk()
+    };
+    app.update(|cx| install_quick_open_host(desk.clone(), cx));
+    let mut window = open(&mut app, true);
+    window.simulate_keystroke("ctrl-g");
+    window.simulate_input("p:");
+    window.simulate_keystroke("down");
+    assert_eq!(rows(&window).1, 1);
+    app.advance_clock(desk.snapshot_delay);
+    settle(&mut app, &mut window);
+    assert_eq!(rows(&window).1, 1);
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert!(!is_open(&window));
+    assert_eq!(window.read(|view, _| indices(view)), [1]);
+}
+
+#[test]
+fn a_click_uses_the_rendered_page_identity_when_the_library_arrives() {
+    let mut app = TestApp::new();
+    let desk = Desk {
+        snapshot_delay: std::time::Duration::from_secs(1),
+        ..desk()
+    };
+    app.update(|cx| install_quick_open_host(desk.clone(), cx));
+    let mut window = open(&mut app, true);
+    window.simulate_keystroke("ctrl-g");
+    let key = window.read(|view, _| {
+        let session = view.quick_open.session.as_ref().unwrap();
+        session.targets[session.hits[1].index].key()
+    });
+    app.advance_clock(desk.snapshot_delay);
+    settle(&mut app, &mut window);
+    assert_eq!(rows(&window).0[1].category, Category::Playlist);
+    window.update(|view, window, cx| view.click_quick_open(key, window, cx));
+    settle(&mut app, &mut window);
+    assert!(desk.opened.0.borrow().is_empty());
+    assert!(!is_open(&window));
+    assert_eq!(window.read(|view, _| indices(view)), [1]);
+}
+
 /// PLAN §8.4: a query over a library of thousands of entries answers inside
 /// the budget. `.config/nextest.toml` runs this test alone so parallel tests
 /// do not skew it.
@@ -798,9 +927,15 @@ fn a_keystroke_over_thousands_of_entries_answers_inside_the_budget() {
         "p: 3",
         "zzz",
     ] {
+        let old_len = query(&window).len();
         let started = Instant::now();
-        window.update(|view, _, cx| view.quick_open_typed(text.into(), cx));
+        window.update(|view, window, cx| {
+            view.quick_open.field().update(cx, |field, cx| {
+                field.replace_text_in_range(Some(0..old_len), text, window, cx);
+            });
+        });
         let took = started.elapsed();
+        assert_eq!(query(&window), text);
         slowest = slowest.max(took);
         assert!(took <= QUERY_BUDGET, "{text:?} took {took:?}");
     }

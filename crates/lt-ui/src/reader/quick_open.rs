@@ -24,8 +24,8 @@ use gpui_kit::{
     ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Global, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledText, Subscription, UnderlineStyle, UniformListScrollHandle, WeakEntity,
-    Window,
+    Styled as _, StyledText, Subscription, Task, UnderlineStyle, UniformListScrollHandle,
+    WeakEntity, Window,
     component::Theme as KitTheme,
     component::input::{
         Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveEnd, MoveHome,
@@ -58,30 +58,40 @@ const RING: f32 = 2.0;
 const PLACEHOLDER: &str = "Search recent books, bookmarks, playlists and pages";
 const HINT: &str = "Enter opens · Filter with h: recent, b: bookmarks, l: playlists, p: pages";
 
-/// The application's bookmarks and playlists, which quick-open lists beside
-/// the recent books and the open book's pages.
+/// The application's library, which quick-open lists beside current pages.
 pub trait QuickOpenHost: 'static {
-    /// The bookmarks and playlist entries to list, each collection in the
-    /// library's order.
-    ///
-    /// # Errors
-    ///
-    /// Why the library could not list them.
-    fn items(&self, cx: &App) -> Result<Vec<QuickOpenItem>, String>;
+    /// Takes a fresh snapshot, with library and filesystem work off the UI thread.
+    fn snapshot(&self, cx: &App) -> Task<QuickOpenLibrary>;
 
-    /// Opens `item` for the reader in `window`. It runs once the reader that
-    /// asked has finished updating.
-    ///
-    /// # Errors
-    ///
-    /// Why the item cannot be opened. The window is left as it was.
-    fn open(
+    /// Prepares a selection after the reader has finished updating. On
+    /// success the overlay applies the result only if the request is current.
+    fn prepare(
         &self,
-        item: &QuickOpenItem,
+        selection: QuickOpenSelection,
         window: AnyWindowHandle,
         cx: &mut App,
-    ) -> Result<(), String>;
+    ) -> Task<Result<QuickOpenCommit, String>>;
 }
+
+/// The library sources, each in library order. A failed source leaves the
+/// others searchable.
+pub struct QuickOpenLibrary {
+    /// Recent books, newest first.
+    pub recent: Result<Vec<RecentBook>, String>,
+    /// Bookmark placements followed by playlist entries.
+    pub items: Result<Vec<QuickOpenItem>, String>,
+}
+
+/// A library row chosen from quick-open.
+pub enum QuickOpenSelection {
+    /// A book from the history journal.
+    Recent(RecentBook),
+    /// A bookmark or playlist entry identified by its catalog key.
+    Item(QuickOpenItem),
+}
+
+/// Installs a prepared book in its original window on the UI thread.
+pub type QuickOpenCommit = Box<dyn FnOnce(&mut App) -> Result<(), String>>;
 
 /// Which of the application's collections an item belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +100,15 @@ pub enum Collection {
     Bookmark,
     /// A playlist, or an entry of one.
     Playlist,
+}
+
+impl Collection {
+    const fn category(self) -> Category {
+        match self {
+            Self::Bookmark => Category::Bookmark,
+            Self::Playlist => Category::Playlist,
+        }
+    }
 }
 
 /// One bookmark or playlist entry, as the application lists it.
@@ -118,9 +137,6 @@ pub fn install_quick_open_host(host: impl QuickOpenHost, cx: &mut App) {
     cx.set_global(Host(Rc::new(host)));
 }
 
-/// What the application is asked to do once the reader has updated.
-type Opening = Box<dyn FnOnce(AnyWindowHandle, &mut App) -> Result<(), String>>;
-
 /// What choosing an entry opens.
 #[derive(Clone, Debug)]
 enum Target {
@@ -132,7 +148,18 @@ enum Target {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowKey(Category, u64);
+
 impl Target {
+    fn key(&self) -> RowKey {
+        match self {
+            Self::Book(book) => RowKey(Category::History, book.key.cast_unsigned()),
+            Self::Item(item) => RowKey(item.collection.category(), item.key.cast_unsigned()),
+            Self::Page { index, .. } => RowKey(Category::Page, *index as u64),
+        }
+    }
+
     const fn unreachable(&self) -> Option<Unreachable> {
         match self {
             Self::Book(book) => book.unreachable,
@@ -180,10 +207,15 @@ struct Session {
     targets: Vec<Target>,
     hits: Vec<Hit>,
     cursor: usize,
+    /// Whether keyboard navigation chose a page while library rows are pending.
+    moved_cursor: bool,
     /// Why the last entry chosen did not open.
     refusal: Option<String>,
     /// Why a source could not be listed.
     problems: Vec<String>,
+    /// Dropping the session cancels delivery of its unfinished work.
+    listing: Option<Task<()>>,
+    opening: Option<Task<()>>,
 }
 
 impl Session {
@@ -334,11 +366,7 @@ impl ReaderView {
             field.set_value("", window, cx);
             field.focus(window, cx);
         });
-        let Sources {
-            entries,
-            targets,
-            problems,
-        } = self.quick_open_sources(cx);
+        let (entries, targets) = self.quick_open_pages();
         self.quick_open.session = Some(Session {
             previous,
             query: String::new(),
@@ -346,65 +374,104 @@ impl ReaderView {
             targets,
             hits: Vec::new(),
             cursor: 0,
+            moved_cursor: false,
             refusal: None,
-            problems,
+            problems: Vec::new(),
+            listing: None,
+            opening: None,
         });
-        self.rank_quick_open();
+        if let Some(Host(host)) = cx.try_global::<Host>().cloned() {
+            let snapshot = host.snapshot(cx);
+            let listing = cx.spawn(async move |reader, cx| {
+                let library = snapshot.await;
+                let _ = reader.update(cx, |reader, cx| reader.list_quick_open(library, cx));
+            });
+            if let Some(session) = self.quick_open.session.as_mut() {
+                session.listing = Some(listing);
+            }
+        } else if let Some(host) = history::library(cx) {
+            self.list_quick_open(
+                QuickOpenLibrary {
+                    recent: host.recent(cx),
+                    items: Ok(Vec::new()),
+                },
+                cx,
+            );
+            return;
+        }
+        self.rank_quick_open(None);
         cx.notify();
     }
 
-    /// Recent books, then bookmarks and playlists, then the open book's
-    /// pages, in the order a tie keeps.
-    fn quick_open_sources(&self, cx: &App) -> Sources {
+    fn list_quick_open(&mut self, library: QuickOpenLibrary, cx: &mut Context<Self>) {
+        let Some(session) = self.quick_open.session.as_mut() else {
+            return;
+        };
+        session.listing = None;
         let mut sources = Sources {
             entries: Vec::new(),
             targets: Vec::new(),
             problems: Vec::new(),
         };
-        if let Some(library) = history::library(cx) {
-            match library.recent(cx) {
-                Ok(books) => {
-                    for book in books {
-                        sources.entries.push(Entry {
-                            category: Category::History,
-                            label: clean(&book.name),
-                            detail: book
-                                .path
-                                .as_ref()
-                                .map_or_else(String::new, |path| clean(&path.to_string_lossy())),
-                            number: None,
-                        });
-                        sources.targets.push(Target::Book(book));
-                    }
+        match library.recent {
+            Ok(books) => {
+                for book in books {
+                    sources.entries.push(Entry {
+                        category: Category::History,
+                        label: clean(&book.name),
+                        detail: book
+                            .path
+                            .as_ref()
+                            .map_or_else(String::new, |path| clean(&path.to_string_lossy())),
+                        number: None,
+                    });
+                    sources.targets.push(Target::Book(book));
                 }
-                Err(error) => sources.problems.push(format!(
-                    "Recent books could not be listed — {}.",
-                    clean(&error)
-                )),
             }
+            Err(error) => sources.problems.push(format!(
+                "Recent books could not be listed — {}.",
+                clean(&error)
+            )),
         }
-        if let Some(Host(host)) = cx.try_global::<Host>().cloned() {
-            match host.items(cx) {
-                Ok(items) => {
-                    for item in items {
-                        sources.entries.push(Entry {
-                            category: match item.collection {
-                                Collection::Bookmark => Category::Bookmark,
-                                Collection::Playlist => Category::Playlist,
-                            },
-                            label: clean(&item.name),
-                            detail: clean(&item.detail),
-                            number: None,
-                        });
-                        sources.targets.push(Target::Item(item));
-                    }
+        match library.items {
+            Ok(items) => {
+                for item in items {
+                    sources.entries.push(Entry {
+                        category: item.collection.category(),
+                        label: clean(&item.name),
+                        detail: clean(&item.detail),
+                        number: None,
+                    });
+                    sources.targets.push(Target::Item(item));
                 }
-                Err(error) => sources.problems.push(format!(
-                    "Bookmarks and playlists could not be listed — {}.",
-                    clean(&error)
-                )),
             }
+            Err(error) => sources.problems.push(format!(
+                "Bookmarks and playlists could not be listed — {}.",
+                clean(&error)
+            )),
         }
+        // Ties keep the source order. Pages are already searchable while the
+        // library loads, so append them to the completed library snapshot.
+        let selected = if session.moved_cursor {
+            session
+                .hits
+                .get(session.cursor)
+                .map(|hit| sources.entries.len() + hit.index)
+        } else {
+            None
+        };
+        sources.entries.extend_from_slice(session.corpus.entries());
+        sources.targets.append(&mut session.targets);
+        session.corpus = Corpus::new(sources.entries);
+        session.targets = sources.targets;
+        session.problems = sources.problems;
+        self.rank_quick_open(selected);
+        cx.notify();
+    }
+
+    fn quick_open_pages(&self) -> (Vec<Entry>, Vec<Target>) {
+        let mut entries = Vec::new();
+        let mut targets = Vec::new();
         let count = self.frame.map_or(0, |(_, count)| count.get());
         let listing = self.page_list.listing.as_ref();
         for index in 0..count {
@@ -413,36 +480,40 @@ impl ReaderView {
                 .zip(request)
                 .and_then(|(listing, request)| listing.label(request.handle()))
                 .map_or_else(|| format!("Page {}", index + 1), |label| clean(&label));
-            sources.entries.push(Entry {
+            entries.push(Entry {
                 category: Category::Page,
                 label,
                 detail: format!("Page {}", index + 1),
                 number: Some(index + 1),
             });
-            sources.targets.push(Target::Page { index, request });
+            targets.push(Target::Page { index, request });
         }
-        sources
+        (entries, targets)
     }
 
     /// Ranks the corpus for the session's query.
-    fn rank_quick_open(&mut self) {
+    fn rank_quick_open(&mut self, selected: Option<usize>) {
         let Some(session) = self.quick_open.session.as_mut() else {
             return;
         };
         session.hits = session.corpus.search(&Query::parse(&session.query));
-        session.cursor = 0;
+        session.cursor = selected
+            .and_then(|index| session.hits.iter().position(|hit| hit.index == index))
+            .unwrap_or_default();
+        session.moved_cursor = false;
         session.refusal = None;
         self.quick_open
             .scroll
-            .scroll_to_item(0, ScrollStrategy::Top);
+            .scroll_to_item(session.cursor, ScrollStrategy::Top);
     }
 
     fn quick_open_typed(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(session) = self.quick_open.session.as_mut() else {
             return;
         };
+        session.opening = None;
         session.query = text;
-        self.rank_quick_open();
+        self.rank_quick_open(None);
         cx.notify();
     }
 
@@ -517,6 +588,10 @@ impl ReaderView {
             Step::Home => 0,
             Step::End => last,
         };
+        if session.cursor != cursor {
+            session.opening = None;
+        }
+        session.moved_cursor = true;
         session.refusal = None;
         self.quick_open
             .scroll
@@ -524,14 +599,19 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// A click on the row at `index` opens it, as Enter does.
-    fn click_quick_open(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Resolves the clicked row in the current matches. A library snapshot
+    /// can insert results between the press and release of the mouse.
+    fn click_quick_open(&mut self, key: RowKey, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.quick_open.session.as_mut() else {
             return;
         };
-        if index >= session.hits.len() {
+        let Some(index) = session
+            .hits
+            .iter()
+            .position(|hit| session.targets[hit.index].key() == key)
+        else {
             return;
-        }
+        };
         session.cursor = index;
         // A click ends the composition, as a change of focus does.
         composition::cancel(self.quick_open.field(), window, cx);
@@ -550,13 +630,14 @@ impl ReaderView {
         };
         let target = session.targets[hit.index].clone();
         let label = session.corpus.entries()[hit.index].label.clone();
+        session.opening = None;
         if let Some(unreachable) = target.unreachable() {
             session.refusal = Some(format!("Cannot open {label} — {}.", unreachable.reason()));
             cx.notify();
             return;
         }
         session.refusal = None;
-        let open: Opening = match target {
+        let selection = match target {
             Target::Page { index, request } => {
                 self.close_quick_open(window, cx);
                 let jump = CommandId::JumpPage
@@ -566,41 +647,56 @@ impl ReaderView {
                 self.queue_jump(jump, request, window, cx);
                 return;
             }
-            Target::Book(book) => {
-                let Some(library) = history::library(cx) else {
-                    return;
-                };
-                Box::new(move |handle, cx| library.reopen(&book, handle, cx))
-            }
-            Target::Item(item) => {
-                let Some(Host(host)) = cx.try_global::<Host>().cloned() else {
-                    return;
-                };
-                Box::new(move |handle, cx| host.open(&item, handle, cx))
-            }
+            Target::Book(book) => QuickOpenSelection::Recent(book),
+            Target::Item(item) => QuickOpenSelection::Item(item),
         };
+        let host = cx.try_global::<Host>().cloned();
         let handle = window.window_handle();
-        let reader = cx.entity().downgrade();
-        cx.defer(move |cx| {
-            // A book opened meanwhile has replaced this reader, which no
-            // longer asks.
-            if reader.upgrade().is_none() {
+        session.opening = Some(cx.spawn(async move |reader, cx| {
+            let is_current = |cx: &mut App| {
+                handle
+                    .update(cx, |root, _, _| root.entity_id() == reader.entity_id())
+                    .unwrap_or(false)
+            };
+            if !cx.update(is_current) {
                 return;
             }
-            let result = open(handle, cx);
-            let _ = handle.update(cx, |_, window, cx| {
-                reader.update(cx, |reader, cx| match result {
-                    Ok(()) => reader.close_quick_open(window, cx),
-                    Err(error) => {
-                        if let Some(session) = reader.quick_open.session.as_mut() {
-                            session.refusal =
-                                Some(format!("Cannot open {label} — {}", clean(&error)));
-                        }
-                        cx.notify();
+            let prepare = cx.update(|cx| match host {
+                Some(Host(host)) => host.prepare(selection, handle, cx),
+                None => Task::ready(match (selection, history::library(cx)) {
+                    (QuickOpenSelection::Recent(book), Some(host)) => {
+                        let commit: QuickOpenCommit =
+                            Box::new(move |cx| host.reopen(&book, handle, cx));
+                        Ok(commit)
                     }
-                })
+                    _ => Err("The library is unavailable".into()),
+                }),
             });
-        });
+            let result = prepare.await;
+            cx.update(|cx| {
+                if !is_current(cx) {
+                    return;
+                }
+                let result = result.and_then(|commit| commit(cx));
+                if !is_current(cx) {
+                    return;
+                }
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = reader.update(cx, |reader, cx| match result {
+                        Ok(()) => reader.close_quick_open(window, cx),
+                        Err(error) => {
+                            if let Some(session) = reader.quick_open.session.as_mut() {
+                                session.opening = None;
+                                session.refusal =
+                                    Some(format!("Cannot open {label} — {}", clean(&error)));
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+            });
+        }));
+        cx.notify();
     }
 
     /// Quick-open over the reader while it is open.
@@ -622,10 +718,16 @@ impl ReaderView {
         let filter = Query::parse(&session.query).filter;
         let message = self.quick_open_message();
         let alert = message.is_some();
-        let detail = message.unwrap_or_else(|| match session.hits.len() {
-            0 => "Nothing matches".to_owned(),
-            1 => format!("1 match · {HINT}"),
-            count => format!("{count} matches · {HINT}"),
+        let detail = message.unwrap_or_else(|| {
+            if session.opening.is_some() {
+                return "Opening…".to_owned();
+            }
+            match session.hits.len() {
+                0 if session.listing.is_some() => "Listing the library…".to_owned(),
+                0 => "Nothing matches".to_owned(),
+                1 => format!("1 match · {HINT}"),
+                count => format!("{count} matches · {HINT}"),
+            }
         });
         Some(
             div()
@@ -835,19 +937,25 @@ fn entry_list(
     ink: Hsla,
     colors: RowColors,
 ) -> impl IntoElement {
-    let rows: Rc<[QuickOpenRow]> = session.hits.iter().map(|hit| session.row(hit)).collect();
+    let rows: Rc<[(RowKey, QuickOpenRow)]> = session
+        .hits
+        .iter()
+        .map(|hit| (session.targets[hit.index].key(), session.row(hit)))
+        .collect();
     let count = rows.len();
     let cursor = session.cursor;
     let shown = VISIBLE_ROWS.min(count.max(1));
     let list = uniform_list("quick-open-rows", count, move |range, _, _| {
         range
             .map(|index| {
-                let row = entry_row(&rows[index], index, count, index == cursor, ink, colors);
+                let (key, row) = &rows[index];
+                let key = *key;
+                let row = entry_row(row, key, index, count, index == cursor, ink, colors);
                 let reader = reader.clone();
                 let run = move |window: &mut Window, cx: &mut App| {
                     // A reader that has closed has nothing to open.
                     let _ = reader.update(cx, |reader, cx| {
-                        reader.click_quick_open(index, window, cx);
+                        reader.click_quick_open(key, window, cx);
                     });
                 };
                 let click = run.clone();
@@ -906,6 +1014,7 @@ fn highlighted(label: &str, highlights: &[usize], ink: Hsla) -> StyledText {
 
 fn entry_row(
     row: &QuickOpenRow,
+    key: RowKey,
     index: usize,
     count: usize,
     selected: bool,
@@ -914,10 +1023,7 @@ fn entry_row(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let muted = ink.opacity(alpha::MUTED_TEXT);
     let frame = div()
-        .id(ElementId::NamedInteger(
-            "quick-open-row".into(),
-            index as u64,
-        ))
+        .id(ElementId::NamedInteger(key.0.name().into(), key.1))
         .role(Role::ListBoxOption)
         .aria_label(row.spoken())
         .aria_position_in_set(index + 1)
