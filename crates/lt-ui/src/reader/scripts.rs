@@ -236,7 +236,9 @@ impl ReaderView {
     }
 
     fn pump_scripts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.scripts.applying_batch() {
+        // A remembered ZIP preview uses a synthetic ordinal and page count.
+        // Wait for the completed listing before giving scripts a book snapshot.
+        if self.provisional || self.scripts.applying_batch() {
             return;
         }
         let Some(model) = self.scripts.model.clone() else {

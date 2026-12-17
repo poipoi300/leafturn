@@ -697,6 +697,9 @@ impl ReaderView {
     /// asked for while the reader works on it, else the first page of the
     /// published frame. None until the book has a frame.
     pub(super) fn slider_position(&self) -> Option<(Scale, usize)> {
+        if self.provisional {
+            return None;
+        }
         let (frame, count) = self.frame?;
         let scale = Scale::new(count, self.slider_reversed());
         let slider = &self.page_slider;

@@ -349,8 +349,10 @@ impl ReaderView {
     /// Whether the loader has a frame beyond the published one in `turn`'s
     /// direction, counting a divided page's second half.
     pub(super) fn can_turn(&self, turn: Turn, unit: TurnUnit) -> bool {
-        self.frame
-            .is_none_or(|(frame, count)| frame.step(turn, unit, count).is_some())
+        self.provisional
+            || self
+                .frame
+                .is_none_or(|(frame, count)| frame.step(turn, unit, count).is_some())
     }
 
     /// Starts the incoming frame displaced towards where it lies, when page

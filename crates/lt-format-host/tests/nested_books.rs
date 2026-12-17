@@ -1122,8 +1122,16 @@ fn zip_with_nested_archive_past_preview_prefix_promotes_on_finish_listing() {
     let mut book = Book::open_with_options(&path, &mut zip_reg, stills(), &custom_spool).unwrap();
     assert_eq!(book.count(), 100);
     assert!(book.spool_directory().is_none());
+    assert!(book.select(42));
+    let saved = book.locator(book.active().unwrap()).unwrap();
     assert!(book.finish_listing().unwrap());
     assert_eq!(book.count(), 106);
+    let same_page = book.order().request(42).unwrap().handle();
+    assert_eq!(book.name(42).as_deref(), Some("p042.png"));
+    assert_eq!(
+        (book.active(), book.resolve(&saved)),
+        (Some(same_page), Resolution::Exact(same_page)),
+    );
     let promoted_spool = book
         .spool_directory()
         .expect("promoted deflated inner archive uses custom spool_root");

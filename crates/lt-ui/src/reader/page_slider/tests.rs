@@ -762,6 +762,8 @@ fn a_closure_loader_decodes_only_the_last_scrub_of_a_burst() {
             detail_error: None,
             strip_window: None,
             strip_pages: Vec::new(),
+            provisional: false,
+            settled_same_page: false,
         };
         view.apply(Ok(stale), window, cx);
         assert_eq!(indices(view), [5, 4]);

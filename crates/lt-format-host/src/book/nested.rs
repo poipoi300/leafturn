@@ -5,7 +5,10 @@ use std::{
     collections::HashMap,
     io::{self, Read as _},
     path::Path,
-    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use encoding_rs::Encoding;
@@ -372,6 +375,7 @@ pub(super) fn open_zip_index(
     root: RootLocator,
     promoted: zip::PromotedZip,
     stills: &Registry,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<(Arc<NestedBook>, Vec<Page>), BookError> {
     let zip::PromotedZip {
         source,
@@ -396,9 +400,13 @@ pub(super) fn open_zip_index(
         pages: Vec::new(),
         nested_pages: Vec::new(),
     };
-    let source_dyn: Arc<dyn LocalByteSource> = Arc::new(LocalFileRef(Arc::clone(&source)));
-    expander.expand_zip(
-        source_dyn,
+    let promoting = Arc::new(ZipPromotionSource {
+        source: LocalFileRef(Arc::clone(&source)),
+        cancelled: Arc::clone(cancelled),
+        expanding: AtomicBool::new(true),
+    });
+    let expanded = expander.expand_zip(
+        Arc::clone(&promoting) as Arc<dyn LocalByteSource>,
         Arc::new(index),
         policy,
         0,
@@ -409,7 +417,10 @@ pub(super) fn open_zip_index(
         Vec::new(),
         Vec::new(),
         "",
-    )?;
+    );
+    promoting.expanding.store(false, Ordering::Release);
+    super::decode::check_cancel(cancelled)?;
+    expanded?;
     zip::check_revision(&source, &root)?;
     if expander.pages.is_empty() {
         return Err(BookError::Empty);
@@ -1155,6 +1166,31 @@ impl LocalByteSource for LocalFileRef {
 
     fn seek_class(&self) -> SeekClass {
         self.0.seek_class()
+    }
+}
+
+/// The indexed outer ZIP can become the long-lived backing of the expanded
+/// book. Its cancellation flag applies only during listing expansion.
+struct ZipPromotionSource {
+    source: LocalFileRef,
+    cancelled: Arc<AtomicBool>,
+    expanding: AtomicBool,
+}
+
+impl LocalByteSource for ZipPromotionSource {
+    fn len(&self) -> Option<u64> {
+        self.source.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if self.expanding.load(Ordering::Acquire) && self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::other(lt_source::Cancelled));
+        }
+        self.source.read_at(offset, buf)
+    }
+
+    fn seek_class(&self) -> SeekClass {
+        self.source.seek_class()
     }
 }
 

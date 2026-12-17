@@ -103,6 +103,16 @@ impl ReaderView {
                 })
                 .collect();
         }
+        // If a queued turn fails, the viewport can retain the ZIP preview
+        // after the listing completes. Its ordinal never belonged to that listing.
+        if !self.frame_drawable
+            && self
+                .fallback
+                .as_ref()
+                .is_some_and(|frame| frame.provisional)
+        {
+            return Vec::new();
+        }
         self.visible
             .iter()
             .flatten()

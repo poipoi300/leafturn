@@ -250,6 +250,22 @@ pub struct Shown<'a> {
     pub setting: &'a BookSetting,
 }
 
+/// Result of settling a book's listing once the first preview has been shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettledListing {
+    /// Complete page count of the book.
+    pub count: std::num::NonZeroUsize,
+    /// Anchor ordinal in the completed, sorted listing.
+    pub index: usize,
+    /// Half of a divided page to resume on when `reset_half` is set.
+    pub half: Option<Half>,
+    /// Whether `half` replaces the anchor's current half.
+    pub reset_half: bool,
+    /// Whether the settled page at `index` is the same physical page and
+    /// decoded label that was shown provisionally at index `0`.
+    pub same_page: bool,
+}
+
 /// Native still-image book access.
 pub trait ScheduledBook: Send + 'static {
     /// Initial settings recovered by the book opener off the UI thread, if any.
@@ -294,6 +310,18 @@ pub trait ScheduledBook: Send + 'static {
         None
     }
 
+    /// Whether this book is showing a provisional page outside its full
+    /// listing until [`Self::settle_listing`] completes.
+    fn is_provisional(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::settle_listing`] performs blocking I/O and should run
+    /// off the executor thread so UI updates and window close are not blocked.
+    fn listing_pending(&self) -> bool {
+        self.is_provisional()
+    }
+
     /// Update the provisional listing once the first preview arrives.
     ///
     /// # Errors
@@ -303,6 +331,29 @@ pub trait ScheduledBook: Send + 'static {
         &mut self,
         anchor: usize,
     ) -> Result<Option<(std::num::NonZeroUsize, usize)>, String>;
+
+    /// Settle the provisional listing once the first preview arrives, using
+    /// `book_setting` when reconciling a provisional remembered resume.
+    ///
+    /// # Errors
+    ///
+    /// The book error to display if the listing fails.
+    fn settle_listing(
+        &mut self,
+        anchor: usize,
+        _book_setting: &lt_core::book_setting::BookSetting,
+        _cancelled: &Arc<AtomicBool>,
+    ) -> Result<Option<SettledListing>, String> {
+        self.finish_listing(anchor).map(|settled| {
+            settled.map(|(count, index)| SettledListing {
+                count,
+                index,
+                half: None,
+                reset_half: false,
+                same_page: false,
+            })
+        })
+    }
 
     /// Prepare one decode and its lease without allocating raster pixels.
     ///

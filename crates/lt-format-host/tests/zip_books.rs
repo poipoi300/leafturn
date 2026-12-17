@@ -653,6 +653,8 @@ fn an_opening_prefix_of_several_megabytes_is_still_read_once() {
 
 #[test]
 fn a_remote_book_shows_its_first_page_before_listing_the_directory() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use lt_source::{Link, LinkProfile};
 
     let names: Vec<&'static str> = (0..20_000)
@@ -683,6 +685,17 @@ fn a_remote_book_shows_its_first_page_before_listing_the_directory() {
         link.elapsed()
     );
     let shown = book.locator(book.order().request(0).unwrap().handle());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::clone(&cancelled);
+    link.trigger_at(link.elapsed() + Duration::from_nanos(1), move || {
+        cancel.store(true, Ordering::Release);
+    });
+    assert!(matches!(
+        book.finish_listing_cancellable(&cancelled),
+        Err(BookError::Provider(ProviderError::Cancelled))
+    ));
+    assert_eq!(link.reads().len(), reads.len() + 1);
+    assert!(!book.is_listing_complete());
     assert!(book.finish_listing().unwrap());
     assert_eq!(
         book.locator(book.order().request(0).unwrap().handle()),
@@ -1348,4 +1361,137 @@ fn aliased_local_header_offsets_do_not_reuse_held_refused_bytes() {
         Err(BookError::Zip(ZipError::PasswordRequired)
             | BookError::Provider(ProviderError::PasswordRequired))
     ));
+}
+
+#[test]
+fn listing_completion_root_locator_and_same_zip_member_identity() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use lt_source::{Link, LinkProfile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload_a = PNG;
+    let payload_b = WIDE;
+
+    // 1. Large sorted ZIP (> 100 entries) with duplicate names.
+    let path = dir.path().join("many.cbz");
+    let mut zip = ZipBuilder::new(BufWriter::new(fs::File::create(&path).unwrap()));
+    for i in 0..140 {
+        let name = format!("page-{i:04}.png");
+        zip.add(MemberSpec::stored(name.as_bytes()), payload_a)
+            .unwrap();
+    }
+    zip.add(MemberSpec::stored(b"page-0140.png"), payload_a)
+        .unwrap();
+    zip.add(MemberSpec::stored(b"page-0140.png"), payload_b)
+        .unwrap();
+    zip.finish(b"", Zip64::Auto).unwrap().into_inner().unwrap();
+
+    let mut book = Book::open_zip(&path, stills(), &ZipOptions::default()).unwrap();
+    assert!(!book.is_listing_complete());
+    let first_handle = book.order().request(0).unwrap().handle();
+    assert_eq!(
+        *book.root_locator(),
+        book.locator(first_handle).unwrap().root
+    );
+
+    let sought_dup0 = book.seek_page(b"page-0140.png", 0).unwrap().unwrap();
+    let sought_dup1 = book.seek_page(b"page-0140.png", 1).unwrap().unwrap();
+    assert!(!sought_dup0.same_zip_member(&sought_dup1));
+
+    assert!(book.finish_listing().unwrap());
+    assert!(book.is_listing_complete());
+    let settled_dup0 = book
+        .page_decode(book.order().request(140).unwrap())
+        .unwrap();
+    let settled_dup1 = book
+        .page_decode(book.order().request(141).unwrap())
+        .unwrap();
+    assert!(sought_dup0.same_zip_member(&settled_dup0));
+    assert!(sought_dup1.same_zip_member(&settled_dup1));
+    assert!(!sought_dup0.same_zip_member(&settled_dup1));
+
+    // 2. A folder book reports complete on open and never matches a ZIP page.
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("001.png"), payload_a).unwrap();
+    let folder_book = Book::open_folder(&folder, stills(), &Default::default()).unwrap();
+    assert!(folder_book.is_listing_complete());
+    let folder_page = folder_book
+        .page_decode(folder_book.order().request(0).unwrap())
+        .unwrap();
+    assert!(!sought_dup0.same_zip_member(&folder_page));
+
+    // 3. A ZIP that promotes to Contents::Nested on finish_listing returns false
+    //    from same_zip_member against the pre-promotion sought page.
+    let inner_path = dir.path().join("inner.cbz");
+    let mut inner = ZipBuilder::new(BufWriter::new(fs::File::create(&inner_path).unwrap()));
+    inner
+        .add(MemberSpec::stored(b"nested.png"), payload_a)
+        .unwrap();
+    inner
+        .finish(b"", Zip64::Auto)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    let inner_bytes = fs::read(&inner_path).unwrap();
+
+    let outer_path = dir.path().join("outer.cbz");
+    let mut outer = ZipBuilder::new(BufWriter::new(fs::File::create(&outer_path).unwrap()));
+    for i in 0..120 {
+        let name = format!("page-{i:04}.png");
+        outer
+            .add(MemberSpec::stored(name.as_bytes()), payload_a)
+            .unwrap();
+    }
+    outer
+        .add(MemberSpec::stored(b"zzz-inner.cbz"), &inner_bytes)
+        .unwrap();
+    outer
+        .finish(b"", Zip64::Auto)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+
+    let bytes = fs::read(&outer_path).unwrap();
+    let index = lt_provider_zip::ZipIndex::open(bytes.as_slice(), DEFAULT_INDEX_BUDGET).unwrap();
+    let nested_header = index.iter().last().unwrap().entry.header_offset;
+    let probe = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let mut full = local_zip(&outer_path, &shaped_options(&probe));
+    let opening_reads = probe.reads().len();
+    let complete = Arc::new(AtomicBool::new(false));
+    assert!(full.finish_listing_cancellable(&complete).unwrap());
+    let nested_read = probe.reads()[opening_reads..]
+        .iter()
+        .find(|read| read.offset == nested_header)
+        .copied()
+        .expect("promotion reads the nested member");
+    complete.store(true, Ordering::Release);
+    assert_eq!(full.decode(120).unwrap().frame.shape.width, 41);
+
+    let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let mut interrupted = local_zip(&outer_path, &shaped_options(&link));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancelled);
+    link.trigger_at(nested_read.returned, move || {
+        flag.store(true, Ordering::Release);
+    });
+    assert!(matches!(
+        interrupted.finish_listing_cancellable(&cancelled),
+        Err(BookError::Provider(ProviderError::Cancelled))
+    ));
+    assert_eq!(link.elapsed(), nested_read.returned);
+    assert!(!interrupted.is_listing_complete());
+
+    let mut outer_book = Book::open_zip(&outer_path, stills(), &ZipOptions::default()).unwrap();
+    assert!(!outer_book.is_listing_complete());
+    let sought_outer = outer_book.seek_page(b"page-0115.png", 0).unwrap().unwrap();
+    assert!(outer_book.finish_listing().unwrap());
+    let promoted_page = outer_book
+        .page_decode(outer_book.order().request(115).unwrap())
+        .unwrap();
+    assert!(
+        !sought_outer.same_zip_member(&promoted_page),
+        "promoted nested page must not match pre-promotion ZIP member"
+    );
 }

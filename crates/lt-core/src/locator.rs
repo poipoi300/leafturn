@@ -112,6 +112,15 @@ pub enum PageEvidence {
         /// A content digest, if already known.
         digest: Option<[u8; 32]>,
     },
+    /// Physical identity in the saved revision of a built-in ZIP book.
+    ZipMember {
+        /// Unpacked size of the encoded image.
+        size: u64,
+        /// Offset of the member's local header.
+        header_offset: u64,
+        /// CRC recorded by the central directory.
+        crc32: u32,
+    },
     /// Nested archive member metadata, optionally anchored to an outer archive file's stamp.
     NestedMember {
         /// Filesystem metadata of the outermost archive file when rooted in a folder.
@@ -183,7 +192,13 @@ impl PageLocator {
             let same_selector = self.occurrence.selector == candidate.selector;
             let same_name = self.occurrence.selector.same_name(&candidate.selector);
             at_location += usize::from(same_name);
-            if same_revision && same_selector && self.occurrence.evidence == candidate.evidence {
+            if same_revision
+                && same_selector
+                && self
+                    .occurrence
+                    .evidence
+                    .matches_revision(candidate.evidence)
+            {
                 if exact.replace(id).is_some() {
                     return Resolution::Ambiguous;
                 }
@@ -258,6 +273,21 @@ fn file_stamp_identifies(a: FileStamp, b: FileStamp, same_location: bool) -> boo
 }
 
 impl PageEvidence {
+    fn matches_revision(self, other: Self) -> bool {
+        self == other
+            || matches!(
+                (self, other),
+                (
+                    Self::Member { size: Some(legacy), digest: None },
+                    Self::ZipMember { size, .. }
+                )
+                | (
+                    Self::ZipMember { size, .. },
+                    Self::Member { size: Some(legacy), digest: None }
+                ) if legacy == size
+            )
+    }
+
     fn identifies(self, other: Self, same_location: bool) -> bool {
         match (self, other) {
             (Self::File(a), Self::File(b)) => file_stamp_identifies(a, b, same_location),
@@ -294,6 +324,11 @@ impl PageEvidence {
 
     fn could_be_duplicate(self, other: Self) -> bool {
         match (self, other) {
+            (Self::ZipMember { size: a, .. }, Self::ZipMember { size: b, .. }) => a == b,
+            (Self::ZipMember { size, .. }, Self::Member { size: other, .. })
+            | (Self::Member { size: other, .. }, Self::ZipMember { size, .. }) => {
+                compatible(Some(size), other)
+            }
             (
                 Self::Member {
                     size: a,

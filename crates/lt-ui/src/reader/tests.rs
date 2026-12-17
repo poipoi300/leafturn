@@ -2652,6 +2652,8 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
                 detail_error: None,
                 strip_window: None,
                 strip_pages: vec![],
+                provisional: false,
+                settled_same_page: false,
             };
             view.apply(Ok(obsolete), window, cx);
             assert_eq!(indices(view), [0]);

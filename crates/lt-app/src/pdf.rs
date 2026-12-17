@@ -1576,7 +1576,10 @@ mod tests {
             &BookSetting::default(),
         )
         .unwrap();
-        assert_eq!(resumed.map(|s| s.index), Some(2));
+        assert!(matches!(
+            resumed,
+            crate::remember::StartOutcome::Settled(Some(start)) if start.index == 2
+        ));
 
         let count = std::num::NonZeroUsize::new(opened.count()).unwrap();
         let mut reader_book = crate::ReaderBook {
@@ -1590,6 +1593,7 @@ mod tests {
             position: std::sync::Arc::default(),
             thumbnails: None,
             title: None,
+            pending: None,
         };
         assert_eq!(
             lt_ui::reader::ScheduledBook::sort(

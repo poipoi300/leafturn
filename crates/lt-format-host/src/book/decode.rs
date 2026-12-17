@@ -335,6 +335,36 @@ impl PageDecode {
         self.size
     }
 
+    /// The saved-revision identity of a built-in ZIP member.
+    #[must_use]
+    pub fn zip_evidence(&self) -> Option<PageEvidence> {
+        let Input::Zip { member, .. } = &self.input else {
+            return None;
+        };
+        let key = member.held_key();
+        Some(PageEvidence::ZipMember {
+            size: key.uncompressed_size,
+            header_offset: key.header_offset,
+            crc32: key.crc32,
+        })
+    }
+
+    /// Whether `self` and `other` name the same physical built-in ZIP member
+    /// with the same decoded page label, whether obtained from a bounded seek
+    /// or the finished directory index.
+    #[must_use]
+    pub fn same_zip_member(&self, other: &Self) -> bool {
+        if self.root != other.root || self.name != other.name {
+            return false;
+        }
+        match (&self.input, &other.input) {
+            (Input::Zip { member: a, .. }, Input::Zip { member: b, .. }) => {
+                a.held_key().same_entry(&b.held_key())
+            }
+            _ => false,
+        }
+    }
+
     /// Whether reads for this page share one seek-sensitive resource: the
     /// archive worker's single cursor, or a ZIP on a mount where a distant
     /// read costs a round trip.
@@ -1166,7 +1196,7 @@ fn normalize_member_path(raw: &str) -> Option<String> {
     }
 }
 
-fn check_cancel(cancelled: &AtomicBool) -> Result<(), ProviderError> {
+pub(super) fn check_cancel(cancelled: &AtomicBool) -> Result<(), ProviderError> {
     if cancelled.load(Ordering::Acquire) {
         Err(ProviderError::Cancelled)
     } else {
@@ -1176,9 +1206,9 @@ fn check_cancel(cancelled: &AtomicBool) -> Result<(), ProviderError> {
 
 /// Fails every read once the flag is set, which stops a deflating reader
 /// that takes several compressed reads to produce one output chunk.
-struct FlagSource<'a> {
-    inner: &'a dyn lt_source::ByteSource,
-    cancelled: &'a AtomicBool,
+pub(super) struct FlagSource<'a> {
+    pub(super) inner: &'a dyn lt_source::ByteSource,
+    pub(super) cancelled: &'a AtomicBool,
 }
 
 impl lt_source::ByteSource for FlagSource<'_> {

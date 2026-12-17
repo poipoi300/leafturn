@@ -9,13 +9,14 @@ use std::{
 use lt_catalog::{
     journal::{BookmarkChange, Journal, JournalConfig, JournalHandle, Reading},
     resume::{self, NameMatches, OpenedPages, Resume},
-    store::{Catalog, ReadingMemory, RecentBook},
+    store::{Catalog, ReadingMemory, RecentBook, SavedOccurrence},
 };
 use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, PageSortMode},
-    locator::{PageLocator, PageSelector, Resolution},
+    locator::{PageEvidence, PageLocator, PageSelector, Resolution},
+    spread::Half,
 };
-use lt_format_host::book::PageOrdering;
+use lt_format_host::book::{PageDecode, PageOrdering};
 use lt_ui::reader::{Shown, StartPage};
 
 use crate::OpenedBook;
@@ -226,26 +227,43 @@ impl OpenedPages for Pages<'_> {
     }
 }
 
-/// Decides where `book` opens, in the order the reader will show it.
-///
-/// The decision needs the book as it will be read: completed, because a
-/// preview listing may not hold the remembered page, the last frame that
-/// `RestoreOrDefaultReset` tests or a second candidate, and sorted as the
-/// opened settings ask. Ordinals are counted in that order, which is the
-/// order `Book.SetStartPage` sees in 46.3. A book with nothing to resume
-/// keeps its fast preview.
-pub(super) fn start(
-    book: &mut OpenedBook,
-    memory: Option<&ReadingMemory>,
+/// A remembered built-in ZIP page found by bounded directory windows before
+/// the full directory listing completes.
+pub(super) struct PendingResume {
+    pub page: Arc<PageDecode>,
+    pub memory: ReadingMemory,
+    pub policy: BookSettingPolicy,
+    pub sort_mode: PageSortMode,
+    pub half: Option<Half>,
+}
+
+/// How a book starts once reading memory has been consulted.
+pub(super) enum StartOutcome {
+    /// Listing settled (or fast-exited on page 0); the start page is in the
+    /// book's live order when `Some`.
+    Settled(Option<StartPage>),
+    /// Built-in ZIP remembered page resolved provisionally without finishing
+    /// the directory listing.
+    Provisional(Box<PendingResume>),
+}
+
+fn saved_locator(memory: &ReadingMemory) -> Option<&PageLocator> {
+    match memory.occurrence.as_ref()? {
+        SavedOccurrence::Exact(locator) | SavedOccurrence::LegacyFirstMatch(locator) => {
+            Some(locator)
+        }
+    }
+}
+
+/// Resolves `memory` against a completed, sorted `book`, reporting a lost
+/// position to stderr when the saved page can no longer be found.
+pub(super) fn resolve_resume(
+    book: &OpenedBook,
+    memory: &ReadingMemory,
     policy: &BookSettingPolicy,
-    opened: &BookSetting,
-) -> Result<Option<StartPage>, String> {
-    let Some(memory) = memory.filter(|_| policy.page != PageSelectMode::Default) else {
-        return Ok(None);
-    };
-    settle(book, opened)?;
-    let decision = resume::resume(Some(memory), policy, opened, &Pages(book));
-    Ok(match decision {
+    setting: &BookSetting,
+) -> Option<StartPage> {
+    match resume::resume(Some(memory), policy, setting, &Pages(book)) {
         Resume::Open { index, half, .. } => Some(StartPage { index, half }),
         Resume::Start(start) => {
             if start.lost_position() {
@@ -253,7 +271,55 @@ pub(super) fn start(
             }
             None
         }
-    })
+    }
+}
+
+/// Decides where `book` opens, in the order the reader will show it.
+///
+/// A book with nothing to resume keeps its fast preview. An unfinished
+/// built-in ZIP with a saved physical member identity in the same archive
+/// revision can paint a provisionally resumed page before
+/// [`lt_format_host::book::Book::finish_listing`] runs. Older records, `RestoreOrDefaultReset`,
+/// changed files and unverified seeks resolve in the completed listing.
+pub(super) fn start(
+    book: &mut OpenedBook,
+    memory: Option<&ReadingMemory>,
+    policy: &BookSettingPolicy,
+    opened: &BookSetting,
+) -> Result<StartOutcome, String> {
+    let Some(memory) = memory.filter(|_| policy.page != PageSelectMode::Default) else {
+        return Ok(StartOutcome::Settled(None));
+    };
+    if policy.page == PageSelectMode::RestoreOrDefault
+        && let OpenedBook::Standard(standard) = &*book
+        && !standard.is_listing_complete()
+        && let Some(locator) = saved_locator(memory)
+        && locator.root == *standard.root_locator()
+        && let PageSelector::Member {
+            raw_name,
+            duplicate,
+        } = &locator.occurrence.selector
+        && matches!(locator.occurrence.evidence, PageEvidence::ZipMember { .. })
+    {
+        let sought = standard
+            .seek_page(raw_name, *duplicate)
+            .map_err(|error| format!("Could not list the book — {error}"))?;
+        if let Some(page) =
+            sought.filter(|page| page.zip_evidence() == Some(locator.occurrence.evidence))
+        {
+            return Ok(StartOutcome::Provisional(Box::new(PendingResume {
+                page: Arc::new(page),
+                memory: memory.clone(),
+                policy: policy.clone(),
+                sort_mode: opened.sort_mode.reader_mode(),
+                half: memory.half,
+            })));
+        }
+    }
+    settle(book, opened)?;
+    Ok(StartOutcome::Settled(resolve_resume(
+        book, memory, policy, opened,
+    )))
 }
 
 /// Completes the listing and sorts as the opened settings ask, so ordinals
@@ -264,11 +330,11 @@ pub(super) fn settle(book: &mut OpenedBook, opened: &BookSetting) -> Result<(), 
     } else {
         PageOrdering::Entry
     };
-    // A preview listing holds only the first rows. The remembered page, the
-    // last frame and an ambiguity may all be past them.
+    // Setting the target order before finishing the listing lets a large ZIP
+    // build its full PageOrder in one pass.
+    book.sort(ordering);
     book.finish_listing()
         .map_err(|error| format!("Could not list the book — {error}"))?;
-    book.sort(ordering);
     Ok(())
 }
 
@@ -348,6 +414,13 @@ mod tests {
         }
     }
 
+    fn settled(outcome: StartOutcome) -> Option<StartPage> {
+        match outcome {
+            StartOutcome::Settled(start) => start,
+            StartOutcome::Provisional(_) => panic!("expected settled start outcome"),
+        }
+    }
+
     #[test]
     fn a_remembered_page_is_found_in_the_order_the_reader_will_show() {
         // Entry order is `page 10.png`, `chapter/page 2.PNG`, a second
@@ -360,7 +433,7 @@ mod tests {
         };
         let policy = BookSettingPolicy::default();
         assert_eq!(
-            start(&mut opened, Some(&memory), &policy, &by_name).unwrap(),
+            settled(start(&mut opened, Some(&memory), &policy, &by_name).unwrap()),
             Some(StartPage {
                 index: 1,
                 half: None
@@ -370,7 +443,7 @@ mod tests {
         let mut opened = book();
         let first = remembering(&opened, 0);
         assert_eq!(
-            start(&mut opened, Some(&first), &policy, &by_name).unwrap(),
+            settled(start(&mut opened, Some(&first), &policy, &by_name).unwrap()),
             Some(StartPage {
                 index: 0,
                 half: None
@@ -379,8 +452,7 @@ mod tests {
         // The same page in Entry order keeps its entry ordinal.
         let mut opened = book();
         assert_eq!(
-            start(&mut opened, Some(&memory), &policy, &BookSetting::default())
-                .unwrap()
+            settled(start(&mut opened, Some(&memory), &policy, &BookSetting::default()).unwrap())
                 .map(|page| page.index),
             Some(2)
         );
@@ -399,15 +471,11 @@ mod tests {
         // Entry ordinal 2 is second in FileName order, so it is not the end.
         let mut opened = book();
         let memory = remembering(&opened, 2);
-        assert!(
-            start(&mut opened, Some(&memory), &reset, &by_name)
-                .unwrap()
-                .is_some()
-        );
+        assert!(settled(start(&mut opened, Some(&memory), &reset, &by_name).unwrap()).is_some());
         // The last entry in Entry order is the end of the book.
         let mut opened = book();
         assert_eq!(
-            start(&mut opened, Some(&memory), &reset, &BookSetting::default()).unwrap(),
+            settled(start(&mut opened, Some(&memory), &reset, &BookSetting::default()).unwrap()),
             None
         );
         // Without memory, or with Page = Default, nothing is resumed.
@@ -416,9 +484,12 @@ mod tests {
             ..BookSettingPolicy::default()
         };
         let mut opened = book();
-        assert_eq!(start(&mut opened, None, &reset, &by_name).unwrap(), None);
         assert_eq!(
-            start(&mut opened, Some(&memory), &defaults, &by_name).unwrap(),
+            settled(start(&mut opened, None, &reset, &by_name).unwrap()),
+            None
+        );
+        assert_eq!(
+            settled(start(&mut opened, Some(&memory), &defaults, &by_name).unwrap()),
             None
         );
     }
@@ -470,11 +541,38 @@ mod tests {
         let mut book = open_long(&path);
         assert_eq!(book.count(), 100, "the preview lists only the first rows");
         let deep = remembered(120);
-        let found = start(&mut book, Some(&deep), &restore, &opened).unwrap();
-        assert_eq!(found.map(|page| page.index), Some(120));
+        let pending = match start(&mut book, Some(&deep), &restore, &opened).unwrap() {
+            StartOutcome::Provisional(pending) => pending,
+            StartOutcome::Settled(_) => panic!("unfinished ZIP should resume provisionally"),
+        };
+        assert_eq!(
+            book.count(),
+            100,
+            "provisional resume must not finish listing"
+        );
+        assert_eq!(pending.page.name(), "121.png");
+        settle(&mut book, &opened).unwrap();
         assert_eq!(book.count(), 150);
+        let resolved = resolve_resume(&book, &pending.memory, &pending.policy, &opened);
+        assert_eq!(resolved.map(|page| page.index), Some(120));
 
-        // A page inside the preview still waits for the whole listing, which
+        let mut old_record = deep.clone();
+        let Some(SavedOccurrence::Exact(locator)) = old_record.occurrence.as_mut() else {
+            panic!("expected a saved ZIP member");
+        };
+        let PageEvidence::ZipMember { size, .. } = locator.occurrence.evidence else {
+            panic!("expected physical member evidence");
+        };
+        locator.occurrence.evidence = PageEvidence::Member {
+            size: Some(size),
+            digest: None,
+        };
+        let mut book = open_long(&path);
+        let found = settled(start(&mut book, Some(&old_record), &restore, &opened).unwrap());
+        assert_eq!(found.map(|page| page.index), Some(120));
+        assert!(book.is_listing_complete());
+
+        // A page inside the preview still checks the archive revision, which
         // an archive that changed since cannot give.
         let changed = directory.path().join("changed.cbz");
         std::fs::copy(&path, &changed).unwrap();
@@ -482,36 +580,40 @@ mod tests {
         assert_eq!(book.count(), 100);
         let middle = remembering(&book, 99);
         std::fs::write(&changed, b"not a zip").unwrap();
-        assert!(
-            start(&mut book, Some(&middle), &restore, &opened)
-                .unwrap_err()
-                .contains("Could not list the book")
-        );
+        let error = match start(&mut book, Some(&middle), &restore, &opened) {
+            Err(error) => error,
+            Ok(_) => panic!("changed archive must fail to open"),
+        };
+        assert!(error.contains("Could not list the book"), "{error}");
 
         // Page 100 is the end of the preview but not of the book.
         let middle = remembered(99);
         let mut book = open_long(&path);
-        assert_eq!(
-            start(&mut book, Some(&middle), &reset, &opened)
-                .unwrap()
-                .map(|page| page.index),
-            Some(99)
-        );
+        let found = match start(&mut book, Some(&middle), &reset, &opened).unwrap() {
+            StartOutcome::Settled(found) => found,
+            StartOutcome::Provisional(_) => {
+                panic!("RestoreOrDefaultReset settles before opening")
+            }
+        };
+        assert_eq!(found.map(|page| page.index), Some(99));
         // The real last page restarts the book.
         let mut book = open_long(&path);
         let last = remembered(149);
-        assert_eq!(
-            start(&mut book, Some(&last), &reset, &opened).unwrap(),
-            None
-        );
+        let found = match start(&mut book, Some(&last), &reset, &opened).unwrap() {
+            StartOutcome::Settled(found) => found,
+            StartOutcome::Provisional(_) => {
+                panic!("RestoreOrDefaultReset settles before opening")
+            }
+        };
+        assert_eq!(found, None);
 
         // A book that changed under the preview reports it, not a lost page.
         let mut book = open_long(&path);
         std::fs::write(&path, b"not a zip").unwrap();
-        assert!(
-            start(&mut book, Some(&deep), &restore, &opened)
-                .unwrap_err()
-                .contains("Could not list the book")
-        );
+        let error = match start(&mut book, Some(&deep), &restore, &opened) {
+            Err(error) => error,
+            Ok(_) => panic!("changed archive must fail to open"),
+        };
+        assert!(error.contains("Could not list the book"), "{error}");
     }
 }
