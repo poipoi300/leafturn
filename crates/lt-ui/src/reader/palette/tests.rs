@@ -114,6 +114,57 @@ fn open(app: &mut TestApp, options: ReaderOptions, listed: bool) -> TestAppWindo
     window
 }
 
+#[test]
+fn touch_palette_search_can_be_focused_across_a_44_pixel_target() {
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        ReaderOptions {
+            look: lt_settings::native::LookSettings {
+                density: lt_theme::Density::Touch,
+                ..Default::default()
+            },
+            ..ReaderOptions::default()
+        },
+        false,
+    );
+    window.simulate_keystroke("ctrl-shift-p");
+    window.update(|view, window, cx| view.focus.focus(window, cx));
+    window.draw();
+    let (field, scale) = window.update(|_, window, _| {
+        let scale = window.scale_factor();
+        let panel = px(WIDTH).min(window.viewport_size().width - px(32.0));
+        let search_width = (panel - px(26.0)).scale(scale);
+        let field = window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| {
+                quad.border_widths.top == px(RING).scale(scale)
+                    && quad.bounds.size.width == search_width
+            })
+            .expect("the command search field paints its outline")
+            .bounds;
+        (field, scale)
+    });
+    assert!(field.size.width >= px(44.0).scale(scale));
+    assert!(field.size.height >= px(44.0).scale(scale));
+
+    let edge = point(
+        px(field.center().x.as_f32() / scale),
+        px(field.top().as_f32() / scale + 1.0),
+    );
+    window.simulate_click(edge, MouseButton::Left);
+    window.update(|view, window, cx| {
+        assert!(
+            view.palette
+                .field()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+}
+
 fn rows(window: &TestAppWindow<ReaderView>) -> (Vec<PaletteRow>, usize) {
     window.read(|view, _| {
         let (rows, cursor) = view.palette_rows();

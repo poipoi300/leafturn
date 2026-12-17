@@ -101,6 +101,7 @@ and `Pack` are edited in `settings.toml`.
 | Icon | 14 | 16 | 20 |
 | Page list row | 26 | 32 | 44 |
 | Palette row | 30 | 36 | 44 |
+| Palette search field | 36 | 36 | 44 |
 | Recent books row | 40 | 48 | 56 |
 | Least slider target | `Slider.Thickness` | `Slider.Thickness` | 44 |
 
