@@ -86,6 +86,26 @@ fn the_confined_worker_cancels_with_packed_input_still_buffered() {
 }
 
 #[test]
+fn a_checkpoint_refusal_returns_as_itself_and_is_not_a_cancellation() {
+    let mut worker = worker();
+    let pid = worker.pid().unwrap();
+    let source = FileSource::open(&fixture("cursor-cancel.7z")).unwrap();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    let refusal = ProviderError::LimitExceeded(Limit::ReadBytes);
+    let result = session.read_member_with(1, 2, &mut |progress| {
+        if progress.packed == 0 {
+            return Ok(());
+        }
+        Err(refusal.clone())
+    });
+    assert_eq!(result, Err(refusal));
+    assert_eq!(worker.stats().member_cancellations, 0);
+    assert_eq!(session.read_member(1, 2).unwrap(), b"BC");
+    assert_eq!(worker.pid(), Some(pid));
+    assert_eq!(worker.stats().failures, 0);
+}
+
+#[test]
 fn direct_and_nested_pages_cancel_the_confined_member_read() {
     assert_reader_cancellation(&fixture("solid.cb7"), None);
 }

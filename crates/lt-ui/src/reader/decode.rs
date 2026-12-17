@@ -1683,6 +1683,9 @@ impl Notices {
 }
 
 #[cfg(test)]
+mod archive_progress_tests;
+
+#[cfg(test)]
 mod quarantine_tests;
 
 #[cfg(test)]
