@@ -182,7 +182,8 @@ impl Channel {
                 .peer
                 .as_ref()
                 .ok_or(WireError::Descriptors("worker cannot send handles"))?;
-            for (handle, bytes) in handles.iter().zip(prefix[1..].chunks_exact_mut(8)) {
+            let (handle_slots, _) = prefix[1..].as_chunks_mut::<8>();
+            for (handle, bytes) in handles.iter().zip(handle_slots) {
                 let mut remote = null_mut();
                 // SAFETY: the source and destination process handles are live.
                 // The result belongs to the worker, which adopts it when it
