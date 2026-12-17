@@ -224,7 +224,9 @@ impl PdfBook {
             Quality::Detail => detail
                 .map_or(DETAIL_FRAME_BYTES + seed_tile, |hint| hint.peak_output)
                 .min(limits.decoded),
+            Quality::Scaled(_) => return Err("PDF pages use preview and detail decoding".into()),
         };
+        let preview = quality == Quality::Preview;
         let scratch = PDF_SCRATCH_CREDIT.min(limits.scratch);
         let input = PDF_INPUT_CREDIT.min(limits.input);
         let mut service = DefaultHasher::new();
@@ -242,9 +244,10 @@ impl PdfBook {
             let geometry = geometry_with_restart_retry(&document, page_index, &cancelled)
                 .map_err(DecodeFailure::Page)?;
             let plan = PageRenderPlan::new(geometry, options);
-            let target_edge = match quality {
-                Quality::Preview => plan.preview_edge,
-                Quality::Detail => plan.detail_edge,
+            let target_edge = if preview {
+                plan.preview_edge
+            } else {
+                plan.detail_edge
             };
             let frame = render_with_restart_retry(
                 &document,
@@ -255,18 +258,17 @@ impl PdfBook {
             .map_err(DecodeFailure::Page)?;
             let base = frame_to_bgra(frame)?;
             let bytes = base.as_bytes().len() as u64;
-            let detail_hint = (quality == Quality::Preview && plan.detail_edge > plan.preview_edge)
-                .then(|| {
-                    let (dw, dh) = geometry.scaled(plan.detail_edge);
-                    let detail_bytes = u64::from(dw) * u64::from(dh) * 4;
-                    DetailHint {
-                        input,
-                        oriented_size: plan.layout_size,
-                        frame_bytes: detail_bytes,
-                        peak_output: detail_bytes + TileGrid::DEFAULT.sprite_bytes(),
-                        scratch,
-                    }
-                });
+            let detail_hint = (preview && plan.detail_edge > plan.preview_edge).then(|| {
+                let (dw, dh) = geometry.scaled(plan.detail_edge);
+                let detail_bytes = u64::from(dw) * u64::from(dh) * 4;
+                DetailHint {
+                    input,
+                    oriented_size: plan.layout_size,
+                    frame_bytes: detail_bytes,
+                    peak_output: detail_bytes + TileGrid::DEFAULT.sprite_bytes(),
+                    scratch,
+                }
+            });
             let allow_view_tiles = detail_hint.is_none();
             let sprites = DocumentSprites::new(
                 document.clone(),
@@ -283,6 +285,8 @@ impl PdfBook {
                     name: name.clone(),
                     pixel_aspect: 1.0,
                     sprites: Arc::new(sprites),
+                    animation: None,
+                    vector: None,
                 },
                 bytes,
                 display_size: (f64::from(plan.layout_size.0), f64::from(plan.layout_size.1)),
@@ -1578,6 +1582,7 @@ mod tests {
         let mut reader_book = crate::ReaderBook {
             book: opened,
             policy: lt_format_host::still::StillPolicy::default(),
+            svg_enabled: true,
             provider: Arc::from("test.fake-pdf"),
             initial: None,
             start: None,

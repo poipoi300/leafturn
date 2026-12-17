@@ -110,6 +110,7 @@ impl ScheduledBook for SpreadBook {
         let (bytes, kept, size) = match quality {
             Quality::Preview => ((24 * MIB, 8 * MIB), 7 * MIB / 2, (24, 32)),
             Quality::Detail => ((26 * MIB, 32 * MIB), 31 * MIB, (48, 64)),
+            Quality::Scaled(_) => return Err("the fixture has no SVG pages".into()),
         };
         let gate = self
             .gate

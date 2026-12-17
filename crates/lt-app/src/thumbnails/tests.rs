@@ -45,6 +45,7 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
     let source = BookThumbnails {
         reader: book.page_reader(),
         policy,
+        svg_enabled: true,
         provider: still_version(&StillPolicy::default()),
         cache: Some(Arc::clone(&cache)),
     };
@@ -151,6 +152,49 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
         ..source
     };
     assert!(run(&uncached, pages[1]).is_ok());
+}
+
+#[test]
+fn disabling_svg_also_disables_its_cached_thumbnail() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("book");
+    std::fs::create_dir(&folder).unwrap();
+    // The name passes the still-image listing with SVG off. Only the SVG
+    // provider can decode the contents.
+    std::fs::write(
+        folder.join("page.png"),
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+             <rect width="8" height="8" fill="#ff0000"/></svg>"##,
+    )
+    .unwrap();
+    let policy = StillPolicy::default();
+    let book = open(&folder, &OpenOptions::default(), stills(policy.clone())).unwrap();
+    let source = BookThumbnails {
+        reader: book.page_reader(),
+        provider: still_version(&policy),
+        policy,
+        svg_enabled: true,
+        cache: open_cache(&temp.path().join("cache"), Limits::default()),
+    };
+    let page = book.order().request(0).unwrap().handle();
+    let Err(DecodeFailure::Credit { bytes, .. }) = run(&source, page) else {
+        panic!("the first thumbnail request should ask for SVG input credit");
+    };
+    let admitted = source
+        .job(
+            page,
+            ThumbnailPolicy::default(),
+            Some(bytes),
+            Limits::default(),
+        )
+        .unwrap();
+    (admitted.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(source.cache.as_ref().unwrap().stats().unwrap().entries, 1);
+    let disabled = BookThumbnails {
+        svg_enabled: false,
+        ..source
+    };
+    assert!(matches!(run(&disabled, page), Err(DecodeFailure::Page(_))));
 }
 
 #[test]

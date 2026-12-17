@@ -219,8 +219,13 @@ impl PageModel {
             paused: false,
             held: false,
         });
+        self.seed_sprite(top, image);
+    }
+
+    /// Starts painting with a sprite already prepared by the raster worker.
+    pub(crate) fn seed_sprite(&mut self, key: TileKey, image: Arc<RenderImage>) {
         let sprite = RenderSprite::new(image, None, &self.retained);
-        self.keep(top, sprite);
+        self.keep(key, sprite);
     }
 
     /// Stops tile work and keeps the sprites decoded so far, for a frame that
@@ -473,6 +478,16 @@ impl PageModel {
     }
 }
 
+/// Builds the coarsest sprite, covering the whole page until its detail arrives.
+pub(crate) fn render_top_sprite(source: &dyn SpriteSource) -> (TileKey, Arc<RenderImage>) {
+    let key = TileKey {
+        level: source.pyramid().top_level(),
+        col: 0,
+        row: 0,
+    };
+    (key, Arc::new(render_image(source.sprite(key))))
+}
+
 /// Wraps BGRA sprite bytes as a GPUI image without copying them.
 #[must_use]
 pub fn render_image(sprite: lt_raster::image::Bgra8Image) -> RenderImage {
@@ -582,6 +597,98 @@ pub struct AtlasState {
     tag: Option<PageTag>,
     /// Per-frame measurements, kept only while a caller records them.
     recording: Option<Recording>,
+    /// An animation's frames, drawn over the page in place of its sprites.
+    frames: FrameLayer,
+}
+
+/// An animation's frames in one window: the frame to show, the frame the
+/// last paint drew, and every frame uploaded to the window's atlas.
+#[derive(Default)]
+struct FrameLayer {
+    offered: Option<Arc<RenderImage>>,
+    drawn: Option<Arc<RenderImage>>,
+    drawn_evicted: bool,
+    uploaded: HashMap<gpui_kit::ImageId, Arc<RenderImage>>,
+    bytes: u64,
+    lease: Option<Arc<crate::reader::decode::MotionLease>>,
+}
+
+impl FrameLayer {
+    /// The frame to draw now: the one offered once it is in the atlas or the
+    /// meter admits its upload, and until then the one drawn before. The
+    /// second value is the bytes uploaded.
+    fn choose(
+        &mut self,
+        meter: &mut UploadMeter,
+        window: &mut Window,
+    ) -> (Option<Arc<RenderImage>>, u64) {
+        let mut uploaded = 0;
+        if let Some(offered) = &self.offered {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.uploaded.entry(offered.id)
+            {
+                let bytes = image_bytes(offered);
+                if meter.admit(bytes) {
+                    slot.insert(Arc::clone(offered));
+                    self.bytes += bytes;
+                    uploaded = bytes;
+                }
+            }
+            if self.uploaded.contains_key(&offered.id)
+                && self
+                    .drawn
+                    .as_ref()
+                    .is_none_or(|drawn| drawn.id != offered.id)
+            {
+                let previous = self.drawn.replace(Arc::clone(offered));
+                if std::mem::take(&mut self.drawn_evicted)
+                    && let Some(previous) = previous
+                {
+                    self.drop_upload(previous.id, window);
+                }
+            }
+        }
+        (self.drawn.clone(), uploaded)
+    }
+
+    /// Drops a released image, keeping the one on screen until its
+    /// replacement draws. That image stays charged to the atlas.
+    fn forget(&mut self, image: &RenderImage, window: &mut Window) {
+        if self
+            .offered
+            .as_ref()
+            .is_some_and(|offered| offered.id == image.id)
+        {
+            self.offered = None;
+        }
+        if self
+            .drawn
+            .as_ref()
+            .is_some_and(|drawn| drawn.id == image.id)
+        {
+            self.drawn_evicted = true;
+        } else {
+            self.drop_upload(image.id, window);
+        }
+    }
+
+    fn drop_upload(&mut self, id: gpui_kit::ImageId, window: &mut Window) {
+        if let Some(uploaded) = self.uploaded.remove(&id) {
+            self.bytes -= image_bytes(&uploaded);
+            window
+                .drop_image(uploaded)
+                .expect("dropping an atlas image cannot fail");
+        }
+    }
+
+    /// Drops every uploaded frame and shows none.
+    fn clear(&mut self, window: &mut Window) {
+        for (_, image) in self.uploaded.drain() {
+            window
+                .drop_image(image)
+                .expect("dropping an atlas image cannot fail");
+        }
+        *self = Self::default();
+    }
 }
 
 /// Which reader frame a page's paints belong to, so a probe can tell the
@@ -653,7 +760,100 @@ impl AtlasState {
             first_complete: None,
             tag: None,
             recording: None,
+            frames: FrameLayer::default(),
         }
+    }
+
+    /// Shows `image`, an animation frame, over the page from the next paint
+    /// that may upload it. Until then the frame drawn before stays.
+    pub(crate) fn offer_frame(
+        &mut self,
+        image: Arc<RenderImage>,
+        lease: Option<Arc<crate::reader::decode::MotionLease>>,
+    ) {
+        self.frames.offered = Some(image);
+        self.frames.lease = lease;
+    }
+
+    /// Retains only the last drawn frame to paint during the page turn.
+    /// Its bytes stay in the shared atlas budget after the decoder lease goes.
+    pub(crate) fn freeze_frame(&mut self, window: &mut Window) {
+        let before = self.frames.bytes;
+        let drawn = self.frames.drawn.as_ref().map(|image| image.id);
+        self.frames.uploaded.retain(|&id, image| {
+            if Some(id) == drawn {
+                return true;
+            }
+            window
+                .drop_image(Arc::clone(image))
+                .expect("dropping an atlas image cannot fail");
+            false
+        });
+        self.frames.offered = None;
+        self.frames.drawn_evicted = false;
+        self.frames.bytes = self.frames.drawn.as_deref().map_or(0, image_bytes);
+        self.frames.lease = None;
+        self.report_frame_removal(before);
+    }
+
+    /// Carries the frozen frame and its atlas charge from detail to preview.
+    /// Both atlases refer to the same window's uploaded images.
+    pub(crate) fn transfer_frozen_frame(&mut self, next: &mut Self) {
+        if self.frames.lease.is_none() && self.frames.drawn.is_some() {
+            next.frames = std::mem::take(&mut self.frames);
+            self.report_atlas_bytes();
+            next.report_atlas_bytes();
+        }
+    }
+
+    /// Drops animation frames a player let go of from the window's atlas.
+    pub(crate) fn forget_frames<'a>(
+        &mut self,
+        images: impl IntoIterator<Item = &'a Arc<RenderImage>>,
+        window: &mut Window,
+    ) {
+        let before = self.frames.bytes;
+        for image in images {
+            self.frames.forget(image, window);
+        }
+        self.report_frame_removal(before);
+    }
+
+    /// Stops drawing animation frames and drops them from the window's
+    /// atlas: the page shows its sprites again.
+    pub(crate) fn clear_frames(&mut self, window: &mut Window) {
+        let before = self.frames.bytes;
+        self.frames.clear(window);
+        self.report_frame_removal(before);
+    }
+
+    fn report_frame_removal(&self, before: u64) {
+        // A frame can only have been uploaded while the holder was enrolled.
+        if self.frames.bytes < before {
+            self.report_atlas_bytes();
+        }
+    }
+
+    fn report_atlas_bytes(&self) {
+        if let Some(membership) = &self.membership {
+            membership
+                .shared
+                .budget
+                .borrow_mut()
+                .report(membership.holder, self.atlas_bytes());
+        }
+    }
+
+    /// Animation frames this state holds in its window's atlas.
+    #[cfg(test)]
+    pub(crate) fn resident_frames(&self) -> usize {
+        self.frames.uploaded.len()
+    }
+
+    /// The animation frame the last paint drew, if any.
+    #[cfg(test)]
+    pub(crate) fn drawn_frame(&self) -> Option<&Arc<RenderImage>> {
+        self.frames.drawn.as_ref()
     }
 
     /// Takes this state's cap and upload allowance from the shared budget,
@@ -683,6 +883,7 @@ impl AtlasState {
     /// Drops every sprite this state put in the window's atlas, as when the
     /// page closes.
     pub fn release(&mut self, window: &mut Window) {
+        self.frames.clear(window);
         for (key, image) in self.images.drain() {
             self.residency.remove(&key);
             window
@@ -751,10 +952,11 @@ impl AtlasState {
         self.images.contains_key(&key)
     }
 
-    /// Bytes this window's atlas holds for the page.
+    /// Bytes this window's atlas holds for the page: its sprites and any
+    /// animation frames.
     #[must_use]
     pub const fn atlas_bytes(&self) -> u64 {
-        self.residency.used_bytes()
+        self.residency.used_bytes() + self.frames.bytes
     }
 
     /// Takes everything recorded since the last call; an atlas that is not
@@ -1007,6 +1209,72 @@ impl Element for PageElement {
         let mut uploads = 0;
         let mut upload_bytes = 0;
 
+        // An animation frame, once in the atlas, is the page: it is drawn in
+        // place of the sprites, which stay for when the animation stops.
+        if let (Some(frame), uploaded) = state.frames.choose(&mut state.meter, window) {
+            let page = view.source_to_device.map_rect_bounds(&pyramid.bounds());
+            let mask = ContentMask {
+                bounds: mask_bounds(viewport, scale),
+            };
+            window.with_content_mask(Some(mask), |window| {
+                window
+                    .paint_image(
+                        logical_bounds(page, scale),
+                        logical_bounds(page, scale),
+                        Corners::default(),
+                        frame,
+                        0,
+                        false,
+                    )
+                    .expect("frame 0 of an animation frame exists");
+            });
+            let shown = page.intersect(&viewport);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            // A visible area, far below 2^64.
+            let raster_pixels = (shown.width() * shown.height()).round() as u64;
+            let report = FrameReport {
+                at: started,
+                paint: started.elapsed(),
+                level: 0,
+                draws: 1,
+                uploads: u32::from(uploaded > 0),
+                upload_bytes: uploaded,
+                deferred: state.meter.deferred(),
+                allowance: state.meter.limit_bytes(),
+                evicted: 0,
+                missing_detail: 0,
+                uncovered_detail: 0,
+                atlas_bytes: state.atlas_bytes(),
+                raster_pixels,
+                tag: state.tag,
+                source_edge: pyramid.width().max(pyramid.height()),
+                source_per_device: view.source_per_device(),
+            };
+            if let Some(recording) = &mut state.recording {
+                recording.frames.push(report);
+            }
+            if let Some(membership) = &state.membership {
+                let mut budget = membership.shared.budget.borrow_mut();
+                budget.report(membership.holder, state.atlas_bytes());
+                budget.spent_upload(uploaded);
+                let peak = &membership.shared.tracked_peak;
+                peak.set(peak.get().max(budget.tracked_bytes()));
+            }
+            let window_id = state.window;
+            let needs_frame = state.meter.deferred() > 0;
+            drop(atlas);
+            // The animation's frames come from its own session; the page asks
+            // for no tiles while they show.
+            if !retired {
+                self.model
+                    .update(cx, |model, cx| model.set_demand(window_id, Vec::new(), cx));
+            }
+            if needs_frame {
+                window.request_animation_frame();
+            }
+            return;
+        }
+
         // The top level is one tile that can stand in for any gap, so keep
         // it in this window's atlas even while nothing draws it: painting
         // under an empty content mask uploads a sprite and draws nothing
@@ -1207,7 +1475,7 @@ impl Element for PageElement {
             evicted,
             missing_detail: plan.missing.len(),
             uncovered_detail: plan.uncovered_detail,
-            atlas_bytes: state.residency.used_bytes(),
+            atlas_bytes: state.atlas_bytes(),
             raster_pixels,
             tag: state.tag,
             source_edge,
@@ -1220,7 +1488,7 @@ impl Element for PageElement {
         let needs_frame = state.meter.deferred() > 0;
         if let Some(membership) = &state.membership {
             let mut budget = membership.shared.budget.borrow_mut();
-            budget.report(membership.holder, state.residency.used_bytes());
+            budget.report(membership.holder, state.atlas_bytes());
             budget.spent_upload(upload_bytes);
             let peak = &membership.shared.tracked_peak;
             peak.set(peak.get().max(budget.tracked_bytes()));

@@ -643,10 +643,9 @@ impl ReaderView {
     /// The setting answers no command, so it takes no intent of its own.
     fn record_effect_profile(&self, id: i32) {
         // Sending fails only once the loader has stopped.
-        let _ = self.commands.try_send(Navigation {
-            intent: self.intent,
-            command: Command::Profile(id),
-        });
+        let _ = self
+            .commands
+            .try_send(Navigation::new(self.intent, Command::Profile(id)));
     }
 
     /// Shows the profile with `id`, which exists.

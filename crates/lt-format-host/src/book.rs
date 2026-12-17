@@ -46,7 +46,8 @@ mod zip;
 pub use solid_spool::DEFAULT_SOLID_SPOOL_BYTES;
 
 pub use decode::{
-    CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES, PageDecode, RegionDecode,
+    AnimationSession, CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES, PageDecode,
+    RegionDecode,
 };
 
 use crate::{
@@ -218,6 +219,8 @@ pub struct DecodedPage {
     pub pixel_aspect: f64,
     /// Full size after the source size policy, before orientation.
     pub detail_size: (u32, u32),
+    /// Provider size before the reader's source size and orientation policies.
+    pub native_size: (u32, u32),
     /// Full provider output before resizing.
     pub native_frame_bytes: u64,
     /// Oriented display size at detail resolution, including pixel aspect.
@@ -226,6 +229,21 @@ pub struct DecodedPage {
     pub scratch_bytes: u64,
     /// Source-driven detail when a full frame would exceed the decode limits.
     pub regions: Option<RegionDecode>,
+    /// Set when the page's first bytes indicate a possible animation; `frame` is then
+    /// what a still provider shows of it.
+    pub animation: Option<PageAnimation>,
+    /// Whether the page is drawn from vectors, so a larger target renders
+    /// sharper rather than upscaled.
+    pub vector: bool,
+}
+
+/// A page that may be animated, which the reader confirms with
+/// [`PageDecode::open_animation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageAnimation {
+    /// The container its signature shows, which picks the setting that
+    /// lets it play.
+    pub container: crate::animation::Container,
 }
 
 /// A chapter entry reported by a container's table of contents.

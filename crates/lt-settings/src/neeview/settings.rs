@@ -16,8 +16,8 @@ use lt_core::strip::StripOrientation;
 use serde_json::{Map, Value};
 
 use crate::native::{
-    ImageStandardSettings, LoupeSettings, MouseSettings, SlideShowSettings, SliderSettings,
-    StripSettings,
+    ImageStandardSettings, ImageSvgSettings, LoupeSettings, MouseSettings, SlideShowSettings,
+    SliderSettings, StripSettings,
 };
 
 use super::props;
@@ -472,6 +472,16 @@ impl StagedSettings {
                 "IsAnimatedWebpEnabled",
                 default.is_animated_webp_enabled,
             ),
+        }
+    }
+
+    /// The `Image.Svg` settings as native settings. A missing key holds
+    /// NeeView's default, on.
+    #[must_use]
+    pub fn image_svg(&self) -> ImageSvgSettings {
+        let default = ImageSvgSettings::default();
+        ImageSvgSettings {
+            is_enabled: self.flag("Image.Svg.IsEnabled", default.is_enabled),
         }
     }
 

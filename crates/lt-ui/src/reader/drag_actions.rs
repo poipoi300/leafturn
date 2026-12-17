@@ -782,10 +782,9 @@ impl ReaderView {
     pub(super) fn record_base_scale(&self, cx: &mut Context<Self>) {
         let base_scale = self.transforms.book.base_scale;
         // Sending fails only once the loader has stopped.
-        let _ = self.commands.try_send(Navigation {
-            intent: self.intent,
-            command: Command::BaseScale(base_scale),
-        });
+        let _ = self
+            .commands
+            .try_send(Navigation::new(self.intent, Command::BaseScale(base_scale)));
         cx.emit(BaseScaleChanged(base_scale));
     }
 
