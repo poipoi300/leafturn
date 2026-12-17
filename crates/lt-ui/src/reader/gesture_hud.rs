@@ -1,4 +1,4 @@
-//! The live gesture overlay: while a right-button gesture is being drawn, a
+//! The live gesture overlay: while a gesture is being drawn, a
 //! small panel under the toolbar shows the strokes so far, the command that
 //! releasing now would run, and the strokes that can follow it.
 //!
@@ -123,6 +123,7 @@ impl ReaderView {
         // another pinch event arrives while an overlay is open.
         if scene.context != lt_input::Context::Viewer {
             self.pinch.cancel();
+            self.touch_hold_timer = None;
         }
         self.flush_drag_events(window, cx);
         let state = self
@@ -176,6 +177,9 @@ impl ReaderView {
         let consumed = !matches!(outcome, Outcome::Captured | Outcome::Unbound);
         // A repeat can be what cancels it: the repeats after it are spent too.
         self.escape_spent = matches!(outcome, Outcome::Cancelled | Outcome::Held);
+        if self.escape_spent {
+            self.touch_hold_timer = None;
+        }
         self.apply_input(outcome, window, cx);
         if consumed {
             cx.stop_propagation();

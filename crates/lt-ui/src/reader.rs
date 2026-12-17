@@ -68,6 +68,7 @@ mod strip;
 pub(crate) mod theme;
 mod thumbnails;
 mod token_inspector;
+mod touch;
 mod transforms;
 mod transition;
 pub mod vector;
@@ -1093,22 +1094,15 @@ pub struct ReaderView {
     binding_inspector: binding_inspector::Inspector,
     /// What can follow the chords of a key sequence pressed so far.
     which_key: which_key::WhichKey,
-    /// What the right-button gesture being drawn would do, once it has a
-    /// stroke.
+    /// What the gesture being drawn would do, once it has a stroke.
     gesture_hud: Option<lt_input::GestureHudState>,
     /// The Escape that cancelled a gesture may still repeat, and until it comes
     /// up or another key goes down its repeats belong to nobody.
     escape_spent: bool,
-    /// The press just dispatched is the one GPUI synthesizes for a touch tap.
+    /// Whether GPUI is dispatching the mouse pair it synthesizes for a tap.
     touch_press: bool,
-    /// Where the touch that is now tapping began, as GPUI offered it.
-    touch_origin: Option<lt_input::mouse::Point>,
-    /// The reader lost activation while a touch was down, so that touch is no
-    /// hold candidate. A fresh touch start clears it.
-    touch_stale: bool,
-    /// Whether the current raw touch landed on the unoccluded page area at
-    /// `TouchDragEvent::Started` (`None` when no raw touch is tracked).
-    touch_down_on_page: Option<bool>,
+    /// Hold-to-zoom deadline for the contact captured on the page.
+    touch_hold_timer: Option<Task<()>>,
     /// How the platform window maximizes.
     chrome: Box<dyn window_commands::Chrome>,
     /// What had the keyboard before `window.focus.reader` took it.
@@ -1500,9 +1494,7 @@ impl ReaderView {
                 view.sync_which_key(window, cx);
                 view.escape_spent = false;
                 view.touch_press = false;
-                view.touch_origin = None;
-                view.touch_stale = true;
-                view.touch_down_on_page = None;
+                view.touch_hold_timer = None;
                 view.sync_gesture_hud(window, cx);
                 view.end_drag(window, cx);
             }
@@ -1616,9 +1608,7 @@ impl ReaderView {
             gesture_hud: None,
             escape_spent: false,
             touch_press: false,
-            touch_origin: None,
-            touch_stale: false,
-            touch_down_on_page: None,
+            touch_hold_timer: None,
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
@@ -3234,7 +3224,7 @@ impl Render for ReaderView {
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::scroll_wheel))
             .on_pinch(cx.listener(Self::viewport_pinched))
-            .child(self.touch_hold_target(cx))
+            .child(self.touch_target(cx))
             .on_mouse_move(cx.listener(Self::viewport_pointer_moved))
             .role(Role::Image)
             .aria_label(

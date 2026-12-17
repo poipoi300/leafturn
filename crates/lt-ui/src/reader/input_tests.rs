@@ -1771,6 +1771,133 @@ fn a_touch_that_moves_is_no_tap() {
     assert_eq!(shown(&window), [START], "a swipe does not tap a zone");
 }
 
+#[test]
+fn a_touch_gesture_shows_the_shared_binding_and_runs_once_on_lift() {
+    let mut overrides = Overrides::new(Preset::default());
+    for (command, gesture) in [
+        (CommandId::NextOnePage, "L"),
+        (CommandId::LastPage, "LU"),
+        (CommandId::RotateRight, "LC"),
+    ] {
+        overrides.set_gestures(
+            Slot {
+                command,
+                variant: 0,
+            },
+            vec![gesture.parse().unwrap()],
+        );
+    }
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        options(
+            ReadOrder::RightToLeft,
+            settings(InputScheme::TypeB, PageReadOrder::RightToLeft),
+            &overrides,
+        ),
+    );
+    let start = in_page(&mut window, 0.5, 0.3);
+    let near = start - point(px(16.0), px(0.0));
+    let entered = start - point(px(20.0), px(0.0));
+    let left = start - point(px(35.0), px(0.0));
+    touch(&mut window, TouchPhase::Started, start);
+    for at in [near, entered] {
+        touch(&mut window, TouchPhase::Moved, at);
+        assert!(window.read(|view, _| view.gesture_hud().is_none()));
+    }
+    touch(&mut window, TouchPhase::Moved, left);
+    let hud = window.read(|view, _| view.gesture_hud().expect("touch gesture HUD"));
+    assert_eq!(hud.strokes, "←");
+    assert_eq!(
+        hud.matched.as_deref(),
+        Some(CommandId::NextOnePage.spec().title)
+    );
+    assert!(hud.next.iter().any(|row| row.stroke == "↑"));
+    assert!(hud.next.iter().all(|row| row.stroke != "Click"));
+    assert_eq!(shown(&window), [START]);
+
+    // Release over the toolbar with no further move. The captured gesture
+    // still runs, and the up event cannot itself supply a second stroke.
+    let toolbar = point(left.x, px(4.0));
+    touch(&mut window, TouchPhase::Ended, toolbar);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START + 1]);
+    assert!(window.read(|view, _| view.gesture_hud().is_none()));
+}
+
+#[test]
+fn a_finger_scrolls_the_strip_and_a_stationary_touch_still_taps_its_zone() {
+    let mut app = TestApp::new();
+    let mut options = touch_options(ReadOrder::RightToLeft, InputScheme::TypeB);
+    options.strip.orientation = lt_core::strip::StripOrientation::Vertical;
+    let mut window = open(&mut app, options);
+    let strip = CommandId::ToggleStripMode.spec().invocation(None).unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_registered(strip, window, cx)));
+    settle(&mut app, &mut window);
+
+    let start = in_page(&mut window, 0.1, 0.5);
+    let before = window.read(|view, _| view.strip_scroll_offset());
+    tap(&mut window, start);
+    settle(&mut app, &mut window);
+    let after_tap = window.read(|view, _| view.strip_scroll_offset());
+    assert!(after_tap > before, "the left zone turns forward");
+
+    touch(&mut window, TouchPhase::Started, start);
+    let beyond_slop = start + point(px(0.0), px(-20.0));
+    let end = start + point(px(0.0), px(-80.0));
+    touch(&mut window, TouchPhase::Moved, beyond_slop);
+    touch(&mut window, TouchPhase::Moved, end);
+    assert!(window.read(|view, _| view.gesture_hud().is_none()));
+    let scrolled = window.read(|view, _| view.strip_scroll_offset());
+    assert_ne!(
+        after_tap, scrolled,
+        "the raw finger motion scrolls the strip"
+    );
+    touch(&mut window, TouchPhase::Ended, end);
+}
+
+#[test]
+fn cancelling_a_touch_gesture_spends_the_contact_but_keeps_the_next_zone_tap() {
+    let grid = lt_input::TapZoneGrid::new(0.25, 0.5, None, true).unwrap();
+    for escape in [false, true] {
+        let mut app = TestApp::new();
+        let mut window = open(
+            &mut app,
+            touch_options(ReadOrder::RightToLeft, InputScheme::TypeA),
+        );
+        window.update(|view, _, _| view.input.set_tap_grid(grid));
+        let start = in_page(&mut window, 0.5, 0.2);
+        let end = start - point(px(40.0), px(0.0));
+        touch(&mut window, TouchPhase::Started, start);
+        touch(
+            &mut window,
+            TouchPhase::Moved,
+            start - point(px(20.0), px(0.0)),
+        );
+        touch(&mut window, TouchPhase::Moved, end);
+        assert!(window.read(|view, _| view.gesture_hud().is_some()));
+        if escape {
+            window.simulate_keystroke("escape");
+            assert!(window.read(|view, _| view.gesture_hud().is_none()));
+            touch(&mut window, TouchPhase::Moved, start);
+            touch(&mut window, TouchPhase::Ended, start);
+        } else {
+            touch(&mut window, TouchPhase::Cancelled, end);
+        }
+        settle(&mut app, &mut window);
+        assert_eq!(shown(&window), [START]);
+        assert!(window.read(|view, _| view.gesture_hud().is_none()));
+
+        tap(&mut window, start);
+        settle(&mut app, &mut window);
+        assert_eq!(
+            shown(&window),
+            [START + 1],
+            "RTL mirrors the new tap's zone"
+        );
+    }
+}
+
 /// Where the page is after a touch tap at the point `at` finds.
 fn shown_after_tap(
     at: impl Fn(&mut TestAppWindow<ReaderView>) -> gpui_kit::Point<gpui_kit::Pixels>,
@@ -1958,10 +2085,8 @@ fn two_quick_touch_taps_are_zone_taps_and_never_a_mouse_double_click() {
 }
 
 #[test]
-fn a_touch_is_a_tap_within_gpuis_slop_and_a_pan_beyond_it() {
-    // GPUI's recognizer owns the tap-versus-drag decision for touch: its
-    // synthesized press and release both carry the lift position, so the
-    // reader cannot measure a distance of its own. The slop is 8 pixels.
+fn a_touch_tap_uses_the_platform_slop() {
+    // The reader preserves the platform's 8 logical pixel tap slop.
     for (travel, taps) in [
         (0.0, true),
         (5.0, true),
@@ -2016,10 +2141,8 @@ fn a_touch_tap_on_docked_chrome_leaves_a_held_mouse_press_alone() {
 
 #[test]
 fn a_lift_far_from_where_the_finger_landed_is_no_tap_even_with_no_move() {
-    // GPUI checks its slop only on moves, so a landing and a lift 40 px apart
-    // with nothing between still synthesizes a tap. NeeView's touch drag
-    // distance is 16 px on either axis, and the start comes from the unclaimed
-    // touch-drag offer.
+    // No movement events arrive. NeeView's 16 logical pixel threshold
+    // on either axis still rejects an overly distant lift.
     for (dx, dy, taps) in [
         (0.0, 0.0, true),
         (16.0, 0.0, true),
@@ -2061,7 +2184,6 @@ fn a_touch_lift_after_deactivation_and_reactivation_does_not_tap() {
     settle(&mut app, &mut window);
 
     let start = in_page(&mut window, 0.2, 0.2) + point(px(40.0), px(40.0));
-    let far = start - point(px(40.0), px(0.0));
     touch(&mut window, TouchPhase::Started, start);
     other.update(|_, window, _| window.activate_window());
     settle(&mut app, &mut window);
@@ -2072,7 +2194,7 @@ fn a_touch_lift_after_deactivation_and_reactivation_does_not_tap() {
 
     // GPUI may still deliver the lift after reactivation; without the cleared
     // touch origin, the reader must not dispatch a zone tap.
-    touch(&mut window, TouchPhase::Ended, far);
+    touch(&mut window, TouchPhase::Ended, start);
     settle(&mut app, &mut window);
     assert_eq!(shown(&window), [START]);
 

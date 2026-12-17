@@ -334,6 +334,14 @@ drag action, leaving the other sections as they are.
 
 ### Mouse Gestures
 
+In paged mode, directional bindings also apply to one-finger gestures on
+platforms that deliver raw touch events. The reader shows the same live stroke,
+match and continuations as for the mouse. The click stroke `C` requires a mouse button.
+Tap zones and hold-to-zoom share the same page contact. Touchscreen input
+follows the mouse bindings on platforms that deliver it as mouse input.
+In strip mode, one-finger swipes scroll continuously and stationary taps use
+the configured zones.
+
 The sub-tab lists every command slot with its gestures as chips that remove
 themselves when activated, gestures a user binding has shadowed, and whether
 the row differs from the preset. The search matches the title, ID, upstream
