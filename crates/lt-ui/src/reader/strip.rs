@@ -861,10 +861,10 @@ impl ReaderView {
             let revision = self.strip_position_revision + 1;
             if self
                 .commands
-                .try_send(super::Navigation {
-                    intent: self.intent,
-                    command: Command::StripPosition { active, revision },
-                })
+                .try_send(super::Navigation::new(
+                    self.intent,
+                    Command::StripPosition { active, revision },
+                ))
                 .is_ok()
             {
                 self.strip_position_revision = revision;

@@ -28,6 +28,16 @@ pub(super) struct Pin {
 }
 
 impl Pin {
+    /// Upper bound on overlapping old and new hash tables while building a pin.
+    /// The fixed read buffers are covered by the provider margin.
+    pub(super) fn peak_bytes(len: u64) -> u64 {
+        len.div_ceil(BLOCK as u64).max(4) * 3 * size_of::<u64>() as u64
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        (self.blocks.capacity() * size_of::<u64>()) as u64
+    }
+
     /// Hashes the first `len` bytes of `source`, or as many as it holds,
     /// whether or not it knows its length.
     ///

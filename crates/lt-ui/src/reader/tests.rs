@@ -5074,10 +5074,10 @@ mod book_edge {
         window.update(|view, _, _| {
             view.intent += 1;
             view.loading = true;
-            let queued = view.commands.try_send(Navigation {
-                intent: view.intent,
-                command: Command::Turn(Turn::Next, TurnUnit::Frame),
-            });
+            let queued = view.commands.try_send(Navigation::new(
+                view.intent,
+                Command::Turn(Turn::Next, TurnUnit::Frame),
+            ));
             assert!(queued.is_ok());
         });
         window.read(|view, _| {
@@ -6675,6 +6675,7 @@ mod auto_canvas {
             let (size, corner) = match quality {
                 Quality::Preview => ((24, 32), SATURATED),
                 Quality::Detail => ((48, 64), LIGHT),
+                Quality::Scaled(_) => return Err("the fixture has no SVG pages".into()),
             };
             Ok(DecodeJob {
                 guard: None,

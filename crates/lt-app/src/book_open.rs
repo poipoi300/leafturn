@@ -318,8 +318,10 @@ impl ReaderLaunch {
             return;
         };
         let active_path = active.clone();
-        let listing = cx.background_executor().spawn(self.clone().listing(active));
-        let launch = self.clone();
+        let launch = self.clone().edited(cx);
+        let listing = cx
+            .background_executor()
+            .spawn(launch.clone().listing(active));
         cx.spawn(async move |cx| {
             let neighbours = Neighbours::new(listing.await, launch.platform.sandbox);
             // The latest move wins, and a book opened meanwhile ends them all.

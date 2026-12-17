@@ -397,10 +397,7 @@ fn strip_mode_works_through_scheduled_loader() {
             cx,
         ));
         view.commands
-            .try_send(Navigation {
-                intent: view.intent,
-                command: Command::Profile(1),
-            })
+            .try_send(Navigation::new(view.intent, Command::Profile(1)))
             .unwrap();
     });
     window.draw();

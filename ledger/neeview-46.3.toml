@@ -7339,8 +7339,8 @@ source = "NeeView/Config/ImageSvgConfig.cs"
 tier = "P1"
 owner = "lt-app"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Svg.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native `[Image.Svg] IsEnabled` (default true) round-trips, imports from NeeView, appears in Settings -> View, gates `SvgProvider` registration, and SVG pages re-render sharply across zoom levels without network access."
-tests = ["test:lt-settings::image_svg_is_enabled_round_trips_and_imports_from_neeview", "test:lt-format-host::a_vector_page_rerenders_sharply_at_larger_scale_and_keeps_intrinsic_size", "test:lt-ui::zoomed_vector_page_rerenders_sharply_and_keeps_intrinsic_layout", "test:lt-app::an_svg_page_is_charged_its_open_credit_and_renders_at_its_size", "test:lt-app::animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled"]
+expected = "`Config.Image.Svg.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native `[Image.Svg] IsEnabled` (default true) round-trips, imports from NeeView, appears in Settings -> View and gates `SvgProvider` registration. Page and spread views render sharp SVGs across zoom levels without network access."
+tests = ["test:lt-settings::image_svg_is_enabled_round_trips_and_imports_from_neeview", "test:lt-image::only_bounded_embedded_rasters_load_and_nothing_is_fetched", "test:lt-format-host::a_vector_page_rerenders_sharply_at_larger_scale_and_keeps_intrinsic_size", "test:lt-ui::zoomed_vector_page_rerenders_sharply_and_keeps_intrinsic_layout", "test:lt-app::an_svg_page_is_charged_its_open_credit_and_renders_at_its_size", "test:lt-app::animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled"]
 
 [rows.defaults]
 default = true
@@ -25869,7 +25869,7 @@ source = "NeeView/Page/PageContentFactory.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Animated GIF, APNG and animated WebP pages play on the host clock with accurate frame delays, disposal modes and finite loop counts, resting on their last frame and releasing atlas memory on navigation. Turning off a container's `Image.Standard.IsAnimated*Enabled` switch or enabling OS reduced motion shows only frame 0 and schedules no timer. GIF, APNG and animated WebP play on the host clock with indexed or 3-slot ring residency and explicit atlas release; reduced motion or a disabled switch keeps frame 0."
+expected = "In page and spread views, animated GIF, APNG and animated WebP play on the host clock with accurate frame delays, disposal modes and finite loop counts, resting on their last frame and releasing atlas memory on navigation. Turning off a container's `Image.Standard.IsAnimated*Enabled` switch or enabling OS reduced motion shows the still image and schedules no playback timer. The still image is frame 0, or the default PNG image when an APNG provides a separate one. GIF, APNG and animated WebP play on the host clock with indexed or 3-slot ring residency and explicit atlas release. Reduced motion or a disabled switch keeps frame 0 or a separate APNG default image."
 tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::each_container_plays_its_frames_on_time_and_stops_after_its_plays", "test:lt-format-host::a_long_animation_rings_and_releases_its_frames_on_navigation", "test:lt-format-host::a_book_page_shows_it_animates_and_opens_one_session_to_play", "test:lt-ui::animated_page_plays_frames_on_schedule_and_rests_on_last_frame", "test:lt-ui::navigating_away_cancels_animation_and_releases_atlas_frames", "test:lt-ui::ring_residency_drops_evicted_frames_from_atlas", "test:lt-app::animated_fixtures_open_with_playback_and_svg_renders_sharply_when_enabled"]
 
 [rows.defaults]

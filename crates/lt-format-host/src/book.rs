@@ -219,6 +219,8 @@ pub struct DecodedPage {
     pub pixel_aspect: f64,
     /// Full size after the source size policy, before orientation.
     pub detail_size: (u32, u32),
+    /// Provider size before the reader's source size and orientation policies.
+    pub native_size: (u32, u32),
     /// Full provider output before resizing.
     pub native_frame_bytes: u64,
     /// Oriented display size at detail resolution, including pixel aspect.
@@ -227,7 +229,7 @@ pub struct DecodedPage {
     pub scratch_bytes: u64,
     /// Source-driven detail when a full frame would exceed the decode limits.
     pub regions: Option<RegionDecode>,
-    /// Set when the page's first bytes show an animation; `frame` is then
+    /// Set when the page's first bytes indicate a possible animation; `frame` is then
     /// what a still provider shows of it.
     pub animation: Option<PageAnimation>,
     /// Whether the page is drawn from vectors, so a larger target renders
@@ -235,8 +237,8 @@ pub struct DecodedPage {
     pub vector: bool,
 }
 
-/// A page whose first bytes show an animation, which the reader may open
-/// with [`PageDecode::play`] to play it.
+/// A page that may be animated, which the reader confirms with
+/// [`PageDecode::open_animation`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageAnimation {
     /// The container its signature shows, which picks the setting that

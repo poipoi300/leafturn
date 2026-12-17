@@ -310,13 +310,89 @@ fn a_book_page_shows_it_animates_and_opens_one_session_to_play() {
 }
 
 #[test]
+fn animations_with_control_data_beyond_the_probe_head_still_play() {
+    use std::sync::atomic::AtomicBool;
+
+    use lt_format_api::MAX_PROBE_HEAD;
+    use lt_format_host::book::{Book, DecodeBudget, DecodeQuality, PageAnimation};
+
+    let mut first = Frame::solid(0, 0, 512, 512, RED, 40);
+    let mut noise = 1_u32;
+    for pixel in &mut first.pixels {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        pixel[0] = noise.to_be_bytes()[0] % 255;
+    }
+    let single = fixtures::gif(512, 512, std::slice::from_ref(&first), None);
+    assert!(single.len() > MAX_PROBE_HEAD);
+    let gif = fixtures::gif(
+        512,
+        512,
+        &[first, Frame::solid(0, 0, 1, 1, GREEN, 60)],
+        None,
+    );
+    assert_eq!(&gif[..MAX_PROBE_HEAD], &single[..MAX_PROBE_HEAD]);
+
+    let mut apng = fixtures::apng(4, 2, &frames(), 1, None);
+    // Valid tEXt before acTL. The CRC covers "tEXt", the keyword and its text.
+    let mut text = b"\0\x01\0\x08tEXtpadding\0".to_vec();
+    text.extend(std::iter::repeat_n(b'a', 65_536));
+    text.extend(0x21c0_8551_u32.to_be_bytes());
+    apng.splice(33..33, text);
+
+    let folder = tempfile::tempdir().unwrap();
+    let pages = [
+        ("1.gif", gif, Container::Gif),
+        ("2.png", apng, Container::Png),
+    ];
+    for (name, bytes, _) in &pages {
+        std::fs::write(folder.path().join(name), bytes).unwrap();
+    }
+    let book = Book::open(folder.path(), &mut Registry::default(), stills()).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    for (index, (name, _, container)) in pages.iter().enumerate() {
+        let page = book
+            .page_decode(book.order().request(index).unwrap())
+            .unwrap();
+        let still = page
+            .decode(
+                &mut stills(),
+                DecodeQuality::Preview,
+                DecodeBudget::default(),
+                Arc::clone(&cancelled),
+            )
+            .unwrap();
+        assert_eq!(
+            still.animation,
+            Some(PageAnimation {
+                container: *container
+            }),
+            "{name}"
+        );
+        let mut opened = page
+            .open_animation(&mut registry(), DecodeBudget::default(), &cancelled)
+            .unwrap();
+        assert_eq!(opened.description.plays, PlayCount::Times(1));
+        let frame = decode_frame(&mut *opened.session, &opened.description, 1, 64 << 20).unwrap();
+        let second_pixel = if *container == Container::Gif { 0 } else { 8 };
+        assert_eq!(
+            &frame.pixels[second_pixel..second_pixel + 4],
+            if *container == Container::Gif {
+                &GREEN
+            } else {
+                &BLUE
+            }
+        );
+    }
+}
+
+#[test]
 fn a_vector_page_rerenders_sharply_at_larger_scale_and_keeps_intrinsic_size() {
     use std::sync::atomic::AtomicBool;
 
     use lt_format_host::book::{Book, DecodeBudget, DecodeQuality};
 
     let folder = tempfile::tempdir().unwrap();
-    // Diagonal split: a zoomed raster re-renders cleanly at the requested edge.
+    // A vertical color boundary stays sharp at the requested edge.
     let svg =
         br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32" viewBox="0 0 64 32">
         <rect width="32" height="32" fill="#ff0000"/>
@@ -369,6 +445,8 @@ fn a_vector_page_rerenders_sharply_at_larger_scale_and_keeps_intrinsic_size() {
     // Intrinsic layout stays 64x32 so zooming does not shift the page.
     assert_eq!(zoomed.detail_size, (64, 32));
     assert_eq!(zoomed.display_size, (64.0, 32.0));
+    assert_eq!(&zoomed.frame.pixels[255 * 4..256 * 4], &RED);
+    assert_eq!(&zoomed.frame.pixels[256 * 4..257 * 4], &BLUE);
 
     // A request beyond the frame budget clamps cleanly rather than failing.
     let capped = page

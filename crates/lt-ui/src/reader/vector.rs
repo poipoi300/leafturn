@@ -11,11 +11,16 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{BackgroundExecutor, Context, Task, Window};
 use lt_format_api::vector_size;
 use lt_raster::source::SpriteSource;
+use lt_sched::still::{Demand, Group, Limits};
 
 use super::ReaderView;
+use super::decode::{
+    DecodeCredit, DecodeFailure, DecodeJob, DecodeService, Fetch, SeedTile, TileClient,
+};
+use crate::page::render_top_sprite;
 
 /// Maximum rendered edge in pixels (matches the host's 16,384 px cap).
 pub const MAX_VECTOR_EDGE: u32 = 16_384;
@@ -33,18 +38,99 @@ pub trait PageVector: Send + Sync {
     /// Intrinsic pixel dimensions at 100% scale.
     fn intrinsic_size(&self) -> (u32, u32);
 
-    /// Renders the vector page at longest edge `edge`, within `allowance` bytes
-    /// of working memory; `cancelled` stops the render.
+    /// The provider's dimensions used to size a raster request.
+    fn raster_size(&self) -> (u32, u32) {
+        self.intrinsic_size()
+    }
+
+    /// Prepares a leased decode of the vector page at longest edge `edge`.
     ///
     /// # Errors
     ///
     /// Why the re-render did not complete; the previous sprites stay on screen.
-    fn render(
+    fn job(
         &self,
         edge: u32,
-        allowance: u64,
-        cancelled: &Arc<AtomicBool>,
-    ) -> Result<Arc<dyn SpriteSource>, String>;
+        credit: Option<DecodeCredit>,
+        limits: Limits,
+    ) -> Result<DecodeJob, String>;
+}
+
+pub(super) struct RenderedVector {
+    pub(super) sprites: Arc<dyn SpriteSource>,
+    pub(super) top: SeedTile,
+    pub(super) tiles: Option<TileClient>,
+}
+
+async fn render(
+    source: &dyn PageVector,
+    edge: u32,
+    service: Option<DecodeService>,
+    executor: &BackgroundExecutor,
+    stopped: &Arc<AtomicBool>,
+) -> Result<RenderedVector, DecodeFailure> {
+    let client = service.map(|service| service.client());
+    let limits = client
+        .as_ref()
+        .map_or_else(Limits::default, super::decode::Client::limits);
+    let mut credit = None;
+    loop {
+        if stopped.load(Ordering::Relaxed) {
+            return Err(DecodeFailure::Page("SVG render cancelled".into()));
+        }
+        let job = source
+            .job(edge, credit, limits)
+            .map_err(DecodeFailure::Page)?;
+        let reserved = job.work.bytes;
+        let result = if let Some(client) = &client {
+            client.submit(
+                0,
+                true,
+                vec![Fetch {
+                    job,
+                    demand: Demand {
+                        group: Group::VisibleRefinement,
+                        deadline: client.now(),
+                        earliest: Duration::ZERO,
+                        after: Vec::new(),
+                        distance: 0,
+                    },
+                }],
+            );
+            let ready = client
+                .ready
+                .recv()
+                .await
+                .map_err(|_| DecodeFailure::Page("Decode service stopped".into()))?;
+            ready.value.map(|pixels| {
+                let (page, top) = client.page(&pixels);
+                RenderedVector {
+                    sprites: page.expect("leased vector has pixels").sprites,
+                    top,
+                    tiles: Some(client.tile_service().tiles(pixels.key().clone())),
+                }
+            })
+        } else {
+            let cancel = Arc::clone(stopped);
+            executor
+                .spawn(async move {
+                    let sprites = (job.work.data)(cancel)?.page.sprites;
+                    let top = render_top_sprite(sprites.as_ref());
+                    Ok(RenderedVector {
+                        sprites,
+                        top,
+                        tiles: None,
+                    })
+                })
+                .await
+        };
+        match result {
+            Err(DecodeFailure::Credit { bytes, .. }) if bytes.exceeds(reserved) => {
+                credit = Some(credit.map_or(bytes, |previous| previous.merge(bytes)));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Largest vector long edge up to `max_edge` whose RGBA8 raster fits
@@ -98,7 +184,7 @@ pub(crate) fn desired_edge(
     (target > current_edge).then_some(target)
 }
 
-/// One debounced vector re-render in flight; dropping it cancels it.
+/// One attempt at a zoom target; dropping it cancels an in-flight render.
 pub(super) struct VectorRender {
     pub(super) edge: u32,
     cancelled: Arc<AtomicBool>,
@@ -113,11 +199,10 @@ impl Drop for VectorRender {
 
 impl VectorRender {
     pub(super) fn start(
-        slot: usize,
         page_index: usize,
         edge: u32,
         source: Arc<dyn PageVector>,
-        allowance: u64,
+        service: Option<DecodeService>,
         window: &mut Window,
         cx: &mut Context<ReaderView>,
     ) -> Self {
@@ -129,20 +214,16 @@ impl VectorRender {
             if stopped.load(Ordering::Relaxed) {
                 return;
             }
-            let rendering = Arc::clone(&stopped);
-            let result = executor
-                .spawn(async move { source.render(edge, allowance, &rendering) })
-                .await;
+            let result = render(source.as_ref(), edge, service, &executor, &stopped).await;
+            // Keep the attempt on failure until zoom selects a new target.
+            let Ok(rendered) = result else {
+                return;
+            };
             if stopped.load(Ordering::Relaxed) {
                 return;
             }
-            let _ = view.update_in(cx, |view, window, cx| match result {
-                Ok(sprites) => {
-                    view.install_vector_sprites(slot, page_index, edge, sprites, window, cx);
-                }
-                Err(_) => {
-                    view.clear_vector_render(slot, page_index, edge);
-                }
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.install_vector_sprites(page_index, edge, rendered, window, cx);
             });
         });
         Self {
@@ -154,7 +235,75 @@ impl VectorRender {
 }
 
 #[cfg(test)]
+pub(super) fn fake_vector_job(
+    edge: u32,
+    render: impl Fn() -> Result<Arc<dyn SpriteSource>, DecodeFailure> + Send + Sync + 'static,
+) -> DecodeJob {
+    use std::path::PathBuf;
+
+    use lt_core::locator::{FileStamp, RootLocator};
+    use lt_sched::still::{Bytes, Device, Work};
+
+    use super::{DecodeKey, DecodeOutput, LoadedPage, Quality};
+
+    let frame = u64::from(edge) * u64::from(edge) * 4;
+    let data = Arc::new(move |_| {
+        Ok(DecodeOutput {
+            page: LoadedPage {
+                pixel_aspect: 1.0,
+                name: "SVG".into(),
+                sprites: render()?,
+                animation: None,
+                vector: None,
+            },
+            bytes: frame * 2,
+            detail: None,
+            display_size: (64.0, 64.0),
+        })
+    });
+    DecodeJob {
+        key: DecodeKey {
+            source: RootLocator {
+                path: PathBuf::from("/test.svg"),
+                stamp: FileStamp {
+                    id: None,
+                    links: None,
+                    size: 0,
+                    modified: None,
+                    changed: None,
+                },
+            },
+            member: None,
+            provider: "test".into(),
+            name: "SVG".into(),
+            quality: Quality::Scaled(edge),
+        },
+        guard: None,
+        work: Work {
+            data,
+            device: Device::Memory,
+            service: 0,
+            cpu: 1,
+            bytes: Bytes {
+                input: 0,
+                scratch: 0,
+                output: frame * 2 + (1 << 20),
+            },
+        },
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use gpui_kit::{TestApp, TestAppWindow};
+    use lt_command::CommandId;
+    use lt_core::pyramid::{Pyramid, TileGrid};
+    use lt_raster::source::{Pattern, TestCard};
+
+    use crate::reader::LoadedPage;
+
     use super::*;
 
     #[test]
@@ -182,51 +331,55 @@ mod tests {
         assert_eq!(desired_edge((100, 100), 4096, 10_000.0), None);
     }
 
-    #[test]
-    fn zoomed_vector_page_rerenders_sharply_and_keeps_intrinsic_layout() {
-        use std::sync::Mutex;
+    struct FakeVector {
+        requested: Arc<Mutex<Vec<u32>>>,
+        max_edge: u32,
+    }
 
-        use gpui_kit::TestApp;
-        use lt_command::CommandId;
-        use lt_core::pyramid::{Pyramid, TileGrid};
-        use lt_raster::source::{Pattern, TestCard};
-
-        use crate::reader::LoadedPage;
-
-        struct FakeVector {
-            intrinsic: (u32, u32),
-            requested: Arc<Mutex<Vec<u32>>>,
+    impl PageVector for FakeVector {
+        fn intrinsic_size(&self) -> (u32, u32) {
+            (64, 64)
         }
 
-        impl PageVector for FakeVector {
-            fn intrinsic_size(&self) -> (u32, u32) {
-                self.intrinsic
-            }
-
-            fn render(
-                &self,
-                edge: u32,
-                _allowance: u64,
-                _cancelled: &Arc<AtomicBool>,
-            ) -> Result<Arc<dyn SpriteSource>, String> {
-                self.requested.lock().unwrap().push(edge);
-                let (w, h) = vector_size(self.intrinsic.0, self.intrinsic.1, edge);
-                Ok(Arc::new(TestCard::new(
-                    Pyramid::new(w, h, TileGrid::DEFAULT),
-                    Pattern::Scene,
-                    Duration::ZERO,
-                )))
-            }
+        fn job(
+            &self,
+            edge: u32,
+            _credit: Option<DecodeCredit>,
+            _limits: Limits,
+        ) -> Result<DecodeJob, String> {
+            let max_edge = self.max_edge;
+            let requested = Arc::clone(&self.requested);
+            Ok(fake_vector_job(edge, move || {
+                requested.lock().unwrap().push(edge);
+                if edge > max_edge {
+                    return Err(DecodeFailure::Page(
+                        "test renderer exceeded its allowance".into(),
+                    ));
+                }
+                Ok(card(edge))
+            }))
         }
+    }
 
+    fn card(edge: u32) -> Arc<dyn SpriteSource> {
+        Arc::new(TestCard::new(
+            Pyramid::new(edge, edge, TileGrid::DEFAULT),
+            Pattern::Scene,
+            Duration::ZERO,
+        ))
+    }
+
+    fn open_vector(
+        app: &mut TestApp,
+        max_edge: u32,
+    ) -> (TestAppWindow<ReaderView>, Arc<Mutex<Vec<u32>>>) {
         let requested = Arc::new(Mutex::new(Vec::new()));
         let fake = Arc::new(FakeVector {
-            intrinsic: (64, 64),
             requested: Arc::clone(&requested),
+            max_edge,
         });
-        let mut app = TestApp::new();
         app.update(|cx| cx.set_reduce_motion(true));
-        let mut window = app.open_window(|window, cx| {
+        let window = app.open_window(|window, cx| {
             ReaderView::new(
                 "Svg".into(),
                 move || {
@@ -235,11 +388,7 @@ mod tests {
                         Ok(LoadedPage {
                             pixel_aspect: 1.0,
                             name: format!("svg {index}"),
-                            sprites: Arc::new(TestCard::new(
-                                Pyramid::new(64, 64, TileGrid::DEFAULT),
-                                Pattern::Scene,
-                                Duration::ZERO,
-                            )),
+                            sprites: card(64),
                             animation: None,
                             vector: Some(Arc::clone(&fake) as _),
                         })
@@ -250,6 +399,136 @@ mod tests {
             )
         });
         app.run_until_parked();
+        (window, requested)
+    }
+
+    fn finish_debounce(app: &mut TestApp) {
+        app.background_executor().advance_clock(DEBOUNCE);
+        app.run_until_parked();
+    }
+
+    #[test]
+    fn obsolete_zoom_cancels_and_a_failed_edge_waits_for_a_new_target() {
+        let mut app = TestApp::new();
+        let (mut window, requested) = open_vector(&mut app, 320);
+        let plan = |window: &mut TestAppWindow<ReaderView>, edge| {
+            window.update(|view, window, cx| view.sync_vectors(&[Some(edge), None], window, cx));
+        };
+        plan(&mut window, 400.0);
+        plan(&mut window, 64.0);
+        finish_debounce(&mut app);
+        assert!(
+            requested.lock().unwrap().is_empty(),
+            "zoom out cancelled the queued render"
+        );
+
+        for _ in 0..3 {
+            plan(&mut window, 400.0);
+            finish_debounce(&mut app);
+        }
+        assert_eq!(
+            *requested.lock().unwrap(),
+            [448],
+            "a redraw repeated the failed target"
+        );
+        assert_eq!(
+            window.read(|view, _| view.visible_page(0).unwrap().vector_edge),
+            64
+        );
+
+        plan(&mut window, 300.0);
+        finish_debounce(&mut app);
+        assert_eq!(*requested.lock().unwrap(), [448, 320]);
+        assert_eq!(
+            window.read(|view, _| view.visible_page(0).unwrap().vector_edge),
+            320
+        );
+    }
+
+    #[test]
+    fn an_inflight_vector_render_follows_its_page_across_slots() {
+        let mut app = TestApp::new();
+        let (mut window, requested) = open_vector(&mut app, MAX_VECTOR_EDGE);
+        window.update(|view, window, cx| {
+            view.sync_vectors(&[Some(300.0), None], window, cx);
+            view.visible.push(None);
+            view.visible.swap(0, 1);
+        });
+        finish_debounce(&mut app);
+        assert_eq!(*requested.lock().unwrap(), [320]);
+        assert_eq!(
+            window.read(|view, _| view.visible_page(1).unwrap().vector_edge),
+            320
+        );
+    }
+
+    #[test]
+    fn a_scheduled_svg_refinement_respects_the_pinned_preview_budget() {
+        for (megabytes, fits) in [(2, false), (4, true)] {
+            let mut app = TestApp::new();
+            let service = app.update(|cx| {
+                DecodeService::shared(
+                    cx,
+                    Limits {
+                        decoded: megabytes << 20,
+                        ..Limits::default()
+                    },
+                )
+            });
+            let client = service.client();
+            let mut job = fake_vector_job(64, || Ok(card(64)));
+            job.key.quality = crate::reader::Quality::Preview;
+            client.submit(
+                0,
+                true,
+                vec![Fetch {
+                    job,
+                    demand: Demand {
+                        group: Group::VisiblePreview,
+                        deadline: Duration::ZERO,
+                        earliest: Duration::ZERO,
+                        after: Vec::new(),
+                        distance: 0,
+                    },
+                }],
+            );
+            app.run_until_parked();
+            let preview = client.ready.try_recv().unwrap().value.unwrap();
+            let executor = app.background_executor().clone();
+            let requested = Arc::new(Mutex::new(Vec::new()));
+            let source = FakeVector {
+                requested: Arc::clone(&requested),
+                max_edge: 512,
+            };
+            let (reply, result) = async_channel::bounded(1);
+            app.update(|cx| {
+                cx.spawn(async move |_| {
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let value = render(&source, 320, Some(service), &executor, &stopped).await;
+                    let _ = reply.try_send(value);
+                })
+                .detach()
+            });
+            app.run_until_parked();
+            let result = result.try_recv().unwrap();
+            if fits {
+                let rendered = result.unwrap();
+                assert_eq!(rendered.sprites.pyramid().width(), 320);
+                assert!(rendered.tiles.is_some());
+                assert_eq!(*requested.lock().unwrap(), [320]);
+            } else {
+                assert!(matches!(result, Err(DecodeFailure::Page(_))));
+                assert!(requested.lock().unwrap().is_empty());
+            }
+            let (old, _) = client.page(&preview);
+            assert_eq!(old.unwrap().sprites.pyramid().width(), 64);
+        }
+    }
+
+    #[test]
+    fn zoomed_vector_page_rerenders_sharply_and_keeps_intrinsic_layout() {
+        let mut app = TestApp::new();
+        let (mut window, requested) = open_vector(&mut app, MAX_VECTOR_EDGE);
         window.draw();
         // Default Fit scales a 64x64 SVG up to fill the window (> 1.25x 64).
         app.background_executor()

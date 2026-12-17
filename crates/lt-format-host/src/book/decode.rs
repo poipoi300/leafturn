@@ -834,7 +834,8 @@ impl PageDecode {
                 })
             },
             |candidate, head, provider, source| {
-                (container, animated) = (Container::sniff(head), Container::animated(head));
+                (container, animated) =
+                    (Container::sniff(head), Container::animated(head, encoded));
                 if encoded > u64::from(MEMBER_BYTES) && !provider.supports_large_source(head) {
                     return Err(OpenAttempt::Terminal(
                         ProviderError::LimitExceeded(Limit::ReadBytes).into(),
@@ -1019,6 +1020,7 @@ fn decode_image(
         color: description.color,
         icc_profile: description.icc_profile.map(Arc::from),
         detail_size,
+        native_size: native,
         native_frame_bytes: native_bytes,
         display_size,
         scratch_bytes,

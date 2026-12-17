@@ -259,14 +259,23 @@ working set answers `unsupported`.
 - **Reduced motion.** When the OS asks for reduced motion, a page starts
   `Paused` on frame 0. An explicit play overrides it.
 
-The reader does not play animations yet. It still registers only the still
-providers, which show frame 0, and the settings window hides the three keys
-until playback reaches the canvas.
+The reader plays eligible images in page and spread mode and exposes the three
+switches under View. Turning off a switch or enabling OS reduced motion stops
+playback, releases the animation frames and restores the still. For APNG
+files with a separate default image, the still is that PNG image. The
+reader uses the still in strip mode and when the compositor applies effects.
+The shared still-image scheduler admits the metadata scan, each open, and
+each due batch of frames. The scan sizes playback before the decoder
+allocates its canvas. The playback lease covers the decoder, any retained
+archive member, and the frame store, including the overlap while a ring
+changes batches. Between batches the reader holds those bytes without
+occupying a worker. A page turn stops the decoder before loading the next
+page. A transition keeps only the last drawn frame in the atlas budget.
 
 ### `Image.Standard`
 
-The table is the one nested table in `settings.toml`, written
-`[Image.Standard]` with source `neeview-46.3-image-standard-config`:
+The `[Image.Standard]` table in `settings.toml` uses source
+`neeview-46.3-image-standard-config`.
 
 | Key | Value | Default | Meaning |
 | --- | --- | --- | --- |
@@ -274,11 +283,18 @@ The table is the one nested table in `settings.toml`, written
 | `IsAnimatedPngEnabled` | boolean | `true` | Whether an APNG plays |
 | `IsAnimatedWebpEnabled` | boolean | `true` | Whether an animated WebP plays |
 
-Every other `Image` key is unknown to the native schema. The importer reads
-the three keys from NeeView's `Config.Image.Standard` as typed settings, and
-applying a whole settings import saves them, a missing key as on.
+The importer reads the three switches from NeeView's `Config.Image.Standard`
+and saves them on a whole settings import. A missing switch defaults to on.
 
 ## Vector stills
+
+The `[Image.Svg]` table in `settings.toml` uses source
+`neeview-46.3-image-svg-config`. Its boolean `IsEnabled` defaults to `true`,
+imports from `Config.Image.Svg.IsEnabled` and appears under View. Opening or
+reloading a book uses the current setting to include or exclude SVG support.
+Page and spread views request a sharper raster through the shared decoder
+as the viewport zooms. The previous raster stays visible while the scheduler
+admits its replacement. Strip view scales the raster it already has.
 
 `lt_image::SvgProvider` claims a document whose root element is `svg`
 (score 100). A prolog longer than the 64 KiB probe head hides the root, so

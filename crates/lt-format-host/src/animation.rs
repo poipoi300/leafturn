@@ -130,55 +130,56 @@ impl Container {
         }
     }
 
-    /// The container of a source whose first bytes show it animates: a PNG
-    /// with `acTL` ahead of its first `IDAT`, a WebP whose `VP8X` header
-    /// sets the animation flag, or a GIF with a looping application
-    /// extension or a second image within `head`. `None` for anything else,
-    /// and for an animation whose evidence lies past `head`.
+    /// The container of a source that may animate. A PNG needs `acTL` ahead
+    /// of its first `IDAT`, a WebP needs the `VP8X` animation flag, and a GIF
+    /// needs a looping application extension or a second image.
     ///
     /// The reader asks this of a page it already decoded, to learn whether
-    /// opening it as an animation is worth a second read of its source.
+    /// opening it as an animation is worth a second read of its source. If
+    /// the GIF or PNG prefix ends before it can settle the question, only
+    /// the full animation open can tell.
     #[must_use]
-    pub fn animated(head: &[u8]) -> Option<Self> {
-        let animated = match Self::sniff(head) {
+    pub(crate) fn animated(head: &[u8], source_bytes: u64) -> Option<Self> {
+        let container = Self::sniff(head);
+        let animated = match container {
             Self::Gif => gif_animates(head),
             Self::Png => png_animates(head),
             Self::Webp => {
-                head.get(12..16) == Some(b"VP8X") && head.get(20).is_some_and(|f| f & 2 != 0)
+                Some(head.get(12..16) == Some(b"VP8X") && head.get(20).is_some_and(|f| f & 2 != 0))
             }
-            Self::Other => false,
+            Self::Other => Some(false),
         };
-        animated.then(|| Self::sniff(head))
+        animated
+            .unwrap_or(source_bytes > head.len() as u64)
+            .then_some(container)
     }
 }
 
 /// Whether a PNG's chunks show `acTL` before the first `IDAT`.
-fn png_animates(head: &[u8]) -> bool {
+fn png_animates(head: &[u8]) -> Option<bool> {
     let mut at = 8_usize;
-    while let Some(header) = head.get(at..at + 8) {
+    while let Some(header) = head.get(at..).and_then(|chunk| chunk.get(..8)) {
         let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
         match &header[4..8] {
-            b"acTL" => return true,
-            b"IDAT" | b"IEND" => return false,
+            b"acTL" => return Some(true),
+            b"IDAT" | b"IEND" => return Some(false),
             _ => {}
         }
         let Some(next) = usize::try_from(length)
             .ok()
             .and_then(|length| at.checked_add(12)?.checked_add(length))
         else {
-            return false;
+            return Some(false);
         };
         at = next;
     }
-    false
+    None
 }
 
 /// Whether a GIF's blocks show a `NETSCAPE2.0` or `ANIMEXTS1.0` loop, or a
 /// second image.
-fn gif_animates(head: &[u8]) -> bool {
-    let Some(&flags) = head.get(10) else {
-        return false;
-    };
+fn gif_animates(head: &[u8]) -> Option<bool> {
+    let &flags = head.get(10)?;
     let mut at = 13
         + if flags & 0x80 != 0 {
             3 << ((flags & 7) + 1)
@@ -189,45 +190,35 @@ fn gif_animates(head: &[u8]) -> bool {
     while let Some(&block) = head.get(at) {
         match block {
             0x21 => {
-                let Some(&label) = head.get(at + 1) else {
-                    return false;
-                };
+                let &label = head.get(at + 1)?;
                 if label == 0xff
                     && head.get(at + 2) == Some(&11)
                     && head
                         .get(at + 3..at + 14)
                         .is_some_and(|name| name == b"NETSCAPE2.0" || name == b"ANIMEXTS1.0")
                 {
-                    return true;
+                    return Some(true);
                 }
-                let Some(end) = skip_sub_blocks(head, at + 2) else {
-                    return false;
-                };
-                at = end;
+                at = skip_sub_blocks(head, at + 2)?;
             }
             0x2c => {
                 images += 1;
                 if images == 2 {
-                    return true;
+                    return Some(true);
                 }
-                let Some(&local) = head.get(at + 9) else {
-                    return false;
-                };
+                let &local = head.get(at + 9)?;
                 let table = if local & 0x80 != 0 {
                     3 << ((local & 7) + 1)
                 } else {
                     0
                 };
                 // The descriptor, its colour table, then the LZW code size.
-                let Some(end) = skip_sub_blocks(head, at + 10 + table + 1) else {
-                    return false;
-                };
-                at = end;
+                at = skip_sub_blocks(head, at + 10 + table + 1)?;
             }
-            _ => return false,
+            _ => return Some(false),
         }
     }
-    false
+    None
 }
 
 /// The offset past a chain of GIF sub-blocks starting at `at`, if `head`

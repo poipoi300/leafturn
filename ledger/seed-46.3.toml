@@ -1312,7 +1312,7 @@ write_access_default = false
 [[extra_rows]]
 id = "mode.PageContent.AnimatedStill"
 source = "NeeView/Page/PageContentFactory.cs"
-expected = "Animated GIF, APNG and animated WebP pages play on the host clock with accurate frame delays, disposal modes and finite loop counts, resting on their last frame and releasing atlas memory on navigation. Turning off a container's `Image.Standard.IsAnimated*Enabled` switch or enabling OS reduced motion shows only frame 0 and schedules no timer."
+expected = "In page and spread views, animated GIF, APNG and animated WebP play on the host clock with accurate frame delays, disposal modes and finite loop counts, resting on their last frame and releasing atlas memory on navigation. Turning off a container's `Image.Standard.IsAnimated*Enabled` switch or enabling OS reduced motion shows the still image and schedules no playback timer. The still image is frame 0, or the default PNG image when an APNG provides a separate one."
 [extra_rows.defaults]
 animated_image_allowed = true
 
@@ -1338,7 +1338,7 @@ tests = [
 ]
 input_accepted = true
 behaviour_matches = true
-note = "GIF, APNG and animated WebP play on the host clock with indexed or 3-slot ring residency and explicit atlas release; reduced motion or a disabled switch keeps frame 0."
+note = "GIF, APNG and animated WebP play on the host clock with indexed or 3-slot ring residency and explicit atlas release. Reduced motion or a disabled switch keeps frame 0 or a separate APNG default image."
 
 [[rules]]
 ids = ["cfg.Archive.Zip.IsFileWriteAccessEnabled"]
@@ -1372,6 +1372,7 @@ tier = "P1"
 owner = "lt-app"
 tests = [
     "test:lt-settings::image_svg_is_enabled_round_trips_and_imports_from_neeview",
+    "test:lt-image::only_bounded_embedded_rasters_load_and_nothing_is_fetched",
     "test:lt-format-host::a_vector_page_rerenders_sharply_at_larger_scale_and_keeps_intrinsic_size",
     "test:lt-ui::zoomed_vector_page_rerenders_sharply_and_keeps_intrinsic_layout",
     "test:lt-app::an_svg_page_is_charged_its_open_credit_and_renders_at_its_size",
@@ -1379,7 +1380,7 @@ tests = [
 ]
 input_accepted = true
 behaviour_matches = true
-note = "Native `[Image.Svg] IsEnabled` (default true) round-trips, imports from NeeView, appears in Settings -> View, gates `SvgProvider` registration, and SVG pages re-render sharply across zoom levels without network access."
+note = "Native `[Image.Svg] IsEnabled` (default true) round-trips, imports from NeeView, appears in Settings -> View and gates `SvgProvider` registration. Page and spread views render sharp SVGs across zoom levels without network access."
 
 [[rules]]
 ids = ["cfg.Image.Svg.SupportFileTypes"]

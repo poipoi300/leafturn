@@ -667,29 +667,30 @@ fn png_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 
 #[test]
 fn the_first_bytes_show_which_sources_animate() {
+    let complete = |bytes: &[u8]| Container::animated(bytes, bytes.len() as u64);
     let png = b"\x89PNG\r\n\x1a\n";
     let ihdr = png_chunk(b"IHDR", &[0; 13]);
     let text = png_chunk(b"tEXt", b"comment\0hello");
     let actl = png_chunk(b"acTL", &[0; 8]);
     let idat = png_chunk(b"IDAT", &[0; 4]);
     let apng = [&png[..], &ihdr, &text, &actl, &idat].concat();
-    assert_eq!(Container::animated(&apng), Some(Container::Png));
+    assert_eq!(complete(&apng), Some(Container::Png));
     // acTL after IDAT is not an APNG, and a head cut inside a chunk says nothing.
     let late = [&png[..], &ihdr, &idat, &actl].concat();
-    assert_eq!(Container::animated(&late), None);
-    assert_eq!(Container::animated(&apng[..30]), None);
+    assert_eq!(Container::animated(&late, (late.len() + 1) as u64), None);
+    assert_eq!(complete(&apng[..30]), None);
     // A chunk length that would overflow the offset ends the walk.
     let huge = [&png[..], &[0xff; 4], b"tEXt"].concat();
-    assert_eq!(Container::animated(&huge), None);
+    assert_eq!(complete(&huge), None);
 
     let vp8x = |flags: u8| {
         let mut head = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
         head.extend([flags, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
         head
     };
-    assert_eq!(Container::animated(&vp8x(0x02)), Some(Container::Webp));
-    assert_eq!(Container::animated(&vp8x(0x10)), None);
-    assert_eq!(Container::animated(b"RIFF\0\0\0\0WEBPVP8L"), None);
+    assert_eq!(complete(&vp8x(0x02)), Some(Container::Webp));
+    assert_eq!(complete(&vp8x(0x10)), None);
+    assert_eq!(complete(b"RIFF\0\0\0\0WEBPVP8L"), None);
 
     // GIF: a header, a 2-entry global table, then blocks.
     let gif = |blocks: &[u8]| {
@@ -699,17 +700,17 @@ fn the_first_bytes_show_which_sources_animate() {
         head
     };
     let netscape = [&[0x21, 0xff, 11][..], b"NETSCAPE2.0", &[3, 1, 0, 0, 0]].concat();
-    assert_eq!(Container::animated(&gif(&netscape)), Some(Container::Gif));
+    assert_eq!(complete(&gif(&netscape)), Some(Container::Gif));
     let image = [0x2c, 0, 0, 0, 0, 4, 0, 2, 0, 0, 2, 1, 0, 0];
     let comment = [0x21, 0xfe, 2, b'h', b'i', 0];
     let two = [&comment[..], &image, &image].concat();
-    assert_eq!(Container::animated(&gif(&two)), Some(Container::Gif));
+    assert_eq!(complete(&gif(&two)), Some(Container::Gif));
     let one = [&image[..], &[0x3b]].concat();
-    assert_eq!(Container::animated(&gif(&one)), None);
+    assert_eq!(complete(&gif(&one)), None);
     // A head that stops inside the first image cannot tell.
-    assert_eq!(Container::animated(&gif(&image[..12])), None);
-    assert_eq!(Container::animated(b"GIF89a\x04\0"), None);
-    assert_eq!(Container::animated(b"\xff\xd8\xff\xe0"), None);
+    assert_eq!(complete(&gif(&image[..12])), None);
+    assert_eq!(complete(b"GIF89a\x04\0"), None);
+    assert_eq!(complete(b"\xff\xd8\xff\xe0"), None);
 }
 
 #[test]

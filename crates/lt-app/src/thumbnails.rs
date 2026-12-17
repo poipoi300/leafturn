@@ -33,7 +33,7 @@ use lt_ui::reader::{
     ThumbnailWork,
 };
 
-use crate::{MIB, STAGING_BYTES, codec_input_credit, input_credit, stills};
+use crate::{MIB, STAGING_BYTES, codec_input_credit, input_credit, stills_with_svg};
 
 /// Decoded preview bytes a thumbnail's decode may hold, as a visible preview's.
 const PREVIEW_OUTPUT: u64 = 8 * MIB;
@@ -41,6 +41,8 @@ const PREVIEW_OUTPUT: u64 = 8 * MIB;
 const PREVIEW_FRAME: u64 = 4 * MIB;
 /// Provider workspace for a first attempt, as a visible preview's.
 const PREVIEW_SCRATCH: u64 = 24 * MIB;
+/// Separate cache entries when the SVG provider is unavailable to the reader.
+const SVG_DISABLED: u32 = 1 << 31;
 
 /// Opens the profile's thumbnail cache, with the disk cap of the memory
 /// profile the decoder runs under. The reader works without it: a failure is
@@ -64,6 +66,7 @@ pub(super) fn open_cache(directory: &Path, decode: Limits) -> Option<Arc<Thumbna
 pub(super) struct BookThumbnails {
     pub reader: PageReader,
     pub policy: StillPolicy,
+    pub svg_enabled: bool,
     pub provider: Arc<str>,
     pub cache: Option<Arc<ThumbnailCache>>,
 }
@@ -127,6 +130,7 @@ impl ThumbnailSource for BookThumbnails {
         } else {
             Device::Local(volume)
         };
+        let generation = policy.generation() | if self.svg_enabled { 0 } else { SVG_DISABLED };
         let key = ThumbnailKey {
             page: DecodeKey {
                 source: root.clone(),
@@ -135,7 +139,7 @@ impl ThumbnailSource for BookThumbnails {
                 name: Arc::from(decode.name()),
                 quality: Quality::Preview,
             },
-            generation: policy.generation(),
+            generation,
         };
         let budget = DecodeBudget {
             input: encoded,
@@ -155,18 +159,27 @@ impl ThumbnailSource for BookThumbnails {
         });
         let stored = self.cache.clone().map(|cache| (cache, self.reader.clone()));
         let still = self.policy.clone();
+        let svg_enabled = self.svg_enabled;
         let guard = decode.read_guard();
         let data: ThumbnailWork = Arc::new(move |cancelled: Arc<AtomicBool>| {
             let stored = stored.as_ref().and_then(|(cache, reader)| {
                 let locator = reader.locator(page)?;
-                Some((cache, ThumbnailId::of(&locator, policy.generation())))
+                Some((cache, ThumbnailId::of(&locator, generation)))
             });
             if let Some((cache, id)) = &stored
                 && let Some(image) = recall(cache, id)
             {
                 return Ok(image);
             }
-            let thumbnail = make(&decode, &still, budget, reserved, policy, cancelled)?;
+            let thumbnail = make(
+                &decode,
+                &still,
+                svg_enabled,
+                budget,
+                reserved,
+                policy,
+                cancelled,
+            )?;
             if let Some((cache, id)) = &stored
                 && let Err(error) = cache.put(id, &thumbnail.jpeg)
             {
@@ -242,6 +255,7 @@ impl Reserved {
 fn make(
     decode: &lt_format_host::book::PageDecode,
     still: &StillPolicy,
+    svg_enabled: bool,
     budget: DecodeBudget,
     reserved: Reserved,
     policy: ThumbnailPolicy,
@@ -249,7 +263,7 @@ fn make(
 ) -> Result<Thumbnail, DecodeFailure> {
     let page = decode
         .decode(
-            &mut stills(still.clone()),
+            &mut stills_with_svg(still.clone(), svg_enabled),
             DecodeQuality::Preview,
             budget,
             cancelled,
