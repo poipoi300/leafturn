@@ -110,7 +110,8 @@ The internal protocol sends one UTF-8 JSON document per pipe, terminated by
 EOF, with a `version` of 1 and a typed `body`. Requests are capped at 8 MiB,
 including source, metadata, snapshot and arguments. A syntax check carries
 the stem and normalized text. A run carries that text and its SHA-256, the
-approved grants, the book and typed settings snapshot, arguments and limits.
+approved grants, the book and typed settings snapshot (including each numeric
+setting's write normalisation rule), arguments and limits.
 The child checks the digest and grant subset before compiling the text. It
 returns a typed failure or the ordered operations. Responses are capped at
 512 KiB, with diagnostics clipped to 4 KiB of UTF-8 text.
@@ -118,7 +119,8 @@ returns a typed failure or the ordered operations. Responses are capped at
 The parent uses one deadline over startup, request transfer, execution,
 response transfer and validation. It requires a complete response and
 successful child exit, then rechecks the effect types, config membership,
-command arguments, grants and batch limits before any commit. The original
+setting normalisation rules, command arguments, grants and batch limits before
+any commit. The original
 trigger stays with the parent. Cancellation or deadline expiry discards the
 result and kills and reaps a running child. Nonblocking pipes keep a stalled
 peer from holding up deadline checks.
@@ -156,12 +158,15 @@ scripts in the reader.
 
 1. **Snapshot.** The coordinator builds a `Snapshot` before each callback:
    the open book (path, flags, every page and the pages on screen) and the
-   settings scripts may read, each with its type. The script reads only
+   settings scripts may read, each with its type and any numeric write
+   normalisation rule (`NumberRule` or `IntegerRule`). The script reads only
    the snapshot, never live reader state.
-2. **Overlay.** A setting write is checked against the setting's type and
-   kept in the run's overlay; later reads in the same run see it. NeeView's
-   `MediaVolumeUp` relies on this: it adds 0.05 and reads the value back to
-   clamp it.
+2. **Overlay.** A setting write is checked against the setting's type,
+   normalised by its rule (bounds clamping followed by optional round-half-to-even
+   decimal rounding, matching NeeView 46.3's setters), queued in the batch and
+   kept in the run's overlay; later reads in the same run see the normalised
+   value. NeeView's `MediaVolumeUp` relies on this: it adds 0.05 and reads the
+   value back to clamp it.
 3. **Batch.** Every effect (a setting change, a command, a message, a toast)
    is appended to the run's batch in the order the script proposed it.
 4. **Commit.** When the chunk ends cleanly, `Coordinator::commit` receives
@@ -278,7 +283,10 @@ Page lists are made as they are read, so a large book costs nothing until a
 script walks it; `ipairs` does not take them. A setting is a boolean, a
 finite number, a whole number, UTF-8 text or one member of an enumeration,
 spelled as NeeView writes it; any other value raises an error naming what
-the setting takes. `Execute` accepts the parameter declared for that
+the setting takes. Valid numeric writes are normalised by the setting's
+snapshot rule (clamped to any bounds and rounded half-to-even to its declared
+decimal places) before updating the overlay and queuing `SetConfig`. `Execute`
+accepts the parameter declared for that
 command. Scalar parameters include booleans, whole page numbers from 1,
 reading orders, `"Toggle"`, `"On"` and `"Off"`, and backgrounds. When a
 name has no Leafturn action, the error explains why.
@@ -457,12 +465,18 @@ for each pattern they use:
   with the archive's path rather than the page's (`ArchivePolicy`
   `SendArchivePath`), once for a two-page spread (`MultiPagePolicy` `Once`).
 
-The overlay keeps the number a script writes. NeeView's setters round
-`Archive.Media.Volume`, `BookSetting.BaseScale` and
-`SlideShow.SlideShowInterval` to five decimal places and keep the interval
-at 0.1 seconds or more. A read after such a write can differ from NeeView's,
-as can the interval `SlideshowSpeedUp` reports once a step takes it below
-0.1 seconds. #284 tracks applying these rules to the overlay.
+Snapshot numeric settings carry the normalisation rules NeeView 46.3's setters
+apply on write (`NumberRule` for bounds and round-half-to-even decimal places,
+`IntegerRule` for integer bounds). The overlay and committed `SetConfig`
+operations apply these rules before updating read-after-write state, and the
+supervised worker's parent rechecks that returned `SetConfig` values satisfy
+them. The test snapshot fixtures carry NeeView 46.3's setter rules for
+`Archive.Media.Volume` and `BookSetting.BaseScale` (five decimal places),
+`SlideShow.SlideShowInterval` (lower bound 0.1 s, five decimal places) and
+`System.SearchHistorySize` (lower bound 0), so `MediaVolumeUp` from 0.55 reads
+back and commits 0.6 and `SlideshowSpeedUp` at 1 second commits 0.1 and shows
+`"Slideshow Interval = 0.1 sec."`. Wiring these rules into the production
+reader snapshot remains part of #256.
 
 ## Ledger
 

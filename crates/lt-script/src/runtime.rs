@@ -22,7 +22,9 @@ use crate::Grant;
 use crate::command::{ParameterBinding, Target, parameter_binding, parameter_kind, target};
 use crate::host::{CancelToken, Limits};
 use crate::script::Script;
-use crate::snapshot::{Book, Config, Operation, Page, Scalar, Setting, Snapshot};
+use crate::snapshot::{
+    Book, Config, IntegerRule, NumberRule, Operation, Page, Scalar, Setting, Snapshot,
+};
 
 /// The NeeView release whose script surface `nv` follows.
 pub const NEEVIEW_COMPAT: &str = "46.3";
@@ -441,8 +443,8 @@ fn scalar_value(lua: &Lua, scalar: &Scalar) -> mlua::Result<Value> {
 
 pub(crate) enum SettingType<'a> {
     Bool,
-    Number,
-    Integer,
+    Number(NumberRule),
+    Integer(IntegerRule),
     Text,
     Enum(&'a [&'static str]),
     #[cfg(feature = "worker")]
@@ -453,8 +455,8 @@ impl<'a> From<&'a Setting> for SettingType<'a> {
     fn from(setting: &'a Setting) -> Self {
         match setting {
             Setting::Bool(_) => Self::Bool,
-            Setting::Number(_) => Self::Number,
-            Setting::Integer(_) => Self::Integer,
+            Setting::Number { rule, .. } => Self::Number(*rule),
+            Setting::Integer { rule, .. } => Self::Integer(*rule),
             Setting::Text(_) => Self::Text,
             Setting::Enum { members, .. } => Self::Enum(members),
         }
@@ -467,8 +469,8 @@ impl<'a> From<&'a crate::snapshot::OwnedSetting> for SettingType<'a> {
         use crate::snapshot::OwnedSetting;
         match setting {
             OwnedSetting::Bool(_) => Self::Bool,
-            OwnedSetting::Number(_) => Self::Number,
-            OwnedSetting::Integer(_) => Self::Integer,
+            OwnedSetting::Number { rule, .. } => Self::Number(*rule),
+            OwnedSetting::Integer { rule, .. } => Self::Integer(*rule),
             OwnedSetting::Text(_) => Self::Text,
             OwnedSetting::Enum { members, .. } => Self::WorkerEnum(members),
         }
@@ -480,9 +482,16 @@ impl SettingType<'_> {
     fn accept(&self, value: &Value) -> Option<Scalar> {
         Some(match (self, value) {
             (Self::Bool, Value::Boolean(value)) => Scalar::Bool(*value),
-            (Self::Number, Value::Integer(value)) => Scalar::Number(*value as f64),
-            (Self::Number, Value::Number(value)) if value.is_finite() => Scalar::Number(*value),
-            (Self::Integer, Value::Integer(value)) => Scalar::Integer(*value),
+            (Self::Number(rule), Value::Integer(value)) => {
+                Scalar::Number(rule.apply(*value as f64)?)
+            }
+            (Self::Number(rule), Value::Number(value)) => Scalar::Number(rule.apply(*value)?),
+            (Self::Integer(rule), Value::Integer(value)) => Scalar::Integer(rule.apply(*value)),
+            // mlua delivers Luau `-0.0` as `Value::Number(-0.0)` because its bit pattern
+            // differs from `+0.0`; treat it as integer `0` before applying bounds.
+            (Self::Integer(rule), Value::Number(value)) if *value == 0.0 => {
+                Scalar::Integer(rule.apply(0))
+            }
             (_, Value::String(text)) => {
                 let text = text.to_str().ok()?;
                 if !self.accepts_text(&text) {
@@ -507,8 +516,11 @@ impl SettingType<'_> {
     #[cfg(all(unix, feature = "worker"))]
     pub(crate) fn accepts_scalar(&self, value: &Scalar) -> bool {
         match (self, value) {
-            (Self::Bool, Scalar::Bool(_)) | (Self::Integer, Scalar::Integer(_)) => true,
-            (Self::Number, Scalar::Number(value)) => value.is_finite(),
+            (Self::Bool, Scalar::Bool(_)) => true,
+            (Self::Integer(rule), Scalar::Integer(value)) => rule.apply(*value) == *value,
+            (Self::Number(rule), Scalar::Number(value)) => rule
+                .apply(*value)
+                .is_some_and(|normalized| normalized.to_bits() == value.to_bits()),
             (_, Scalar::Text(text)) => self.accepts_text(text),
             _ => false,
         }
@@ -517,8 +529,8 @@ impl SettingType<'_> {
     fn expected(&self) -> String {
         match self {
             Self::Bool => "a boolean".into(),
-            Self::Number => "a finite number".into(),
-            Self::Integer => "a whole number".into(),
+            Self::Number(_) => "a finite number".into(),
+            Self::Integer(_) => "a whole number".into(),
             Self::Text => "UTF-8 text".into(),
             Self::Enum(members) => format!("one of {}", members.join(", ")),
             #[cfg(feature = "worker")]

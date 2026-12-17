@@ -39,4 +39,7 @@ pub use runtime::{NEEVIEW_COMPAT, ScriptError};
 #[cfg(feature = "runtime")]
 pub use script::{Approval, Header, LoadError, Refusal, Script, UndeclaredGrant};
 #[cfg(feature = "runtime")]
-pub use snapshot::{Batch, Book, Config, Operation, Page, Scalar, Setting, Snapshot, ViewPage};
+pub use snapshot::{
+    Batch, Book, Config, IntegerRule, NumberRule, Operation, Page, RuleError, Scalar, Setting,
+    Snapshot, ViewPage,
+};
