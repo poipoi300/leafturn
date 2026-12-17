@@ -397,6 +397,7 @@ pub fn dry_run(
                 .ok_or(FormatError::Missing)
                 .map_err(format_error(USER_SETTING))?;
             let before = stage.report.clone();
+            commands::validate_command_mementos(root, schema, &mut stage.report);
             migrate::migrate(root, &format, schema, &mut stage.report);
             let settings = match root.get("Config") {
                 Some(Value::Object(config)) => {

@@ -29,10 +29,11 @@ pub enum Kind {
 }
 
 /// Whether `System.Text.Json` reads and writes a property.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JsonAccess {
     /// Read and written.
+    #[default]
     Rw,
     /// Read from old files, never written by 46.3.
     Read,
@@ -107,6 +108,9 @@ pub struct ParameterProperty {
     /// Type and default.
     #[serde(flatten)]
     pub value: ValueType,
+    /// JSON visibility. Older generated schemas omitted this field.
+    #[serde(default)]
+    pub json: JsonAccess,
 }
 
 /// A command parameter type.
