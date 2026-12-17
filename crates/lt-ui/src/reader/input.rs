@@ -89,13 +89,13 @@ impl Owner {
             PreviousEffectProfile, PreviousOnePage, PreviousPage, PreviousScrollPage, QuickOpen,
             RefitView, ResetPageSettings, ResetView, RotateLeft, RotateRight, SetBackground,
             SetEffectProfile, SetFacingPages, SetReadOrder, SetSinglePage, SetStripOrientation,
-            SortPagesByEntry, SortPagesByName, ToggleBackground, ToggleDividePages, ToggleEffects,
-            ToggleEffectsPanel, ToggleFileInfo, ToggleFilmstrip, ToggleHideFilmstrip,
-            ToggleHidePageSlider, ToggleHistory, ToggleLoupe, TogglePageList, TogglePageMode,
-            TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleSingleLastPage,
-            ToggleSlideshow, ToggleSpreadShift, ToggleStretchEnlarge, ToggleStretchReduce,
-            ToggleStripMode, ToggleStripOrientation, ToggleWidePages, TokenInspector, ZoomIn,
-            ZoomOut,
+            SortPagesByEntry, SortPagesByName, SortPagesByNameDescending, ToggleBackground,
+            ToggleDividePages, ToggleEffects, ToggleEffectsPanel, ToggleFileInfo, ToggleFilmstrip,
+            ToggleHideFilmstrip, ToggleHidePageSlider, ToggleHistory, ToggleLoupe, TogglePageList,
+            TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder,
+            ToggleSingleLastPage, ToggleSlideshow, ToggleSpreadShift, ToggleStretchEnlarge,
+            ToggleStretchReduce, ToggleStripMode, ToggleStripOrientation, ToggleWidePages,
+            TokenInspector, ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -106,7 +106,9 @@ impl Owner {
             CycleStretch | CycleStretchReverse => Self::Cycle,
             ActualSize | FitToWindow | FillWindow | FitToArea | FitToHeight | FitToWidth
             | RefitView | ToggleStretchEnlarge | ToggleStretchReduce => Self::Stretch,
-            TogglePageSort | SortPagesByEntry | SortPagesByName => Self::Sort,
+            TogglePageSort | SortPagesByEntry | SortPagesByName | SortPagesByNameDescending => {
+                Self::Sort
+            }
             TogglePageList => Self::PageList,
             ToggleHistory => Self::History,
             ToggleEffects

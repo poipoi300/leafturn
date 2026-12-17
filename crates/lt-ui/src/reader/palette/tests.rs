@@ -334,6 +334,11 @@ fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
         ("CloseApplication", CloseApplication, Unavailable::NotYet),
         ("ToggleSortMode", TogglePageSort, Unavailable::NotHere),
         (
+            "SetSortModeFileNameDescending",
+            SortPagesByNameDescending,
+            Unavailable::NotHere,
+        ),
+        (
             "ToggleVisiblePageList",
             TogglePageList,
             Unavailable::NotHere,

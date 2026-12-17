@@ -304,6 +304,11 @@ roster! {
         checked_state: Checked::PageSort(PageSortMode::FileName),
         native_shortcut: Some("2"),
         osd: OsdPolicy::WhenChromeHidden;
+    SortPagesByNameDescending => "page.sort.filename-descending", "Sort pages by filename descending", Book, &[
+        nv!("SetSortModeFileNameDescending", show_message: true),
+    ],
+        checked_state: Checked::PageSort(PageSortMode::FileNameDescending),
+        osd: OsdPolicy::WhenChromeHidden;
     CycleStretch => "view.stretch.toggle", "Cycle stretch mode", Pages, &[
         nv!("ToggleStretchMode", shortcut: "LeftButton+WheelDown", show_message: true, parameter_type: Some("ToggleStretchMode")),
     ],

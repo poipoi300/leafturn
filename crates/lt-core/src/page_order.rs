@@ -248,8 +248,9 @@ mod tests {
         assert_eq!(Entry.toggle_reader_mode(), FileName);
         assert_eq!(FileName.toggle_reader_mode(), Entry);
         assert_eq!(FileName.reader_mode(), FileName);
+        assert_eq!(FileNameDescending.reader_mode(), FileNameDescending);
+        assert_eq!(FileNameDescending.toggle_reader_mode(), Entry);
         for disabled in [
-            FileNameDescending,
             FileType,
             FileTypeDescending,
             TimeStamp,

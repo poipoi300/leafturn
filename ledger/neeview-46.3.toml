@@ -3966,7 +3966,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Switch pages order: Switch the order of the pages in sequence. Leafturn cycles between Entry and Filename. NeeView 46.3 reserves Entry for playlists and cycles through additional modes."
-tests = ["test:lt-command::mvp_sort_commands_expose_only_entry_filename_and_toggle", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
+tests = ["test:lt-command::page_sort_commands_expose_entry_and_both_filename_directions", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
 
 [rows.defaults]
 group = "PageOrder"
@@ -3988,7 +3988,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Name Ascending: Sort the order of the pages in ascending order by filename. Leafturn cycles between Entry and Filename. NeeView 46.3 reserves Entry for playlists and cycles through additional modes."
-tests = ["test:lt-command::mvp_sort_commands_expose_only_entry_filename_and_toggle", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
+tests = ["test:lt-command::page_sort_commands_expose_entry_and_both_filename_directions", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
 
 [rows.defaults]
 group = "PageOrder"
@@ -4009,8 +4009,8 @@ source = "NeeView/Command/Commands/SetSortModeFileNameDescendingCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Name Descending: Sort the order of the pages in descending order by file name."
-tests = []
+expected = "Name Descending: Sort the order of the pages in descending order by file name. Leafturn offers the checkable command on a sortable open book and keeps the visible occurrence when changing order. It reverses the reader's natural path order and keeps equal ZIP names in provider order. NeeView's native collation, folder grouping and availability with no book open are outside this evidence."
+tests = ["test:lt-command::page_sort_commands_expose_entry_and_both_filename_directions", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::scheduled_sort_remaps_the_occurrence_and_ignores_the_old_frame", "test:lt-app::reload_keeps_the_page_after_switching_to_localized_filename_order"]
 
 [rows.defaults]
 group = "PageOrder"
@@ -4021,10 +4021,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetSortModeTimeStamp"
@@ -4125,7 +4124,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Entry Ascending: Set the order of pages in ascending order by entry. Leafturn cycles between Entry and Filename. NeeView 46.3 reserves Entry for playlists and cycles through additional modes."
-tests = ["test:lt-command::mvp_sort_commands_expose_only_entry_filename_and_toggle", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
+tests = ["test:lt-command::page_sort_commands_expose_entry_and_both_filename_directions", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
 
 [rows.defaults]
 group = "PageOrder"
@@ -17171,8 +17170,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.SortMode` (PageSortMode) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `Entry`."
-tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
+expected = "`Config.BookSetting.SortMode` (PageSortMode) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `Entry`. Descending filename order now applies to the current book and is respected when reopening a remembered occurrence. Other unsupported sort modes still round-trip without being applied."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order", "test:lt-app::a_remembered_page_is_found_in_the_order_the_reader_will_show", "test:lt-app::file_name_sort_on_remembered_distant_zip_builds_order_once_and_preserves_page"]
 
 [rows.defaults]
 default = "Entry"
@@ -17388,8 +17387,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.SortMode` (PageSortMode) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `Entry`. Native settings.toml defaults and round trip are tested at the schema boundary."
-tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
+expected = "`Config.BookSettingDefault.SortMode` (PageSortMode) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `Entry`. The native page-order control offers Entry and both filename directions. Descending starts a fresh book at the first page of the complete order and is applied when resetting the active book to its defaults."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-settings::default_page_order_offers_and_saves_descending_filename_order", "test:lt-app::fresh_descending_open_finds_the_first_page_beyond_the_zip_preview", "test:lt-ui::default_page_settings_copy_the_live_template_and_keep_the_visible_occurrence"]
 
 [rows.defaults]
 default = "Entry"

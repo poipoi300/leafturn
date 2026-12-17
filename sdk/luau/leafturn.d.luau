@@ -183,6 +183,7 @@ declare extern type LeafturnCommandMap with
     read SetPageOrientationVertical: LeafturnCommandDefault
     read SetSortModeEntry: LeafturnCommandDefault
     read SetSortModeFileName: LeafturnCommandDefault
+    read SetSortModeFileNameDescending: LeafturnCommandDefault
     read SetStretchModeNone: LeafturnCommandDefault
     read SetStretchModeUniform: LeafturnCommandBooleanOptional
     read SetStretchModeUniformToFill: LeafturnCommandBooleanOptional
@@ -269,6 +270,7 @@ declare extern type LeafturnCommandMap with
     ["page.settings.reset"]: LeafturnCommandDefault
     ["page.sort.entry"]: LeafturnCommandDefault
     ["page.sort.filename"]: LeafturnCommandDefault
+    ["page.sort.filename-descending"]: LeafturnCommandDefault
     ["page.sort.toggle"]: LeafturnCommandDefault
     ["page.step.next"]: LeafturnCommandBooleanOptional
     ["page.step.previous"]: LeafturnCommandBooleanOptional

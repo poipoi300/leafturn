@@ -919,6 +919,14 @@ impl OpenedBook {
     }
 }
 
+fn page_ordering(mode: PageSortMode) -> PageOrdering {
+    match mode {
+        PageSortMode::FileName => PageOrdering::FileName,
+        PageSortMode::FileNameDescending => PageOrdering::FileNameDescending,
+        _ => PageOrdering::Entry,
+    }
+}
+
 struct ReaderBook {
     book: OpenedBook,
     policy: StillPolicy,
@@ -1203,11 +1211,7 @@ impl ScheduledBook for ReaderBook {
         if !book.select(anchor) {
             return None;
         }
-        book.sort(if mode == PageSortMode::FileName {
-            PageOrdering::FileName
-        } else {
-            PageOrdering::Entry
-        });
+        book.sort(page_ordering(mode));
         book.order().ordinal(book.active()?)
     }
 
@@ -1232,14 +1236,9 @@ impl ScheduledBook for ReaderBook {
                 })
             });
         };
-        let ordering = if pending.sort_mode == PageSortMode::FileName {
-            PageOrdering::FileName
-        } else {
-            PageOrdering::Entry
-        };
         // Set the target ordering on the prefix before completing the
         // directory so the full order is built in one pass.
-        self.book.sort(ordering);
+        self.book.sort(page_ordering(pending.sort_mode));
         self.book
             .finish_listing_cancellable(cancelled)
             .map_err(|error| {
@@ -1969,6 +1968,13 @@ mod tests {
             book.decode_request(sorted).unwrap().frame.pixels[..4],
             [0xed, 0xdc, 0xcf, 0xff]
         );
+        let index = reader
+            .sort(PageSortMode::FileNameDescending, index)
+            .unwrap();
+        assert_eq!(index, 2);
+        assert_eq!(reader.book.name(0).as_deref(), Some("chapter/page 2.PNG"));
+        let sorted = reader.book.order().request(index).unwrap();
+        assert_eq!(sorted.handle(), selected);
         assert_eq!(reader.sort(PageSortMode::Entry, index), Some(2));
     }
 

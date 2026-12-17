@@ -829,7 +829,6 @@ fn file_name_sort_on_remembered_distant_zip_builds_order_once_and_preserves_page
     const TARGET: usize = 4_500;
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("sorted.cbz");
-    let db = dir.path().join("sorted.sqlite");
     let png = png_payload(64, 64, 7);
     let (cd_offset, cd_end) =
         build_remote_zip(&archive, ENTRIES, &[(TARGET, &png)], None, |index| {
@@ -840,29 +839,35 @@ fn file_name_sort_on_remembered_distant_zip_builds_order_once_and_preserves_page
             }
         });
     let target_name = format!("{:07}.png", TARGET + 1);
-    seed_library(
-        &db,
-        &archive,
-        target_name.as_bytes(),
-        0,
-        u64::try_from(png.len()).unwrap(),
-        false,
-        BookSetting {
-            sort_mode: PageSortMode::FileName,
-            ..BookSetting::default()
-        },
-    );
-    let (sample, extra) = measure_cold_preview(
-        &archive,
-        &db,
-        cd_offset,
-        cd_end,
-        &target_name,
-        Some(" — 4502/6000 — "),
-        true,
-    );
-    assert!(sample.reads <= 7, "reads={}", sample.reads);
-    assert_eq!(extra, 0);
+    for (sort_mode, settled_ordinal) in [
+        (PageSortMode::FileName, " — 4502/6000 — "),
+        (PageSortMode::FileNameDescending, " — 1499/6000 — "),
+    ] {
+        let db = dir.path().join(format!("{sort_mode:?}.sqlite"));
+        seed_library(
+            &db,
+            &archive,
+            target_name.as_bytes(),
+            0,
+            u64::try_from(png.len()).unwrap(),
+            false,
+            BookSetting {
+                sort_mode,
+                ..BookSetting::default()
+            },
+        );
+        let (sample, extra) = measure_cold_preview(
+            &archive,
+            &db,
+            cd_offset,
+            cd_end,
+            &target_name,
+            Some(settled_ordinal),
+            true,
+        );
+        assert!(sample.reads <= 7, "{sort_mode:?} reads={}", sample.reads);
+        assert_eq!(extra, 0, "{sort_mode:?}");
+    }
 }
 
 #[test]

@@ -1138,6 +1138,31 @@ mod tests {
         let before = root(&app, window);
         assert_eq!(press(&mut app, window, "f5"), filename);
         assert_ne!(root(&app, window), before);
+
+        let descending = CommandId::SortPagesByNameDescending
+            .spec()
+            .invocation(None)
+            .unwrap();
+        app.update(|cx| {
+            window
+                .update(cx, |reader, window, cx| {
+                    assert!(reader.dispatch_registered(descending, window, cx));
+                })
+                .unwrap();
+        });
+        settle(&mut app, window);
+        let filename = title(&app, window);
+        assert!(filename.ends_with(" — 1/3 — 中.png"), "{filename}");
+        let selected = press(&mut app, window, "pagedown");
+        assert!(selected.ends_with(" — 2/3 — 阿 10.png"), "{selected}");
+        let before = root(&app, window);
+        assert_eq!(press(&mut app, window, "f5"), selected);
+        assert_eq!(
+            app.update(|cx| window.read(cx).unwrap().book_setting().sort_mode),
+            PageSortMode::FileNameDescending
+        );
+        assert_ne!(root(&app, window), before);
+
         app.update(|cx| cx.shutdown());
     }
 
