@@ -20,6 +20,8 @@ mod envelope;
 mod fallback;
 mod member_codec;
 #[cfg(test)]
+mod solid_tests;
+#[cfg(test)]
 mod test_archive;
 
 const START_HEADER_LEN: usize = 32;
@@ -34,8 +36,12 @@ const DECODER_MEMORY_KIB: usize = 96 << 10;
 // lzma-rust2 0.25 uses four 256 KiB buffers plus fixed decoder state.
 const BCJ2_MEMORY_KIB: usize = 2 << 10;
 const MAX_MEMBER_BYTES: u64 = 32 << 20;
+// A cursor streams an entire restart group with one dictionary and input
+// buffer. Allow 1 GiB plus one member for an archive cut just over 1 GiB.
+const MAX_CURSOR_BYTES: u64 = (1 << 30) + MAX_MEMBER_BYTES;
 // Charge the entire block conservatively, including predecessors that have to
-// be decoded before reaching the target.
+// be decoded before reaching the target. Other paths may need intermediate
+// streams or a packed snapshot, so they have the smaller work and read caps.
 const MAX_BLOCK_WORK_BYTES: u64 = 64 << 20;
 const MAX_NAME_BYTES: usize = u16::MAX as usize;
 const MAX_PAGE_NAMES_BYTES: usize = 2 << 20;
@@ -155,6 +161,8 @@ struct SevenzSession {
     /// streams end before it.
     header_start: Option<u64>,
     cursor: Option<cursor::BlockCursor>,
+    #[cfg(test)]
+    decoded_for_tests: u64,
 }
 
 type SharedSource = Arc<Mutex<Box<dyn ByteSource>>>;
@@ -185,6 +193,8 @@ impl SevenzSession {
             archive,
             header_start: header_start?,
             cursor: None,
+            #[cfg(test)]
+            decoded_for_tests: 0,
         })
     }
 }
@@ -279,13 +289,12 @@ impl SevenzSession {
         let size = usize::try_from(file.size()).expect("member size is bounded");
         let block = block
             .ok_or_else(|| ProviderError::Corrupt("member has no compression block".into()))?;
-        self.read_block_member(
-            block,
-            index,
-            size,
-            MAX_BLOCK_WORK_BYTES,
-            MAX_MEMBER_READ_BYTES,
-        )
+        let (work_bytes, read_bytes) = if cursor::Codec::for_block(&self.archive, block).is_some() {
+            (MAX_CURSOR_BYTES, MAX_CURSOR_BYTES)
+        } else {
+            (MAX_BLOCK_WORK_BYTES, MAX_MEMBER_READ_BYTES)
+        };
+        self.read_block_member(block, index, size, work_bytes, read_bytes)
     }
     fn read_block_member(
         &mut self,
@@ -300,10 +309,7 @@ impl SevenzSession {
         if let Some(codec) = cursor::Codec::for_block(&self.archive, block) {
             let memory_kib = block_decoder_limit(folder, work_bytes)?;
             let mut cursor = match cursor.filter(|cursor| cursor.can_read(Some(block), index)) {
-                Some(cursor) => {
-                    cursor.check_source()?;
-                    cursor
-                }
+                Some(cursor) => cursor,
                 None => cursor::BlockCursor::new(
                     Arc::clone(&self.source),
                     &self.archive,
@@ -313,7 +319,13 @@ impl SevenzSession {
                     read_bytes,
                 )?,
             };
+            #[cfg(test)]
+            let before = cursor.remaining();
             let output = cursor.read_member(&self.archive, index, size)?;
+            #[cfg(test)]
+            {
+                self.decoded_for_tests += before - cursor.remaining();
+            }
             if self.archive.stream_map.file_block_index.get(index + 1) == Some(&Some(block)) {
                 self.cursor = Some(cursor);
             }

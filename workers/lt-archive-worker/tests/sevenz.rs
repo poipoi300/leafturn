@@ -188,6 +188,48 @@ fn the_confined_worker_reuses_restarts_and_closes_solid_cursors() {
 }
 
 #[test]
+#[ignore = "requires full Spike C archives in LEAFTURN_SOLID_FIXTURES"]
+fn confined_worker_reads_full_solid_archives() {
+    let root = std::env::var_os("LEAFTURN_SOLID_FIXTURES").expect("full fixture directory");
+    let mut worker = worker();
+    // File CRCs from `7z l -slt` on the deterministic Spike C members.
+    for name in ["solid-1g.7z", "solid-1g-blocks.7z"] {
+        let path = Path::new(&root).join(name);
+        let mut session = worker
+            .open(Box::new(FileSource::open(&path).unwrap()))
+            .unwrap();
+        let page = session.list(0, 512).unwrap();
+        assert_eq!(page.next, None);
+        assert_eq!(page.entries.len(), 411);
+        let (directory, files) = page.entries.split_first().unwrap();
+        assert_eq!(directory.kind, EntryKind::Directory);
+        assert_eq!(directory.raw_name, b"p");
+        for (index, entry) in files.iter().enumerate() {
+            assert_eq!(entry.kind, EntryKind::File);
+            assert_eq!(entry.raw_name, format!("p/{index:05}.jpg").as_bytes());
+            assert_eq!(entry.access, AccessClass::SolidGroup);
+        }
+        for (index, expected_crc) in [
+            (0, 0xf262_dd49),
+            (24, 0xf5e8_df96),
+            (25, 0xe73a_3df0),
+            (380, 0x04dc_4f88),
+            (388, 0x1fef_3cd9),
+            (409, 0xff2a_d619),
+        ] {
+            let entry = &files[index];
+            let bytes = session
+                .read_member(entry.token, MEMBER_BYTES)
+                .unwrap_or_else(|error| panic!("{name}, member {index}: {error}"));
+            assert_eq!(bytes.len(), 2_621_440);
+            assert_eq!(crc32fast::hash(&bytes), expected_crc);
+        }
+    }
+    assert_eq!(worker.stats().deadline_kills, 0);
+    assert_eq!(worker.stats().spawns, 1);
+}
+
+#[test]
 fn reads_bcj2_with_lzma_streams_through_the_confined_worker() {
     let mut worker = worker();
     let source = FileSource::open(&fixture("bcj2-lzma.7z")).unwrap();

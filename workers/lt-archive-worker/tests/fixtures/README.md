@@ -68,6 +68,41 @@ start = len(data).to_bytes(8, "little") + len(header).to_bytes(8, "little") + cr
 Path("copy-solid.7z").write_bytes(b"7z\xbc\xaf\x27\x1c\x00\x04" + crc(start) + start + data + header)
 ```
 
+`cursor-cancel.7z` packs 128 KiB of zeroes (`a.bin`) and two bytes (`b.bin`)
+into one LZMA2 block. The first packed read supplies the entire block, so the
+cursor must check cancellation between expanded chunks.
+
+```sh
+head -c 131072 /dev/zero > a.bin
+printf BC > b.bin
+7z a -t7z -mmt=1 -mtm=off -mtc=off -mta=off -mhc=off -m0=LZMA2 -ms=on \
+  cursor-cancel.7z a.bin b.bin
+```
+
+### Full Spike C fixtures
+
+Generate `solid-1g.7z` and `solid-1g-blocks.7z` into a private directory on
+disk. Put the generator's scratch files there too. Each archive expands to
+1,074,790,400 bytes. Use an optimized test build so the confined worker runs
+under its ordinary call deadline.
+
+```sh
+mkdir -p target/spike-c-solid/scratch
+export LEAFTURN_SOLID_FIXTURES="$PWD/target/spike-c-solid"
+TMPDIR="$LEAFTURN_SOLID_FIXTURES/scratch" cargo run --locked \
+  -p lt-spike-c-archives --bin fixtures -- \
+  "$LEAFTURN_SOLID_FIXTURES" full solid-1g solid-1g-blocks
+CARGO_PROFILE_DEV_OPT_LEVEL=2 cargo test --locked -p lt-archive-worker \
+  --bin lt-archive-worker --test sevenz full_solid -- --ignored --nocapture
+```
+
+The worker integration test checks ordered names and member CRCs across
+restart groups. The cursor test compares expanded bytes, including skipped
+members, with a pass that requests only the last member of each group. It also
+times the first packed read and the cursor's acknowledgement of cancellation
+from a direct source. Reader-visible progress and cancellation across the
+worker transport are tracked in [#159](https://github.com/poipoi300/leafturn/issues/159).
+
 ### libarchive fallback fixtures
 
 The worker hands Deflate and a filter (BCJ, Delta and similar) beside LZMA2

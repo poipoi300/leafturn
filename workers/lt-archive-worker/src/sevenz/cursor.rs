@@ -88,16 +88,9 @@ impl BlockCursor {
         block == Some(self.block) && index >= self.next
     }
 
-    pub(super) fn check_source(&self) -> Result<(), ProviderError> {
-        // The decoder may have enough buffered input for the entire request.
-        // Give the source a chance to report cancellation without refetching bytes.
-        let input = self.decoder.input();
-        input
-            .source
-            .lock()
-            .expect("archive source lock poisoned")
-            .read_at(input.position, &mut [])?;
-        Ok(())
+    #[cfg(test)]
+    pub(super) fn remaining(&self) -> u64 {
+        self.remaining
     }
 
     pub(super) fn read_member(
@@ -106,6 +99,7 @@ impl BlockCursor {
         index: usize,
         size: usize,
     ) -> Result<Vec<u8>, ProviderError> {
+        self.decoder.check_source()?;
         let result = self.advance(archive, index, size);
         // The raw LZMA decoder's sticky IO error can lose the source payload.
         if let Some(error) = &self.decoder.input().first_error {
@@ -223,10 +217,30 @@ impl Decoder {
             Self::Lzma2(reader) => reader.inner().get_ref(),
         }
     }
+
+    fn check_source(&self) -> Result<(), ReadError> {
+        let input = self.input();
+        let result = input
+            .source
+            .lock()
+            .expect("archive source lock poisoned")
+            .read_at(input.position, &mut []);
+        // Polling consumes no input. An exhausted source budget only matters
+        // when the decoder needs more packed bytes than it has buffered.
+        match result {
+            Ok(_) | Err(ReadError::BudgetExhausted) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl Read for Decoder {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Packed input can stay buffered while we expand many output chunks.
+        // Poll the source even when the decoder needs no new packed bytes.
+        self.check_source().map_err(io::Error::other)?;
+        let count = buf.len().min(READ_CHUNK as usize);
+        let buf = &mut buf[..count];
         match self {
             Self::Copy(reader) => reader.read(buf),
             Self::Lzma(reader) => reader.read(buf),
