@@ -1,4 +1,4 @@
-"""Run `cargo deny check` only with the exact `cargo-deny` version CI pins."""
+"""Audit Leafturn and the SDK starter with the exact cargo-deny version CI pins."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 CI_WORKFLOW = Path(".github/workflows/ci.yml")
+WORKSPACE_MANIFEST = "Cargo.toml"
+AUDIT_MANIFESTS = (WORKSPACE_MANIFEST, "sdk/starter-wasm-plugin/Cargo.toml")
 VERSION_RE = re.compile(r"^cargo-deny (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$")
 PIN_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -48,6 +50,22 @@ def parse_cargo_deny_version(output: str) -> str | None:
 
 def install_hint(version: str) -> str:
     return f"cargo install --locked cargo-deny --version {version}"
+
+
+def without_graph_output(check_args: Sequence[str]) -> list[str]:
+    """Keep the caller's replaceable graph output directory exclusive to the root audit."""
+    args = iter(check_args)
+    forwarded = []
+    for arg in args:
+        if arg.startswith("-sg"):
+            # cargo-deny accepts -s (show stats) bundled with -g.
+            forwarded.append("-s")
+            arg = "-" + arg[2:]
+        if arg in ("-g", "--graph"):
+            next(args, None)
+        elif not arg.startswith(("-g", "--graph=")):
+            forwarded.append(arg)
+    return forwarded
 
 
 def run_gate(extra_args: Sequence[str] = (), root: Path = ROOT) -> int:
@@ -96,12 +114,18 @@ def run_gate(extra_args: Sequence[str] = (), root: Path = ROOT) -> int:
         )
         return 1
 
-    check = subprocess.run(
-        ["cargo", "deny", "check", *extra_args],
-        cwd=root,
-        check=False,
-    )
-    return check.returncode
+    status = 0
+    for manifest in AUDIT_MANIFESTS:
+        print(f"cargo-deny gate: checking {manifest}", file=sys.stderr, flush=True)
+        check_args = extra_args if manifest == WORKSPACE_MANIFEST else without_graph_output(extra_args)
+        check = subprocess.run(
+            ["cargo", "deny", "--locked", "--manifest-path", manifest,
+             "--config", "deny.toml", "check", *check_args],
+            cwd=root,
+            check=False,
+        )
+        status = status or check.returncode
+    return status
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -1,6 +1,7 @@
 """The dashboard registry names executable hooks, and CI runs them through forge's workflow."""
 
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -189,12 +190,28 @@ def test_cargo_deny_hook_ci_and_docs_pin_the_same_version():
     (hook,) = (h for repo in load_config()["repos"] for h in repo["hooks"] if h["id"] == "cargo-deny")
     assert hook["entry"] == "uv run --locked python tools/cargo_deny_gate.py"
     assert hook["stages"] == ["pre-push"]
+    assert hook["always_run"] and not hook["pass_filenames"]
 
     version = pinned_cargo_deny_version(ROOT)
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert f"cargo install --locked cargo-deny --version {version}" in readme
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert "uv run --locked python tools/cargo_deny_gate.py" in agents
+
+
+def test_cargo_deny_gate_covers_each_tracked_cargo_lockfile():
+    from tools.cargo_deny_gate import AUDIT_MANIFESTS
+
+    lockfiles = subprocess.run(
+        ["git", "ls-files", "--", ":(glob)**/Cargo.lock"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert sorted(lockfiles) == sorted(
+        Path(manifest).with_name("Cargo.lock").as_posix() for manifest in AUDIT_MANIFESTS
+    )
 
 
 def test_every_lane_holds_the_ledger_to_the_tests_nextest_lists():
