@@ -14,8 +14,11 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+#[cfg(test)]
+use std::time::Instant;
 
 use lt_catalog::thumbnails::{ThumbnailCache, ThumbnailId};
 use lt_core::{
@@ -61,16 +64,16 @@ const PREVIEW_MAX_EDGE: u32 = 1024;
 const DETAIL_TARGET_EDGE: u32 = 2048;
 /// Host-side scratch credit for a single 512x512 zoom tile.
 const PDF_TILE_SCRATCH: u64 = 2 * MIB;
-/// Poll step while waiting for a killed worker to finish its restart backoff.
+/// Poll step while waiting for a replacement worker to finish its hello.
 const RESTART_POLL: Duration = Duration::from_millis(25);
 
 static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
 
-type RestartDeadline = Box<dyn Fn() -> Option<Instant> + Send + Sync>;
+type RestartPending = Box<dyn Fn() -> Result<bool, ProviderError> + Send + Sync>;
 
 struct PdfSession {
     document: Mutex<Document>,
-    restart_eligible_at: RestartDeadline,
+    restart_pending: RestartPending,
 }
 
 /// Builds [`DocumentOptions`] from persisted PDF settings and the active
@@ -105,10 +108,10 @@ impl PdfBook {
     pub(crate) fn open_with(
         path: &Path,
         options: DocumentOptions,
-        register: impl FnOnce(&mut Registry) -> Result<RestartDeadline, String>,
+        register: impl FnOnce(&mut Registry) -> Result<RestartPending, String>,
     ) -> Result<Self, String> {
         let mut documents = Registry::default();
-        let restart_eligible_at = register(&mut documents)?;
+        let restart_pending = register(&mut documents)?;
         let book = match DocumentBook::open(path, &mut documents, options) {
             Ok(book) => book,
             Err(BookError::Open(OpenFailure::NoCandidate)) => {
@@ -134,7 +137,7 @@ impl PdfBook {
         Ok(Self {
             document: Arc::new(PdfSession {
                 document: Mutex::new(document),
-                restart_eligible_at,
+                restart_pending,
             }),
             meta,
             options,
@@ -733,8 +736,8 @@ impl ThumbnailSource for PdfThumbnails {
     }
 }
 
-/// Calls `op` on the locked document, retrying once at the supervisor's
-/// restart deadline. Waiting keeps neither the document nor its lock alive.
+/// Calls `op` on the locked document, retrying once when the replacement is
+/// ready. Waiting keeps neither the document nor its lock alive.
 fn call_with_restart_retry<T>(
     document: &Weak<PdfSession>,
     cancelled: &Arc<AtomicBool>,
@@ -744,7 +747,7 @@ fn call_with_restart_retry<T>(
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
-        let restart_at = {
+        {
             let Some(session) = document.upgrade() else {
                 return Err("The PDF document was closed".into());
             };
@@ -756,18 +759,19 @@ fn call_with_restart_retry<T>(
             if attempt != 0 || !matches!(result, Err(ProviderError::WorkerGone)) {
                 return result.map_err(|error| error.to_string());
             }
-            (session.restart_eligible_at)().ok_or_else(|| ProviderError::WorkerGone.to_string())?
-        };
-        while Instant::now() < restart_at {
+        }
+        loop {
             if cancelled.load(Ordering::Acquire) {
                 return Err("cancelled".into());
             }
-            if document.strong_count() == 0 {
-                return Err("The PDF document was closed".into());
+            let pending = document
+                .upgrade()
+                .ok_or_else(|| "The PDF document was closed".to_string())
+                .and_then(|session| (session.restart_pending)().map_err(|err| err.to_string()))?;
+            if !pending {
+                break;
             }
-            std::thread::sleep(
-                RESTART_POLL.min(restart_at.saturating_duration_since(Instant::now())),
-            );
+            std::thread::sleep(RESTART_POLL);
         }
     }
     unreachable!("loop returns on attempt 1")
@@ -794,7 +798,7 @@ fn render_with_restart_retry(
 mod pack {
     use lt_format_host::registry::Registry;
 
-    pub(super) fn register(_documents: &mut Registry) -> Result<super::RestartDeadline, String> {
+    pub(super) fn register(_documents: &mut Registry) -> Result<super::RestartPending, String> {
         Err(super::unsupported_platform_error())
     }
 }
@@ -830,7 +834,7 @@ mod pack {
 
     static SHARED: Mutex<Option<(WorkerKey, WorkerProvider)>> = Mutex::new(None);
 
-    pub(super) fn register(documents: &mut Registry) -> Result<super::RestartDeadline, String> {
+    pub(super) fn register(documents: &mut Registry) -> Result<super::RestartPending, String> {
         let program = program(
             std::env::var_os("LEAFTURN_PDF_WORKER"),
             std::env::current_exe(),
@@ -845,7 +849,7 @@ mod pack {
                 priority: 0,
             })
             .map_err(|error| error.to_string())?;
-        Ok(Box::new(move || worker.restart_eligible_at()))
+        Ok(Box::new(move || worker.restart_pending()))
     }
 
     pub(super) fn program(
@@ -1151,7 +1155,12 @@ mod tests {
                     priority: 0,
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(Box::new(move || *deadline.lock().unwrap()))
+            Ok(Box::new(move || {
+                Ok(deadline
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|at| Instant::now() < at))
+            }))
         })
         .unwrap();
 
@@ -1496,7 +1505,7 @@ mod tests {
                     priority: 0,
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(Box::new(|| None))
+            Ok(Box::new(|| Ok(false)))
         })
         .err()
         .expect("probe failure must error");
@@ -1541,7 +1550,7 @@ mod tests {
                     priority: 0,
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(Box::new(|| None))
+            Ok(Box::new(|| Ok(false)))
         })
         .unwrap();
 

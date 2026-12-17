@@ -177,9 +177,11 @@ fn a_killed_worker_is_replaced_and_the_open_document_keeps_working() {
         document.render(2, PageTarget::Fit(300)).err(),
         Some(ProviderError::WorkerGone)
     );
-    let restart_at = remote.restart_eligible_at().unwrap();
-    assert!(restart_at >= failed_call + BACKOFF);
-    std::thread::sleep(restart_at.saturating_duration_since(Instant::now()));
+    while remote.restart_pending().unwrap() {
+        assert!(failed_call.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(failed_call.elapsed() >= BACKOFF);
     assert_eq!(
         frame_hash(&document.render(2, PageTarget::Fit(300)).unwrap()),
         frame_hash(&before)

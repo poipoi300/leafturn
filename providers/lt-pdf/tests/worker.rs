@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{near, pdfium_library};
 use lt_format_api::{
@@ -80,8 +80,12 @@ const FULL: DecodeRequest = DecodeRequest {
     target: DecodeTarget::Full,
 };
 
-fn wait_out_backoff() {
-    std::thread::sleep(BACKOFF + Duration::from_millis(50));
+fn wait_for_replacement(worker: &WorkerProvider) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while worker.restart_pending().unwrap() {
+        assert!(Instant::now() < deadline, "PDF worker did not restart");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -308,7 +312,7 @@ fn a_killed_worker_is_replaced_and_open_documents_keep_working() {
             Some(ProviderError::WorkerGone),
             "{name}"
         );
-        wait_out_backoff();
+        wait_for_replacement(&remote);
         let after = document.render(0, PageTarget::Fit(200)).unwrap();
         assert_eq!(frame_hash(&after), frame_hash(&before), "{name}");
         assert_eq!(remote.stats().spawns, 2, "{name}");
@@ -415,7 +419,7 @@ fn host_survives(bomb: &[u8]) {
                     "{name}: {result:?}"
                 );
             }
-            wait_out_backoff();
+            wait_for_replacement(&remote);
             // Whatever happened, the host is whole: the worker, or its
             // replacement, renders a good page.
             let (_file, source) = file(&sample());

@@ -30,6 +30,11 @@ use lt_format_api::{
 #[cfg(unix)]
 use memmap2::MmapMut as OutputArena;
 
+#[cfg(unix)]
+type Attachment = OwnedFd;
+#[cfg(windows)]
+type Attachment = OwnedHandle;
+
 /// A source the host passed as a read-only descriptor.
 struct FdSource {
     file: File,
@@ -172,6 +177,28 @@ pub fn handshake(
     channel: &Channel,
     info: &lt_format_api::ProviderInfo,
 ) -> Result<OutputArena, WireError> {
+    let (arena, confine, _) = receive_hello(channel, false)?;
+    #[cfg(target_os = "linux")]
+    let confinement = if confine && single_threaded()? {
+        crate::confine()
+    } else {
+        Confinement::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let confinement = {
+        if confine {
+            return Err(WireError::Protocol("worker-side confinement is Linux-only"));
+        }
+        Confinement::default()
+    };
+    acknowledge_hello(channel, info, confinement)?;
+    Ok(arena)
+}
+
+fn receive_hello(
+    channel: &Channel,
+    has_payload: bool,
+) -> Result<(OutputArena, bool, Option<Attachment>), WireError> {
     let (hello, mut fds) = channel.recv::<HostMessage>(None)?;
     let HostMessage::Hello {
         protocol,
@@ -184,10 +211,11 @@ pub fn handshake(
     if protocol != PROTOCOL_VERSION {
         return Err(WireError::Version(protocol));
     }
-    let arena = fds
-        .pop()
-        .filter(|_| fds.is_empty())
-        .ok_or(WireError::Descriptors("hello needs one arena"))?;
+    if fds.len() != 1 + usize::from(has_payload) {
+        return Err(WireError::Descriptors("unexpected hello attachments"));
+    }
+    let payload = if has_payload { fds.pop() } else { None };
+    let arena = fds.pop().expect("hello needs an arena");
     let len = usize::try_from(arena_bytes).map_err(|_| WireError::TooLarge(arena_bytes))?;
     #[cfg(unix)]
     let arena = {
@@ -203,19 +231,14 @@ pub fn handshake(
     // SAFETY: the trusted supervisor created a fresh section for this
     // process and waits for protocol publication before reading it.
     let arena = unsafe { OutputArena::map(arena.as_handle(), len)? };
-    #[cfg(target_os = "linux")]
-    let confinement = if confine && single_threaded()? {
-        crate::confine()
-    } else {
-        Confinement::default()
-    };
-    #[cfg(not(target_os = "linux"))]
-    let confinement = {
-        if confine {
-            return Err(WireError::Protocol("worker-side confinement is Linux-only"));
-        }
-        Confinement::default()
-    };
+    Ok((arena, confine, payload))
+}
+
+fn acknowledge_hello(
+    channel: &Channel,
+    info: &lt_format_api::ProviderInfo,
+    confinement: Confinement,
+) -> Result<(), WireError> {
     channel.send(
         &WorkerMessage::HelloAck {
             protocol: PROTOCOL_VERSION,
@@ -223,8 +246,32 @@ pub fn handshake(
             confinement,
         },
         &[],
-    )?;
-    Ok(arena)
+    )
+}
+
+/// Initializes a provider from an attached payload after installing Linux
+/// confinement, then acknowledges the worker hello and serves requests.
+///
+/// # Errors
+///
+/// A failed handshake, incomplete confinement or provider initialization.
+#[cfg(target_os = "linux")]
+pub fn run_confined_payload<P: FormatProvider>(
+    load: impl FnOnce(OwnedFd) -> Result<P, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let channel = worker_channel()?;
+    let (mut arena, confine, payload) = receive_hello(&channel, true)?;
+    if !confine || !single_threaded()? {
+        return Err(WireError::Protocol("payload requires worker-side confinement").into());
+    }
+    let report = crate::confine();
+    if !report.no_new_privs || !report.seccomp || report.landlock_abi < 1 {
+        return Err(WireError::Protocol("payload confinement failed").into());
+    }
+    let mut provider = load(payload.expect("received the payload descriptor"))?;
+    acknowledge_hello(&channel, provider.info(), report)?;
+    serve(&mut provider, &channel, &mut arena)?;
+    Ok(())
 }
 
 /// Checks whether confinement can cover every thread in this process.

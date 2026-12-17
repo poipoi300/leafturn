@@ -7,6 +7,13 @@
 //! its sessions expire, and repeated poisons disable the provider.
 
 mod convert;
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod worker;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -232,10 +239,18 @@ impl WasmRuntime {
     ///
     /// [`LoadError::Compile`] when the engine cannot be configured.
     pub fn new(cache_dir: Option<PathBuf>) -> Result<Arc<Self>, LoadError> {
+        Self::configured(cache_dir, true)
+    }
+
+    fn configured(
+        cache_dir: Option<PathBuf>,
+        memory_init_cow: bool,
+    ) -> Result<Arc<Self>, LoadError> {
         let mut config = Config::new();
         config.epoch_interruption(true);
         config.wasm_component_model(true);
         config.cranelift_opt_level(OptLevel::Speed);
+        config.memory_init_cow(memory_init_cow);
         let engine = Engine::new(&config).map_err(|error| LoadError::Compile(error.to_string()))?;
         let ticker = Arc::new(Ticker::default());
         let thread = {
