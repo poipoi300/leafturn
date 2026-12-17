@@ -48,9 +48,10 @@ The file member cap is 32 MiB unpacked and the decoded frame cap is 64 MiB.
 
 Folder Entry order follows the snapshot's native relative-path order. Open a
 supported loose image to read its folder, starting on that image. A folder the
-reader cannot list, or one a Flatpak sandbox has not been granted, leaves the
-image as a one-page book. Use `--recursive` to include subfolders or
-`--no-recursive` to keep the listing at the root. With neither flag,
+reader cannot list, or a Flatpak document-portal path whose folder has not been
+granted, leaves the image as a one-page book; a non-portal folder the Flatpak
+sandbox can already list opens directly. Use `--recursive` to include subfolders
+or `--no-recursive` to keep the listing at the root. With neither flag,
 a newly opened folder with one eligible subfolder and no image pages includes
 that subfolder. Folder scans skip symbolic links and junctions, as well as entries
 with a path segment matching the default exclusions `__MACOSX` or `.DS_Store`.

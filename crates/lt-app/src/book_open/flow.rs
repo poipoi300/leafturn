@@ -100,10 +100,11 @@ pub(in crate::book_open) struct Platform {
 
 impl Default for Platform {
     fn default() -> Self {
+        let sandbox = Sandbox::current();
         Self {
             profile: None,
-            sandbox: Sandbox::current(),
-            grants: Arc::default(),
+            sandbox,
+            grants: Arc::new(Mutex::new(Grants::for_sandbox(sandbox))),
             chooser: Arc::new(PortalChooser),
         }
     }
@@ -908,6 +909,9 @@ mod tests {
         };
         let mut launch = ReaderLaunch::default();
         launch.platform.sandbox = Sandbox::Flatpak;
+        launch.platform.grants = Arc::new(Mutex::new(Grants::with_runtime_dir(
+            directory.join("runtime"),
+        )));
         launch.platform.chooser = Arc::new(chooser);
         let mut app = TestAppContext::single();
         app.update(|cx| launch.bind_open(cx));
@@ -1205,17 +1209,22 @@ mod tests {
         app.update(|cx| cx.shutdown());
     }
 
-    /// A picture whose folder cannot show it opens on its own: under a
-    /// sandbox until the user grants the folder, in a folder the reader
-    /// cannot list, and through a link to a picture in another folder. A link
-    /// beside its picture opens the folder on the picture it leads to.
+    /// A picture whose folder cannot show it opens on its own: under Flatpak
+    /// when it arrives through the document portal (or a symlink into it)
+    /// until the user grants the folder, in a folder the reader cannot list,
+    /// and through a link to a picture in another folder. A link beside its
+    /// picture opens the folder on the picture it leads to.
     #[test]
     fn a_picture_whose_folder_cannot_be_listed_opens_alone() {
         let directory = tempfile::tempdir().unwrap();
-        let shots = shots(directory.path());
-        let middle = shots.join("b.png");
+        let runtime = directory.path().join("runtime");
+        let portal_shots = shots(&runtime.join("doc/1a2b"));
+        let portal_middle = portal_shots.join("b.png");
+        let portal_other = shots(&runtime.join("doc/other"));
+        let portal_other_middle = portal_other.join("b.png");
         let mut launch = ReaderLaunch::default();
         launch.platform.sandbox = Sandbox::Flatpak;
+        launch.platform.grants = Arc::new(Mutex::new(Grants::with_runtime_dir(&runtime)));
         let mut app = TestAppContext::single();
         app.update(|cx| launch.bind_open(cx));
         let open_with = |app: &mut TestAppContext, launch: &ReaderLaunch, path: &Path| {
@@ -1226,25 +1235,50 @@ mod tests {
             window
         };
 
-        // A portal hands over the picture in a folder that lists, but it is
-        // not the user's: the picture stays alone, also on reload.
-        let window = open_with(&mut app, &launch, &middle);
-        alone(&mut app, window, &middle);
+        // A document-portal path sits in a folder that lists, but it is not
+        // the user's: the picture stays alone, also on reload.
+        let window = open_with(&mut app, &launch, &portal_middle);
+        alone(&mut app, window, &portal_middle);
         press(&mut app, window, "f5");
-        alone(&mut app, window, &middle);
-        // Once the user grants the folder, the picture opens with it.
+        alone(&mut app, window, &portal_middle);
+        // Once the user grants the folder, the picture opens with it, without
+        // broadening to another document-portal path.
         launch
             .platform
             .grants
             .lock()
             .unwrap()
-            .finish(&FileSystem, &middle, Ok(Some(shots.clone())))
+            .finish(&FileSystem, &portal_middle, Ok(Some(portal_shots.clone())))
             .unwrap();
-        open_with(&mut app, &launch, &middle);
+        open_with(&mut app, &launch, &portal_middle);
         assert_eq!(title(&app, window), "Leafturn — shots — 2/3 — b.png");
+        open_with(&mut app, &launch, &portal_other_middle);
+        alone(&mut app, window, &portal_other_middle);
 
         #[cfg(unix)]
         {
+            // A symlink outside the portal pointing at an ungranted portal
+            // directory still opens alone under Flatpak.
+            let link_to_portal = directory.path().join("portal-link");
+            std::os::unix::fs::symlink(&portal_other, &link_to_portal).unwrap();
+            let linked_picture = link_to_portal.join("b.png");
+            open_with(&mut app, &launch, &linked_picture);
+            alone(&mut app, window, &linked_picture);
+
+            // An unlistable non-portal folder also stays alone under Flatpak.
+            let locked = self::shots(&directory.path().join("locked"));
+            let locked_middle = locked.join("b.png");
+            let _restore_locked = Restore(locked.clone());
+            set_mode(&locked, 0o300);
+            assert!(
+                std::fs::read_dir(&locked).is_err(),
+                "the permission check needs a user that is not root"
+            );
+            open_with(&mut app, &launch, &locked_middle);
+            alone(&mut app, window, &locked_middle);
+
+            let shots = self::shots(directory.path());
+            let middle = shots.join("b.png");
             let mut plain = launch.clone();
             plain.platform.sandbox = Sandbox::None;
             // A link beside its picture is the picture; one to a picture in
@@ -1275,6 +1309,97 @@ mod tests {
             open_with(&mut app, &plain, &middle);
             alone(&mut app, window, &middle);
         }
+        app.update(|cx| cx.shutdown());
+    }
+
+    /// Under Flatpak, a picture in a listable folder outside the document
+    /// portal (such as a `--filesystem` override) opens its folder on that
+    /// picture and sees its neighbours without asking for a grant.
+    #[test]
+    fn a_picture_in_a_listable_non_portal_folder_opens_under_flatpak() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("runtime");
+        std::fs::create_dir_all(runtime.join("doc")).unwrap();
+        let photos = directory.path().join("photos");
+        let shots = shots(&photos);
+        let middle = shots.join("b.png");
+        let nested = self::shots(&shots.join("nested"));
+        let nested_middle = nested.join("b.png");
+        std::fs::create_dir(photos.join("summer")).unwrap();
+        picture(&photos.join("summer/sun.png"));
+
+        let mut launch = ReaderLaunch::default();
+        launch.platform.sandbox = Sandbox::Flatpak;
+        launch.platform.grants = Arc::new(Mutex::new(Grants::with_runtime_dir(&runtime)));
+        let mut app = TestAppContext::single();
+        app.update(|cx| launch.bind_open(cx));
+
+        open(
+            &mut app,
+            &launch,
+            &request(OpenSource::CommandLine, &[&middle], false),
+            Target::Selected,
+        );
+        let window = windows(&app).pop().unwrap();
+        activate(&mut app, window);
+        settle(&mut app, window);
+
+        assert!(!launch.platform.grants.lock().unwrap().covers(&shots));
+        assert_eq!(
+            status(&app, window),
+            Some(Status::Open(shots.canonicalize().unwrap()))
+        );
+        assert_eq!(address(&app, window), Some(shots.clone()));
+        assert_eq!(title(&app, window), "Leafturn — shots — 2/3 — b.png");
+        assert_eq!(
+            press(&mut app, window, "pagedown"),
+            "Leafturn — shots — 3/3 — c.png"
+        );
+        assert_eq!(
+            press(&mut app, window, "f5"),
+            "Leafturn — shots — 3/3 — c.png"
+        );
+        assert_eq!(
+            press(&mut app, window, "pageup pageup"),
+            "Leafturn — shots — 1/3 — a.png"
+        );
+        assert!(press(&mut app, window, "alt-pagedown").starts_with("Leafturn — summer — "));
+
+        // A deeper descendant non-portal folder also opens directly without a
+        // grant.
+        open(
+            &mut app,
+            &launch,
+            &request(OpenSource::CommandLine, &[&nested_middle], false),
+            Target::Window(window.window_id()),
+        );
+        settle(&mut app, window);
+        assert_eq!(title(&app, window), "Leafturn — shots — 2/3 — b.png");
+        assert_eq!(
+            status(&app, window),
+            Some(Status::Open(nested.canonicalize().unwrap()))
+        );
+        assert!(!launch.platform.grants.lock().unwrap().covers(&nested));
+
+        #[cfg(unix)]
+        {
+            let linked = directory.path().join("linked-shots");
+            std::os::unix::fs::symlink(&shots, &linked).unwrap();
+            let linked_middle = linked.join("b.png");
+            open(
+                &mut app,
+                &launch,
+                &request(OpenSource::CommandLine, &[&linked_middle], false),
+                Target::Window(window.window_id()),
+            );
+            settle(&mut app, window);
+            assert_eq!(title(&app, window), "Leafturn — linked-shots — 2/3 — b.png");
+            assert_eq!(
+                status(&app, window),
+                Some(Status::Open(shots.canonicalize().unwrap()))
+            );
+        }
+
         app.update(|cx| cx.shutdown());
     }
 }

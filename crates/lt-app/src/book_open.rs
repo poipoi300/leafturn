@@ -652,7 +652,11 @@ impl ReaderLaunch {
             .grants
             .lock()
             .expect("the grants are never held across a panic")
-            .opens_folder(self.platform.sandbox, folder);
+            .opens_folder(
+                self.platform.sandbox,
+                &lt_platform::grant::FileSystem,
+                folder,
+            );
         if !granted {
             return None;
         }
