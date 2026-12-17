@@ -30,6 +30,7 @@ use std::os::unix::process::CommandExt;
 use std::os::windows::io::{
     AsHandle, BorrowedHandle as BorrowedAttachment, OwnedHandle as OwnedAttachment,
 };
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
@@ -223,7 +224,8 @@ pub struct WorkerStats {
     pub disabled: bool,
     /// The last worker's host-applied or self-reported confinement.
     pub confinement: Confinement,
-    /// The last [`STDERR_TAIL`] bytes of stderr from the last failed worker.
+    /// Why the last worker failed: the last [`STDERR_TAIL`] bytes of its
+    /// stderr, or the host-side reason the supervisor gave up.
     pub stderr_tail: String,
 }
 
@@ -666,6 +668,15 @@ fn drain(mut stderr: impl Read, tail: &Mutex<VecDeque<u8>>) {
     }
 }
 
+/// The text of a panic payload, or a placeholder when it carries none.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-text panic payload")
+}
+
 fn replace_worker(
     owner: Weak<Mutex<Supervisor>>,
     cancel: mpsc::Receiver<()>,
@@ -914,10 +925,7 @@ impl Supervisor {
         let launch = self.launch.clone();
         let id = self.id.clone();
         let expected_info = self.expected_info.clone();
-        let (sender, cancel) = mpsc::channel();
-        self.cancel_recovery = Some(sender);
-        let thread = std::thread::Builder::new().name("lt-worker-recovery".into());
-        if let Err(error) = thread.spawn(move || {
+        self.spawn_recovery(move |cancel| {
             replace_worker(
                 owner,
                 cancel,
@@ -928,11 +936,49 @@ impl Supervisor {
                 expected_info,
                 delay,
             );
-        }) {
-            self.cancel_recovery = None;
-            self.stats.stderr_tail = error.to_string();
-            self.stats.disabled = true;
+        });
+    }
+
+    /// Runs `recover` on the recovery thread with the receiver that cancels it.
+    ///
+    /// A recovery that panics before it installs a worker disables the
+    /// worker, so callers polling [`Self::restart_pending`] get an error
+    /// instead of waiting forever.
+    fn spawn_recovery(&mut self, recover: impl FnOnce(mpsc::Receiver<()>) + Send + 'static) {
+        let (sender, cancel) = mpsc::channel();
+        self.cancel_recovery = Some(sender);
+        let owner = self.owner.clone();
+        let generation = self.generation;
+        let thread = std::thread::Builder::new().name("lt-worker-recovery".into());
+        let spawned = thread.spawn(move || {
+            // The handler only writes plain fields, and `lock` takes the
+            // supervisor back from a panic that poisoned it.
+            let Err(panic) = catch_unwind(AssertUnwindSafe(|| recover(cancel))) else {
+                return;
+            };
+            let Some(shared) = owner.upgrade() else {
+                return;
+            };
+            let mut supervisor = lock(&shared);
+            // A recovery that installed its worker finished its job, and a
+            // later failure may already have started the next recovery.
+            if supervisor.generation == generation {
+                supervisor.disable(format!(
+                    "worker recovery panicked: {}",
+                    panic_message(&*panic)
+                ));
+            }
+        });
+        if let Err(error) = spawned {
+            self.disable(error.to_string());
         }
+    }
+
+    /// Disables the worker for the session, recording why.
+    fn disable(&mut self, reason: String) {
+        self.cancel_recovery = None;
+        self.stats.stderr_tail = reason;
+        self.stats.disabled = true;
     }
 
     /// Kills the worker after a failed call and maps the failure.

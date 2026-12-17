@@ -224,3 +224,109 @@ fn workers_that_never_say_hello_fail_to_start_with_their_stderr() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A supervisor with no worker, as it is while a replacement starts.
+fn idle_supervisor() -> Arc<Mutex<Supervisor>> {
+    Arc::new_cyclic(|owner| {
+        Mutex::new(Supervisor {
+            owner: owner.clone(),
+            cancel_recovery: None,
+            spec: WorkerSpec::new("worker".into()),
+            #[cfg(target_os = "linux")]
+            launch: WorkerLaunch::Bundled,
+            process: None,
+            id: "worker".into(),
+            expected_info: None,
+            generation: 0,
+            next_session: 0,
+            stats: WorkerStats::default(),
+        })
+    })
+}
+
+/// Polls `restart_pending` the way callers do, failing the test if it never settles.
+fn settled_restart(shared: &Mutex<Supervisor>) -> Result<bool, ProviderError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match lock(shared).restart_pending() {
+            Ok(true) => {}
+            settled => return settled,
+        }
+        assert!(Instant::now() < deadline, "restart_pending never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits for the recovery thread to finish, which drops its handle on the supervisor.
+fn join_recovery(shared: &Arc<Mutex<Supervisor>>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Arc::weak_count(shared) > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the recovery thread never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_panicking_recovery_disables_the_worker() {
+    let shared = idle_supervisor();
+    lock(&shared).spawn_recovery(|_| panic!("injected recovery panic {}", 339));
+    assert_eq!(settled_restart(&shared), Err(ProviderError::WorkerGone));
+    let supervisor = lock(&shared);
+    assert!(supervisor.stats.disabled);
+    assert!(supervisor.cancel_recovery.is_none());
+    assert_eq!(
+        supervisor.stats.stderr_tail,
+        "worker recovery panicked: injected recovery panic 339"
+    );
+}
+
+#[test]
+fn a_recovery_that_panics_holding_the_lock_disables_the_worker() {
+    let shared = idle_supervisor();
+    let owner = Arc::downgrade(&shared);
+    lock(&shared).spawn_recovery(move |_| {
+        let shared = owner.upgrade().expect("the test holds the supervisor");
+        let _held = lock(&shared);
+        panic!("injected while locked");
+    });
+    assert_eq!(settled_restart(&shared), Err(ProviderError::WorkerGone));
+    assert_eq!(
+        lock(&shared).stats.stderr_tail,
+        "worker recovery panicked: injected while locked"
+    );
+}
+
+#[test]
+fn a_recovery_that_returns_leaves_the_worker_enabled() {
+    let shared = idle_supervisor();
+    lock(&shared).spawn_recovery(|_| {});
+    join_recovery(&shared);
+    assert_eq!(lock(&shared).restart_pending(), Ok(true));
+    assert!(!lock(&shared).stats.disabled);
+}
+
+#[test]
+fn a_panic_after_a_worker_was_installed_leaves_it_enabled() {
+    let shared = idle_supervisor();
+    let owner = Arc::downgrade(&shared);
+    lock(&shared).spawn_recovery(move |_| {
+        let shared = owner.upgrade().expect("the test holds the supervisor");
+        // What `replace_worker` does when it installs a worker.
+        lock(&shared).generation += 1;
+        panic!("injected after the install");
+    });
+    join_recovery(&shared);
+    let supervisor = lock(&shared);
+    assert!(!supervisor.stats.disabled);
+    assert!(supervisor.cancel_recovery.is_some());
+}
+
+#[test]
+fn panic_messages_read_text_payloads() {
+    assert_eq!(panic_message(&"static"), "static");
+    assert_eq!(panic_message(&String::from("formatted")), "formatted");
+    assert_eq!(panic_message(&339_u32), "non-text panic payload");
+}
