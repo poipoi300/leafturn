@@ -906,6 +906,14 @@ impl WorkerProvider {
         lock(&self.shared).stats.clone()
     }
 
+    /// When the next call can use or restart the worker. A disabled worker
+    /// cannot be restarted during this supervisor's lifetime.
+    #[must_use]
+    pub fn restart_eligible_at(&self) -> Option<Instant> {
+        let supervisor = lock(&self.shared);
+        (!supervisor.stats.disabled).then(|| supervisor.restart_at.unwrap_or_else(Instant::now))
+    }
+
     /// Opens a logical session with its own set of canonical relative buffer grants.
     ///
     /// Grants stay with this session and are reused if the worker restarts.

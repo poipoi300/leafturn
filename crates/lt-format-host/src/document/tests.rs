@@ -478,3 +478,106 @@ fn sessions_without_pages_are_not_documents() {
     assert_eq!(opened.err(), Some(ProviderError::Unsupported));
     let _ = Limit::Deadline;
 }
+
+#[test]
+fn document_book_exposes_listing_outline_and_resolves_page_locators() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manual.pdf");
+    std::fs::write(&path, b"%PDF-1.7\n").unwrap();
+    let (script, _) = pages(
+        4,
+        vec![
+            OutlineEntry {
+                title: "Cover".into(),
+                depth: 0,
+                page: Some(0),
+            },
+            OutlineEntry {
+                title: "Chapter 2".into(),
+                depth: 1,
+                page: Some(2),
+            },
+            OutlineEntry {
+                title: "External".into(),
+                depth: 1,
+                page: None,
+            },
+        ],
+    );
+    let mut documents = Registry::default();
+    documents
+        .register(crate::registry::Registration {
+            provider: Box::new(PagesProvider::new(script)),
+            executor: crate::registry::Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+    let book = DocumentBook::open(&path, &mut documents, options()).unwrap();
+    assert_eq!(book.count(), 4);
+    assert_eq!(book.name(2).as_deref(), Some("003.png"));
+    assert_eq!(book.root().path, path.canonicalize().unwrap());
+
+    let listing = book.listing();
+    assert_eq!(listing.outline().len(), 3);
+    assert_eq!(listing.outline()[1].title, "Chapter 2");
+    assert_eq!(listing.outline()[1].depth, 1);
+    assert_eq!(
+        listing.outline()[1].page.and_then(|h| book.page_index(h)),
+        Some(2)
+    );
+    assert_eq!(listing.outline()[2].page, None);
+
+    let handle2 = book.order().request(2).unwrap().handle();
+    assert_eq!(book.label(handle2).as_deref(), Some("003.png"));
+    let loc2 = book.locator(handle2).unwrap();
+    assert_eq!(book.resolve(&loc2), Resolution::Exact(handle2));
+
+    let dup_loc = PageLocator {
+        root: book.root().clone(),
+        occurrence: OccurrenceLocator {
+            selector: PageSelector::Member {
+                raw_name: Arc::from(b"003.png".as_slice()),
+                duplicate: 1,
+            },
+            evidence: PageEvidence::Member {
+                size: None,
+                digest: None,
+            },
+        },
+    };
+    assert_eq!(book.resolve(&dup_loc), Resolution::Changed);
+
+    let missing_loc = PageLocator {
+        root: book.root().clone(),
+        occurrence: OccurrenceLocator {
+            selector: PageSelector::Member {
+                raw_name: Arc::from(b"999.png".as_slice()),
+                duplicate: 0,
+            },
+            evidence: PageEvidence::Member {
+                size: None,
+                digest: None,
+            },
+        },
+    };
+    assert_eq!(book.resolve(&missing_loc), Resolution::Missing);
+
+    let loose_loc = PageLocator {
+        root: book.root().clone(),
+        occurrence: OccurrenceLocator {
+            selector: PageSelector::Loose,
+            evidence: PageEvidence::Member {
+                size: None,
+                digest: None,
+            },
+        },
+    };
+    assert_eq!(book.resolve(&loose_loc), Resolution::Missing);
+
+    let (mut doc, meta) = book.split();
+    assert_eq!(doc.page_count(), 4);
+    assert_eq!(meta.count(), 4);
+    assert_eq!(meta.bookmarks().len(), 3);
+    assert_eq!(meta.resolve(&loc2), Resolution::Exact(handle2));
+    assert!(doc.render(0, PageTarget::Source).is_ok());
+}

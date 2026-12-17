@@ -237,6 +237,7 @@ impl ReaderView {
                 let pyramid = source.pyramid();
                 let (width, height) = page
                     .detail_size
+                    .or_else(|| source.layout_size())
                     .unwrap_or((pyramid.width(), pyramid.height()));
                 PageFileInfo {
                     name: page.name.clone(),

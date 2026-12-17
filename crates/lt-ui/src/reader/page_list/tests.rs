@@ -556,3 +556,390 @@ fn a_right_to_left_interface_puts_the_current_page_mark_on_the_right() {
         "right to left, the mark leads on the right"
     );
 }
+
+#[derive(Clone)]
+struct OutlinedListing {
+    generation: PageGeneration,
+    order: PageOrder,
+    outline: Arc<[lt_core::page_order::OutlineItem]>,
+}
+
+impl PageListing for OutlinedListing {
+    fn order(&self) -> &PageOrder {
+        &self.order
+    }
+
+    fn label(&self, handle: PageHandle) -> Option<Cow<'_, str>> {
+        let slot = self.generation.slot(handle)?;
+        Some(Cow::Owned(format!("{:03}.png", slot + 1)))
+    }
+
+    fn outline(&self) -> &[lt_core::page_order::OutlineItem] {
+        &self.outline
+    }
+}
+
+struct OutlinedLoader {
+    listing: OutlinedListing,
+}
+
+impl PageLoader for OutlinedLoader {
+    fn decode(&mut self, index: usize) -> Result<LoadedPage, String> {
+        let handle = self.listing.order.request(index).unwrap().handle();
+        let slot = self.listing.generation.slot(handle).unwrap();
+        let mut loaded = page(slot);
+        loaded.name = format!("{:03}.png", slot + 1);
+        Ok(loaded)
+    }
+
+    fn listing(&self) -> Option<Arc<dyn PageListing>> {
+        Some(Arc::new(self.listing.clone()))
+    }
+}
+
+fn open_outlined(
+    app: &mut TestApp,
+    count: u32,
+    outline: Vec<lt_core::page_order::OutlineItem>,
+    generation: PageGeneration,
+) -> TestAppWindow<ReaderView> {
+    let listing = OutlinedListing {
+        generation,
+        order: PageOrder::new(generation, (0..count).collect()),
+        outline: Arc::from(outline),
+    };
+    let loader = OutlinedLoader { listing };
+    app.open_window_with_options(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(900.0), px(400.0)),
+            ))),
+            ..WindowOptions::default()
+        },
+        |window, cx| {
+            ReaderView::with_loader(
+                "Outlined PDF fixture".into(),
+                ReaderOptions::default(),
+                move || Ok((usize::try_from(count).unwrap().try_into().unwrap(), loader)),
+                window,
+                cx,
+            )
+        },
+    )
+}
+
+#[test]
+fn page_list_outline_lists_bookmarks_jumps_to_pages_and_ignores_unlinked_headers() {
+    use lt_core::page_order::OutlineItem;
+
+    let mut app = TestApp::new();
+    let generation = PageGeneration::fresh();
+    let outline = vec![
+        OutlineItem {
+            title: "Front matter".into(),
+            depth: 0,
+            page: None,
+        },
+        OutlineItem {
+            title: "Chapter 1\nIntro".into(),
+            depth: 0,
+            page: Some(generation.handle(0)),
+        },
+        OutlineItem {
+            title: "Section 1.1".into(),
+            depth: 1,
+            page: Some(generation.handle(2)),
+        },
+        OutlineItem {
+            title: "Chapter 2".into(),
+            depth: 0,
+            page: Some(generation.handle(5)),
+        },
+        OutlineItem {
+            title: "External link".into(),
+            depth: 1,
+            page: None,
+        },
+    ];
+    let mut window = open_outlined(&mut app, 10, outline, generation);
+
+    // Open page list, switch to Outline with Right arrow.
+    window.simulate_keystroke("p");
+    window.draw();
+    window.read(|view, _| {
+        assert!(view.page_list.open);
+        assert_eq!(view.page_list.tab, PageListTab::Pages);
+        assert_eq!(view.page_list.active_outline, Some(1));
+    });
+
+    window.simulate_keystroke("right");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.page_list.tab, PageListTab::Outline);
+        assert_eq!(view.page_list.outline_cursor, 1);
+    });
+
+    // Moving up to the unlinked Front matter header and pressing Enter is a safe no-op.
+    window.simulate_keystrokes("up enter");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.page_list.outline_cursor, 0);
+        assert_eq!(indices(view), [0]);
+    });
+
+    // Move down to Chapter 2 (outline index 3 -> page 5) and activate it.
+    window.simulate_keystrokes("down down down enter");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(indices(view), [5]);
+        assert_eq!(view.page_list.selected, 5);
+        assert_eq!(view.page_list.active_outline, Some(3));
+    });
+
+    // Returning focus to the page list keeps outline mode and reveals active_outline (not page index).
+    window.simulate_keystrokes("f6 f6");
+    window.draw();
+    window.update(|view, window, _| {
+        assert!(view.page_list.focus.is_focused(window));
+        assert_eq!(view.page_list.tab, PageListTab::Outline);
+        assert_eq!(view.page_list.outline_cursor, 3);
+    });
+
+    // Home/End/PageUp/PageDown and Left arrow back to Pages tab.
+    window.simulate_keystrokes("end pageup pagedown home left");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.page_list.tab, PageListTab::Pages);
+        assert_eq!(view.page_list.cursor, 5);
+    });
+
+    // Switching to a book without an outline resets tab to Pages and clears active_outline.
+    let plain_gen = PageGeneration::fresh();
+    let plain: Arc<dyn PageListing> = Arc::new(OutlinedListing {
+        generation: plain_gen,
+        order: PageOrder::new(plain_gen, (0..3).collect()),
+        outline: Arc::from([]),
+    });
+    window.update(|view, _, _| {
+        view.page_list.select_tab(PageListTab::Outline);
+        view.page_list.follow(Some(plain), 1);
+        assert_eq!(view.page_list.tab, PageListTab::Pages);
+        assert_eq!(view.page_list.active_outline, None);
+        assert_eq!(view.page_list.outline_cursor, 0);
+    });
+}
+
+#[test]
+fn page_list_outline_handles_twenty_thousand_entries_and_rtl_layout() {
+    use lt_core::page_order::OutlineItem;
+    use lt_i18n::UiDirection;
+
+    let mut app = TestApp::new();
+    let generation = PageGeneration::fresh();
+    let outline: Vec<_> = (0..20_000_u32)
+        .map(|i| OutlineItem {
+            title: format!("Section {i}"),
+            depth: u8::try_from(i % 10).unwrap(),
+            page: Some(generation.handle(i)),
+        })
+        .collect();
+    let mut window = open_outlined(&mut app, 20_000, outline, generation);
+
+    window.simulate_keystroke("p");
+    window.simulate_keystroke("right");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.page_list.tab, PageListTab::Outline);
+        assert_eq!(view.page_list.active_outline, Some(0));
+    });
+
+    // Switch to RTL and verify outline renders cleanly with mirrored indicator and Left selects Outline.
+    window.update(|_, _, cx| {
+        assert!(crate::i18n::set_ui_direction(
+            Some(UiDirection::RightToLeft),
+            cx
+        ));
+    });
+    window.draw();
+    window.simulate_keystroke("right");
+    window.read(|view, _| assert_eq!(view.page_list.tab, PageListTab::Pages));
+    window.simulate_keystroke("left");
+    window.draw();
+    window.read(|view, _| assert_eq!(view.page_list.tab, PageListTab::Outline));
+    window.update(|_, _, cx| {
+        let _ = crate::i18n::set_ui_direction(None, cx);
+    });
+}
+
+#[test]
+fn page_list_outline_accessibility_clicks_non_monotonic_and_empty_titles() {
+    use gpui_kit::{Modifiers, MouseDownEvent, MouseUpEvent, PlatformInput, Role};
+    use lt_core::page_order::OutlineItem;
+
+    use crate::reader::accessibility::tree::AccessKitApp;
+
+    let mut app = AccessKitApp::new();
+    let generation = PageGeneration::fresh();
+    let outline = vec![
+        OutlineItem {
+            title: "   \n\t ".into(),
+            depth: 0,
+            page: None,
+        },
+        OutlineItem {
+            title: "Chapter 2 (later page first)".into(),
+            depth: 0,
+            page: Some(generation.handle(5)),
+        },
+        OutlineItem {
+            title: "   ".into(),
+            depth: 1,
+            page: Some(generation.handle(3)),
+        },
+        OutlineItem {
+            title: "Prologue (earlier page later)".into(),
+            depth: 0,
+            page: Some(generation.handle(1)),
+        },
+        OutlineItem {
+            title: "Nested heading".into(),
+            depth: 2,
+            page: None,
+        },
+    ];
+    let listing = OutlinedListing {
+        generation,
+        order: PageOrder::new(generation, (0..8).collect()),
+        outline: Arc::from(outline),
+    };
+    let loader = OutlinedLoader { listing };
+    let window = app.open(|window, cx| {
+        ReaderView::with_loader(
+            "Outlined a11y PDF".into(),
+            ReaderOptions::default(),
+            move || Ok((8_usize.try_into().unwrap(), loader)),
+            window,
+            cx,
+        )
+    });
+
+    // Open PageList and click the Outline tab button.
+    app.update_window(window, |view, window, cx| {
+        let toggle = CommandId::TogglePageList
+            .spec()
+            .invocation(Some(Argument::Toggle(ToggleMode::On)))
+            .unwrap();
+        assert!(view.dispatch_registered(toggle, window, cx));
+    });
+    app.click(window, Role::Button, "Outline (5)");
+    let tree = app.tree(window);
+    assert_eq!(tree.names(Role::ListBox), ["Outline"]);
+    let options: Vec<_> = tree
+        .0
+        .iter()
+        .filter(|node| node.role == Role::ListBoxOption)
+        .collect();
+    assert_eq!(options.len(), 5);
+    assert!(
+        options
+            .iter()
+            .all(|node| node.name.as_deref().is_some_and(|name| !name.is_empty())),
+        "every outline option must have a non-empty accessible name: {options:?}"
+    );
+    assert_eq!(options[0].name.as_deref(), Some("Untitled"));
+    assert_eq!(options[0].description.as_deref(), Some("Heading"));
+    assert_eq!(options[0].selected, None);
+    assert!(!options[0].clickable);
+    assert_eq!(options[2].name.as_deref(), Some("Page 4"));
+    assert_eq!(options[2].description.as_deref(), Some("Level 2"));
+    assert_eq!(options[2].selected, Some(false));
+    assert!(options[2].clickable);
+    assert_eq!(options[4].description.as_deref(), Some("Heading, level 3"));
+    assert_eq!(tree.focused().name.as_deref(), Some("Untitled"));
+
+    // Pointer-click the linked option at its AccessKit bounds to jump to page 4.
+    app.click(window, Role::ListBoxOption, "Page 4");
+    app.update_window(window, |view, _, _| {
+        assert_eq!(indices(view), [3]);
+        // Non-monotonic outline: both Prologue (page 1) and Page 4 (page 3) <= 3; Page 4 is closest.
+        assert_eq!(view.page_list.active_outline, Some(2));
+    });
+
+    // Pointer-click the Prologue row using its recorded AccessKit bounds -> jumps to page 2 (index 1).
+    let click_bounds = |app: &mut AccessKitApp, role: Role, name: &str| {
+        let tree = app.tree(window);
+        let bounds = tree
+            .0
+            .iter()
+            .find(|node| node.role == role && node.name.as_deref() == Some(name))
+            .and_then(|node| node.bounds)
+            .expect("target node has bounds");
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test window bounds fit f32"
+        )]
+        let center = point(
+            px(((bounds.x0 + bounds.x1) * 0.5) as f32),
+            px(((bounds.y0 + bounds.y1) * 0.5) as f32),
+        );
+        app.input(
+            window,
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: center,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+        );
+        app.input(
+            window,
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: center,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+        );
+    };
+    click_bounds(
+        &mut app,
+        Role::ListBoxOption,
+        "Prologue (earlier page later), page 2",
+    );
+    app.update_window(window, |view, _, _| {
+        assert_eq!(indices(view), [1]);
+        assert_eq!(view.page_list.active_outline, Some(3));
+    });
+
+    // Pointer-clicking an unlinked heading leaves the current page unchanged.
+    click_bounds(&mut app, Role::ListBoxOption, "Untitled");
+    app.update_window(window, |view, _, _| {
+        assert_eq!(indices(view), [1]);
+    });
+
+    // Pointer-clicking the Pages tab button switches back to Pages.
+    let pages_tab = crate::i18n::PAGES.shared();
+    click_bounds(&mut app, Role::Button, pages_tab.as_ref());
+    app.update_window(window, |view, _, _| {
+        assert_eq!(view.page_list.tab, PageListTab::Pages);
+    });
+
+    // An all-unlinked outline keeps active_outline = None and reveals index 0 on follow().
+    let unlinked_gen = PageGeneration::fresh();
+    let unlinked: Arc<dyn PageListing> = Arc::new(OutlinedListing {
+        generation: unlinked_gen,
+        order: PageOrder::new(unlinked_gen, (0..3).collect()),
+        outline: Arc::from([OutlineItem {
+            title: "Section header only".into(),
+            depth: 0,
+            page: None,
+        }]),
+    });
+    app.update_window(window, |view, _, _| {
+        view.page_list.follow(Some(unlinked), 1);
+        assert_eq!(view.page_list.active_outline, None);
+        assert_eq!(view.page_list.outline_cursor, 0);
+    });
+}

@@ -184,7 +184,10 @@ impl ThumbnailSource for BookThumbnails {
 
 /// A stored thumbnail's pixels. A thumbnail the cache cannot give back is
 /// made again, and the reason is reported.
-fn recall(cache: &ThumbnailCache, id: &ThumbnailId) -> Option<lt_raster::image::Bgra8Image> {
+pub(crate) fn recall(
+    cache: &ThumbnailCache,
+    id: &ThumbnailId,
+) -> Option<lt_raster::image::Bgra8Image> {
     let jpeg = match cache.get(id) {
         Ok(jpeg) => jpeg?,
         Err(error) => {

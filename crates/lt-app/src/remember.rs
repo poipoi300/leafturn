@@ -15,8 +15,10 @@ use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, PageSortMode},
     locator::{PageLocator, PageSelector, Resolution},
 };
-use lt_format_host::book::{Book, PageOrdering};
+use lt_format_host::book::PageOrdering;
 use lt_ui::reader::{Shown, StartPage};
+
+use crate::OpenedBook;
 
 /// The library database and the thread that writes it. Dropping the last
 /// clone writes what is still waiting.
@@ -191,7 +193,7 @@ impl BookJournal {
 }
 
 /// An opened book as the resume decision sees it.
-struct Pages<'a>(&'a Book);
+struct Pages<'a>(&'a OpenedBook);
 
 impl OpenedPages for Pages<'_> {
     fn count(&self) -> usize {
@@ -233,7 +235,7 @@ impl OpenedPages for Pages<'_> {
 /// order `Book.SetStartPage` sees in 46.3. A book with nothing to resume
 /// keeps its fast preview.
 pub(super) fn start(
-    book: &mut Book,
+    book: &mut OpenedBook,
     memory: Option<&ReadingMemory>,
     policy: &BookSettingPolicy,
     opened: &BookSetting,
@@ -256,7 +258,7 @@ pub(super) fn start(
 
 /// Completes the listing and sorts as the opened settings ask, so ordinals
 /// count in the order the reader will show.
-pub(super) fn settle(book: &mut Book, opened: &BookSetting) -> Result<(), String> {
+pub(super) fn settle(book: &mut OpenedBook, opened: &BookSetting) -> Result<(), String> {
     let ordering = if opened.sort_mode.reader_mode() == PageSortMode::FileName {
         PageOrdering::FileName
     } else {
@@ -276,7 +278,7 @@ pub(super) fn settle(book: &mut Book, opened: &BookSetting) -> Result<(), String
 /// the same name in a subfolder is not it. `None` when the folder does not
 /// list it, which leaves the book on its first page.
 pub(super) fn focus(
-    book: &mut Book,
+    book: &mut OpenedBook,
     name: &std::ffi::OsStr,
     opened: &BookSetting,
 ) -> Result<Option<StartPage>, String> {
@@ -295,13 +297,13 @@ pub(super) fn focus(
 }
 
 /// The path the library keys `book` by: the root its page locators carry.
-pub(super) fn root(book: &Book) -> Option<PathBuf> {
+pub(super) fn root(book: &OpenedBook) -> Option<PathBuf> {
     let handle = book.order().request(0)?.handle();
     Some(book.locator(handle)?.root.path)
 }
 
 /// The reading a settled frame stands for, if its page has an identity.
-pub(super) fn reading(book: &Book, shown: &Shown<'_>) -> Option<Reading> {
+pub(super) fn reading(book: &OpenedBook, shown: &Shown<'_>) -> Option<Reading> {
     let handle = book.order().request(shown.index)?.handle();
     let entry_name = book.label(handle)?.into_owned();
     let mut setting = shown.setting.clone();
@@ -322,18 +324,20 @@ mod tests {
     use super::*;
     use crate::{OpenOptions, open, stills};
 
-    fn book() -> Book {
+    fn book() -> OpenedBook {
         let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/kill-test/sample.cbz");
-        open(
-            &sample,
-            &OpenOptions::default(),
-            stills(lt_format_host::still::StillPolicy::default()),
-        )
-        .unwrap()
+        OpenedBook::Standard(Box::new(
+            open(
+                &sample,
+                &OpenOptions::default(),
+                stills(lt_format_host::still::StillPolicy::default()),
+            )
+            .unwrap(),
+        ))
     }
 
-    fn remembering(book: &Book, ordinal: usize) -> ReadingMemory {
+    fn remembering(book: &OpenedBook, ordinal: usize) -> ReadingMemory {
         let handle = book.order().request(ordinal).unwrap().handle();
         let locator = book.locator(handle).unwrap();
         ReadingMemory {
@@ -435,13 +439,15 @@ mod tests {
         path
     }
 
-    fn open_long(path: &std::path::Path) -> Book {
-        open(
-            path,
-            &OpenOptions::default(),
-            stills(lt_format_host::still::StillPolicy::default()),
-        )
-        .unwrap()
+    fn open_long(path: &std::path::Path) -> OpenedBook {
+        OpenedBook::Standard(Box::new(
+            open(
+                path,
+                &OpenOptions::default(),
+                stills(lt_format_host::still::StillPolicy::default()),
+            )
+            .unwrap(),
+        ))
     }
 
     #[test]

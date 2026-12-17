@@ -88,6 +88,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
             is_animated_png_enabled: false,
             ..lt_settings::native::ImageStandardSettings::default()
         },
+        pdf: lt_settings::native::PdfArchiveSettings::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -1438,4 +1439,107 @@ fn native_animation_switches_are_sparse_and_nest_under_image() {
         ),
         "{issues:?}"
     );
+}
+
+#[test]
+fn native_pdf_archive_settings_are_sparse_validated_and_match_extensions() {
+    use lt_settings::native::{
+        DEFAULT_PDF_RENDER_SIZE, MIN_PDF_RENDER_SIZE, PdfArchiveSettings, catalog,
+    };
+
+    let defaults = NativeSettings::default();
+    assert!(defaults.pdf.is_enabled);
+    assert_eq!(defaults.pdf.support_file_types, [".pdf"]);
+    assert_eq!(defaults.pdf.render_size, DEFAULT_PDF_RENDER_SIZE);
+    assert!(defaults.pdf.matches(std::path::Path::new("book.PDF")));
+    assert!(defaults.pdf.matches(std::path::Path::new(".hidden.pdf")));
+    assert!(!defaults.pdf.matches(std::path::Path::new(".pdf")));
+    assert!(!defaults.pdf.matches(std::path::Path::new("book.cbz")));
+    assert!(!defaults.pdf.matches(std::path::Path::new("noext")));
+    assert!(!defaults.pdf.matches(std::path::Path::new("file.")));
+    assert!(!PdfArchiveSettings::is_canonical_extension(".\u{01C5}"));
+
+    // Sparse default output emits `[Archive]` with only `default_source`.
+    let default_doc: Table = defaults.to_toml().unwrap().parse().unwrap();
+    let archive = default_doc["Archive"].as_table().unwrap();
+    assert_eq!(
+        archive["default_source"].as_str(),
+        Some("neeview-46.3-archive-config")
+    );
+    assert!(!archive.contains_key("Pdf"));
+
+    // Custom values round-trip and emit only changed leaves.
+    let custom = NativeSettings {
+        pdf: PdfArchiveSettings {
+            is_enabled: false,
+            support_file_types: vec![".pdf".into(), ".xpdf".into(), ".p\"df".into()],
+            render_size: (2560, 1440),
+        },
+        ..NativeSettings::default()
+    };
+    assert!(!custom.pdf.matches(std::path::Path::new("book.pdf")));
+    let encoded = custom.to_toml().unwrap();
+    assert_eq!(NativeSettings::from_toml(&encoded).unwrap(), custom);
+    let custom_doc: Table = encoded.parse().unwrap();
+    let pdf = custom_doc["Archive"]["Pdf"].as_table().unwrap();
+    assert_eq!(pdf["IsEnabled"].as_bool(), Some(false));
+    assert_eq!(
+        pdf["RenderSize"].as_array().unwrap().len(),
+        2,
+        "RenderSize encodes as [width, height]"
+    );
+
+    // Enabled custom extensions match case-insensitively; empty list matches nothing.
+    let mut enabled_custom = custom.pdf.clone();
+    enabled_custom.is_enabled = true;
+    assert!(enabled_custom.matches(std::path::Path::new("scan.XPDF")));
+    enabled_custom.support_file_types.clear();
+    assert!(!enabled_custom.matches(std::path::Path::new("book.pdf")));
+    let mut empty_list = NativeSettings::default();
+    empty_list.pdf.support_file_types.clear();
+    assert_eq!(
+        NativeSettings::from_toml(&empty_list.to_toml().unwrap()).unwrap(),
+        empty_list
+    );
+
+    // Catalogue toggle updates `Archive.Pdf.IsEnabled`.
+    let mut edited = NativeSettings::default();
+    let setting = catalog::find("Archive.Pdf.IsEnabled").expect("PDF toggle is catalogued");
+    setting
+        .set(&mut edited, &catalog::SettingValue::Bool(false))
+        .unwrap();
+    assert!(!edited.pdf.is_enabled);
+    assert_eq!(setting.value(&edited), catalog::SettingValue::Bool(false));
+
+    // Strict validation rejects RenderSize < 256, non-canonical extensions, and duplicates.
+    let archive_head = format!(
+        "{VERSION}[Archive]\ndefault_source = \"neeview-46.3-archive-config\"\n[Archive.Pdf]\n"
+    );
+    for (body, needle) in [
+        ("RenderSize = [128, 1080]\n", "256"),
+        ("RenderSize = [1920, 255]\n", "256"),
+        ("SupportFileTypes = [\"pdf\"]\n", "lowercase extension"),
+        ("SupportFileTypes = [\".PDF\"]\n", "lowercase extension"),
+        ("SupportFileTypes = [\".\"]\n", "lowercase extension"),
+        ("SupportFileTypes = [\".a.b\"]\n", "lowercase extension"),
+        ("SupportFileTypes = [\".pdf\", \".pdf\"]\n", "duplicate"),
+    ] {
+        let Err(DecodeError::Validation(issues)) =
+            NativeSettings::from_toml(&format!("{archive_head}{body}"))
+        else {
+            panic!("expected validation error for {body:?}");
+        };
+        assert!(
+            matches!(&issues[..], [SettingIssue::InvalidValue { table: "Archive", reason }] if reason.contains(needle)),
+            "{body:?}: {issues:?}"
+        );
+    }
+
+    // Unknown keys inside `[Archive.Pdf]` are rejected cleanly.
+    assert!(NativeSettings::from_toml(&format!("{archive_head}Unknown = true\n")).is_err());
+
+    // Encode also rejects invalid in-memory values.
+    let mut invalid = NativeSettings::default();
+    invalid.pdf.render_size = (MIN_PDF_RENDER_SIZE - 1, 1080);
+    assert!(invalid.to_toml().is_err());
 }

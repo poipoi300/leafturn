@@ -46,7 +46,8 @@ pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
 use super::{
-    OpenOptions, ReaderBook, open, reader_policy, remember, still_version, stills, theme_source,
+    OpenOptions, OpenedBook, ReaderBook, open, pdf, reader_policy, remember, still_version, stills,
+    theme_source,
 };
 
 gpui_kit::actions!(
@@ -107,8 +108,8 @@ impl std::fmt::Display for LaunchError {
 }
 
 /// A book as a window opens it.
-struct Loaded {
-    book: lt_format_host::book::Book,
+pub(crate) struct Loaded {
+    book: OpenedBook,
     /// The path the library keys the book by.
     root: PathBuf,
     /// The settings the book opens with.
@@ -198,9 +199,14 @@ impl ReaderLaunch {
         path.is_dir() || self.is_archive(path) || is_page(&stills(self.still.clone()), path)
     }
 
-    /// Whether `path` opens as an archive book.
+    /// Whether `path` opens as a PDF document book.
+    fn is_pdf(&self, path: &Path) -> bool {
+        !path.is_dir() && self.settings.pdf.matches(path)
+    }
+
+    /// Whether `path` opens as an archive or paged-document book.
     fn is_archive(&self, path: &Path) -> bool {
-        self.book.zip.matches(path) || crate::archive::is_worker_archive(path)
+        self.book.zip.matches(path) || crate::archive::is_worker_archive(path) || self.is_pdf(path)
     }
 
     /// Binds the open shortcuts and shares the settings with every window,
@@ -312,8 +318,10 @@ impl ReaderLaunch {
             return;
         };
         let active_path = active.clone();
-        let listing = cx.background_executor().spawn(self.clone().listing(active));
-        let launch = self.clone();
+        let launch = self.clone().edited(cx);
+        let listing = cx
+            .background_executor()
+            .spawn(launch.clone().listing(active));
         cx.spawn(async move |cx| {
             let neighbours = Neighbours::new(listing.await, launch.platform.sandbox);
             // The latest move wins, and a book opened meanwhile ends them all.
@@ -340,7 +348,7 @@ impl ReaderLaunch {
     }
 
     /// The books around `active`, in the order the commands use.
-    async fn listing(self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
+    pub(crate) async fn listing(self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
         let stills = stills(self.still.clone());
         AdjacentBooks::scan(
             &active,
@@ -419,7 +427,7 @@ impl ReaderLaunch {
 
     /// The settings as edited since launch, keeping this window's current
     /// book values for Continue.
-    fn edited(mut self, cx: &App) -> Self {
+    pub(crate) fn edited(mut self, cx: &App) -> Self {
         if let Some(model) = SettingsModel::global(cx) {
             let current = self.settings.current_book.clone();
             self.settings = model.read(cx).settings().clone();
@@ -562,13 +570,31 @@ impl ReaderLaunch {
     /// Opens the book at `path` with the settings the library remembers for
     /// it, and decides its first page: `reload`'s, else the picture `focus`
     /// names, else the one reading memory keeps.
-    fn load(
+    pub(crate) fn load(
         &self,
         path: &Path,
         reload: Option<StartPage>,
         focus: Option<&OsStr>,
     ) -> Result<Loaded, String> {
-        let mut book = open(path, &self.book, stills(self.still.clone()))?;
+        let mut book = if !path.is_dir()
+            && !self.book.zip.matches(path)
+            && !crate::archive::is_worker_archive(path)
+            && self.settings.pdf.matches(path)
+        {
+            let options = pdf::document_options(
+                &self.settings.pdf,
+                self.still
+                    .maximum_source_size
+                    .map(|(w, h)| (w.get(), h.get())),
+            );
+            OpenedBook::Pdf(Box::new(pdf::PdfBook::open(path, options)?))
+        } else {
+            OpenedBook::Standard(Box::new(open(
+                path,
+                &self.book,
+                stills(self.still.clone()),
+            )?))
+        };
         let root = remember::root(&book).ok_or("The book has no first page")?;
         let remembered = self
             .library
@@ -591,10 +617,13 @@ impl ReaderLaunch {
             opened.single_first_page = shifted;
         }
         let start = match (reload, focus) {
-            (Some(reload), _) => {
+            (Some(mut reload), _) => {
                 // The page was counted in the order of a completed, sorted
                 // listing.
                 remember::settle(&mut book, &opened)?;
+                if book.count() > 0 {
+                    reload.index = reload.index.min(book.count() - 1);
+                }
                 Some(reload)
             }
             (None, Some(name)) => remember::focus(&mut book, name, &opened)?,
@@ -1854,6 +1883,7 @@ PresetPageReadOrder = "LeftToRight"
                     half: None,
                     setting: &setting,
                 };
+                let book = OpenedBook::Standard(Box::new(book));
                 library
                     .handle()
                     .record(remember::reading(&book, &shown).unwrap());
