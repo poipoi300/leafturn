@@ -4,6 +4,11 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use lt_format_api::{ByteSource, FormatProvider, Limit, ProviderError};
@@ -30,7 +35,70 @@ fn rar_fixture(name: &str) -> FileSource {
 fn worker() -> WorkerProvider {
     let mut spec = WorkerSpec::new(env!("CARGO_BIN_EXE_lt-archive-worker").into());
     spec.arena_bytes = u64::from(MEMBER_BYTES);
+    spec.archive_checkpoints = true;
     WorkerProvider::start(spec).expect("confined archive worker starts")
+}
+
+#[test]
+fn solid_rar5_cancels_a_cold_seek_between_predecessors() {
+    const FOUR_MEMBERS: &[u8] =
+        include_bytes!("fixtures/test_read_format_rar5_multiple_files_solid.rar");
+    const RECORDS: std::ops::Range<usize> = 24..669;
+    const REPEATS: usize = 16_384;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("many-solid-members.rar");
+    let mut bytes = FOUR_MEMBERS[..RECORDS.start].to_vec();
+    bytes.extend_from_slice(&FOUR_MEMBERS[RECORDS].repeat(REPEATS));
+    bytes.extend_from_slice(&FOUR_MEMBERS[669..]);
+    fs::write(&path, bytes).unwrap();
+
+    let mut worker = worker();
+    let pid = worker.pid();
+    let mut session = worker
+        .open(Box::new(FileSource::open(&path).unwrap()))
+        .unwrap();
+    let last = (REPEATS * 4 - 1) as u64;
+    let cancelled = &AtomicBool::new(false);
+    let (result, elapsed) = std::thread::scope(|scope| {
+        let (started, received) = mpsc::sync_channel(1);
+        let mut started = Some(started);
+        let trigger = scope.spawn(move || {
+            received.recv().ok()?;
+            std::thread::sleep(Duration::from_millis(15));
+            let now = Instant::now();
+            cancelled.store(true, Ordering::Release);
+            Some(now)
+        });
+        let mut checkpoints = 0;
+        let result = session.read_member_with(last, 4096, &mut |_| {
+            checkpoints += 1;
+            // The host polls twice before dispatch. The worker's second poll
+            // follows seek work and confirms its first poll was accepted.
+            if checkpoints == 4
+                && let Some(started) = started.take()
+            {
+                started.send(()).unwrap();
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err(ProviderError::Cancelled);
+            }
+            Ok(())
+        });
+        let finished = Instant::now();
+        drop(started);
+        let requested = trigger.join().unwrap().expect("the seek was active");
+        (result, finished.checked_duration_since(requested).unwrap())
+    });
+    assert_eq!(result, Err(ProviderError::Cancelled));
+    eprintln!("solid RAR5 cold seek acknowledged in {elapsed:?}");
+    assert!(elapsed <= Duration::from_millis(50), "{elapsed:?}");
+    assert_eq!(worker.stats().member_cancellations, 1);
+    assert_eq!(
+        crc32fast::hash(&session.read_member(last, 4096).unwrap()),
+        0x10c4_3ed4
+    );
+    assert_eq!(worker.pid(), pid);
+    assert_eq!(worker.stats().failures, 0);
 }
 
 #[test]

@@ -3,6 +3,7 @@
 //! with a method or filter chain the native decoders reject fall back to
 //! libarchive after the worker checks their work, memory and encryption.
 
+use std::cell::Cell;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 
@@ -90,6 +91,7 @@ impl FormatProvider for SevenzProvider {
 struct ArchiveSource<'a> {
     reader: SourceReader<'a>,
     first_error: Option<ReadError>,
+    decoder_input: Option<&'a Cell<u64>>,
     /// Where the next read starts, mirrored from the reader.
     position: u64,
     /// The start header exactly as the parser was served it.
@@ -101,6 +103,7 @@ impl<'a> ArchiveSource<'a> {
         Self {
             reader: SourceReader::new(source, READ_CHUNK).with_read_budget(read_budget),
             first_error: None,
+            decoder_input: None,
             position: 0,
             start: [0; START_HEADER_LEN],
         }
@@ -147,6 +150,9 @@ impl Read for ArchiveSource<'_> {
             self.start[start..start + copied].copy_from_slice(&buf[..copied]);
         }
         self.position += count as u64;
+        if let Some(input) = self.decoder_input {
+            input.set(input.get() + count as u64);
+        }
         Ok(count)
     }
 }
@@ -363,12 +369,26 @@ impl SevenzSession {
         // Release a cursor before starting any other decoder for this session.
         drop(cursor);
         let source = self.source.lock().expect("archive source lock poisoned");
+        let input = Cell::new(0);
+        let packed = member_codec::pack_streams(&self.archive, block);
+        let total = self.archive.pack_sizes()[packed]
+            .iter()
+            .copied()
+            .fold(0, u64::saturating_add);
+        let mut poll = || {
+            checkpoint(MemberProgress {
+                packed: input.get().min(total),
+                total,
+            })
+        };
         if let Some(codec) = member_codec::Codec::for_block(folder) {
             if folder.get_unpack_size() > work_bytes {
                 return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
             }
             let mut reader = ArchiveSource::new(&**source, read_bytes);
-            let decoded = codec.read_member(&mut reader, &self.archive, block, index, size);
+            reader.decoder_input = Some(&input);
+            let decoded =
+                codec.read_member(&mut reader, &self.archive, block, index, size, &mut poll);
             return reader.finish(decoded);
         }
 
@@ -389,11 +409,13 @@ impl SevenzSession {
                     size,
                     work_bytes,
                     read_bytes,
+                    checkpoint,
                 );
             }
             Err(error) => return Err(error),
         };
         let mut reader = ArchiveSource::new(&**source, read_bytes);
+        reader.decoder_input = Some(&input);
         let password = Password::empty();
         let decoder = BlockDecoder::new_with_memory_limit(
             1,
@@ -409,11 +431,17 @@ impl SevenzSession {
         let decoded = decoder.for_each_entries(&mut |_, data| {
             let current = ordinal;
             ordinal += 1;
+            let mut data = CheckedOutput {
+                data,
+                poll: &mut poll,
+            };
             if current != index {
-                // The decoder drains and verifies preceding entries before it advances.
+                // This reader already verifies each entry. Drain it here so
+                // the library has no unpolled predecessor output left to read.
+                io::copy(&mut data, &mut io::sink())?;
                 return Ok(true);
             }
-            let bytes = read_member_bytes(data, size)?;
+            let bytes = read_member_bytes(&mut data, size)?;
             // Finish the member so trailing stream and checksum errors reach the caller.
             if data.read(&mut [0])? != 0 {
                 return Err(Error::Other("member exceeds its declared size".into()));
@@ -423,6 +451,21 @@ impl SevenzSession {
         });
         reader.finish(decoded)?;
         output.ok_or_else(|| ProviderError::Corrupt("compression block omitted its member".into()))
+    }
+}
+
+const DECODE_CHUNK: usize = 64 << 10;
+
+struct CheckedOutput<'a, R> {
+    data: R,
+    poll: &'a mut dyn FnMut() -> Result<(), ProviderError>,
+}
+
+impl<R: Read> Read for CheckedOutput<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.poll)().map_err(io::Error::other)?;
+        let count = buffer.len().min(DECODE_CHUNK);
+        self.data.read(&mut buffer[..count])
     }
 }
 
@@ -1865,7 +1908,7 @@ mod tests {
             crate::libarchive::Reader::new(Box::new(source), crate::libarchive::Format::SevenZip);
         reader.restart()?;
         reader.next()?.expect("one member");
-        reader.member(u32::try_from(size).unwrap())
+        reader.member(u32::try_from(size).unwrap(), &mut || Ok(()))
     }
 
     #[test]
@@ -2250,7 +2293,7 @@ mod tests {
         let source: SharedSource = Arc::new(Mutex::new(Box::new(owned(bytes))));
         let budget = AtomicU64::new(u64::MAX);
         alloc_probe::reset();
-        let snapshot = envelope::fetch(&source, &budget, 0, 1 << 20).unwrap();
+        let snapshot = envelope::fetch(&source, &budget, 0, 1 << 20, || Ok(())).unwrap();
         let (_, total) = alloc_probe::seen();
         assert_eq!(snapshot.len(), 1 << 20);
         // One reservation of the snapshot, plus the fetch's buffer and bookkeeping.

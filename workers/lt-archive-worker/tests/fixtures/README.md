@@ -104,6 +104,11 @@ from a direct source. The ordinary worker tests also cancel after a positive
 packed-read sample, check the confined worker's acknowledgement, and retry a
 member on the same worker for direct and nested books.
 
+The ordinary alternate-decoder test checks cancellation and retry on native
+PPMd, BZip2 and BCJ2/LZMA and the libarchive Delta/LZMA2 fallback. The last
+member of the Delta fixture exercises the fallback's packed snapshot, probe
+and replay path.
+
 The ignored `cancels_between_confined_checkpoints_in_direct_and_nested_pages`
 test takes `LEAFTURN_LONG_SOLID_CB7`. Create a one-block LZMA2 archive with
 `01.png`, a 430 MiB zero-filled `02.pad`, and `03.png` in that order, using
@@ -288,3 +293,9 @@ See [libarchive's license](LICENSE-libarchive).
 | `rar4-encrypted-members.rar` | [test_read_format_rar4_encrypted.rar.uu](https://github.com/libarchive/libarchive/blob/v3.8.1/libarchive/test/test_read_format_rar4_encrypted.rar.uu) | Alternating clear and encrypted files |
 | `test_read_format_rar_compress_normal.rar` | [test_read_format_rar_compress_normal.rar.uu](https://github.com/libarchive/libarchive/blob/v3.8.1/libarchive/test/test_read_format_rar_compress_normal.rar.uu) | Clear RAR4, method m3, including a link and directories |
 | `test_read_format_rar5_multiple_files_solid.rar` | [test_read_format_rar5_multiple_files_solid.rar.uu](https://github.com/libarchive/libarchive/blob/v3.8.1/libarchive/test/test_read_format_rar5_multiple_files_solid.rar.uu) | Four RAR5 members in one solid sequence |
+
+The confined RAR5 cancellation test repeats those four fixture records in a
+temporary archive and seeks to the final member. It verifies a worker reply
+after earlier members have been skipped, then checks the final member's CRC
+on retry. Cancellation can be observed between libarchive skip calls; a
+single skip can still decode an entire predecessor inside libarchive.

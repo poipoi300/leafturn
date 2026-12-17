@@ -40,9 +40,10 @@ fn worker() -> WorkerProvider {
 #[test]
 fn a_worker_without_member_checkpoints_keeps_ordinary_reads() {
     let mut spec = WorkerSpec::new(env!("CARGO_BIN_EXE_lt-archive-worker").into());
+    spec.args.push("--tar".into());
     spec.archive_checkpoints = true;
-    let mut worker = WorkerProvider::start(spec).expect("legacy RAR capability response is valid");
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbr");
+    let mut worker = WorkerProvider::start(spec).expect("legacy TAR capability response is valid");
+    let path = fixture("pages.cbt");
     let mut session = worker
         .open(Box::new(FileSource::open(&path).unwrap()))
         .unwrap();
@@ -478,6 +479,47 @@ fn reads_ppmd_and_solid_bzip2_members_through_the_confined_worker() {
             assert_eq!(session.read_member(token, size).unwrap(), expected);
         }
     }
+}
+
+#[test]
+fn alternate_sevenz_decoders_cancel_and_retry_in_the_confined_worker() {
+    let mut worker = worker();
+    let pid = worker.pid();
+    for (number, (name, token)) in [
+        ("ppmd.7z", 3),
+        ("bzip2-solid.7z", 3),
+        ("delta-lzma2-solid.7z", 3),
+        ("bcj2-lzma.7z", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = worker
+            .open(Box::new(FileSource::open(&fixture(name)).unwrap()))
+            .unwrap();
+        let cancel = session.read_member_with(token, MEMBER_BYTES, &mut |progress| {
+            if progress.packed == 0 {
+                return Ok(());
+            }
+            assert!(progress.packed <= progress.total);
+            Err(ProviderError::Cancelled)
+        });
+        assert_eq!(cancel, Err(ProviderError::Cancelled), "{name}");
+        let retried = session.read_member(token, MEMBER_BYTES).unwrap();
+        if token == 0 {
+            let pattern = [0x90, 0xe8, 0, 0, 0, 0, 0x90, 0xe9, 0, 0, 0, 0];
+            assert_eq!(retried, pattern.repeat(32), "{name}");
+        } else {
+            assert_eq!(
+                retried,
+                include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png"),
+                "{name}"
+            );
+        }
+        assert_eq!(worker.stats().member_cancellations as usize, number + 1);
+        assert_eq!(worker.pid(), pid);
+    }
+    assert_eq!(worker.stats().failures, 0);
 }
 
 #[test]

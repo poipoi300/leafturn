@@ -37,6 +37,10 @@ impl FormatProvider for RarProvider {
         &self.0
     }
 
+    fn member_checkpoints(&self) -> bool {
+        true
+    }
+
     fn probe(&mut self, head: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
         Ok(if head.starts_with(RAR4) || head.starts_with(RAR5) {
             ProbeResult {
