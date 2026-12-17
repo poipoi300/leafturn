@@ -3,7 +3,7 @@
 //! Three sources stand for the three ways a read can wait: a *held* source
 //! that notices a cancellation while it waits (an interruptible mount), a
 //! *hung* source that waits until the harness lets it go whatever happens
-//! (an uninterruptible one), and a real *kernel* read on a socket nobody
+//! (an uninterruptible one), and a real *kernel* read on a pipe nobody
 //! writes to, which no flag can wake.
 
 use crate::{fixture::Archive, measure::stills};
@@ -104,7 +104,7 @@ pub enum Wait {
     Held,
     /// The read waits until released, ignoring cancellation.
     Hung,
-    /// The read blocks in the kernel on a socket, ignoring everything.
+    /// The read blocks in the kernel on a pipe, ignoring everything.
     Kernel,
 }
 
@@ -115,15 +115,12 @@ impl Wait {
         match self {
             Self::Held => "interruptible",
             Self::Hung => "uninterruptible (gate)",
-            Self::Kernel => "kernel-blocked (socket read)",
+            Self::Kernel => "kernel-blocked (pipe read)",
         }
     }
 }
 
-#[cfg(unix)]
-type Peer = Arc<std::os::unix::net::UnixStream>;
-#[cfg(not(unix))]
-type Peer = Arc<()>;
+type Peer = Arc<std::io::PipeReader>;
 
 /// A medium whose reads wait as `wait` says, reported to `watch`.
 fn medium(
@@ -139,24 +136,17 @@ fn medium(
             FileSource::open(path)?,
             lt_source::Link::new(LinkProfile::LOCAL),
         );
-        let _ = (&armed, &peer);
         let inner: Arc<dyn ByteSource> = match wait {
             Wait::Held | Wait::Hung => Arc::new(GatedSource {
                 inner: local,
                 gate: Arc::clone(&gate),
                 interruptible: wait == Wait::Held,
             }),
-            #[cfg(unix)]
-            Wait::Kernel => Arc::new(socket::SocketSource {
+            Wait::Kernel => Arc::new(pipe::PipeSource {
                 inner: local,
-                stream: peer
-                    .as_ref()
-                    .expect("kernel wait has a socket")
-                    .try_clone()?,
+                reader: Arc::clone(peer.as_ref().expect("kernel wait has a pipe")),
                 armed: Arc::clone(&armed),
             }),
-            #[cfg(not(unix))]
-            Wait::Kernel => unreachable!("no socket pair on this platform"),
         };
         Ok(Arc::new(WatchedSource::new(inner, Arc::clone(&watch))) as Arc<dyn ByteSource>)
     })
@@ -187,33 +177,31 @@ fn decodes(archive: &Archive, options: &ZipOptions) -> bool {
 /// What the harness holds to end a wait.
 enum Release {
     Gate(Arc<Gate>),
-    #[cfg(unix)]
-    Socket(std::os::unix::net::UnixStream),
+    Pipe(std::io::PipeWriter),
 }
 
-#[cfg(unix)]
-mod socket {
+mod pipe {
     use super::*;
-    use std::io::Read as _;
-    use std::os::unix::net::UnixStream;
+    use std::io::{PipeReader, Read as _};
 
-    /// Blocks every read in `read(2)` on a socket whose peer says nothing,
-    /// once armed. Shutting the peer down ends every wait at once.
-    pub struct SocketSource<S> {
+    /// Blocks every read in the OS kernel (`read(2)` on Unix, `ReadFile` on
+    /// Windows) on an anonymous pipe whose writer says nothing, once armed.
+    /// Dropping the writer ends every wait at once with end-of-file.
+    pub struct PipeSource<S> {
         pub inner: S,
-        pub stream: UnixStream,
+        pub reader: Arc<PipeReader>,
         pub armed: Arc<AtomicBool>,
     }
 
-    impl<S: ByteSource> ByteSource for SocketSource<S> {
+    impl<S: ByteSource> ByteSource for PipeSource<S> {
         fn len(&self) -> Option<u64> {
             self.inner.len()
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
             if self.armed.load(Ordering::Acquire) {
-                // A read of end-of-file means the peer closed: the mount answered at last.
-                let _closed = (&self.stream).read(&mut [0_u8; 1])? == 0;
+                // End-of-file means the writer closed: the mount answered at last.
+                let _closed = (&*self.reader).read(&mut [0_u8; 1])? == 0;
             }
             self.inner.read_at(offset, buf)
         }
@@ -297,15 +285,12 @@ pub fn blocked_mount(archive: &Archive, wait: Wait, grace: Duration, wanted: boo
     let gate = Gate::new();
     let watch = ReadWatch::new();
     let armed = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
     let (peer, release) = if wait == Wait::Kernel {
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
-        (Some(Arc::new(ours)), Release::Socket(theirs))
+        let (reader, writer) = std::io::pipe().expect("anonymous pipe");
+        (Some(Arc::new(reader)), Release::Pipe(writer))
     } else {
         (None, Release::Gate(Arc::clone(&gate)))
     };
-    #[cfg(not(unix))]
-    let (peer, release) = (None, Release::Gate(Arc::clone(&gate)));
     let options_for = |watch: &Arc<ReadWatch>| ZipOptions {
         medium: Some(medium(wait, &gate, watch, &armed, peer.clone())),
         ..ZipOptions::default()
@@ -466,14 +451,10 @@ pub fn blocked_mount(archive: &Archive, wait: Wait, grace: Duration, wanted: boo
     // The mount answers: the stuck worker returns and its result is dropped.
     match release {
         Release::Gate(gate) => gate.open(),
-        #[cfg(unix)]
-        Release::Socket(theirs) => {
-            theirs
-                .shutdown(std::net::Shutdown::Both)
-                .expect("socket closes");
-        }
+        Release::Pipe(writer) => drop(writer),
     }
     let outcome = results.recv().expect("the stuck worker returns");
+    armed.store(false, Ordering::Release);
     run.recoverable_error = outcome.is_err_and(|error| error.is_mount_blocked());
     run.stale_publish = table
         .complete(first.attempt, Duration::ZERO, Some((1, 1)))
@@ -532,7 +513,6 @@ mod tests {
         assert!(!run.recoverable_error, "the worker saw the cancel first");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_read_blocked_in_the_kernel_is_handled_the_same_way() {
         let dir = tempfile::tempdir().unwrap();

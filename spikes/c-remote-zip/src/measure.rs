@@ -449,9 +449,10 @@ pub fn evict_cache(path: &std::path::Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         const TMPFS: i128 = 0x0102_1994;
+        const RAMFS: i128 = 0x8584_58F6;
         std::fs::File::open(path).is_ok_and(|file| {
             let on_disk = rustix::fs::fstatfs(&file)
-                .is_ok_and(|stat| i128::from(stat.f_type) & 0xFFFF_FFFF != TMPFS);
+                .is_ok_and(|stat| !matches!(i128::from(stat.f_type) & 0xFFFF_FFFF, TMPFS | RAMFS));
             on_disk && rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).is_ok()
         })
     }

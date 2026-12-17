@@ -5,18 +5,19 @@ measure a 40 ms round trip or a read that never returns. This report does both t
 (`lt-format-host` book → `lt-provider-zip` → a `ByteSource`), and records what the measurements forced into
 the product. Issue [#34](https://github.com/poipoi300/leafturn/issues/34); the breakdown of a cold
 1,000,000-entry seek, the first-page lane and bounded-window central-directory seeking are
-[#102](https://github.com/poipoi300/leafturn/issues/102).
+[#102](https://github.com/poipoi300/leafturn/issues/102). Native share verification is tracked in
+[#99](https://github.com/poipoi300/leafturn/issues/99).
 
 ## What is simulated and what is real
 
 | Lane | Medium | Real or simulated |
 | --- | --- | --- |
 | Shaped share | `lt_source::ShapedSource` over a local file, billed to a `Link` | **Simulated.** Each read costs one 40 ms round trip plus `bytes / 20 MiB/s` on a virtual clock. No jitter, reads of at most 1 MiB, one read in flight (pessimistic for a real share, where round trips overlap). Link time is exact and replays identically; the wall-clock work of opening, listing and decoding is measured and added. |
-| Local disk | the file itself, with `posix_fadvise(DONTNEED)` requested before each seek | **Real file, eviction unverified.** NVMe behind ext4 (`/dev/nvme1n1p3`). The advice succeeds without proof that the pages left the cache, and `drop_caches` needs root, so this is "eviction requested", not a verified cold read. On tmpfs the harness reports "not evicted". |
+| Local disk | the file itself, with `posix_fadvise(DONTNEED)` requested before each seek | **Real file, eviction unverified.** NVMe behind ext4 (`/dev/nvme1n1p3`). The advice can succeed without proof that the pages left the cache. On tmpfs and ramfs the harness skips the request. |
 | Interruptible mount | a gate the harness holds shut; a waiting read returns when the harness interrupts it | Simulated. |
 | Uninterruptible mount | the same gate, ignoring the interrupt | Simulated. |
-| Kernel-blocked mount | `read(2)` on a `UnixStream` whose peer says nothing | **Real kernel block.** The thread sits in the syscall; no flag wakes it. Ended by shutting the peer down. |
-| SMB share, Windows, macOS | — | **Not run.** See [Not measured](#not-measured). |
+| Kernel-blocked mount | An anonymous pipe with an idle writer | **Real kernel block.** The reader remains blocked until the writer closes. The original Linux experiment used a socket pair. |
+| Native SMB share | Linux kernel CIFS client and Samba in an isolated guest | **Real SMB 3.1.1.** Controlled network latency and RAM-backed server storage. See [Native Linux SMB](#native-linux-smb-99). |
 
 Two fixtures, both generated in a scratch directory the harness creates and removes (it never touches a file
 it did not make):
@@ -48,7 +49,7 @@ one machine. Not a PLAN §12 reference machine. Each seek ran once per sampled p
 repeats of short cold opens, so the p95 here is over 12 distinct pages, not a repeat distribution. Each
 first-page lane is 12 cold opens of the same page.
 
-Every current table under [Results](#results) comes from 5 cold runs of `./target/release/remote-zip --scratch target/bench-scratch --entries 10000,100000,1000000 --samples 12 --edge 1024 --grace-ms 250` on NVMe ext4
+The simulated-share results below come from 5 cold runs of `./target/release/remote-zip --scratch target/bench-scratch --entries 10000,100000,1000000 --samples 12 --edge 1024 --grace-ms 250` on NVMe ext4
 (`/dev/nvme1n1p3`), 1-minute load average 9.5–12.3 (background compilation/rendering ran during runs 1–3 and
 resumed late in run 5; run 4 was quiet throughout); run 4 (the median run across the primary metrics) is
 tabulated and 5-run medians and ranges are noted alongside. The historical full-directory rows in the breakdown come from 12 earlier ABBA runs on the
@@ -317,6 +318,9 @@ with the combined local-header read (410 ms versus 170 ms).
 
 ### A blocked mount
 
+These rows record the original socket-pair experiment on Linux. The current harness uses `std::io::pipe()`
+for both kernel-blocked cases. The pipe cases ran on Linux and cross-compiled for Windows and macOS.
+
 | mount wait | page | decode stopped while blocked | quarantined after ms | subscribers failed | foreground decoded elsewhere | mount demand refused | stale publish | recoverable error | fresh decode after release |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | interruptible | cancelled | yes | - | 0 | - | - | no | no | yes |
@@ -356,6 +360,100 @@ opening plus `seek_by_name`'s head/tail/target windows and the 1,025 KiB member 
 than the entire 605 KiB directory). Page-cache eviction is requested rather than verified; the point is only
 that the local path is not the constraint, the share profile is.
 
+## Native Linux SMB (#99)
+
+Build the harness with `cargo build --release --locked -p lt-spike-c-remote-zip --bin remote-zip`. Give
+`mount` a writable local scratch directory and an existing read-only SMB view of that same directory. The
+harness writes one synthetic archive at a time to scratch, caps archives at 250 MiB, opens them through the
+share and removes them from scratch. Share seeks must report sequential access, serial decode and a read
+guard. Point both arguments at the same local directory to smoke-test the command with random access.
+Run the command on each client profile:
+
+```sh
+remote-zip mount --source "$SOURCE" --mount "$MOUNT" \
+  --entries 10000,100000,1000000 --samples 12 --edge 1024 \
+  --max-archive-mib 250 --cancel-after-ms 15 --link-rtt-ms "$RTT_MS" --link-mib-s 20
+```
+
+### Confirmed release measurements
+
+The release built from the reviewed patch `e66a0f7fe981` had SHA-256
+`38d42b5fd5e08598fa52c391d933d315ffea81f23855422be4a1a5d1d0d118aa`. The diskless KVM guest had
+3 vCPUs and 4 GiB RAM. Samba 4.25.3 exported tmpfs from a separate network namespace over a private veth
+(MTU 1500). The Linux 7.3.8 kernel CIFS client mounted SMB 3.1.1 read-only. An unprivileged runner opened
+fresh archives on an unshaped link, then under netem configured for 20 ms delay and 20 MiB/s per direction.
+The comparison `Link` used `RTT_MS=0` unshaped and `RTT_MS=40` shaped, at 20 MiB/s in both cases.
+Across ten boots the median of the boot mean ping RTTs on the shaped link was 40.121 ms (40.092–40.168).
+A separate 32 MiB SMB read achieved a median of 16.93 MiB/s (15.09–18.65). The link reported zero drops.
+
+Each cache configuration ran in five fresh boots, alternating which ran first across pairs. Each size had
+one first-touch seek per boot, followed by eleven different targets with `DONTNEED` requested between pairs
+and an immediate reread of each target from a new book. Every seek used a known distant member name before
+`finish_listing`. First-touch means the first open of that fresh archive through the client mount. Server
+storage was warm, and eviction requests did not verify client cache residency. The table reports first-touch
+medians and full ranges across the five boots, in milliseconds. Warm p50 and p95 are medians of the five
+per-boot statistics over the twelve immediate rereads. The first-touch data supports individual timings and
+ranges for this guest. The simulated benchmark above supplies the existing cold p95 result for #102.
+
+| Client options | Entries | Unshaped first touch | Unshaped warm p50 / p95 | Shaped first touch | Shaped warm p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cache=strict,actimeo=1` | 10,000 | 5.0 (4.7–6.8) | 3.2 / 4.3 | 511.5 (509.2–512.1) | 84.5 / 186.4 |
+| `cache=strict,actimeo=1` | 100,000 | 5.6 (5.0–6.9) | 2.9 / 4.5 | 510.1 (509.0–511.6) | 85.4 / 186.8 |
+| `cache=strict,actimeo=1` | 1,000,000 | 6.6 (5.1–7.6) | 3.3 / 4.3 | 509.7 (509.0–518.6) | 83.9 / 186.6 |
+| `cache=none,actimeo=0` | 10,000 | 4.9 (4.2–8.3) | 3.7 / 5.1 | 649.2 (635.2–673.2) | 432.1 / 450.0 |
+| `cache=none,actimeo=0` | 100,000 | 4.5 (4.2–5.8) | 3.7 / 4.2 | 634.8 (633.3–637.3) | 431.5 / 450.1 |
+| `cache=none,actimeo=0` | 1,000,000 | 6.3 (4.6–8.1) | 3.7 / 5.6 | 633.6 (632.6–637.9) | 432.0 / 472.2 |
+
+The mount reported effective `ro` in both modes. The 20 matrices contain 180 metered, 120 uninstrumented
+and 60 modeled summary rows. Both native paths returned pixel-exact previews with
+`PageDecode::serial() == true` and a read guard. The metered path reported `SeekClass::Sequential` and
+3 opening, 1 directory and 3 member reads, totaling 1,281 KiB for a roughly 1,025 KiB stored member span
+(including its header and name). The displayed metered byte totals were below the allowance at every size.
+These are Leafturn `ByteSource` reads and bytes. SMB metadata requests, framing and kernel read-ahead
+are outside those counts. The modeled rows report the simulated latency gate.
+
+At 1,000,000 entries the shaped `Link` modeled 342.6 ms of read time. Median wall time inside `read_at`
+was 344.4 ms with strict caching and 347.5 ms with data caching disabled. Median wall time outside `read_at`
+was 165.3 and 286.5 ms respectively, concentrated in the open phase. That time includes file and SMB metadata
+operations, local processing and the second file handle opened by `Medium` for metering. The 10,000-entry
+control ran uninstrumented and metered in U/M/M/U order, each on a fresh file with the same target position.
+Across boots, the medians of each path's lower of two first-touch timings (nearest-rank p50) were 448.3/488.3 ms
+with strict caching and 596.0/635.3 ms with data caching disabled, uninstrumented/metered.
+
+Pre-cancellation read zero member chunks and chunk-boundary cancellation read exactly one in all 20 runs.
+The 15 ms timer starts from the first member-read hook. In every shaped run the cancellation flag was
+published within the measured first inner `read_at` span and decode acknowledged it after one member read.
+The median trigger-to-ack upper bound was 51.8 ms (51.7–51.9) with strict caching and 51.4 ms (51.3–96.2) with
+data caching disabled. Two reported upper bounds, 91.6 and 96.2 ms, exceeded the modeled 65 ms bound. In all
+ten unshaped runs the decode finished before the trigger after three member reads, in 2.3–4.7 ms. The
+anonymous pipe experiment exercises a separate kernel-blocked case.
+
+### Earlier Linux measurements
+
+An earlier ten-boot series used SHA-256
+`a96aee98433fe01a177dca86a40dc5c28392f063413739378b065310a4133b07` with the same guest setup, cache
+profiles and sampling procedure. Median ping RTT was 40.114 ms (40.062–40.397) and median throughput from
+the separate 32 MiB read was 16.84 MiB/s (15.04–18.65), with zero reported drops. The timing summaries
+below use the same per-boot aggregation as the confirmed release.
+
+| Client options | Entries | Unshaped first touch | Shaped first touch | Shaped warm p50 / p95 |
+| --- | ---: | ---: | ---: | ---: |
+| `cache=strict,actimeo=1` | 10,000 | 5.3 (4.9–7.4) | 509.3 (508.9–546.6) | 85.0 / 187.3 |
+| `cache=strict,actimeo=1` | 100,000 | 5.6 (5.2–12.3) | 509.4 (508.4–531.3) | 84.5 / 186.7 |
+| `cache=strict,actimeo=1` | 1,000,000 | 5.1 (4.8–6.4) | 509.4 (508.3–539.0) | 84.2 / 186.3 |
+| `cache=none,actimeo=0` | 10,000 | 4.9 (4.2–6.8) | 673.6 (639.6–675.4) | 432.3 / 451.1 |
+| `cache=none,actimeo=0` | 100,000 | 4.6 (4.3–5.3) | 633.6 (631.9–636.3) | 432.0 / 463.3 |
+| `cache=none,actimeo=0` | 1,000,000 | 5.6 (4.7–7.1) | 634.2 (632.8–638.0) | 431.8 / 473.1 |
+
+At one million entries median shaped read time was 344.0/347.4 ms and other wall time was 165.3/286.7 ms,
+strict/none. The earlier ABBA control varied the target position between files and recorded 488.1/527.0 ms
+with strict caching and 595.7/634.2 ms with data caching disabled, uninstrumented/metered, using the same
+nearest-rank statistic. The first-read hook woke the timer worker, which then waited 15 ms. The earlier
+timer recorded trigger-to-ack times of 51.8 ms (51.7–51.9) with strict caching and 51.4 ms (51.3–91.5) with
+data caching disabled. Those logs capture acknowledgement after one member read. The release
+confirmation above also records the flag's position relative to the read span. The initial pilot runs
+identified a mount-access reporting error and are outside both series.
+
 ## What NeeView 46.3 does here (read from source, commit `686a433`)
 
 - `PreLoadSize` (`Config/PerformanceConfig.cs`, default 5, minimum 1) is the number of pages preloaded ahead in
@@ -380,7 +478,7 @@ the Windows captures of #19 (replayed under #80).
 | --- | --- |
 | 1. Bytes ≤ member + directory + 512 KiB | **Pass** on PLAN's fixture (1,377 KiB against 1,760) and at 10k, 100k and 1M entries (1,281 KiB read against 2,143, 7,592 and 62,084 KiB allowed), measured through `Book::seek_page` and the reader's credit and retry path. |
 | 2. p95 first preview ≤ 1.5 s | **Pass at every size for both cold first page and cold distant named seek** on the simulated reference share. **First page:** 312 ms on PLAN's fixture and 302 ms at 1M entries (opening prefix, entry and file-name order). **Distant seek:** 360 ms cold p95 median on PLAN's fixture (359 ms p50) and **345 ms** cold p50/p95 median at 10k, 100k and 1M entries (172–183 ms prefetched p95), holding the ≤ 1.5 s target at 1,000,000 entries without waiting for the 59.1 MiB (`60,547 KiB`) central directory. Only the comparator lane that demands a global file-name sort before showing page 0 (*file name, whole directory*) pays full-directory transfer (5.90 s median at 1M entries). |
-| 3. Cancel acknowledgement | At the reference share with 512 KiB reads, the approved budget (#157) is within one read and ≤ 65 ms for stored and deflated members (64 ms worst sampled). Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
+| 3. Cancel acknowledgement | On the simulated reference share with 512 KiB reads, the approved budget (#157) is within one read and ≤ 65 ms for stored and deflated members (64 ms worst sampled). The native Linux timer acknowledged after one read and reported two upper bounds above 65 ms. The kernel-blocked lane quarantined the mount after the grace and dropped the read on return. |
 | 4. `blocked_zip_mount_keeps_foreground_work_available_elsewhere` | **Pass.** |
 
 ### Cold distant-seek budget (#102)
@@ -430,10 +528,9 @@ outside the timing window.
 
 ## Not measured
 
-- **SMB and real latency.** No share was available and the rules forbid a real network service. The share is the
-  simulated link above. A run on a real SMB mount, on Windows and Linux (cifs), is open: #99.
-- **Windows and macOS.** `FileSource::seek_class` for UNC paths, remote drive letters and `MNT_LOCAL` compiles on
-  both targets and never ran; the kernel-blocked lane is Unix only (the socket pair): #99.
+- **Physical SMB storage.** The Linux network and storage setup above used a private virtual link and tmpfs.
+- **Windows and macOS.** Native UNC, remote drive-letter and `MNT_LOCAL` classification, serial decode and
+  timing still need verification. The pipe lane also needs a native Windows run. See #99.
 - **Quarantine is per volume.** A ZIP on a mount and a loose file on the same mount share one verdict and one
   per-mount cap of two stuck workers (a read-slot class is not a mount). The cap holds from the first quarantine on;
   before it each class fills its own slots, so up to three reads (one serial, two local) of a volume that has both
@@ -464,7 +561,7 @@ outside the timing window.
 
 Open work from this report is tracked in GitHub issues (reader mount quarantine landed in #98):
 
-- Real SMB share and Windows UNC verification: #99.
+- Native Windows and macOS share verification: #99.
 - Cold 1M-entry remote ZIPs (#102): the bounded lookup and reader integration cover remembered pages whose
   saved physical identity can be verified from the lookup. A large unsorted directory can require a full
   scan, and older reading records can require one completed open before the reader saves physical evidence.

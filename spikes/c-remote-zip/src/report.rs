@@ -543,9 +543,6 @@ pub fn render_cancels(rows: &[CancelRow]) -> String {
 pub fn blocked_runs(archive: &Archive, grace: Duration) -> Vec<BlockedRun> {
     let mut runs = vec![blocked_mount(archive, Wait::Held, grace, false)];
     for wait in [Wait::Hung, Wait::Kernel] {
-        if wait == Wait::Kernel && !cfg!(unix) {
-            continue;
-        }
         for wanted in [true, false] {
             runs.push(blocked_mount(archive, wait, grace, wanted));
         }
@@ -925,9 +922,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = png_archive(dir.path(), &config(dir.path()), 600).unwrap();
         let runs = blocked_runs(&archive, Duration::ZERO);
-        assert_eq!(runs.len(), if cfg!(unix) { 5 } else { 3 });
+        assert_eq!(runs.len(), 5);
         let table = render_blocked(&runs);
-        assert!(table.contains("kernel-blocked") || !cfg!(unix));
+        assert!(table.contains("kernel-blocked (pipe read)"));
         assert!(table.contains("uninterruptible (gate) | wanted"));
         assert!(
             table.contains("| interruptible | cancelled | yes | - | 0 | - | - | no |"),
