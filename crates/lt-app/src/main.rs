@@ -64,6 +64,7 @@ mod pdf;
 mod reader_benchmark_tests;
 mod remember;
 mod routing;
+mod scene;
 mod session;
 mod thumbnails;
 use book_open::{Opening, ReaderLaunch};
@@ -1385,6 +1386,7 @@ fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
         Box::new(lt_image::ImageProvider::reader()),
         Executor::Builtin,
     );
+    scene::register(&mut stills);
     if svg_enabled {
         // Text draws with the installed fonts, as a reader shows it.
         register(

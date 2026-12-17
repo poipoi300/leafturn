@@ -22,6 +22,10 @@ workflow parity. Roadmap, milestones and open work live in GitHub issues and the
   LGPL FFmpeg build recipe and SBOM template, and `docs/media/` the media design.
   `xtask` holds developer tooling. Their executable interfaces arrive with the
   first users.
+- `workers/lt-scene-worker` renders `.glb` and `.gltf` scenes offscreen. Its
+  `lt-scene-worker` executable serves scene pages over `lt:format`, and
+  `lt-scene-stream` serves tick-driven camera views over `lt:stream@1`. See
+  [RFC 0190](docs/rfcs/0190-3d-scene-worker.md).
 - `ledger/` defines the parity row contract. `ledger/neeview-46.3.toml` and
   `crates/lt-settings/data/neeview-46.3-schema.json` are generated from the
   NeeView source; edit `ledger/seed-46.3.toml` or the generator in `xtask`,

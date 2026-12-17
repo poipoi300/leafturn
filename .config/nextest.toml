@@ -27,3 +27,9 @@ filter = 'package(lt-media-worker) & binary(=stream) & test(=frames_arrive_in_or
 priority = 100
 test-group = "wall-clock-budget"
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = 'package(lt-scene-worker) & binary(=pages) & test(=hostile_scene_pages_fail_alone_and_quickly)'
+priority = 100
+test-group = "wall-clock-budget"
+threads-required = "num-test-threads"

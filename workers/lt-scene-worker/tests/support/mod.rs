@@ -266,3 +266,37 @@ pub fn indexed_triangle_glb() -> Vec<u8> {
     });
     glb(&json.to_string(), &bin)
 }
+
+/// One large triangle drawn `count` times through 16-bit indices: a small
+/// file whose draw tests the same screen pixels over and over.
+#[must_use]
+pub fn stacked_triangle_glb(count: usize) -> Vec<u8> {
+    let mut bin = Vec::new();
+    for position in [[-1.0_f32, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]] {
+        bin.extend(position.into_iter().flat_map(f32::to_le_bytes));
+    }
+    for _ in 0..count {
+        for index in [0_u16, 1, 2] {
+            bin.extend(index.to_le_bytes());
+        }
+    }
+    let json = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{
+            "primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}]
+        }],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5123, "count": count * 3, "type": "SCALAR"}
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": count * 6}
+        ],
+        "buffers": [{"byteLength": bin.len()}]
+    });
+    glb(&json.to_string(), &bin)
+}

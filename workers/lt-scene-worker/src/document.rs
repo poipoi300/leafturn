@@ -63,6 +63,11 @@ pub fn output_size(target: DecodeTarget) -> Result<(u32, u32), ProviderError> {
     }
 }
 
+/// What a preview costs the host's still budget: the colour and depth planes
+/// of one 512² draw. The source, buffers and triangles live in the worker
+/// under their own caps and its address-space limit, not in the host's scratch.
+pub const PREVIEW_WORKING_SET: u64 = 2 * (MAX_SCENE_EDGE as u64) * (MAX_SCENE_EDGE as u64) * 4;
+
 /// One opaque RGBA preview page.
 #[must_use]
 pub fn description() -> Description {
@@ -83,6 +88,6 @@ pub fn description() -> Description {
             region: false,
         },
         vector: false,
-        peak_working_set: 32 << 20,
+        peak_working_set: PREVIEW_WORKING_SET,
     }
 }
