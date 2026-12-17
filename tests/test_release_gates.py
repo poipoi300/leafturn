@@ -155,13 +155,21 @@ def test_every_channel_plans_the_five_release_steps():
     assert appimage[3].commands == ("install", "-D", "-m", "0755", "{artifact}", "{installed}")
     windows = plan("windows-msi-msix")
     assert windows[0].commands[:2] == ("msiexec", "/i")
+    assert windows[1].commands[2:] == (
+        r"HKCU\Software\Classes\.cbz\OpenWithProgids",
+        "/v",
+        "Leafturn.Archive.CBZ",
+    )
+    assert windows[3].commands == ("msiexec", "/i", "{newer-artifact}", "/qn")
+    assert windows[2].commands == ("{installed}", "--", "{book}")
     assert windows[0].alternate[:2] == ("Add-AppxPackage", "-Path")
     assert windows[1].alternate[:2] == ("Get-AppxPackage", "-Name")
     assert windows[4].alternate[0] == "Remove-AppxPackage"
     portable = plan("windows-portable-zip")
-    assert "Leafturn.Book" in portable[1].commands[2]
-    assert "leafturn.desktop" not in " ".join(portable[1].commands)
-    assert portable[2].commands[0].endswith("lt-app.exe")
+    assert portable[1].commands == ("{prefix}\\lt-app.exe", "--portable", "--", "{book}")
+    assert portable[2].commands == ("{prefix}\\lt-app.exe", "--portable", "--", "{book}")
+    assert portable[3].commands[2] == "{newer-artifact}"
+    assert portable[4].commands == ("Remove-Item", "-LiteralPath", "{bundled-files}")
     with pytest.raises(GateError, match="unknown channel other"):
         plan("other")
 

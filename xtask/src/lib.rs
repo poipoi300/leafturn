@@ -12,6 +12,7 @@ mod macos;
 pub mod oracle;
 pub mod plugin;
 pub mod repro;
+mod windows;
 
 use std::fs;
 use std::io::Write;
@@ -38,6 +39,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- plugin conformance <dir> <sample>[=<frame sha256>]...
        cargo run -p xtask -- plugin componentize <core.wasm> <component.wasm>
        cargo run -p xtask -- plugin sync-wit
+       cargo run -p xtask -- windows-stage <lt-app.exe> <new output dir> <product GUID>
        cargo run -p xtask -- gates seed --library <path> --book <path>
        cargo run -p xtask -- gates upgrade --library <path> --book <path>
        cargo run -p xtask -- linux-check
@@ -68,6 +70,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   plugin conformance   run the conformance checks on the plugin's sample files
   plugin componentize  wrap a wasm32-unknown-unknown build as an lt:format component
   plugin sync-wit      copy wit/lt-format@1 to the SDK
+  windows-stage       stage WiX source and a Windows portable ZIP
   gates seed           write a version-1 library using the catalog's native path key
   gates upgrade        open a library with the catalog and require history and bookmarks to survive
   linux-check          hold the desktop entry, AppStream metadata and Flatpak manifest to packaging/linux/release.toml
@@ -152,6 +155,9 @@ pub enum TaskError {
     /// The macOS release inputs could not be used.
     #[error("macOS packaging: {0}")]
     Macos(String),
+    /// Windows release staging could not complete.
+    #[error("{0}")]
+    Windows(String),
 }
 
 /// The lower-case hexadecimal SHA-256 of `bytes`.
@@ -217,6 +223,9 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
     match args.split_first() {
         Some((task, rest)) if task == "import-dry-run" => return Ok(import::run(rest, out)?),
         Some((task, rest)) if task == "plugin" => return Ok(plugin::run(rest, root, out)?),
+        Some((task, rest)) if task == "windows-stage" => {
+            return windows::run(rest, root, out);
+        }
         _ => {}
     }
     if let Some((task, rest)) = args.split_first()
