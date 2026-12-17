@@ -260,13 +260,20 @@ Three settings join the `Slider` table: `IsHidePageSlider`,
 `IsHidePageSliderInAutoHideMode` and `Opacity`
 ([RFC 0001](0001-native-reader-settings.md)).
 
-The workspace's own commands are not registered yet. NeeView's panel commands
+The executable mounts the workspace in the first reader window for the profile.
+Changing books replaces the reader inside the same dock. Additional book windows
+and measurement windows have their own standalone readers. The workspace's mode
+controls the hosted reader's slider in normal, maximized and fullscreen windows.
+The dock host can float its generic viewer, while the executable's reader stays
+in the main window because its loader and rendering resources belong to that
+window.
+
+In NeeView, the panel commands
 (`ToggleVisibleBookshelf`, `ToggleVisibleFoldersTree`,
 `ToggleVisibleBookmarkList`, `ToggleVisiblePlaylist`, `ToggleVisibleFileInfo`,
 `ToggleVisibleNavigator`, `ToggleHidePanel`, `ToggleHideLeftPanel`,
 `ToggleHideRightPanel`, `ShowHiddenPanels` and `ToggleMainViewFloating`) run
-against the application's windows, and the application does not host the
-reader in a `DockHost` yet. They take IDs in the `panel.*` and `window.*`
-namespaces when it does, with `DockHost::toggle_panel`, `set_edge_mode` and
-`detach_panel` behind them. The `Window.IsAutoHideIn*` settings arrive with
-them; until then the presets' `auto_hide` stands for them.
+against the application's windows. Leafturn puts the workspace switcher and
+panel launchers on the edge bars. Those legacy commands are pending. Layout
+files and presets supply `auto_hide` for each
+window state while native `Window.IsAutoHideIn*` settings are pending.

@@ -655,7 +655,7 @@ impl ReaderView {
         let origin = &appearance.origin;
         let theme_name = origin.name().unwrap_or("Unnamed theme");
         let top = appearance.metrics().toolbar + 8.0;
-        let size = window.viewport_size();
+        let size = self.reader_bounds(window).size;
         let mut panel = div()
             .id("token-inspector")
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

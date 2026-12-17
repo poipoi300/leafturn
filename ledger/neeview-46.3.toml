@@ -1306,8 +1306,8 @@ source = "NeeView/Command/Commands/ToggleHidePageSliderCommand.cs"
 tier = "P2"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle auto hide slider: Hide the slider. It is displayed by moving the cursor to the lower end of the window."
-tests = []
+expected = "Toggle auto hide slider: Hide the slider. It is displayed by moving the cursor to the lower end of the window. `panel.page-slider.hide-toggle` flips `Slider.IsHidePageSlider` while the slider is enabled. The Windows reference replay is pending."
+tests = ["test:lt-command::the_slider_auto_hide_toggle_needs_the_slider_and_reports_its_setting", "test:lt-ui::the_hide_toggle_moves_the_slider_over_the_page_and_back"]
 
 [rows.defaults]
 group = "Window"
@@ -9952,18 +9952,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsHidePageSlider` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Deferred to Phase 2. It backs `cmd.ToggleHidePageSlider`, the auto-hiding slider that lies over the page and shows when the pointer reaches the bottom edge, and the reader has no overlay chrome for it. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
-tests = []
+expected = "`Config.Slider.IsHidePageSlider` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Makes the enabled slider overlay the page and reveal from the bottom edge of the reader. The native preference imports from NeeView and updates live. The Windows reference replay is pending."
+tests = ["test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::a_hiding_slider_lies_over_the_page_and_shows_at_the_bottom_edge", "test:lt-ui::the_hide_toggle_moves_the_slider_over_the_page_and_back"]
 
 [rows.defaults]
 default = false
 type = "bool"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.IsHidePageSliderInAutoHideMode"
@@ -9971,18 +9970,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsHidePageSliderInAutoHideMode` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Deferred to Phase 2. It hides the slider when the window enters NeeView's auto-hide mode (`cfg.AutoHide.*`), which Leafturn has not built. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
-tests = []
+expected = "`Config.Slider.IsHidePageSliderInAutoHideMode` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. When this setting is enabled, the slider auto-hides whenever the active workspace layout is in auto-hide mode. A standalone reader follows fullscreen. The native preference imports from NeeView and updates live. The Windows reference replay is pending."
+tests = ["test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::the_slider_hides_in_auto_hide_mode_which_follows_fullscreen", "test:lt-app::the_workspace_controls_slider_auto_hide_while_windowed"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.IsVisiblePlaylistMark"
@@ -10027,18 +10025,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.Opacity` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`. Deferred to Phase 2. NeeView applies it to the background of chrome that lies over the page, not to a docked slider (`PageSliderView.IsBackgroundOpacityEnabled`): the slider while `IsHidePageSlider` or auto-hide mode makes it overlay, and the overlay filmstrip and media bar. Leafturn's slider always docks, so the key would change nothing there, and its auto-hiding filmstrip waits with the rest of the overlay chrome. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
-tests = []
+expected = "`Config.Slider.Opacity` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`. Sets the background opacity of the overlay slider and the filmstrip it carries over the page. The docked slider stays opaque. The native preference imports from NeeView and updates live. Media-bar opacity and the Windows reference replay are pending."
+tests = ["test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::the_slider_hides_in_auto_hide_mode_which_follows_fullscreen", "test:lt-ui::the_filmstrip_lies_over_the_page_with_an_overlaid_slider"]
 
 [rows.defaults]
 default = 1.0
 type = "double"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.SliderIndexLayout"
@@ -25804,7 +25801,7 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "The page slider scrubs through the open book and shows the page number according to its index layout. The slider is a bar below the canvas, shown by default as `Slider.IsEnabled` is, with the page number at its right as the default `SliderIndexLayout` places it. It follows the default `SyncBookReadDirection`, so a right-to-left book starts at the right end, and it stands on the first page of a spread as NeeView's slider value does. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`; the thumb shows the page asked for while the canvas keeps its last frame. The `Slider` settings (#126) shape it live in every open reader: visibility, thickness, the page number's place, the direction, the spread step, the wheel and the filmstrip link, each on its own row. `IsHidePageSlider`, `IsHidePageSliderInAutoHideMode`, `Opacity` and `IsVisiblePlaylistMark` wait for the overlay slider, the window auto-hide mode and playlists. The Windows reference replay is pending."
+expected = "The page slider scrubs through the open book and shows the page number according to its index layout. The slider sits below the canvas by default, with the page number at its right as `SliderIndexLayout` specifies. The default `SyncBookReadDirection` starts a right-to-left book at the right end. The thumb stands on the first page of a spread. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`. The thumb shows the page requested while the canvas keeps its last frame. The auto-hide settings let the slider overlay the reader at the configured opacity. Playlist marks and the Windows reference replay are pending."
 tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions", "test:lt-ui::rapid_page_scrubbing_publishes_only_the_committed_revision", "test:lt-ui::page_slider_colours_come_from_theme_tokens_and_meet_wcag", "test:lt-ui::thickness_sizes_the_bar_and_the_default_draws_as_before", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely"]
 
 [rows.defaults]

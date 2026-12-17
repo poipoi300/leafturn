@@ -1,7 +1,10 @@
+use crate::reader_window::ReaderWindow;
+
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 use lt_catalog::{library::Timestamp, store::Catalog};
+use lt_ui::reader::ReaderView;
 
 use super::*;
 
@@ -189,7 +192,7 @@ fn the_history_panel_reopens_a_recent_book_at_its_saved_page() {
 
 fn read<R>(
     app: &mut TestAppContext,
-    window: WindowHandle<ReaderView>,
+    window: ReaderWindow,
     check: impl FnOnce(&ReaderView) -> R,
 ) -> R {
     app.update(|cx| window.update(cx, |view, _, _| check(view)).unwrap())

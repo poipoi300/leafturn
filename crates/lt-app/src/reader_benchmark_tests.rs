@@ -1,16 +1,15 @@
 //! The reader benchmark's sampling, through the shipping reader on a JPEG
 //! CBZ: what the probe counts for an input is what that input put on screen.
 
+use crate::reader_window::ReaderWindow;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui_kit::{AppContext as _, TestAppContext, WindowHandle};
+use gpui_kit::{AppContext as _, TestAppContext};
 use lt_command::{CommandId, Invocation};
 use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
-use lt_ui::reader::{
-    ReaderView,
-    probe::{FrameLog, Input, InputKind, READABLE_EDGE, Sample, Sampler},
-};
+use lt_ui::reader::probe::{FrameLog, Input, InputKind, READABLE_EDGE, Sample, Sampler};
 
 use crate::book_open::ReaderLaunch;
 
@@ -44,7 +43,7 @@ fn jpeg_book(directory: &Path, pages: u8) -> PathBuf {
 
 /// The probe's view of one window: its sampler and everything it was fed.
 struct Bench {
-    window: WindowHandle<ReaderView>,
+    window: ReaderWindow,
     sampler: Sampler,
     log: FrameLog,
     frames: Vec<lt_ui::page::FrameReport>,

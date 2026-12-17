@@ -580,9 +580,18 @@ impl ReaderView {
     /// reader cannot wait for it to reach its own.
     pub(super) fn slider_pointer_tracker(&self, cx: &Context<Self>) -> impl IntoElement {
         let reader = cx.entity().downgrade();
+        let measured = reader.clone();
+        let dock_hosted = self.dock_hosted;
         let bounds = Rc::clone(&self.page_slider.overlay.bounds);
         canvas(
-            move |laid_out, _, _| bounds.set(Some(laid_out)),
+            move |laid_out, _, cx| {
+                let previous = bounds.replace(Some(laid_out));
+                if dock_hosted && previous != Some(laid_out) {
+                    cx.defer(move |cx| {
+                        let _ = measured.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
             move |_, (), window, _| {
                 let moved = reader.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -943,11 +952,13 @@ impl ReaderView {
         let picture = super::thumbnails::picture(thumbnail, PREVIEW, number, ink);
         let width = PREVIEW + 2.0 * PREVIEW_PAD;
         let height = PREVIEW + PREVIEW_LABEL + 2.0 * PREVIEW_PAD;
-        let along = f32::from(track.left()) + scale.position(index) * f32::from(track.size.width);
+        let bounds = self.reader_bounds(window);
+        let along = f32::from(track.left() - bounds.left())
+            + scale.position(index) * f32::from(track.size.width);
         // Clear of the page list on the right and the toolbar above.
-        let right = f32::from(window.viewport_size().width) - panel - width - PREVIEW_PAD;
+        let right = f32::from(bounds.size.width) - panel - width - PREVIEW_PAD;
         let left = (along - width / 2.0).min(right).max(PREVIEW_PAD);
-        let top = (f32::from(track.top()) - height - PREVIEW_PAD)
+        let top = (f32::from(track.top() - bounds.top()) - height - PREVIEW_PAD)
             .max(self.appearance.metrics().toolbar + PREVIEW_PAD);
         Some(
             div()

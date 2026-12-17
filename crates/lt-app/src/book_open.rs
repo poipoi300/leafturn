@@ -10,9 +10,10 @@ use std::{
 use crate::{
     adjacent::{ActiveBooks, Neighbours, ReloadPage, Status},
     bookmark,
+    reader_window::ReaderWindow,
     routing::Target,
 };
-use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
+use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window};
 use lt_command::InputSettings;
 use lt_command::{CommandId, DisabledReason, ToggleMode};
 use lt_core::book_setting::PageSortMode;
@@ -282,7 +283,7 @@ impl ReaderLaunch {
     /// the library is changed before this returns. A deferred change could
     /// run out of order with the next one, or after the app has flushed the
     /// library on quitting. Toggling is a rare action, and one commit is short.
-    fn bookmark_book(&self, mode: ToggleMode, window: WindowHandle<ReaderView>, cx: &mut App) {
+    fn bookmark_book(&self, mode: ToggleMode, window: ReaderWindow, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         match bookmark::run(self.library.as_ref(), status.as_ref(), mode) {
             bookmark::Outcome::Done { .. }
@@ -296,10 +297,7 @@ impl ReaderLaunch {
 
     /// Asks the active reader window for folders to open.
     fn prompt(&self, directory: bool, cx: &mut App) {
-        if let Some(window) = cx
-            .active_window()
-            .and_then(|handle| handle.downcast::<ReaderView>())
-        {
+        if let Some(window) = ReaderWindow::active(cx) {
             self.prompt_for(directory, window, cx);
         }
     }
@@ -308,7 +306,7 @@ impl ReaderLaunch {
     /// what is chosen as a request of the picker's own. The first book
     /// replaces the window that asked, and each other book opens in a window
     /// of its own.
-    fn prompt_for(&self, directory: bool, window: WindowHandle<ReaderView>, cx: &mut App) {
+    fn prompt_for(&self, directory: bool, window: ReaderWindow, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         if let Err(reason) = flow::gate(CommandId::OpenBook, status.as_ref(), false) {
             eprintln!("Cannot open a book — {reason:?}");
@@ -342,7 +340,7 @@ impl ReaderLaunch {
     /// registry whether `id` can run against that listing and, if it can,
     /// replaces the window's book as the picker does, so the book opens with
     /// its remembered page and settings and the one it leaves is saved.
-    fn open_adjacent(&self, id: CommandId, window: WindowHandle<ReaderView>, cx: &mut App) {
+    fn open_adjacent(&self, id: CommandId, window: ReaderWindow, cx: &mut App) {
         let Some((active, ticket)) = ActiveBooks::begin_move(window.window_id(), cx) else {
             return;
         };
@@ -409,7 +407,7 @@ impl ReaderLaunch {
     fn replace(
         self,
         path: PathBuf,
-        handle: WindowHandle<ReaderView>,
+        handle: ReaderWindow,
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
         self.replace_with(Opening::book(path), handle, cx)
@@ -421,7 +419,7 @@ impl ReaderLaunch {
     fn replace_with(
         self,
         opening: Opening,
-        handle: WindowHandle<ReaderView>,
+        handle: ReaderWindow,
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
         self.replace_prepared(opening, None, handle, cx)
@@ -431,7 +429,7 @@ impl ReaderLaunch {
         mut self,
         opening: Opening,
         prepared: Option<Prepared>,
-        handle: WindowHandle<ReaderView>,
+        handle: ReaderWindow,
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
         handle.update(cx, |reader, window, cx| {
@@ -442,7 +440,7 @@ impl ReaderLaunch {
             self.settings.current_book = book;
             self.theme = reader.theme_source();
             let theme_file = reader.theme_file().map(Path::to_path_buf);
-            window.replace_root(cx, |window, cx| {
+            handle.replace_view(window, cx, |window, cx| {
                 let mut next = self.reader_with(opening, prepared, window, cx);
                 next.inherit_book_transform(previous);
                 if let Some(file) = theme_file {
@@ -1254,7 +1252,7 @@ PageEndAction = "Loop"
             super::super::open_window(source.clone(), launch.clone(), cx).unwrap()
         });
         app.run_until_parked();
-        let shown = |app: &mut gpui_kit::TestAppContext, window: WindowHandle<ReaderView>| {
+        let shown = |app: &mut gpui_kit::TestAppContext, window: ReaderWindow| {
             app.update(|cx| window.read(cx).unwrap().window_state().slider_visible)
         };
         assert!(

@@ -5,12 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 use lt_catalog::{
     library::Timestamp,
     store::{NewEntry, Writer},
 };
 use lt_core::locator::PageSelector;
+use lt_platform::profile::{Environment, Profile, ProfileMode};
 use lt_ui::reader::{QuickOpenCategory, QuickOpenRow};
 
 use super::*;
@@ -24,11 +25,16 @@ fn copy_book(directory: &Path, name: &str) -> PathBuf {
 
 struct Reader {
     app: TestAppContext,
-    window: WindowHandle<ReaderView>,
+    window: ReaderWindow,
 }
 
 impl Reader {
     fn open(library: &Path, book: &Path) -> Self {
+        Self::open_in(library, book, None)
+    }
+
+    /// Opens `book` in the workspace of `profile`, if one is given.
+    fn open_in(library: &Path, book: &Path, profile: Option<&Profile>) -> Self {
         let args = crate::arguments()
             .try_get_matches_from([
                 "lt-app".as_ref(),
@@ -37,7 +43,9 @@ impl Reader {
                 book.as_os_str(),
             ])
             .unwrap();
-        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, profile)
+            .unwrap()
+            .with_library();
         let app = TestAppContext::single();
         let window = app.update(|cx| {
             launch.bind_open(cx);
@@ -98,8 +106,9 @@ impl Reader {
 
     fn root(&mut self) -> gpui_kit::EntityId {
         self.app
-            .update_window(self.window.into(), |root, _, _| root.entity_id())
+            .update(|cx| self.window.root(cx))
             .unwrap()
+            .entity_id()
     }
 }
 
@@ -393,4 +402,48 @@ fn replacing_a_reader_reuses_the_preview_checked_before_the_file_went_away() {
     reader.wait(|reader| {
         reader.title().contains("Checked.cbz") && reader.title().ends_with("page 10.png")
     });
+}
+
+#[test]
+fn quick_open_replaces_the_reader_inside_the_profile_workspace() {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::resolve(
+        ProfileMode::Portable,
+        &Environment {
+            executable_directory: Some(scratch.path().to_owned()),
+            ..Environment::from_process()
+        },
+    )
+    .unwrap();
+    let library = scratch.path().join("library.sqlite");
+    let current = copy_book(scratch.path(), "Current.cbz");
+    let next = copy_book(scratch.path(), "Selected.cbz");
+    let mut catalog = Catalog::open(&library).unwrap();
+    catalog
+        .write(|writer| add_bookmarks(writer, &next))
+        .unwrap();
+    drop(catalog);
+
+    let mut reader = Reader::open_in(&library, &current, Some(&profile));
+    let host = reader
+        .app
+        .update(|cx| reader.window.dock_host(cx).cloned())
+        .expect("the profile reader is docked");
+    reader.keys("ctrl-g");
+    reader.query("b: named");
+    reader.wait(|reader| {
+        reader
+            .rows()
+            .first()
+            .is_some_and(|row| row.label == "A named bookmark")
+    });
+    let original = reader.root();
+    reader.keys("enter");
+    reader.wait(|reader| reader.title().contains("Selected.cbz"));
+    assert_ne!(reader.root(), original);
+    assert!(!reader.read(ReaderView::quick_open_open));
+    assert_eq!(
+        reader.app.update(|cx| reader.window.dock_host(cx).cloned()),
+        Some(host)
+    );
 }

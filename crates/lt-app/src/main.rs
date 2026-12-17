@@ -62,6 +62,7 @@ mod library_cli;
 mod pdf;
 #[cfg(test)]
 mod reader_benchmark_tests;
+mod reader_window;
 mod remember;
 mod routing;
 mod session;
@@ -761,17 +762,28 @@ fn open_window(
     path: PathBuf,
     launch: ReaderLaunch,
     cx: &mut gpui_kit::App,
-) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
-    open_window_with(path, launch, false, cx)
+) -> gpui_kit::Result<reader_window::ReaderWindow> {
+    open_window_for(Opening::book(path), launch, cx)
 }
 
-fn open_window_with(
+fn open_probe_window(
     path: PathBuf,
     launch: ReaderLaunch,
-    probing: bool,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
-    open_window_for(Opening::book(path), launch, probing, cx)
+    open_bare_reader(Opening::book(path), launch, true, cx)
+}
+
+fn open_window_for(
+    opening: Opening,
+    launch: ReaderLaunch,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Result<reader_window::ReaderWindow> {
+    if let Some(store) = reader_window::available_workspace(&launch, cx) {
+        gpui_kit::init(cx);
+        return reader_window::open_workspace(&launch, opening, store, cx);
+    }
+    open_bare_reader(opening, launch, false, cx).map(Into::into)
 }
 
 /// Opens a reader window. An inactive reader is capped at GPUI's 30 fps; a
@@ -779,7 +791,7 @@ fn open_window_with(
 /// headless compositor never focuses it (see `lt_ui::pacing`). It also opens
 /// at its display's size, so a compositor that makes it fullscreen does not
 /// resize it while the probe times its first frames.
-fn open_window_for(
+fn open_bare_reader(
     opening: Opening,
     launch: ReaderLaunch,
     probing: bool,
@@ -789,7 +801,10 @@ fn open_window_for(
     let display = probing
         .then(|| cx.displays().first().map(|display| display.bounds()))
         .flatten();
-    let bounds = display.unwrap_or_else(|| Bounds::centered(None, size(px(900.0), px(720.0)), cx));
+    let bounds = display.unwrap_or_else(|| {
+        let new = lt_layout::workspace::DEFAULT_WINDOW_SIZE;
+        Bounds::centered(None, size(px(new.width), px(new.height)), cx)
+    });
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
@@ -2743,7 +2758,274 @@ mod tests {
         let window = app
             .update(|cx| open_window(fixture("sample.cbz"), ReaderLaunch::default(), cx))
             .unwrap();
-        app.update(|cx| window.read_with(cx, |_, _| ()).unwrap());
+        app.update(|cx| {
+            window.read(cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn the_profile_reader_opens_with_workspace_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            executable_directory: Some(dir.path().to_owned()),
+            ..Environment::from_process()
+        };
+        let profile = Profile::resolve(ProfileMode::Portable, &environment).unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let mut app = gpui_kit::TestApp::new();
+        let window = app
+            .update(|cx| open_window(fixture("sample.cbz"), launch, cx))
+            .unwrap();
+        app.update(|cx| {
+            let window: gpui_kit::AnyWindowHandle = window.into();
+            window
+                .read::<gpui_kit::base::Root, _, _>(cx, |root, cx| {
+                    assert!(
+                        root.read(cx)
+                            .view()
+                            .clone()
+                            .downcast::<lt_ui::dock::DockWindow>()
+                            .is_ok()
+                    );
+                })
+                .expect("the profile reader has a docking root");
+        });
+    }
+
+    #[test]
+    fn a_new_workspace_opens_at_the_size_of_a_standalone_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(
+            ProfileMode::Portable,
+            &Environment {
+                executable_directory: Some(dir.path().to_owned()),
+                ..Environment::from_process()
+            },
+        )
+        .unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let mut app = gpui_kit::TestApp::new();
+        app.update(|cx| {
+            let docked = open_window(fixture("sample.cbz"), launch, cx).unwrap();
+            assert!(docked.dock_host(cx).is_some());
+            let standalone =
+                open_window(fixture("sample.cbz"), ReaderLaunch::default(), cx).unwrap();
+            assert!(standalone.direct().is_some());
+            let extent = |reader: reader_window::ReaderWindow, cx: &mut gpui_kit::App| {
+                gpui_kit::AnyWindowHandle::from(reader)
+                    .update(cx, |_, window, _| window.bounds().size)
+                    .unwrap()
+            };
+            let new = lt_layout::workspace::DEFAULT_WINDOW_SIZE;
+            assert_eq!(extent(standalone, cx), size(px(new.width), px(new.height)));
+            assert_eq!(extent(docked, cx), extent(standalone, cx));
+        });
+    }
+
+    #[test]
+    fn the_workspace_controls_slider_auto_hide_while_windowed() {
+        use lt_command::{Argument, CommandId, ToggleMode};
+        use lt_layout::Preset;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(
+            ProfileMode::Portable,
+            &Environment {
+                executable_directory: Some(dir.path().to_owned()),
+                ..Environment::from_process()
+            },
+        )
+        .unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let mut app = gpui_kit::TestApp::new();
+        app.update(|cx| {
+            let window = open_window(fixture("sample.cbz"), launch, cx).unwrap();
+            let host = window.dock_host(cx).unwrap().clone();
+            let hide = || {
+                CommandId::TogglePageSlider
+                    .spec()
+                    .invocation(Some(Argument::Toggle(ToggleMode::Off)))
+                    .unwrap()
+            };
+            assert_eq!(host.read(cx).preset(), Preset::Reader);
+            assert!(
+                window
+                    .update(cx, |reader, window, cx| {
+                        assert!(!window.is_fullscreen());
+                        assert!(reader.dispatch_page_slider(hide(), window, cx));
+                        reader.window_state().slider_visible
+                    })
+                    .unwrap()
+            );
+
+            host.update(cx, |host, cx| {
+                host.switch_workspace(Preset::NeeViewClassic, cx)
+            });
+            assert!(
+                !window
+                    .update(cx, |reader, window, cx| {
+                        assert!(reader.dispatch_page_slider(hide(), window, cx));
+                        reader.window_state().slider_visible
+                    })
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn an_unsaved_dock_edit_survives_application_quit() {
+        use lt_layout::{BarId, Edge, LayoutStore, Preset, WindowState};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(
+            ProfileMode::Portable,
+            &Environment {
+                executable_directory: Some(dir.path().to_owned()),
+                ..Environment::from_process()
+            },
+        )
+        .unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let store = LayoutStore::new(import::profile_target(&profile).layouts_dir());
+        let app = gpui_kit::TestAppContext::single();
+        let menu = BarId::new("menu").unwrap();
+        let id = app.update(|cx| {
+            let reader = open_window_for(Opening::empty(), launch, cx).unwrap();
+            let host = reader.dock_host(cx).unwrap().clone();
+            let id = host.read(cx).main_window().unwrap().clone();
+            host.update(cx, |host, cx| host.move_bar(&id, &menu, Edge::Bottom, cx));
+            cx.shutdown();
+            id
+        });
+        let saved = store.load(Preset::Reader, WindowState::Normal, || {
+            panic!("the quit hook must save the latest edit")
+        });
+        assert_eq!(
+            saved.value.layout.reader(&id).unwrap().bars.edge_of(&menu),
+            Some(Edge::Bottom)
+        );
+    }
+
+    #[test]
+    fn the_profile_workspace_survives_a_book_change_and_native_close() {
+        use gpui_kit::{Focusable as _, TestAppContext, VisualTestContext};
+        use lt_layout::{LayoutStore, PanelKind, Preset, WindowState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(
+            ProfileMode::Portable,
+            &Environment {
+                executable_directory: Some(dir.path().to_owned()),
+                ..Environment::from_process()
+            },
+        )
+        .unwrap();
+        let store = LayoutStore::new(import::profile_target(&profile).layouts_dir());
+        store.set_active(Preset::NeeViewClassic).unwrap();
+        let alternate = dir.path().join("second.cbz");
+        std::fs::copy(fixture("sample.cbz"), &alternate).unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let mut app = TestAppContext::single();
+        let main = app.update(|cx| {
+            launch.bind_open(cx);
+            open_window(fixture("sample.cbz"), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        let history = PanelKind::History.id();
+        let (host, first, floating) = app.update(|cx| {
+            let host = main.dock_host(cx).unwrap().clone();
+            assert_eq!(host.read(cx).preset(), Preset::NeeViewClassic);
+            let first = main.root(cx).unwrap().entity_id();
+            let floating = host.update(cx, |host, cx| {
+                host.detach_panel(&history, None, cx);
+                let (id, _) = host.layout().locate(&history).unwrap();
+                host.window_handle(id).unwrap()
+            });
+            (host, first, floating)
+        });
+        let second = app.update(|cx| {
+            let reader = open_window(fixture("sample.cbz"), launch.clone(), cx).unwrap();
+            assert!(reader.direct().is_some());
+            reader
+        });
+        app.update_window(second.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        app.run_until_parked();
+        app.update_window(floating, |_, window, _| window.activate_window())
+            .unwrap();
+        app.run_until_parked();
+
+        let request = OpenRequest::new(
+            lt_platform::OpenSource::Shell,
+            ActivationQueue::from_paths([alternate], Path::new("")),
+            false,
+        );
+        app.update(|cx| {
+            assert_eq!(cx.active_window(), Some(floating));
+            let other_book = second.root(cx).unwrap().entity_id();
+            launch
+                .open_request(&request, routing::Target::Selected, cx)
+                .unwrap();
+            assert_ne!(main.root(cx).unwrap().entity_id(), first);
+            assert_eq!(second.root(cx).unwrap().entity_id(), other_book);
+            assert_eq!(main.dock_host(cx), Some(&host));
+            assert!(cx.windows().contains(&floating));
+            second
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        });
+        app.run_until_parked();
+        for handle in [main.into(), floating] {
+            app.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+
+        // F6 leaves the floating panel for the replacement reader.
+        app.update_window(floating, |_, window, cx| {
+            host.read(cx)
+                .panel(&history)
+                .unwrap()
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        })
+        .unwrap();
+        app.simulate_keystrokes(floating, "f6");
+        app.run_until_parked();
+        app.update_window(main.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        app.simulate_keystrokes(main.into(), "f6");
+        app.update(|cx| {
+            assert!(
+                main.update(cx, |reader, window, _| reader
+                    .page_focus()
+                    .is_focused(window))
+                    .unwrap()
+            );
+        });
+
+        assert!(!VisualTestContext::from_window(main.into(), &app).simulate_close());
+        app.run_until_parked();
+        app.update(|cx| assert!(cx.windows().is_empty()));
+        assert!(
+            store
+                .path(Preset::NeeViewClassic, WindowState::Normal)
+                .exists()
+        );
+
+        let fresh = TestAppContext::single();
+        fresh.update(|cx| {
+            let main = open_window(fixture("sample.cbz"), launch, cx).unwrap();
+            let host = main.dock_host(cx).unwrap().read(cx);
+            assert_eq!(host.preset(), Preset::NeeViewClassic);
+            let (id, _) = host.layout().locate(&history).unwrap();
+            assert!(host.is_floating(&history));
+            assert!(cx.windows().contains(&host.window_handle(id).unwrap()));
+        });
     }
 
     #[test]

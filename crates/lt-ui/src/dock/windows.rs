@@ -13,11 +13,12 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, DispatchPhase, DragMoveEvent, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseExitEvent, MouseMoveEvent,
-    ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, TestSupportExt as _, WeakEntity, Window,
-    base::Selectable as _,
+    AnyElement, AnyView, App, AppContext as _, Context, DispatchPhase, DragMoveEvent, Entity,
+    EntityId, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseExitEvent,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
+    Window,
+    base::{Root, Selectable as _},
     canvas,
     component::{
         ActiveTheme as _,
@@ -174,6 +175,24 @@ fn save_on_move<V: 'static>(
     })
 }
 
+/// Whether the window whose root is `root` shows `view` as its page view:
+/// as the root itself, or in the page view panel of a docking window.
+pub fn shows_page_view(root: AnyView, view: EntityId, cx: &App) -> bool {
+    if root.entity_id() == view {
+        return true;
+    }
+    let root = root
+        .downcast::<Root>()
+        .map_or_else(|root| root, |root| root.read(cx).view().clone());
+    root.downcast::<DockWindow>().is_ok_and(|window| {
+        window
+            .read(cx)
+            .host
+            .upgrade()
+            .is_some_and(|host| host.read(cx).shows_main(view, cx))
+    })
+}
+
 impl DockWindow {
     pub(super) fn new(
         host: WeakEntity<DockHost>,
@@ -216,8 +235,9 @@ impl DockWindow {
     }
 
     /// Draws from `snapshot` from now on.
-    pub(super) fn show(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
-        if self.snapshot != snapshot {
+    pub(super) fn show(&mut self, id: WindowId, snapshot: Snapshot, cx: &mut Context<Self>) {
+        if self.id != id || self.snapshot != snapshot {
+            self.id = id;
             self.snapshot = snapshot;
             cx.notify();
         }

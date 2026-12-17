@@ -939,8 +939,9 @@ impl ReaderView {
     }
 
     /// The rubber band of a marquee zoom, over the page.
-    pub(super) fn marquee_overlay(&self) -> Option<impl IntoElement> {
+    pub(super) fn marquee_overlay(&self, window: &Window) -> Option<impl IntoElement> {
         let rect = self.drag_actions.marquee?;
+        let bounds = self.reader_bounds(window);
         let theme = &self.appearance.theme;
         let ink = paint(theme.color(ColorToken::OsdForeground));
         let halo = paint(theme.color(ColorToken::OsdBackground));
@@ -953,8 +954,8 @@ impl ReaderView {
             div()
                 .id("marquee-zoom")
                 .absolute()
-                .left(size(rect.min.x - 1.0))
-                .top(size(rect.min.y - 1.0))
+                .left(size(rect.min.x - 1.0) - bounds.left())
+                .top(size(rect.min.y - 1.0) - bounds.top())
                 .w(size(rect.width() + 2.0))
                 .h(size(rect.height() + 2.0))
                 .border_1()

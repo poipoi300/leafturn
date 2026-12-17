@@ -59,7 +59,9 @@ x11rb::atom_manager! {
 /// How long a lane, a window or a drop may take, generous for debug builds
 /// under a parallel test run.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// The window `lt-app` asks for, in logical pixels (`main.rs`).
+/// The window `lt-app` asks for, in logical pixels
+/// (`lt_layout::workspace::DEFAULT_WINDOW_SIZE`), standalone or as the first
+/// window of a new workspace.
 const WINDOW: (u16, u16) = (900, 720);
 /// The lane's only output: large enough that the window, at the largest
 /// scale tested, is never clamped to the display.
