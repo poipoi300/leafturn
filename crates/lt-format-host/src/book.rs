@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -915,6 +915,18 @@ impl Book {
     ///
     /// Returns an index, revision or empty archive error.
     pub fn finish_listing(&mut self) -> Result<bool, BookError> {
+        self.finish_listing_cancellable(&Arc::default())
+    }
+
+    /// Completes the ZIP listing, stopping archive reads at cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an index, revision, empty archive or cancellation error.
+    pub fn finish_listing_cancellable(
+        &mut self,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<bool, BookError> {
         let Contents::Zip(zip) = &mut self.contents else {
             return Ok(false);
         };
@@ -924,6 +936,7 @@ impl Book {
             self.generation,
             self.sorting,
             self.order.resident_bytes(),
+            cancelled,
         )? {
             FinishOutcome::Unchanged => Ok(false),
             FinishOutcome::Order(order) => {
@@ -932,7 +945,8 @@ impl Book {
                 Ok(true)
             }
             FinishOutcome::Promoted(promoted) => {
-                self.promote_zip_index(self.root.clone(), *promoted)?;
+                decode::check_cancel(cancelled)?;
+                self.promote_zip_index(self.root.clone(), *promoted, cancelled)?;
                 self.reconcile_anchor();
                 Ok(true)
             }
@@ -969,6 +983,25 @@ impl Book {
             return Ok(None);
         };
         zip.seek_page(&self.root, &self.stills, raw_name, duplicate)
+    }
+
+    /// Whether the book already holds its complete listing.
+    ///
+    /// Folders, loose images, worker archives and small ZIPs are complete on
+    /// open; a large built-in ZIP opens with its first rows until
+    /// [`Self::finish_listing`] completes.
+    #[must_use]
+    pub fn is_listing_complete(&self) -> bool {
+        match &self.contents {
+            Contents::Zip(zip) => zip.is_complete(),
+            _ => true,
+        }
+    }
+
+    /// Root identity and revision of the opened book.
+    #[must_use]
+    pub const fn root_locator(&self) -> &RootLocator {
+        &self.root
     }
 
     /// Heap bytes reserved for ZIP directory columns and traversal slots.
@@ -1068,7 +1101,14 @@ impl Book {
         match opened {
             ZipOpen::Flat(mut zip) => {
                 let generation = PageGeneration::fresh();
-                match zip.finish(&root, &self.stills, generation, self.sorting, 0)? {
+                match zip.finish(
+                    &root,
+                    &self.stills,
+                    generation,
+                    self.sorting,
+                    0,
+                    &AtomicBool::new(false),
+                )? {
                     FinishOutcome::Unchanged => {
                         let order = zip.order(&self.stills, generation, self.sorting)?;
                         self.root = root;
@@ -1083,7 +1123,7 @@ impl Book {
                         self.order = order;
                     }
                     FinishOutcome::Promoted(promoted) => {
-                        self.promote_zip_index(root, *promoted)?;
+                        self.promote_zip_index(root, *promoted, &Arc::default())?;
                     }
                 }
             }
@@ -1114,8 +1154,10 @@ impl Book {
         &mut self,
         root: RootLocator,
         promoted: zip::PromotedZip,
+        cancelled: &Arc<AtomicBool>,
     ) -> Result<(), BookError> {
-        let (nested_book, pages) = nested::open_zip_index(root.clone(), promoted, &self.stills)?;
+        let (nested_book, pages) =
+            nested::open_zip_index(root.clone(), promoted, &self.stills, cancelled)?;
         self.root = root;
         self.install_nested(nested_book, pages);
         Ok(())

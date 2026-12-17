@@ -138,7 +138,7 @@ struct Root {
 struct Occurrence {
     #[serde(with = "Selector")]
     selector: PageSelector,
-    #[serde(with = "Evidence")]
+    #[serde(with = "evidence")]
     evidence: PageEvidence,
 }
 
@@ -213,12 +213,13 @@ mod optional_stamp {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "PageEvidence")]
 enum Evidence {
     File(#[serde(with = "Stamp")] FileStamp),
     Member {
         size: Option<u64>,
         digest: Option<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zip_header: Option<(u64, u32)>,
     },
     NestedMember {
         #[serde(with = "optional_stamp")]
@@ -226,6 +227,70 @@ enum Evidence {
         size: Option<u64>,
         digest: Option<[u8; 32]>,
     },
+}
+
+mod evidence {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &PageEvidence,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let evidence = match *value {
+            PageEvidence::File(stamp) => Evidence::File(stamp),
+            PageEvidence::Member { size, digest } => Evidence::Member {
+                size,
+                digest,
+                zip_header: None,
+            },
+            PageEvidence::ZipMember {
+                size,
+                header_offset,
+                crc32,
+            } => Evidence::Member {
+                size: Some(size),
+                digest: None,
+                zip_header: Some((header_offset, crc32)),
+            },
+            PageEvidence::NestedMember {
+                archive,
+                size,
+                digest,
+            } => Evidence::NestedMember {
+                archive,
+                size,
+                digest,
+            },
+        };
+        evidence.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PageEvidence, D::Error> {
+        Ok(match Evidence::deserialize(deserializer)? {
+            Evidence::File(stamp) => PageEvidence::File(stamp),
+            Evidence::Member {
+                size: Some(size),
+                digest: None,
+                zip_header: Some((header_offset, crc32)),
+            } => PageEvidence::ZipMember {
+                size,
+                header_offset,
+                crc32,
+            },
+            Evidence::Member { size, digest, .. } => PageEvidence::Member { size, digest },
+            Evidence::NestedMember {
+                archive,
+                size,
+                digest,
+            } => PageEvidence::NestedMember {
+                archive,
+                size,
+                digest,
+            },
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]

@@ -391,9 +391,42 @@ central directory. Bounded-window name seeking (`lt_provider_zip::seek_by_name` 
 meets that budget at **345 ms** cold p95 (7 reads, 256 KiB of opening + directory I/O) on byte-ordered
 directories while falling back cleanly to `EntryIter` scanning on small (≤ 320 KiB), unsorted or inconclusive
 layouts. `Book::seek_page` resolves a known `(raw_name, duplicate)` member occurrence (such as a remembered
-page resume via `PageSelector::Member`), not an arbitrary unknown ordinal before the listing finishes; wiring
-`lt-app` (`remember::start` / `book_open.rs` / `ReaderBook`) and `lt-ui` (`ReadState` / `ScheduledBook`) to
-call `Book::seek_page` ahead of `Book::finish_listing` remains open on #102.
+page resume via `PageSelector::Member`) before the listing finishes.
+
+## Remembered page in the reader
+
+The reader records a flat ZIP member's local header offset, CRC and size with its saved occurrence. On an
+unchanged archive, the bounded lookup must match that evidence before the reader displays the preview. The
+completed listing supplies the real ordinal and page count. A matching page can keep its preview while detail
+and facing-page work proceed. Closing the window cancels subsequent directory reads once an in-flight read
+returns.
+
+Older records resolve through the completed listing and acquire physical evidence when the reader next saves
+their position. A stale revision, a lookup that finds a different copy of a duplicate name, and a reset policy
+that depends on the last page also use the completed listing. These cases can pay the full directory cost.
+
+The headless app harness opens a fresh reader and simulated link for each sample. On the million-entry fixture
+it alternates 12 stored 1024 px distant pages with 12 first-page opens. It measures wall time from opening the
+window to painting its selected page, plus the 40 ms RTT and 20 MiB/s link charge for reads issued by then.
+The harness holds the first uncached listing continuation to establish that the preview can paint independently
+of listing completion. The fixture and local disk can be warm between samples. Each reader starts without a
+cached directory or a prefetched page.
+
+```sh
+cargo test --locked --release -p lt-app --bin lt-app million_entry_remote_reader_resume_timings -- --ignored --nocapture
+```
+
+Five release runs on reader tree `ed67477e` measured these p95 times before integration with the later reader
+changes. Each run has 12 cold samples per lane, and each lane stayed below 1,500 ms in all five runs.
+
+| Reader path | Five run p95 times (ms) | Median p95 (ms) |
+| --- | --- | ---: |
+| Remembered distant page | 362.4, 362.7, 360.9, 362.1, 361.8 | 362.1 |
+| First page | 321.0, 318.1, 318.4, 319.0, 317.5 | 318.4 |
+
+The distant-page lane charged 342.6 ms of simulated link time at p95 in every run and used at most seven
+uncached reads and 1,311,954 bytes per preview. The held continuation leaves ordinary listing contention
+outside the timing window.
 
 ## Not measured
 
@@ -432,8 +465,6 @@ call `Book::seek_page` ahead of `Book::finish_listing` remains open on #102.
 Open work from this report is tracked in GitHub issues (reader mount quarantine landed in #98):
 
 - Real SMB share and Windows UNC verification: #99.
-- Cold 1M-entry remote ZIPs (#102): `lt-provider-zip` (`seek_by_name`), `lt-format-host` (`Book::seek_page`)
-  and `lt-spike-c-remote-zip` hold both cold first-page preview (302 ms) and cold distant named seeks (345 ms)
-  well within 1.5 s on the simulated reference share; wiring cold remembered-page resume in `lt-app`
-  (`remember::start`, `book_open.rs`, `ReaderBook`) and `lt-ui` (`ReadState`, `ScheduledBook`) ahead of
-  `Book::finish_listing` is the remaining reader integration step.
+- Cold 1M-entry remote ZIPs (#102): the bounded lookup and reader integration cover remembered pages whose
+  saved physical identity can be verified from the lookup. A large unsorted directory can require a full
+  scan, and older reading records can require one completed open before the reader saves physical evidence.

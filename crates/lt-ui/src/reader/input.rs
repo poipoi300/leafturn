@@ -439,6 +439,9 @@ impl ReaderView {
                 (turn, self.turn_unit)
             }
             CommandId::FirstPage | CommandId::LastPage => {
+                if self.provisional && command.id() == CommandId::LastPage {
+                    return false;
+                }
                 let Some((_, count)) = self.frame else {
                     return false;
                 };
@@ -447,7 +450,7 @@ impl ReaderView {
                 } else {
                     count.get() - 1
                 };
-                if self.strip.enabled {
+                if self.strip.enabled && !self.provisional {
                     self.strip_jump_to(index, window, cx);
                 } else {
                     self.queue_navigation(Command::Jump(index, None), window, cx);
@@ -456,7 +459,7 @@ impl ReaderView {
             }
             _ => return false,
         };
-        if self.strip.enabled {
+        if self.strip.enabled && !self.provisional {
             self.strip_step(turn, window, cx);
         } else {
             self.queue_navigation(Command::Turn(turn, unit), window, cx);

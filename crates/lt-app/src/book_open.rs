@@ -48,6 +48,8 @@ mod palette;
 mod quarantine_tests;
 #[cfg(test)]
 mod rebind_tests;
+#[cfg(test)]
+mod remote_resume_tests;
 pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
@@ -122,6 +124,8 @@ pub(crate) struct Loaded {
     opened: lt_core::book_setting::BookSetting,
     /// The page it opens on, when not the first.
     start: Option<StartPage>,
+    /// Provisional remembered ZIP page waiting for `finish_listing`.
+    pending: Option<Box<remember::PendingResume>>,
 }
 
 impl ReaderLaunch {
@@ -553,9 +557,14 @@ impl ReaderLaunch {
                             root,
                             opened,
                             start,
+                            pending,
                         } = loaded;
-                        let count = NonZeroUsize::new(book.count())
-                            .ok_or("This folder has no supported image pages")?;
+                        let count = if pending.is_some() {
+                            NonZeroUsize::MIN
+                        } else {
+                            NonZeroUsize::new(book.count())
+                                .ok_or("This folder has no supported image pages")?
+                        };
                         Ok((
                             count,
                             root,
@@ -571,6 +580,7 @@ impl ReaderLaunch {
                                 position,
                                 thumbnails: this.thumbnails.clone(),
                                 title: folder.as_deref().map(title),
+                                pending,
                             },
                         ))
                     })()
@@ -654,7 +664,7 @@ impl ReaderLaunch {
         {
             opened.single_first_page = shifted;
         }
-        let start = match (reload, focus) {
+        let (start, pending) = match (reload, focus) {
             (Some(reload), _) => {
                 // The page was counted in the order of a completed, sorted
                 // listing.
@@ -664,10 +674,20 @@ impl ReaderLaunch {
                 if book.count() > 0 {
                     start.index = start.index.min(book.count() - 1);
                 }
-                Some(start)
+                (Some(start), None)
             }
-            (None, Some(name)) => remember::focus(&mut book, name, &opened)?,
-            (None, None) => remember::start(&mut book, remembered.as_ref(), policy, &opened)?,
+            (None, Some(name)) => (remember::focus(&mut book, name, &opened)?, None),
+            (None, None) => match remember::start(&mut book, remembered.as_ref(), policy, &opened)?
+            {
+                remember::StartOutcome::Settled(start) => (start, None),
+                remember::StartOutcome::Provisional(pending) => (
+                    Some(StartPage {
+                        index: 0,
+                        half: pending.half,
+                    }),
+                    Some(pending),
+                ),
+            },
         };
         if start.is_none()
             && filename_language.is_some()
@@ -682,6 +702,7 @@ impl ReaderLaunch {
             root,
             opened,
             start,
+            pending,
         })
     }
 

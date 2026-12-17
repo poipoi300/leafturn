@@ -78,8 +78,8 @@ mod window_commands;
 
 pub use decode::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    MOUNT_BLOCKED_NOTICE, MountPolicy, Quality, ScheduledBook, Shown, StartPage, ThumbnailJob,
-    ThumbnailKey, ThumbnailWork,
+    MOUNT_BLOCKED_NOTICE, MountPolicy, Quality, ScheduledBook, SettledListing, Shown, StartPage,
+    ThumbnailJob, ThumbnailKey, ThumbnailWork,
 };
 pub use thumbnails::ThumbnailSource;
 
@@ -629,6 +629,10 @@ struct LoadedFrame {
     strip_window: Option<std::ops::Range<usize>>,
     /// Decoded pages for `strip_window`, indexed by book ordinal.
     strip_pages: Vec<(usize, PageResult)>,
+    /// Whether this frame shows a provisional page outside the completed listing.
+    provisional: bool,
+    /// Whether this frame settled a provisional page onto the same physical page.
+    settled_same_page: bool,
 }
 
 enum LoaderUpdate {
@@ -721,6 +725,8 @@ impl<F: PageLoader> FrameLoader<F> {
             detail_error: None,
             strip_window: None,
             strip_pages: Vec::new(),
+            provisional: false,
+            settled_same_page: false,
         }
     }
 
@@ -759,6 +765,8 @@ impl<F: PageLoader> FrameLoader<F> {
             detail_error: None,
             strip_window: Some(start..end),
             strip_pages,
+            provisional: false,
+            settled_same_page: false,
         }
     }
 
@@ -908,6 +916,16 @@ impl VisiblePage {
         native_pixels: bool,
         cx: &gpui_kit::App,
     ) -> PageGeometry {
+        self.geometry_for_portion(self.placement.portion, config, native_pixels, cx)
+    }
+
+    fn geometry_for_portion(
+        &self,
+        portion: PagePortion,
+        config: FrameConfig,
+        native_pixels: bool,
+        cx: &gpui_kit::App,
+    ) -> PageGeometry {
         let model = self.model.read(cx);
         let source_sprites = model.source();
         let pyramid = source_sprites.pyramid();
@@ -920,16 +938,13 @@ impl VisiblePage {
             f64::from(detail.0) / f64::from(sample.0),
             f64::from(detail.1) / f64::from(sample.1),
         );
-        let mut source = self
-            .placement
-            .portion
-            .source_rect(detail.0, detail.1, config);
+        let mut source = portion.source_rect(detail.0, detail.1, config);
         let aspect = if native_pixels {
             source = source.round_edges();
             if source.width() == 0.0 {
                 // A divided crop smaller than half a source pixel still
                 // contains its outermost column.
-                match self.placement.portion {
+                match portion {
                     PagePortion::Left => source.max.x += 1.0,
                     PagePortion::Right => source.min.x -= 1.0,
                     PagePortion::Whole => unreachable!("a whole page has pixels"),
@@ -983,6 +998,7 @@ pub struct ReaderView {
     strip_position_revision: u64,
     pending_strip_position: Option<u64>,
     loading: bool,
+    provisional: bool,
     show_loading: bool,
     loading_style: ShowMessageStyle,
     /// Whether the loading placeholder is on screen.
@@ -1107,6 +1123,19 @@ pub struct ReaderView {
 }
 
 impl ReaderView {
+    fn page_geometry(
+        &self,
+        page: &VisiblePage,
+        native_pixels: bool,
+        cx: &gpui_kit::App,
+    ) -> PageGeometry {
+        if self.strip.enabled {
+            page.geometry_for_portion(PagePortion::Whole, self.frames, native_pixels, cx)
+        } else {
+            page.geometry(self.frames, native_pixels, cx)
+        }
+    }
+
     /// Opens a book with the default reading settings.
     pub fn new<F>(
         title: String,
@@ -1483,6 +1512,7 @@ impl ReaderView {
             strip_position_revision: 0,
             pending_strip_position: None,
             loading: false,
+            provisional: false,
             show_loading: options.show_loading,
             loading_style: options.loading_style,
             placeholder_shown: false,
@@ -1879,7 +1909,7 @@ impl ReaderView {
         };
         self.pause_slideshow_on_interaction(window, cx);
         number.checked_sub(1).is_some_and(|index| {
-            if self.strip.enabled && !self.strip.navigation_pending {
+            if self.strip.enabled && !self.strip.navigation_pending && !self.provisional {
                 let Some((_, count)) = self.frame else {
                     return false;
                 };
@@ -2099,6 +2129,7 @@ impl ReaderView {
         self.frame = Some((loaded.frame, loaded.count));
         self.loading = false;
         if !loaded.refinement {
+            self.provisional = loaded.provisional;
             self.sort_mode = loaded.sort_mode;
             // The loader's settings are the ones the book opened with, and
             // what it recalled. Once it is open the base scale is the
@@ -2138,7 +2169,10 @@ impl ReaderView {
                 );
             }
             self.thumbnails.follow(loaded.thumbnails.clone(), window);
-            if self.strip.enabled && (opening || reordered || loaded.strip_window.is_none()) {
+            if self.strip.enabled
+                && !loaded.provisional
+                && (opening || reordered || loaded.strip_window.is_none())
+            {
                 if reordered {
                     self.release_strip_pages(window, cx);
                 }
@@ -2149,13 +2183,19 @@ impl ReaderView {
                 }
             }
         }
-        if self.strip.enabled {
+        if self.strip.enabled && !loaded.provisional {
             if loaded.strip_window.is_some() {
                 self.apply_strip_pages(&loaded, window, cx);
             } else if !loaded.refinement {
                 self.sync_strip_window(window, cx);
             }
-            self.frame_drawable = self.strip_resident_count() > 0;
+            if self.strip_resident_count() > 0 {
+                for page in std::mem::take(&mut self.visible).into_iter().flatten() {
+                    self.release_page(page, window, cx);
+                }
+            }
+            self.frame_drawable =
+                self.strip_resident_count() > 0 || self.visible.iter().any(Option::is_some);
             self.status = self.strip.active_error();
             cx.notify();
             return;
@@ -2223,7 +2263,11 @@ impl ReaderView {
         } else {
             format!("{}–{}", first + 1, last + 1)
         };
-        self.progress = format!("{range}/{}", loaded.count);
+        self.progress = if loaded.provisional {
+            "…".to_owned()
+        } else {
+            format!("{range}/{}", loaded.count)
+        };
         let mut title = format!("{} — {}", self.title, self.progress);
         let changed = self.transforms.apply_frame(&loaded, window);
         if changed {
@@ -2287,7 +2331,7 @@ impl ReaderView {
                     // A page the move keeps leaves as it was drawn, so the
                     // frame it arrives in gets a page of its own.
                     !(moving.is_some() && p.drawn.is_some())
-                        && p.placement.index == placement.index
+                        && (p.placement.index == placement.index || loaded.settled_same_page)
                         && model.settings() == settings
                         && (Arc::ptr_eq(model.source(), &page.sprites)
                             || seed.zip(p.lease.as_ref()).is_some_and(|(seed, lease)| {
@@ -2799,6 +2843,7 @@ impl ReaderView {
         };
         self.pause_slideshow_on_interaction(window, cx);
         if self.strip.enabled
+            && !self.provisional
             && let Command::Turn(turn, _) = command
         {
             self.strip_step(turn, window, cx);
@@ -3166,7 +3211,7 @@ impl Render for ReaderView {
         let pixel_exact = native_pixels && base_scale == 1.0;
         let [left, right] = [0, 1].map(|slot| {
             self.visible_page(slot)
-                .map(|page| page.geometry(self.frames, native_pixels, cx))
+                .map(|page| self.page_geometry(page, native_pixels, cx))
         });
         let (width, height) = FAILED_PAGE_SIZE;
         let failed = Rect::from_size(f64::from(width), f64::from(height));
@@ -3183,9 +3228,12 @@ impl Render for ReaderView {
             page.drawn = None;
         }
         let mut shown = [None; 2];
-        let mut composited_render = self.strip.enabled;
+        // Keep the provisional preview in the viewport until the strip has
+        // decoded its first pages in the completed order.
+        let render_strip = self.strip.enabled && self.visible.iter().all(Option::is_none);
+        let mut composited_render = render_strip;
         let mut vector_drawn_edges = [None; 2];
-        let mut viewport_element = if self.strip.enabled {
+        let mut viewport_element = if render_strip {
             self.transforms.compositor.clear(window);
             let strip_layer = self.render_strip(viewport, scale, window, cx);
             viewport_element.child(strip_layer)
@@ -3602,6 +3650,8 @@ mod input_tests;
 mod pinch_tests;
 #[cfg(test)]
 mod prefetch_tests;
+#[cfg(test)]
+mod provisional_tests;
 #[cfg(test)]
 mod strip_slideshow_tests;
 #[cfg(test)]

@@ -645,6 +645,9 @@ impl ReaderView {
         }
         self.clear_overlap_cue();
         self.strip.enabled = enable;
+        if self.provisional {
+            return;
+        }
         if enable {
             self.exit_loupe(window, cx);
             self.loupe.cancel_hold();
@@ -716,6 +719,9 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.provisional {
+            return self.queue_navigation(Command::Turn(turn, self.turn_unit), window, cx);
+        }
         let order = self.transforms.book.read_order;
         let step = self.strip.viewport_main(order) * PAGE_STEP_FRACTION;
         let delta = match turn {
@@ -859,7 +865,7 @@ impl ReaderView {
         let Some((_, count)) = self.frame else {
             return;
         };
-        if !self.strip.enabled || self.strip.navigation_pending {
+        if !self.strip.enabled || self.strip.navigation_pending || self.provisional {
             return;
         }
         let order = self.transforms.book.read_order;
@@ -1152,7 +1158,8 @@ impl ReaderView {
         }
         let order = self.transforms.book.read_order;
         let now = self.transforms.now();
-        if !self.strip.navigation_pending
+        if !self.provisional
+            && !self.strip.navigation_pending
             && (self.strip.viewport != Some(viewport) || self.strip.scale != scale)
         {
             cx.defer_in(window, |reader, window, cx| {

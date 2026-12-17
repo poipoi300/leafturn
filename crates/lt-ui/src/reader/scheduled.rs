@@ -3,7 +3,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -43,6 +46,7 @@ struct PageDemand {
     index: usize,
     key: Option<DecodeKey>,
     result: Option<Pixels>,
+    blocked: bool,
 }
 
 struct Forecast {
@@ -99,6 +103,9 @@ struct ReadState {
     strip_window: Option<StripDemand>,
     /// Per-page demands for the active strip window.
     strip_pages: Vec<PageDemand>,
+    /// Whether the current frame shows a provisional remembered page outside
+    /// the completed listing.
+    provisional: bool,
 }
 
 impl ReadState {
@@ -148,6 +155,7 @@ impl ReadState {
             reported: None,
             strip_window: None,
             strip_pages: Vec::new(),
+            provisional: book.is_provisional(),
         }
     }
 
@@ -174,6 +182,14 @@ impl ReadState {
     }
 
     fn can_navigate(&self, command: &Command) -> bool {
+        if self.provisional
+            && matches!(
+                command,
+                Command::Turn(..) | Command::Jump(..) | Command::StripWindow { .. }
+            )
+        {
+            return false;
+        }
         if self.strip_window.is_some()
             || matches!(
                 command,
@@ -319,6 +335,15 @@ impl ReadState {
     }
 
     fn begin(&mut self, client: &Client, book: &impl ScheduledBook) {
+        self.begin_with_preview(client, book, None);
+    }
+
+    fn begin_with_preview(
+        &mut self,
+        client: &Client,
+        book: &impl ScheduledBook,
+        mut preview: Option<(usize, Pixels)>,
+    ) {
         self.epoch += 1;
         self.preview_sent = false;
         self.edge = None;
@@ -364,7 +389,12 @@ impl ReadState {
                         (None, Some(Err(error)))
                     }
                 };
-                self.strip_pages.push(PageDemand { index, key, result });
+                self.strip_pages.push(PageDemand {
+                    index,
+                    key,
+                    result,
+                    blocked: false,
+                });
             }
             self.dimensions
                 .retain(|index, _| strip.range().contains(index));
@@ -374,6 +404,15 @@ impl ReadState {
         let frame = self.frame(self.anchor, true);
         let mut jobs = Vec::new();
         for index in frame.first()..=frame.last() {
+            if let Some((_, result)) = preview.take_if(|(reused, _)| *reused == index) {
+                self.current.push(PageDemand {
+                    index,
+                    key: None,
+                    result: Some(result),
+                    blocked: false,
+                });
+                continue;
+            }
             let preview = book.job(
                 index,
                 Quality::Preview,
@@ -395,7 +434,12 @@ impl ReadState {
                     (None, Some(Err(error)))
                 }
             };
-            self.current.push(PageDemand { index, key, result });
+            self.current.push(PageDemand {
+                index,
+                key,
+                result,
+                blocked: false,
+            });
         }
         // Each carried detail waits for every preview of the frame, as
         // refinement would, so no page waits on another's detail to draw.
@@ -425,6 +469,24 @@ impl ReadState {
             );
             jobs.push(fetch);
         }
+        self.append_prefetch(client, book, frame, now, &mut jobs);
+        self.dimensions.retain(|index, _| {
+            // The neighbor may be omitted from the drawable frame precisely
+            // because its known dimensions exclude it from a spread.
+            self.anchor.index().abs_diff(*index) <= 1
+                || self.predicted.values().any(|other| other.index == *index)
+        });
+        client.submit(self.epoch, true, jobs);
+    }
+
+    fn append_prefetch(
+        &mut self,
+        client: &Client,
+        book: &impl ScheduledBook,
+        frame: PageFrame,
+        now: Duration,
+        jobs: &mut Vec<Fetch>,
+    ) {
         let (behind, ahead) = self.horizon.reach();
         let backward = match self.direction {
             Turn::Next => Turn::Previous,
@@ -481,13 +543,6 @@ impl ReadState {
                 }
             }
         }
-        self.dimensions.retain(|index, _| {
-            // The neighbor may be omitted from the drawable frame precisely
-            // because its known dimensions exclude it from a spread.
-            self.anchor.index().abs_diff(*index) <= 1
-                || self.predicted.values().any(|other| other.index == *index)
-        });
-        client.submit(self.epoch, true, jobs);
     }
 
     fn accept(&mut self, ready: Ready, client: &Client, book: &impl ScheduledBook) -> bool {
@@ -655,6 +710,7 @@ impl ReadState {
                 self.dimensions
                     .entry(page.index)
                     .or_insert((f64::from(w), f64::from(h)));
+                page.blocked = matches!(error, DecodeFailure::Blocked);
                 page.result = Some(Err(error.into_message()));
             }
         }
@@ -839,6 +895,8 @@ impl ReadState {
                 detail_error: self.detail_error.clone(),
                 strip_window: Some(strip_window.range()),
                 strip_pages,
+                provisional: self.provisional,
+                settled_same_page: false,
             };
         }
         let pages = frame
@@ -887,6 +945,8 @@ impl ReadState {
             detail_error: self.detail_error.clone(),
             strip_window: None,
             strip_pages: Vec::new(),
+            provisional: self.provisional,
+            settled_same_page: false,
         }
     }
 }
@@ -956,6 +1016,64 @@ pub(super) fn carried_detail(
 enum Event {
     Input(Result<Navigation, async_channel::RecvError>),
     Ready(Result<Ready, async_channel::RecvError>),
+}
+
+enum SettleEvent<B> {
+    Done(B, Result<Option<super::SettledListing>, String>),
+    Input(Result<Navigation, async_channel::RecvError>),
+}
+
+#[derive(Default)]
+struct CancelListing(Arc<AtomicBool>);
+
+impl Drop for CancelListing {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Runs a blocking `settle_listing` off the GPUI background executor so the UI
+/// stays responsive, incoming commands buffer into `pending`, and closing the
+/// window returns immediately instead of waiting on a slow or stalled mount.
+async fn settle_on_thread<B: ScheduledBook>(
+    mut book: B,
+    anchor: usize,
+    setting: BookSetting,
+    commands: &Receiver<Navigation>,
+    pending: &mut VecDeque<Navigation>,
+) -> Option<(B, Result<Option<super::SettledListing>, String>)> {
+    let (tx, rx) = async_channel::bounded(1);
+    let cancel = CancelListing::default();
+    let cancelled = Arc::clone(&cancel.0);
+    std::thread::Builder::new()
+        .name("lt-settle-listing".into())
+        .spawn(move || {
+            let result = book.settle_listing(anchor, &setting, &cancelled);
+            let _ = tx.send_blocking((book, result));
+        })
+        .ok()?;
+    loop {
+        match future::or(
+            async {
+                rx.recv()
+                    .await
+                    .ok()
+                    .map(|(book, result)| SettleEvent::Done(book, result))
+            },
+            async { Some(SettleEvent::Input(commands.recv().await)) },
+        )
+        .await
+        {
+            Some(SettleEvent::Done(book, result)) => return Some((book, result)),
+            Some(SettleEvent::Input(Ok(input))) => {
+                pending.push_back(input);
+                while let Ok(input) = commands.try_recv() {
+                    pending.push_back(input);
+                }
+            }
+            Some(SettleEvent::Input(Err(_))) | None => return None,
+        }
+    }
 }
 
 pub(super) async fn run(
@@ -1050,30 +1168,124 @@ pub(super) async fn run(
         if !state.preview_sent && state.drawable() {
             let mut loaded = state.loaded(&client, false);
             loaded.edge = state.edge.take();
-            let frame = loaded.frame;
+            let mut frame = loaded.frame;
             // The book hears what settled before the reader can say it has,
-            // so a close that waits for the reader loses no position.
-            state.remember(&mut book);
+            // so a close that waits for the reader loses no position. A
+            // provisional remembered page is not persisted until settlement.
+            if !state.provisional {
+                state.remember(&mut book);
+            }
             if completed.send(LoaderUpdate::frame(loaded)).await.is_err() {
                 return;
             }
             state.preview_sent = true;
             if std::mem::take(&mut listing) {
-                match book.finish_listing(state.anchor.index()) {
-                    Ok(Some((count, index))) => {
-                        state.count = count;
-                        state.anchor = state.anchor.with_index(index);
+                if commands.is_closed()
+                    || (state.provisional && state.current.iter().any(|page| page.blocked))
+                {
+                    return;
+                }
+                let outcome = if book.listing_pending() {
+                    let Some((returned, outcome)) = settle_on_thread(
+                        book,
+                        state.anchor.index(),
+                        state.options.book.clone(),
+                        &commands,
+                        &mut pending,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    book = returned;
+                    if commands.is_closed() {
+                        return;
+                    }
+                    outcome
+                } else {
+                    book.settle_listing(state.anchor.index(), &state.options.book, &Arc::default())
+                };
+                match outcome {
+                    Ok(Some(settled)) => {
+                        let was_provisional = state.provisional;
+                        state.count = settled.count;
+                        state.anchor = if settled.reset_half {
+                            FrameAnchor::resume(
+                                settled.index,
+                                settled.half,
+                                state.options.book.read_order,
+                            )
+                        } else {
+                            state.anchor.with_index(settled.index)
+                        };
                         state.listing = book.listing();
                         state.thumbnails = book.thumbnails();
+                        state.provisional = false;
+                        state.reported = None;
+                        let provisional_dims = was_provisional
+                            .then(|| state.dimensions.remove(&0))
+                            .flatten();
                         state.dimensions.clear();
+                        if settled.same_page
+                            && let Some(dims) = provisional_dims
+                        {
+                            state.dimensions.insert(settled.index, dims);
+                        }
                         // Ordinals moved: what was prefetched names other pages.
                         state.forget_prefetch();
-                        state.begin(&client, &book);
-                        continue;
+                        let settled_frame = state.frame(state.anchor, true);
+                        let reused = was_provisional
+                            && settled.same_page
+                            && state.current.len() == 1
+                            && matches!(state.current[0].result, Some(Ok(_)))
+                            && (settled_frame.first()..=settled_frame.last())
+                                .contains(&settled.index);
+                        if reused && settled_frame.first() == settled_frame.last() {
+                            state.current[0].index = settled.index;
+                            state.current[0].key = None;
+                            state.remember(&mut book);
+                            let mut settled_loaded = state.loaded(&client, false);
+                            settled_loaded.settled_same_page = true;
+                            frame = settled_loaded.frame;
+                            if completed
+                                .send(LoaderUpdate::frame(settled_loaded))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let mut prefetch = Vec::new();
+                            state.append_prefetch(
+                                &client,
+                                &book,
+                                settled_frame,
+                                client.now(),
+                                &mut prefetch,
+                            );
+                            if !prefetch.is_empty() {
+                                client.submit(state.epoch, false, prefetch);
+                            }
+                        } else if reused {
+                            let existing = state.current.pop().expect("reused page exists");
+                            state.begin_with_preview(
+                                &client,
+                                &book,
+                                existing.result.map(|result| (settled.index, result)),
+                            );
+                            continue;
+                        } else {
+                            state.begin(&client, &book);
+                            continue;
+                        }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        state.provisional = false;
+                    }
                     Err(error) => {
                         if completed.send(LoaderUpdate::Error(error)).await.is_err() {
+                            return;
+                        }
+                        if state.provisional {
                             return;
                         }
                         continue;
@@ -1088,6 +1300,12 @@ pub(super) async fn run(
                     .is_err()
             {
                 return;
+            }
+            if pending
+                .front()
+                .is_some_and(|input| state.can_navigate(&input.command))
+            {
+                continue;
             }
         }
         let event = future::or(async { Event::Input(commands.recv().await) }, async {

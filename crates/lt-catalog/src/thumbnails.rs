@@ -428,6 +428,13 @@ fn hash_evidence(hash: &mut Sha256, occurrence: &OccurrenceLocator) {
                 None => hash.update([0]),
             }
         }
+        PageEvidence::ZipMember { size, .. } => {
+            // The root revision and exact occurrence already identify the
+            // cached image. Preserve keys from records saved without a hint.
+            hash.update([2]);
+            hash.update(size.to_le_bytes());
+            hash.update([0]);
+        }
         PageEvidence::NestedMember {
             archive,
             size,

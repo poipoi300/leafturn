@@ -90,7 +90,7 @@ pub(crate) struct HeldMemberKey {
 }
 
 impl HeldMemberKey {
-    fn same_entry(&self, other: &Self) -> bool {
+    pub(crate) fn same_entry(&self, other: &Self) -> bool {
         self.header_offset == other.header_offset
             && self.flags == other.flags
             && self.method == other.method

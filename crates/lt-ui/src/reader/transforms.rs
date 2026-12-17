@@ -130,17 +130,28 @@ impl Transforms {
             })
             .collect();
         // Sorting changes ordinals without necessarily changing the frame.
-        let same_frame = self.frame_pages.len() == frame_pages.len()
-            && self.frame_pages.iter().zip(&frame_pages).all(
-                |((old, old_handle), (new, new_handle))| {
-                    old.portion == new.portion
-                        && match (old_handle, new_handle) {
-                            (Some(old), Some(new)) => old == new,
-                            (None, None) => old.index == new.index,
-                            _ => false,
-                        }
-                },
-            );
+        let same_frame = if loaded.settled_same_page
+            && self.frame_pages.len() == frame_pages.len()
+            && self
+                .frame_pages
+                .iter()
+                .zip(&frame_pages)
+                .all(|((old, _), (new, _))| old.portion == new.portion)
+        {
+            true
+        } else {
+            self.frame_pages.len() == frame_pages.len()
+                && self.frame_pages.iter().zip(&frame_pages).all(
+                    |((old, old_handle), (new, new_handle))| {
+                        old.portion == new.portion
+                            && match (old_handle, new_handle) {
+                                (Some(old), Some(new)) => old == new,
+                                (None, None) => old.index == new.index,
+                                _ => false,
+                            }
+                    },
+                )
+        };
         // The first page in book order, not the leftmost on screen: a
         // right-to-left spread paints its pages in the other order.
         let key = frame_pages
@@ -170,6 +181,9 @@ impl Transforms {
             self.centres = None;
             self.compositor.clear(window);
         } else {
+            if loaded.settled_same_page {
+                self.frame_key = key;
+            }
             // A new publication can change the sampled source even when the
             // page occurrence stays the same. Keep its last presented pixels.
             self.compositor.source_changed();

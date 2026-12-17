@@ -45,7 +45,8 @@ use lt_ui::import_wizard::{ImportWizardEvent, ImportWizardView};
 use lt_ui::pacing::{WindowRole, inactive_frame_interval};
 use lt_ui::reader::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    LoadedPage, Quality, ReaderOptions, ReaderView, ScheduledBook, Shown, StartPage, ThemeSource,
+    LoadedPage, MOUNT_BLOCKED_NOTICE, Quality, ReaderOptions, ReaderView, ScheduledBook,
+    SettledListing, Shown, StartPage, ThemeSource,
     probe::{ReaderProbe, ReaderProbeConfig},
 };
 
@@ -891,9 +892,23 @@ impl OpenedBook {
     }
 
     pub(crate) fn finish_listing(&mut self) -> Result<bool, BookError> {
+        self.finish_listing_cancellable(&Arc::default())
+    }
+
+    fn finish_listing_cancellable(
+        &mut self,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<bool, BookError> {
         match self {
-            Self::Standard(book) => book.finish_listing(),
+            Self::Standard(book) => book.finish_listing_cancellable(cancelled),
             Self::Pdf(_) => Ok(false),
+        }
+    }
+
+    fn is_listing_complete(&self) -> bool {
+        match self {
+            Self::Standard(book) => book.is_listing_complete(),
+            Self::Pdf(_) => true,
         }
     }
 
@@ -922,6 +937,33 @@ struct ReaderBook {
     /// The window title, when the book is not the one the window was asked
     /// for: the folder opened for one of its pictures.
     title: Option<String>,
+    /// Remembered distant ZIP page shown provisionally before `finish_listing`.
+    pending: Option<Box<remember::PendingResume>>,
+}
+
+impl ReaderBook {
+    fn finish_listing_at(
+        &mut self,
+        anchor: usize,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Option<(NonZeroUsize, usize)>, String> {
+        let OpenedBook::Standard(book) = &mut self.book else {
+            return Ok(None);
+        };
+        book.select(anchor);
+        if !book
+            .finish_listing_cancellable(cancelled)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(None);
+        }
+        let count = NonZeroUsize::new(book.count()).expect("a completed book has pages");
+        let index = book
+            .active()
+            .and_then(|first| book.order().ordinal(first))
+            .unwrap_or(0);
+        Ok(Some((count, index)))
+    }
 }
 
 impl ScheduledBook for ReaderBook {
@@ -937,7 +979,18 @@ impl ScheduledBook for ReaderBook {
         self.title.clone()
     }
 
+    fn is_provisional(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn listing_pending(&self) -> bool {
+        self.pending.is_some() || !self.book.is_listing_complete()
+    }
+
     fn shown(&mut self, shown: Shown<'_>) {
+        if self.pending.is_some() {
+            return;
+        }
         *self
             .position
             .lock()
@@ -956,10 +1009,16 @@ impl ScheduledBook for ReaderBook {
     }
 
     fn listing(&self) -> Option<Arc<dyn PageListing>> {
+        if self.pending.is_some() {
+            return None;
+        }
         Some(self.book.listing())
     }
 
     fn thumbnails(&self) -> Option<Arc<dyn lt_ui::reader::ThumbnailSource>> {
+        if self.pending.is_some() {
+            return None;
+        }
         match &self.book {
             OpenedBook::Standard(book) => Some(Arc::new(thumbnails::BookThumbnails {
                 reader: book.page_reader(),
@@ -984,14 +1043,21 @@ impl ScheduledBook for ReaderBook {
             OpenedBook::Pdf(book) => return book.job(index, quality, detail, urgency, limits),
             OpenedBook::Standard(book) => book,
         };
-        let request = book
-            .order()
-            .request(index)
-            .ok_or("Page outside the current order")?;
-        let page = Arc::new(
-            book.page_decode(request)
-                .map_err(|error| error.to_string())?,
-        );
+        let page = if let Some(pending) = &self.pending {
+            if index != 0 {
+                return Err("Page outside the current order".into());
+            }
+            Arc::clone(&pending.page)
+        } else {
+            let request = book
+                .order()
+                .request(index)
+                .ok_or("Page outside the current order")?;
+            Arc::new(
+                book.page_decode(request)
+                    .map_err(|error| error.to_string())?,
+            )
+        };
         let encoded = page.encoded_bytes();
         let encoded_limit = if page.member().is_some() {
             u64::from(MEMBER_BYTES)
@@ -1127,6 +1193,10 @@ impl ScheduledBook for ReaderBook {
     }
 
     fn sort(&mut self, mode: PageSortMode, anchor: usize) -> Option<usize> {
+        if let Some(pending) = &mut self.pending {
+            pending.sort_mode = mode;
+            return Some(0);
+        }
         let OpenedBook::Standard(book) = &mut self.book else {
             return None;
         };
@@ -1142,19 +1212,68 @@ impl ScheduledBook for ReaderBook {
     }
 
     fn finish_listing(&mut self, anchor: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
-        let OpenedBook::Standard(book) = &mut self.book else {
-            return Ok(None);
+        self.finish_listing_at(anchor, &Arc::default())
+    }
+
+    fn settle_listing(
+        &mut self,
+        anchor: usize,
+        book_setting: &BookSetting,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Option<SettledListing>, String> {
+        let Some(pending) = self.pending.as_ref() else {
+            return self.finish_listing_at(anchor, cancelled).map(|settled| {
+                settled.map(|(count, index)| SettledListing {
+                    count,
+                    index,
+                    half: None,
+                    reset_half: false,
+                    same_page: false,
+                })
+            });
         };
-        book.select(anchor);
-        if !book.finish_listing().map_err(|error| error.to_string())? {
-            return Ok(None);
-        }
-        let count = NonZeroUsize::new(book.count()).expect("a completed book has pages");
-        let index = book
-            .active()
-            .and_then(|first| book.order().ordinal(first))
-            .unwrap_or(0);
-        Ok(Some((count, index)))
+        let ordering = if pending.sort_mode == PageSortMode::FileName {
+            PageOrdering::FileName
+        } else {
+            PageOrdering::Entry
+        };
+        // Set the target ordering on the prefix before completing the
+        // directory so the full order is built in one pass.
+        self.book.sort(ordering);
+        self.book
+            .finish_listing_cancellable(cancelled)
+            .map_err(|error| {
+                if error.is_mount_blocked() {
+                    MOUNT_BLOCKED_NOTICE.to_owned()
+                } else {
+                    error.to_string()
+                }
+            })?;
+        let pending = self
+            .pending
+            .take()
+            .expect("pending resume stays present until finish_listing succeeds");
+        let count = NonZeroUsize::new(self.book.count()).expect("a completed book has pages");
+        let resolved =
+            remember::resolve_resume(&self.book, &pending.memory, &pending.policy, book_setting);
+        let (index, half) = resolved.map_or((0, None), |start| (start.index, start.half));
+        let OpenedBook::Standard(book) = &mut self.book else {
+            unreachable!("only a standard ZIP book has a pending resume");
+        };
+        let same_page = book
+            .order()
+            .request(index)
+            .and_then(|request| book.page_decode(request).ok())
+            .is_some_and(|settled| pending.page.same_zip_member(&settled));
+        let reset_half = !same_page || half != pending.half;
+        book.select(index);
+        Ok(Some(SettledListing {
+            count,
+            index,
+            half,
+            reset_half,
+            same_page,
+        }))
     }
 }
 
@@ -1917,6 +2036,7 @@ mod tests {
             position: adjacent::Position::default(),
             thumbnails: None,
             title: None,
+            pending: None,
         }
     }
 

@@ -94,6 +94,99 @@ fn opening_the_book_raises_one_callback_with_the_opened_book() {
 }
 
 #[test]
+fn a_remembered_zip_opens_to_scripts_after_its_preview_settles() {
+    remembered_zip_opens_to_scripts(false);
+}
+
+#[test]
+fn a_failed_turn_cannot_open_a_remembered_zip_to_scripts_at_the_preview_ordinal() {
+    remembered_zip_opens_to_scripts(true);
+}
+
+fn remembered_zip_opens_to_scripts(failed_turn: bool) {
+    use crate::reader::{FrameLoader, LoaderUpdate};
+    use lt_core::spread::FrameAnchor;
+
+    let mut app = TestApp::new();
+    let (settle, wait_for_settlement) = async_channel::bounded(1);
+    let mut scripts = model(None);
+    scripts.insert(script(
+        "OnBookLoaded",
+        "assert(#nv.Book.Pages == 5)\nassert(nv.Book.ViewPages[1].Index == 3)",
+    ));
+    scripts.approve("OnBookLoaded", BTreeSet::new()).unwrap();
+    let mut window = app.open_window(|window, cx| {
+        let mut view = ReaderView::with_runner(
+            "Remembered ZIP".into(),
+            ReaderOptions::default(),
+            window,
+            cx,
+            move |commands, updates| async move {
+                let mut loader = FrameLoader {
+                    count: 1.try_into().unwrap(),
+                    decode: reader_tests::listed(5),
+                    options: ReaderOptions::default(),
+                    cache: VecDeque::new(),
+                    sortable: false,
+                    listing: None,
+                };
+                let mut preview = loader.load(FrameAnchor::at(0));
+                preview.provisional = true;
+                preview.intent = Some(0);
+                updates.send(LoaderUpdate::frame(preview)).await.unwrap();
+                wait_for_settlement.recv().await.unwrap();
+                loader.count = 5.try_into().unwrap();
+                let mut settled = loader.load(FrameAnchor::at(3));
+                settled.intent = Some(0);
+                updates.send(LoaderUpdate::frame(settled)).await.unwrap();
+                if failed_turn {
+                    let queued = commands.recv().await.unwrap();
+                    let mut failed = loader.load(FrameAnchor::at(4));
+                    failed.intent = Some(queued.intent);
+                    for (_, page) in &mut failed.pages {
+                        *page = Err("corrupt page".into());
+                    }
+                    updates.send(LoaderUpdate::frame(failed)).await.unwrap();
+                    let recover = commands.recv().await.unwrap();
+                    let mut recovered = loader.load(FrameAnchor::at(3));
+                    recovered.intent = Some(recover.intent);
+                    updates.send(LoaderUpdate::frame(recovered)).await.unwrap();
+                }
+                let _ = commands.recv().await;
+            },
+        );
+        view.attach_scripts(cx.new(|_| scripts));
+        view
+    });
+    assert!(window.read(|view, _| view.provisional && view.frame_drawable));
+    assert!(runs(&mut window).is_empty());
+
+    if failed_turn {
+        window.simulate_keystroke("pagedown");
+    }
+    settle.try_send(()).unwrap();
+    app.run_until_parked();
+    if failed_turn {
+        window.read(|view, _| {
+            assert!(!view.provisional && !view.frame_drawable);
+            assert!(
+                view.visible
+                    .iter()
+                    .flatten()
+                    .any(|page| page.placement.index == 0)
+            );
+        });
+        assert!(runs(&mut window).is_empty());
+        window.simulate_keystroke("pageup");
+        app.run_until_parked();
+    }
+    let recorded = runs(&mut window);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].trigger, Trigger::Event(ScriptEvent::BookLoaded));
+    assert!(matches!(recorded[0].outcome, Outcome::Completed { .. }));
+}
+
+#[test]
 fn opening_a_strip_book_waits_for_its_first_visible_pages() {
     book_opened(true);
 }

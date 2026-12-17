@@ -253,8 +253,16 @@ impl ZipBook {
         generation: PageGeneration,
         sorting: PageSort,
         prefix_order_bytes: usize,
+        cancelled: &AtomicBool,
     ) -> Result<FinishOutcome, BookError> {
-        let result = self.finish_listing(root, stills, generation, sorting, prefix_order_bytes);
+        let result = self.finish_listing(
+            root,
+            stills,
+            generation,
+            sorting,
+            prefix_order_bytes,
+            cancelled,
+        );
         // Whatever happened, the first pass's bytes are not needed again.
         self.cache.clear();
         result
@@ -267,10 +275,12 @@ impl ZipBook {
         generation: PageGeneration,
         sorting: PageSort,
         prefix_order_bytes: usize,
+        cancelled: &AtomicBool,
     ) -> Result<FinishOutcome, BookError> {
         if self.complete {
             return Ok(FinishOutcome::Unchanged);
         }
+        decode::check_cancel(cancelled)?;
         self.check_revision(root)?;
         let retained = self.index.resident_bytes() + prefix_order_bytes;
         let budget = self
@@ -278,10 +288,14 @@ impl ZipBook {
             .checked_sub(retained)
             .ok_or(ProviderError::LimitExceeded(Limit::Memory))?;
         let cached = Cached::new(self.source.local(), &self.cache);
-        let reads = reads(&self.source, &cached);
-        let full = index_budget(reads, budget).and_then(|limit| {
-            ZipIndex::open_paged(reads, limit, &self.spill_dir).map_err(BookError::from)
+        let reads = decode::FlagSource {
+            inner: reads(&self.source, &cached),
+            cancelled,
+        };
+        let full = index_budget(&reads, budget).and_then(|limit| {
+            ZipIndex::open_paged(&reads, limit, &self.spill_dir).map_err(BookError::from)
         });
+        decode::check_cancel(cancelled)?;
         self.check_revision(root)?;
         let index = full?;
         let encoding = self.policy.resolve_index(&index);
@@ -393,6 +407,10 @@ impl ZipBook {
         }
     }
 
+    pub(super) const fn is_complete(&self) -> bool {
+        self.complete
+    }
+
     pub(super) fn resolve(
         &self,
         root: &RootLocator,
@@ -412,7 +430,7 @@ impl ZipBook {
                     occurrence(
                         Arc::clone(raw_name),
                         u32::try_from(duplicate).expect("ZIP index is bounded"),
-                        entry.entry.uncompressed_size,
+                        entry,
                     ),
                 )
             });
@@ -571,7 +589,7 @@ impl ZipPages {
         Some(occurrence(
             Arc::from(raw_name),
             u32::try_from(preceding).expect("ZIP index is bounded"),
-            entry.entry.uncompressed_size,
+            entry,
         ))
     }
 
@@ -590,15 +608,16 @@ impl ZipPages {
     }
 }
 
-fn occurrence(raw_name: Arc<[u8]>, duplicate: u32, size: u64) -> OccurrenceLocator {
+fn occurrence(raw_name: Arc<[u8]>, duplicate: u32, entry: EntryView<'_>) -> OccurrenceLocator {
     OccurrenceLocator {
         selector: PageSelector::Member {
             raw_name,
             duplicate,
         },
-        evidence: PageEvidence::Member {
-            size: Some(size),
-            digest: None,
+        evidence: PageEvidence::ZipMember {
+            size: entry.entry.uncompressed_size,
+            header_offset: entry.entry.header_offset,
+            crc32: entry.entry.crc32,
         },
     }
 }
