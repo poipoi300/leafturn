@@ -21,7 +21,11 @@ use lt_format_host::{
     still::StillPolicy,
 };
 use lt_input::{InputRouter, Overrides, ShortcutEditor};
-use lt_platform::{ActivationQueue, OpenError, OpenRequest, OpenSource, profile::Profile};
+use lt_platform::{
+    ActivationQueue, OpenError, OpenRequest, OpenSource,
+    grant::{FileSystem, Sandbox},
+    profile::Profile,
+};
 use lt_settings::{
     keymap::{KeymapFile, KeymapLoad, KeymapLoadError},
     native::{LoadError, LoadOutcome, NativeSettings, SettingsFile},
@@ -322,28 +326,27 @@ impl ReaderLaunch {
         let Some((active, ticket)) = ActiveBooks::begin_move(window.window_id(), cx) else {
             return;
         };
-        let active_path = active.clone();
         let launch = self.clone().edited(cx);
-        let listing = cx
+        let target = cx
             .background_executor()
-            .spawn(launch.clone().listing(active));
+            .spawn(launch.clone().adjacent_target(active.clone(), id));
         cx.spawn(async move |cx| {
-            let neighbours = Neighbours::new(listing.await, launch.platform.sandbox);
+            let target = target.await;
             // The latest move wins, and a book opened meanwhile ends them all.
             if !cx.update(|cx| ActiveBooks::is_current(window.window_id(), ticket, cx)) {
                 return;
             }
-            match neighbours.target(id) {
+            match target {
                 Ok(target) => {
-                    if let Err(error) = launch.replace(target.to_owned(), window, cx) {
+                    if let Err(error) = launch.replace(target, window, cx) {
                         eprintln!("Could not open the reader window — {error}");
                     }
                 }
                 Err(DisabledReason::NoAdjacentBook | DisabledReason::NoParent) => {}
-                // The sandbox hides the folder: ask the user to grant it.
+                // The folder still needs a grant, even if it can be listed.
                 Err(DisabledReason::FolderGrantDenied) => {
                     launch
-                        .grant_then_move(active_path, id, (window, ticket), cx)
+                        .grant_then_move(active, id, (window, ticket), cx)
                         .await;
                 }
                 Err(reason) => eprintln!("Cannot open another book — {reason:?}"),
@@ -352,8 +355,26 @@ impl ReaderLaunch {
         .detach();
     }
 
+    async fn adjacent_target(
+        self,
+        active: PathBuf,
+        id: CommandId,
+    ) -> Result<PathBuf, DisabledReason> {
+        let sandbox = self.platform.sandbox;
+        let neighbours = Neighbours::new(self.listing(active.clone()).await, sandbox);
+        let target = neighbours.target(id)?;
+        if id == CommandId::ParentBook
+            && sandbox == Sandbox::Flatpak
+            && self.is_loose_picture(&active)
+            && !self.can_open_picture_folder(target)
+        {
+            return Err(DisabledReason::FolderGrantDenied);
+        }
+        Ok(target.to_owned())
+    }
+
     /// The books around `active`, in the order the commands use.
-    pub(crate) async fn listing(self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
+    pub(crate) async fn listing(&self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
         let stills = stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled);
         AdjacentBooks::scan(
             &active,
@@ -645,33 +666,34 @@ impl ReaderLaunch {
         })
     }
 
+    fn is_loose_picture(&self, path: &Path) -> bool {
+        !path.is_dir()
+            && !self.is_archive(path)
+            && is_page(
+                &stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
+                path,
+            )
+    }
+
+    fn can_open_picture_folder(&self, folder: &Path) -> bool {
+        self.platform
+            .grants
+            .lock()
+            .expect("the grants are never held across a panic")
+            .opens_folder(self.platform.sandbox, &FileSystem, folder)
+    }
+
     /// The folder that holds the picture or video at `path`, opened on it, as
     /// NeeView's `BookAddress` takes a page's folder as the book and the page
     /// as its entry. `None` for any other path, for a folder the sandbox keeps
     /// closed until the user grants it, and for a folder that cannot be opened
     /// or does not list the page: the page then opens alone.
     fn picture_folder(&self, path: &Path) -> Option<(PathBuf, Loaded)> {
-        if path.is_dir()
-            || self.is_archive(path)
-            || !is_page(
-                &stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
-                path,
-            )
-        {
+        if !self.is_loose_picture(path) {
             return None;
         }
         let folder = path.parent()?;
-        let granted = self
-            .platform
-            .grants
-            .lock()
-            .expect("the grants are never held across a panic")
-            .opens_folder(
-                self.platform.sandbox,
-                &lt_platform::grant::FileSystem,
-                folder,
-            );
-        if !granted {
+        if !self.can_open_picture_folder(folder) {
             return None;
         }
         let opened = (|| {

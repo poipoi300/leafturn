@@ -1370,6 +1370,54 @@ mod tests {
         app.update(|cx| cx.shutdown());
     }
 
+    #[test]
+    fn alt_up_asks_for_a_listable_document_portal_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("runtime");
+        let folder = runtime.join("doc/1a2b");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            picture(&folder.join(name));
+        }
+        let middle = folder.join("b.png");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let granted = folder.clone();
+        let mut launch = ReaderLaunch::default();
+        launch.platform.sandbox = Sandbox::Flatpak;
+        launch.platform.grants = Arc::new(Mutex::new(Grants::with_runtime_dir(&runtime)));
+        launch.platform.chooser = Arc::new(Scripted {
+            answers: Mutex::new(VecDeque::from([Ok(None), Ok(Some(folder.clone()))])),
+            asked: Arc::clone(&asked),
+            grant: Box::new(move |near| assert_eq!(near, granted)),
+        });
+        let mut app = TestAppContext::single();
+        app.update(|cx| launch.bind_open(cx));
+        open(
+            &mut app,
+            &launch,
+            &request(OpenSource::Picker, &[&middle], false),
+            Target::Selected,
+        );
+        let window = windows(&app).pop().unwrap();
+        activate(&mut app, window);
+        alone(&mut app, window, &middle);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        press(&mut app, window, "alt-up");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        alone(&mut app, window, &middle);
+        assert!(!launch.platform.grants.lock().unwrap().covers(&folder));
+
+        assert_eq!(
+            press(&mut app, window, "alt-up"),
+            "Leafturn — 1a2b — 2/3 — b.png"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(address(&app, window), Some(folder.clone()));
+        assert!(launch.platform.grants.lock().unwrap().covers(&folder));
+        app.update(|cx| cx.shutdown());
+    }
+
     /// Under Flatpak, a picture in a listable folder outside the document
     /// portal (such as a `--filesystem` override) opens its folder on that
     /// picture and sees its neighbours without asking for a grant.
@@ -1389,6 +1437,12 @@ mod tests {
         let mut launch = ReaderLaunch::default();
         launch.platform.sandbox = Sandbox::Flatpak;
         launch.platform.grants = Arc::new(Mutex::new(Grants::with_runtime_dir(&runtime)));
+        let asked = Arc::new(AtomicUsize::new(0));
+        launch.platform.chooser = Arc::new(Scripted {
+            answers: Mutex::new(VecDeque::new()),
+            asked: Arc::clone(&asked),
+            grant: Box::new(|_| {}),
+        });
         let mut app = TestAppContext::single();
         app.update(|cx| launch.bind_open(cx));
 
@@ -1441,6 +1495,20 @@ mod tests {
 
         #[cfg(unix)]
         {
+            // A linked picture whose target is outside its containing
+            // folder opens alone, even where its parent is listable.
+            let alias = shots.join("alias.png");
+            std::os::unix::fs::symlink(&nested_middle, &alias).unwrap();
+            open(
+                &mut app,
+                &launch,
+                &request(OpenSource::Picker, &[&alias], false),
+                Target::Window(window.window_id()),
+            );
+            alone(&mut app, window, &alias);
+            press(&mut app, window, "alt-up");
+            assert_eq!(address(&app, window), Some(shots.clone()));
+
             let linked = directory.path().join("linked-shots");
             std::os::unix::fs::symlink(&shots, &linked).unwrap();
             let linked_middle = linked.join("b.png");
@@ -1458,6 +1526,7 @@ mod tests {
             );
         }
 
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
         app.update(|cx| cx.shutdown());
     }
 }
