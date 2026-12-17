@@ -47,6 +47,14 @@ pub trait ByteSource: Send {
     fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         None
     }
+
+    /// A file handle for the same bytes, when the source is backed by one.
+    /// The host duplicates it with read-only rights. Positional reads on the
+    /// worker can move the file cursor, so this grant is for offset-based I/O.
+    #[cfg(windows)]
+    fn handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        None
+    }
 }
 
 /// Host-owned output: `reserve`, then `write_rows`, then `commit`.

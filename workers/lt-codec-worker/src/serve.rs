@@ -2,20 +2,33 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+#[cfg(windows)]
+use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::os::windows::{
+    fs::FileExt,
+    io::{AsHandle, FromRawHandle, OwnedHandle},
+};
 use std::process::ExitCode;
 
 use lt_format_api::transport::Channel;
-use lt_format_api::wire::{
-    Confinement, HostMessage, PROTOCOL_VERSION, WORKER_FD, WORKER_FD_ENV, WireError, WorkerMessage,
-};
+#[cfg(windows)]
+use lt_format_api::transport::{OutputArena, WORKER_BOOTSTRAP_ENV};
+use lt_format_api::wire::{Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage};
+#[cfg(unix)]
+use lt_format_api::wire::{WORKER_FD, WORKER_FD_ENV};
 use lt_format_api::{
     ByteSource, FormatProvider, FrameShape, FrameSink, Limit, MAX_READ_BYTES, ProviderError,
     ReadError, Session,
 };
-use memmap2::MmapMut;
+#[cfg(unix)]
+use memmap2::MmapMut as OutputArena;
 
 /// A source the host passed as a read-only descriptor.
 struct FdSource {
@@ -34,10 +47,14 @@ impl ByteSource for FdSource {
         }
         let mut filled = 0;
         while filled < buf.len() {
-            match self
-                .file
-                .read_at(&mut buf[filled..], offset + filled as u64)
-            {
+            let offset = offset
+                .checked_add(filled as u64)
+                .ok_or(ReadError::TooLarge)?;
+            #[cfg(unix)]
+            let read = self.file.read_at(&mut buf[filled..], offset);
+            #[cfg(windows)]
+            let read = self.file.seek_read(&mut buf[filled..], offset);
+            match read {
                 Ok(0) => break,
                 Ok(count) => filled += count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -48,10 +65,42 @@ impl ByteSource for FdSource {
     }
 }
 
+trait ArenaOutput {
+    fn len(&self) -> usize;
+    fn put(&mut self, offset: usize, bytes: &[u8]);
+}
+
+#[cfg(unix)]
+impl ArenaOutput for &mut [u8] {
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+
+    fn put(&mut self, offset: usize, bytes: &[u8]) {
+        if let Some(target) = offset
+            .checked_add(bytes.len())
+            .and_then(|end| self.get_mut(offset..end))
+        {
+            target.copy_from_slice(bytes);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ArenaOutput for OutputArena {
+    fn len(&self) -> usize {
+        self.capacity()
+    }
+
+    fn put(&mut self, offset: usize, bytes: &[u8]) {
+        self.write(offset, bytes);
+    }
+}
+
 /// Writes rows into the shared arena and asks the host to take them.
 struct ArenaSink<'a> {
     channel: &'a Channel,
-    arena: &'a mut [u8],
+    arena: &'a mut dyn ArenaOutput,
     row_bytes: Option<usize>,
     broken: Option<WireError>,
 }
@@ -93,12 +142,11 @@ impl FrameSink for ArenaSink<'_> {
     fn write_rows(&mut self, first_row: u32, pixels: &[u8]) -> Result<(), ProviderError> {
         // Place what fits; the host recomputes the offset and rejects
         // anything outside the reservation or the arena.
-        let target = self
+        if let Some(start) = self
             .row_bytes
             .and_then(|row| row.checked_mul(first_row as usize))
-            .and_then(|start| self.arena.get_mut(start..start.checked_add(pixels.len())?));
-        if let Some(target) = target {
-            target.copy_from_slice(pixels);
+        {
+            self.arena.put(start, pixels);
         }
         self.call(&WorkerMessage::WriteRows {
             first_row,
@@ -123,7 +171,7 @@ impl FrameSink for ArenaSink<'_> {
 pub fn handshake(
     channel: &Channel,
     info: &lt_format_api::ProviderInfo,
-) -> Result<MmapMut, WireError> {
+) -> Result<OutputArena, WireError> {
     let (hello, mut fds) = channel.recv::<HostMessage>(None)?;
     let HostMessage::Hello {
         protocol,
@@ -140,17 +188,32 @@ pub fn handshake(
         .pop()
         .filter(|_| fds.is_empty())
         .ok_or(WireError::Descriptors("hello needs one arena"))?;
-    let arena = File::from(arena);
-    if arena.metadata()?.len() < arena_bytes {
-        return Err(WireError::Descriptors("arena smaller than announced"));
-    }
     let len = usize::try_from(arena_bytes).map_err(|_| WireError::TooLarge(arena_bytes))?;
-    // SAFETY: the host sealed the arena against shrinking before sending it,
-    // so the mapping cannot lose its backing pages.
-    let arena = unsafe { memmap2::MmapOptions::new().len(len).map_mut(&arena)? };
+    #[cfg(unix)]
+    let arena = {
+        let arena = File::from(arena);
+        if arena.metadata()?.len() < arena_bytes {
+            return Err(WireError::Descriptors("arena smaller than announced"));
+        }
+        // SAFETY: Linux seals the arena against shrinking. Darwin's POSIX
+        // shared-memory object has fixed size after its first ftruncate.
+        unsafe { memmap2::MmapOptions::new().len(len).map_mut(&arena)? }
+    };
+    #[cfg(windows)]
+    // SAFETY: the trusted supervisor created a fresh section for this
+    // process and waits for protocol publication before reading it.
+    let arena = unsafe { OutputArena::map(arena.as_handle(), len)? };
+    #[cfg(target_os = "linux")]
     let confinement = if confine && single_threaded()? {
         crate::confine()
     } else {
+        Confinement::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let confinement = {
+        if confine {
+            return Err(WireError::Protocol("worker-side confinement is Linux-only"));
+        }
         Confinement::default()
     };
     channel.send(
@@ -169,6 +232,7 @@ pub fn handshake(
 /// # Errors
 ///
 /// IO errors when the process's task directory cannot be read.
+#[cfg(target_os = "linux")]
 pub fn single_threaded() -> std::io::Result<bool> {
     let mut tasks = std::fs::read_dir("/proc/self/task")?;
     Ok(tasks.next().transpose()?.is_some() && tasks.next().transpose()?.is_none())
@@ -179,10 +243,33 @@ pub fn single_threaded() -> std::io::Result<bool> {
 /// # Errors
 ///
 /// Protocol failures; a clean close is `Ok`.
+#[cfg(unix)]
 pub fn serve(
     provider: &mut dyn FormatProvider,
     channel: &Channel,
-    arena: &mut [u8],
+    mut arena: &mut [u8],
+) -> Result<(), WireError> {
+    serve_calls(provider, channel, &mut arena)
+}
+
+/// Serves calls from the Windows supervisor until it closes the pipe.
+///
+/// # Errors
+///
+/// Protocol failures. A clean close is `Ok`.
+#[cfg(windows)]
+fn serve(
+    provider: &mut dyn FormatProvider,
+    channel: &Channel,
+    arena: &mut OutputArena,
+) -> Result<(), WireError> {
+    serve_calls(provider, channel, arena)
+}
+
+fn serve_calls(
+    provider: &mut dyn FormatProvider,
+    channel: &Channel,
+    arena: &mut dyn ArenaOutput,
 ) -> Result<(), WireError> {
     let mut sessions: HashMap<u32, Box<dyn Session>> = HashMap::new();
     loop {
@@ -201,7 +288,7 @@ pub fn serve(
                 WorkerMessage::Probed(provider.probe(&head, name_hint.as_deref()))
             }
             HostMessage::Open { session, len } => {
-                let fd: OwnedFd = fds
+                let fd = fds
                     .pop()
                     .filter(|_| fds.is_empty())
                     .ok_or(WireError::Descriptors("open needs one source"))?;
@@ -278,7 +365,7 @@ pub fn serve(
                         .ok_or_else(|| {
                             ProviderError::OutputRejected("member exceeded requested size".into())
                         })?;
-                    arena[..bytes.len()].copy_from_slice(&bytes);
+                    arena.put(0, &bytes);
                     Ok(count)
                 });
                 WorkerMessage::MemberRead(result)
@@ -307,32 +394,15 @@ fn lookup(
         .ok_or(ProviderError::SessionExpired)
 }
 
-/// A worker binary's whole `main`: connect on [`WORKER_FD`], handshake and
-/// serve `provider` until the host closes the connection.
+/// Connects to the supervisor, then serves `provider` until the connection closes.
 pub fn run(mut provider: impl FormatProvider) -> ExitCode {
-    if std::env::var(WORKER_FD_ENV)
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-        != Some(WORKER_FD)
-    {
-        eprintln!("{WORKER_FD_ENV} must be {WORKER_FD}; start this worker through lt-format-host");
-        return ExitCode::FAILURE;
-    }
-    // A crashing worker must close its socket at once rather than wait for a
-    // core dump (systemd-coredump holds a dying process for seconds), and a
-    // non-dumpable process cannot be ptraced by its siblings either.
-    // SAFETY: PR_SET_DUMPABLE takes an integer and touches no memory.
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } == -1 {
-        eprintln!(
-            "PR_SET_DUMPABLE failed: {}",
-            std::io::Error::last_os_error()
-        );
-        return ExitCode::FAILURE;
-    }
-    // SAFETY: the supervisor placed the connected socket on WORKER_FD and
-    // announced it through WORKER_FD_ENV; nothing else owns that number.
-    let channel = Channel::new(UnixStream::from(unsafe { OwnedFd::from_raw_fd(WORKER_FD) }));
-    crate::coverage::keep_profile();
+    let channel = match worker_channel() {
+        Ok(channel) => channel,
+        Err(error) => {
+            eprintln!("worker setup failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let info = provider.info().clone();
     let result =
         handshake(&channel, &info).and_then(|mut arena| serve(&mut provider, &channel, &mut arena));
@@ -345,5 +415,58 @@ pub fn run(mut provider: impl FormatProvider) -> ExitCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(unix)]
+fn worker_channel() -> Result<Channel, WireError> {
+    if std::env::var(WORKER_FD_ENV)
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        != Some(WORKER_FD)
+    {
+        return Err(WireError::Protocol(
+            "start this worker through lt-format-host",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_DUMPABLE takes an integer and touches no memory.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        crate::coverage::keep_profile();
+    }
+    // SAFETY: the supervisor placed the dedicated socket on WORKER_FD and
+    // announced it through WORKER_FD_ENV. This adopts it once.
+    Ok(Channel::new(UnixStream::from(unsafe {
+        OwnedFd::from_raw_fd(WORKER_FD)
+    })))
+}
+
+#[cfg(windows)]
+fn worker_channel() -> Result<Channel, WireError> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
+    let bootstrap = std::env::var(WORKER_BOOTSTRAP_ENV)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value != 0 && value != usize::MAX)
+        .ok_or(WireError::Protocol(
+            "start this worker through lt-format-host",
+        ))?;
+    // SAFETY: the supervisor placed the read-only bootstrap endpoint in this
+    // child's handle list. It is separate from the actual worker connection.
+    let mut bootstrap = File::from(unsafe { OwnedHandle::from_raw_handle(bootstrap as _) });
+    let mut raw = [0; 8];
+    bootstrap.read_exact(&mut raw)?;
+    let pipe = usize::try_from(u64::from_le_bytes(raw))
+        .ok()
+        .filter(|&value| value != 0 && value != usize::MAX)
+        .ok_or(WireError::Protocol("invalid worker connection"))?;
+    // SAFETY: the trusted host duplicated this endpoint into our process
+    // and published it exactly once. Disable fault-report dialogs here.
+    unsafe {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX);
+        Ok(Channel::worker(OwnedHandle::from_raw_handle(pipe as _))?)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

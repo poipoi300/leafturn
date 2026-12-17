@@ -78,6 +78,9 @@ impl Problem {
                 "Asks for `{}`, which this version of Leafturn does not provide",
                 capability.name()
             ),
+            Self::NoExecutor(PluginKind::Native) if cfg!(any(target_os = "macos", windows)) => {
+                "Native workers have process isolation only on this platform. Third-party native plugins are disabled.".into()
+            }
             Self::NoExecutor(kind) => {
                 format!("This Leafturn does not run {} plugins", kind.name())
             }
@@ -134,7 +137,7 @@ pub(crate) fn assess(
             .filter(|capability| !capability.provided_for(manifest.kind))
             .map(|capability| Problem::Unprovided(*capability)),
     );
-    if !runnable.contains(&manifest.kind) {
+    if !can_run(manifest.kind, runnable) {
         assessment.problems.push(Problem::NoExecutor(manifest.kind));
     }
     assessment
@@ -530,7 +533,7 @@ impl PluginManager {
                 approved_trust: approval.trust,
                 approved_grant: approval.grant.clone(),
                 keeps_running: self.config.store.contains(approval.hash)
-                    && self.config.runnable.contains(&approval.kind),
+                    && can_run(approval.kind, &self.config.runnable),
                 payload_changed: approval.hash != found.hash,
                 added: approval.grant.expansion(&manifest.requested),
             }),
@@ -1102,6 +1105,7 @@ impl PluginManager {
             .ok_or(ManagerError::NoInstallRoot)?
             .clone();
         let staged = inspect(from, root.kind)?;
+        check_install_support(staged.manifest.kind)?;
         let id = staged.manifest.id.clone();
         // A fresh scan: a folder dropped in since the last one counts.
         let target = install_target(&scan(&self.config.roots), &root.path, &id)?;
@@ -1127,6 +1131,7 @@ impl PluginManager {
                     from.display()
                 )));
             }
+            check_install_support(copied.manifest.kind)?;
             check(&copied)?;
             swap(&partial, &target, &retired)
         });
@@ -1373,6 +1378,22 @@ fn swap(partial: &Path, target: &Path, retired: &Path) -> Result<bool, ManagerEr
 }
 
 /// Copies a checked plugin's files into a new, empty directory.
+fn can_run(kind: PluginKind, runnable: &[PluginKind]) -> bool {
+    runnable.contains(&kind) && install_supported(kind)
+}
+
+fn install_supported(kind: PluginKind) -> bool {
+    kind != PluginKind::Native || Loader::supports_native_plugins()
+}
+
+fn check_install_support(kind: PluginKind) -> Result<(), ManagerError> {
+    if install_supported(kind) {
+        Ok(())
+    } else {
+        Err(ManagerError::Install(Problem::NoExecutor(kind).describe()))
+    }
+}
+
 fn copy_plugin(staged: &Discovered, into: &Path) -> Result<(), ManagerError> {
     let failed = |error: std::io::Error| ManagerError::Install(error.to_string());
     let payload = staged.manifest.payload.as_str();

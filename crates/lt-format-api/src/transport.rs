@@ -1,16 +1,18 @@
 //! One side of a worker connection over a Unix stream socket, with
 //! descriptors attached as `SCM_RIGHTS` to the first byte of a frame.
 //!
-//! Linux only, like the worker executor: macOS needs `SO_NOSIGPIPE` in place
-//! of `MSG_NOSIGNAL` and an explicit close-on-exec after `recvmsg`.
+//! Linux uses `MSG_NOSIGNAL` and `MSG_CMSG_CLOEXEC`. On macOS the host
+//! configures both sockets before passing one to the worker.
 
 use std::cell::Cell;
-use std::io::{IoSlice, IoSliceMut, Read};
+use std::io::{IoSlice, IoSliceMut};
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags,
@@ -26,19 +28,43 @@ pub const MAX_FDS: usize = 2;
 #[derive(Debug)]
 pub struct Channel {
     stream: UnixStream,
-    /// The receive timeout the socket currently has, so a peer that never
-    /// sets deadlines (a confined worker) never calls `setsockopt`.
-    armed: Cell<Option<Duration>>,
+    // Frames must be exchanged by one caller at a time.
+    _single_exchange: PhantomData<Cell<()>>,
+    #[cfg(target_os = "macos")]
+    receive_rights: bool,
 }
 
 impl Channel {
-    /// Wraps a connected stream socket that has no receive timeout.
+    /// Wraps a connected stream socket with no read or write timeout.
+    /// On macOS the socket must already have `SO_NOSIGPIPE` set, as it does
+    /// for the worker endpoint returned by `host_pair`.
     #[must_use]
     pub const fn new(stream: UnixStream) -> Self {
         Self {
             stream,
-            armed: Cell::new(None),
+            _single_exchange: PhantomData,
+            #[cfg(target_os = "macos")]
+            receive_rights: true,
         }
+    }
+
+    /// Creates both ends of a worker connection with per-socket SIGPIPE suppression.
+    ///
+    /// # Errors
+    ///
+    /// Socket creation or setup failed.
+    #[cfg(target_os = "macos")]
+    pub fn host_pair() -> std::io::Result<(Self, UnixStream)> {
+        let (ours, theirs) = UnixStream::pair()?;
+        rustix::net::sockopt::set_socket_nosigpipe(&ours, true)?;
+        rustix::net::sockopt::set_socket_nosigpipe(&theirs, true)?;
+        // Workers send no capabilities. A plain read discards ancillary
+        // rights in the kernel, so no unmarked fd appears in the host.
+        let host = Self {
+            receive_rights: false,
+            ..Self::new(ours)
+        };
+        Ok((host, theirs))
     }
 
     /// The underlying socket.
@@ -53,6 +79,20 @@ impl Channel {
     ///
     /// Encoding or socket failures.
     pub fn send<T: Serialize>(&self, message: &T, fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
+        self.send_until(message, fds, None)
+    }
+
+    /// Sends one frame, including partial writes, by the exchange deadline.
+    ///
+    /// # Errors
+    ///
+    /// An expired deadline, encoding or socket failure.
+    pub fn send_until<T: Serialize>(
+        &self,
+        message: &T,
+        fds: &[BorrowedFd<'_>],
+        deadline: Option<Instant>,
+    ) -> Result<(), WireError> {
         if fds.len() > MAX_FDS {
             return Err(WireError::Descriptors("too many descriptors for one frame"));
         }
@@ -62,18 +102,63 @@ impl Channel {
         if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
             return Err(WireError::Descriptors("control buffer too small"));
         }
-        let mut sent = retry(|| {
-            rustix::net::sendmsg(
-                &self.stream,
-                &[IoSlice::new(&frame)],
-                &mut control,
-                SendFlags::NOSIGNAL,
-            )
+        let mut sent = self.write(deadline, |flags| {
+            rustix::net::sendmsg(&self.stream, &[IoSlice::new(&frame)], &mut control, flags)
         })?;
         while sent < frame.len() {
-            sent += retry(|| rustix::net::send(&self.stream, &frame[sent..], SendFlags::NOSIGNAL))?;
+            sent += self.write(deadline, |flags| {
+                rustix::net::send(&self.stream, &frame[sent..], flags)
+            })?;
         }
         Ok(())
+    }
+
+    fn write(
+        &self,
+        deadline: Option<Instant>,
+        mut send: impl FnMut(SendFlags) -> rustix::io::Result<usize>,
+    ) -> Result<usize, WireError> {
+        // A blocking send can wait for socket space multiple times in one
+        // syscall. Keep the send nonblocking so only poll waits for capacity.
+        let flags = if deadline.is_some() {
+            SEND_FLAGS | SendFlags::DONTWAIT
+        } else {
+            SEND_FLAGS
+        };
+        let bytes = self.socket_io(deadline, PollFlags::OUT, || send(flags))?;
+        if bytes == 0 {
+            return Err(WireError::Closed);
+        }
+        Ok(bytes)
+    }
+
+    fn socket_io<T>(
+        &self,
+        deadline: Option<Instant>,
+        interest: PollFlags,
+        mut operation: impl FnMut() -> rustix::io::Result<T>,
+    ) -> Result<T, WireError> {
+        loop {
+            remaining(deadline)?;
+            match operation() {
+                Ok(value) => {
+                    remaining(deadline)?;
+                    return Ok(value);
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::AGAIN) if deadline.is_some() => {
+                    let left = remaining(deadline)?.expect("poll only with a deadline");
+                    let timeout = Timespec::try_from(left).map_err(std::io::Error::other)?;
+                    let mut events = [PollFd::new(&self.stream, interest)];
+                    match rustix::event::poll(&mut events, Some(&timeout)) {
+                        Ok(0) => return Err(WireError::Timeout),
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                        Err(error) => return Err(timeout_or_io(error.into())),
+                    }
+                }
+                Err(error) => return Err(timeout_or_io(error.into())),
+            }
+        }
     }
 
     /// Receives one frame and any descriptors attached to it, waiting until
@@ -90,28 +175,42 @@ impl Channel {
         let mut header = [0; HEADER_BYTES];
         let mut fds = Vec::new();
         let mut filled = 0;
+        let flags = if deadline.is_some() {
+            RecvFlags::DONTWAIT
+        } else {
+            RecvFlags::empty()
+        };
+        #[cfg(target_os = "macos")]
+        if !self.receive_rights {
+            self.read_exact(&mut header, flags, deadline)?;
+            filled = HEADER_BYTES;
+        }
         while filled < HEADER_BYTES {
-            self.arm(deadline)?;
             let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
             let mut control = RecvAncillaryBuffer::new(&mut space);
-            // An interrupted receive goes back through `arm`, so the
-            // remaining time shrinks instead of restarting with each signal.
-            let received = match rustix::net::recvmsg(
-                &self.stream,
-                &mut [IoSliceMut::new(&mut header[filled..])],
-                &mut control,
-                RecvFlags::CMSG_CLOEXEC,
-            ) {
-                Err(rustix::io::Errno::INTR) => continue,
-                other => other.map_err(|error| timeout_or_io(error.into()))?,
-            };
+            let received = self.socket_io(deadline, PollFlags::IN, || {
+                rustix::net::recvmsg(
+                    &self.stream,
+                    &mut [IoSliceMut::new(&mut header[filled..])],
+                    &mut control,
+                    RECV_FLAGS | flags,
+                )
+            })?;
             if received.flags.contains(rustix::net::ReturnFlags::CTRUNC) {
                 return Err(WireError::Descriptors("control data truncated"));
             }
             for message in control.drain() {
                 if let RecvAncillaryMessage::ScmRights(rights) = message {
-                    fds.extend(rights);
+                    for fd in rights {
+                        #[cfg(target_os = "macos")]
+                        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)
+                            .map_err(std::io::Error::from)?;
+                        fds.push(fd);
+                    }
                 }
+            }
+            if fds.len() > MAX_FDS {
+                return Err(WireError::Descriptors("too many descriptors for one frame"));
             }
             if received.bytes == 0 {
                 return Err(WireError::Closed);
@@ -119,51 +218,54 @@ impl Channel {
             filled += received.bytes;
         }
         let mut payload = vec![0; payload_len(header)?];
-        let mut filled = 0;
-        while filled < payload.len() {
-            self.arm(deadline)?;
-            match (&self.stream).read(&mut payload[filled..]) {
-                Ok(0) => return Err(WireError::Closed),
-                Ok(count) => filled += count,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(timeout_or_io(error)),
-            }
-        }
-        Ok((decode(&payload)?, fds))
+        self.read_exact(&mut payload, flags, deadline)?;
+        let message = decode(&payload)?;
+        remaining(deadline)?;
+        Ok((message, fds))
     }
 
-    fn arm(&self, deadline: Option<Instant>) -> Result<(), WireError> {
-        let timeout = match deadline {
-            None => None,
-            Some(deadline) => Some(
-                deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|left| !left.is_zero())
-                    .ok_or(WireError::Timeout)?,
-            ),
-        };
-        if timeout != self.armed.get() {
-            self.stream.set_read_timeout(timeout)?;
-            self.armed.set(timeout);
+    fn read_exact(
+        &self,
+        mut bytes: &mut [u8],
+        flags: RecvFlags,
+        deadline: Option<Instant>,
+    ) -> Result<(), WireError> {
+        while !bytes.is_empty() {
+            let (_, count) = self.socket_io(deadline, PollFlags::IN, || {
+                rustix::net::recv(&self.stream, &mut *bytes, flags)
+            })?;
+            if count == 0 {
+                return Err(WireError::Closed);
+            }
+            bytes = &mut bytes[count..];
         }
         Ok(())
     }
 }
 
+#[cfg(target_os = "linux")]
+const SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
+#[cfg(target_os = "linux")]
+const RECV_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+#[cfg(target_os = "macos")]
+const SEND_FLAGS: SendFlags = SendFlags::empty();
+#[cfg(target_os = "macos")]
+const RECV_FLAGS: RecvFlags = RecvFlags::empty();
+
+fn remaining(deadline: Option<Instant>) -> Result<Option<Duration>, WireError> {
+    deadline
+        .map(|deadline| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or(WireError::Timeout)
+        })
+        .transpose()
+}
+
 impl AsFd for Channel {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.stream.as_fd()
-    }
-}
-
-/// Runs a send again when a signal interrupts it before any data moved.
-/// Receives retry through `Channel::arm` instead, to keep their deadline.
-fn retry<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> Result<T, WireError> {
-    loop {
-        match call() {
-            Err(rustix::io::Errno::INTR) => {}
-            result => return result.map_err(|error| timeout_or_io(error.into())),
-        }
     }
 }
 
@@ -177,7 +279,7 @@ fn timeout_or_io(error: std::io::Error) -> WireError {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Seek, Write};
+    use std::io::{Read, Seek, Write};
     use std::os::fd::AsRawFd;
     use std::time::Duration;
 
@@ -186,6 +288,10 @@ mod tests {
 
     fn pair() -> (Channel, Channel) {
         let (a, b) = UnixStream::pair().unwrap();
+        #[cfg(target_os = "macos")]
+        for end in [&a, &b] {
+            rustix::net::sockopt::set_socket_nosigpipe(end, true).unwrap();
+        }
         (Channel::new(a), Channel::new(b))
     }
 
@@ -212,6 +318,11 @@ mod tests {
             }
         );
         assert_eq!(fds.len(), 1);
+        assert!(
+            rustix::io::fcntl_getfd(&fds[0])
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
         let mut received = std::fs::File::from(fds.into_iter().next().unwrap());
         received.rewind().unwrap();
         let mut text = String::new();
@@ -233,6 +344,57 @@ mod tests {
         let sender = std::thread::spawn(move || host.send(&message, &[]).map(|()| message));
         let (received, _) = worker.recv::<HostMessage>(None).unwrap();
         assert_eq!(received, sender.join().unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_peer_that_stops_reading_times_out_the_writer() {
+        let (host, _silent) = pair();
+        rustix::net::sockopt::set_socket_send_buffer_size(&host, 4096).unwrap();
+        let message = HostMessage::Probe {
+            head: vec![0; 1 << 20],
+            name_hint: None,
+        };
+        let deadline = Instant::now() + Duration::from_millis(50);
+        assert!(matches!(
+            host.send_until(&message, &[], Some(deadline)),
+            Err(WireError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn a_slow_reader_cannot_extend_the_write_deadline() {
+        let (host, worker) = pair();
+        rustix::net::sockopt::set_socket_send_buffer_size(&host, 4096).unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while worker.stream().read(&mut buf).unwrap() != 0 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let message = HostMessage::Probe {
+            head: vec![0; 256 << 10],
+            name_hint: None,
+        };
+        let start = Instant::now();
+        let result = host.send_until(&message, &[], Some(start + Duration::from_millis(100)));
+        let elapsed = start.elapsed();
+        drop(host);
+        reader.join().unwrap();
+        assert!(matches!(result, Err(WireError::Timeout)), "{result:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    }
+
+    #[test]
+    fn completion_after_the_deadline_is_rejected() {
+        let (host, _worker) = pair();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let result = host.socket_io(Some(deadline), PollFlags::IN, || {
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                std::thread::sleep(left);
+            }
+            Ok(1)
+        });
+        assert!(matches!(result, Err(WireError::Timeout)));
     }
 
     #[test]
@@ -276,7 +438,8 @@ mod tests {
     #[test]
     fn interrupted_calls_are_retried_and_other_errors_mapped() {
         let mut calls = 0;
-        let result = retry(|| {
+        let (host, _worker) = pair();
+        let result = host.write(None, |_| {
             calls += 1;
             if calls < 3 {
                 Err(rustix::io::Errno::INTR)
@@ -286,15 +449,15 @@ mod tests {
         });
         assert_eq!(result.unwrap(), 3);
         assert!(matches!(
-            retry::<()>(|| Err(rustix::io::Errno::AGAIN)),
+            host.write(None, |_| Err(rustix::io::Errno::AGAIN)),
             Err(WireError::Timeout)
         ));
         assert!(matches!(
-            retry::<()>(|| Err(rustix::io::Errno::CONNRESET)),
+            host.write(None, |_| Err(rustix::io::Errno::CONNRESET)),
             Err(WireError::Closed)
         ));
         assert!(matches!(
-            retry::<()>(|| Err(rustix::io::Errno::BADF)),
+            host.write(None, |_| Err(rustix::io::Errno::BADF)),
             Err(WireError::Io(_))
         ));
     }

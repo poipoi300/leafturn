@@ -1794,4 +1794,9 @@ impl lt_format_api::ByteSource for ArcFile {
     fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.0.descriptor()
     }
+
+    #[cfg(windows)]
+    fn handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        self.0.handle()
+    }
 }

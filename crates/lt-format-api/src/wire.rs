@@ -2,12 +2,12 @@
 //! messages.
 //!
 //! A frame is a little-endian `u32` payload length, a little-endian `u16`
-//! protocol version, then a postcard payload. Descriptors (the output arena
-//! and each opened source) travel as `SCM_RIGHTS` on the frame that names
-//! them; see [`crate::transport`].
+//! protocol version, then a postcard payload. The transport associates each
+//! source or arena with its frame using `SCM_RIGHTS` on Unix or a duplicated
+//! handle on Windows.
 //!
-//! Pixels and archive member bytes never cross the socket. The host maps a sealed shared-memory arena
-//! into the worker at hello; [`WorkerMessage::WriteRows`] names bytes the
+//! Pixels and archive member bytes stay in a fixed-size shared-memory arena.
+//! The host passes the arena to the worker at hello; [`WorkerMessage::WriteRows`] names bytes the
 //! worker already placed there at their tightly packed offsets, and the host
 //! copies them through its [`crate::FrameSink`] checks.
 

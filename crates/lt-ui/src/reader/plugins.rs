@@ -995,7 +995,9 @@ impl PluginManagerView {
                 plugin.requested.describe(),
                 palette,
             ));
-            if plugin.kind == PluginKind::Native {
+            if plugin.kind == PluginKind::Native
+                && lt_format_host::plugins::Loader::supports_native_plugins()
+            {
                 info = info.child(
                     div()
                         .id("plugin-native-note")

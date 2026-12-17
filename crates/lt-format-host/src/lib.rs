@@ -20,7 +20,7 @@ pub mod still;
 pub mod stream;
 #[cfg(feature = "wasm")]
 pub mod wasm;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod worker;
 
 pub use deadline::CallDeadlines;

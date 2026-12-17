@@ -302,13 +302,31 @@ fn an_approved_copy_of_a_kind_the_application_no_longer_runs_stays_off() {
         + "\n[capabilities]\nrequest = [\"fd\"]\n";
     let dir = setup.user().join("native");
     plugin(&dir, &native, "worker", b"v1");
-    let mut manager = setup.open();
-    manager
-        .enable(&review(&manager, "org.example.native"))
+    // The state can have been written by another build that ran native plugins.
+    let id = "org.example.native";
+    let hash = PayloadHash::of(b"v1");
+    let mut state = PluginState::default();
+    let grant = detail(&setup.open(), id).requested.clone();
+    state.approvals.insert(
+        id.into(),
+        Approval {
+            kind: PluginKind::Native,
+            hash,
+            grant,
+            trust: TrustLevel::UserNative,
+            enabled: true,
+        },
+    );
+    setup
+        .store()
+        .admit(&dir.join("worker"), hash, true)
         .unwrap();
+    state.save(&setup.state_path()).unwrap();
     fs::write(dir.join("worker"), b"v2").unwrap();
     let mut config = setup.config();
-    config.runnable = vec![PluginKind::Wasm];
+    if Loader::supports_native_plugins() {
+        config.runnable = vec![PluginKind::Wasm];
+    }
     let manager = PluginManager::open(config).unwrap();
     let status = manager.status("org.example.native").unwrap();
     assert!(
@@ -950,6 +968,16 @@ fn installing_copies_the_package_and_runs_nothing() {
     fs::write(staged.join("README.md"), "not copied").unwrap();
     set_executable(&staged.join("worker"));
     let mut manager = setup.open();
+    if !Loader::supports_native_plugins() {
+        assert_eq!(
+            manager.install(&staged),
+            Err(ManagerError::Install(
+                Problem::NoExecutor(PluginKind::Native).describe(),
+            ))
+        );
+        assert!(!setup.user().join("org.example.native").exists());
+        return;
+    }
     let target = manager.install(&staged).unwrap();
     assert_eq!(target, setup.user().join("org.example.native"));
     assert!(

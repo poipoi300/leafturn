@@ -36,6 +36,12 @@ impl FileSource {
         std::os::fd::AsFd::as_fd(&self.file)
     }
 
+    /// Borrows the native file for a supervised provider.
+    #[cfg(windows)]
+    pub fn handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        std::os::windows::io::AsHandle::as_handle(&self.file)
+    }
+
     /// Metadata evidence from the open file when it was first observed.
     #[must_use]
     pub const fn stamp(&self) -> FileStamp {

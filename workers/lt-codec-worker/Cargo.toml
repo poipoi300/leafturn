@@ -5,12 +5,19 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.7"
 libc = "0.2.191"
-lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
-memmap2 = "0.9.12"
 seccompiler = "0.5.0"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+memmap2 = "0.9.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug"] }
 
 [lints]
 workspace = true

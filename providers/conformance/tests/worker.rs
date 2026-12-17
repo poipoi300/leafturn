@@ -1,6 +1,6 @@
 //! PLAN §6.7 conformance for the native-worker executor, plus its cutoffs,
 //! restarts and confinement.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use std::time::Duration;
 
@@ -9,7 +9,9 @@ use lt_fault::Mode;
 use lt_format_api::{
     ByteSource, DecodeRequest, DecodeTarget, FormatProvider, Limit, ProviderError, Region,
 };
-use lt_format_host::conformance::{decode, frame_hash, list_all, probe_is_pure};
+#[cfg(target_os = "linux")]
+use lt_format_host::conformance::list_all;
+use lt_format_host::conformance::{decode, frame_hash, probe_is_pure};
 use lt_format_host::source::{FileSource, MemorySource};
 use lt_format_host::worker::{DeadlineKill, WorkerProvider, WorkerSpec};
 use lt_png::PngProvider;
@@ -25,6 +27,10 @@ const STORED: &str = "63b5558970c601a7cf24d385a4a7c5d061a7866411b72ed775d18ebb24
 fn spec(program: &str) -> WorkerSpec {
     let mut spec = WorkerSpec::new(program.into());
     spec.backoff = vec![BACKOFF; 3];
+    #[cfg(windows)]
+    {
+        spec.confine = false;
+    }
     spec
 }
 
@@ -108,6 +114,7 @@ fn the_png_worker_matches_builtin_regions_and_probes_purely() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn workers_confine_themselves_with_landlock_and_seccomp() {
     let confinement = png_worker().stats().confinement;
     assert!(confinement.no_new_privs, "{confinement:?}");
@@ -148,6 +155,7 @@ fn a_hung_worker_is_killed_at_its_deadline_and_the_host_carries_on() {
         Some(pid),
         "a fresh process serves the next call"
     );
+    #[cfg(target_os = "linux")]
     assert!(
         !std::path::Path::new(&format!("/proc/{pid}")).exists(),
         "the hung process was reaped"
@@ -227,7 +235,9 @@ fn a_session_decodes_after_a_hung_probe_kills_its_worker() {
 #[test]
 fn a_crash_restarts_the_worker_and_open_sessions_reopen_without_host_state_loss() {
     let mut worker = fault_worker(|_| {});
-    let mut survivor = worker.open(memory(Mode::Tile.source())).unwrap();
+    let (backing, source) = file(&Mode::Tile.source());
+    let mut survivor = worker.open(source).unwrap();
+    backing.close().unwrap();
     let before = survivor.describe().unwrap();
     assert_eq!(
         decode(&mut worker, memory(Mode::Crash.source()), FULL, u64::MAX).err(),
@@ -250,6 +260,7 @@ fn a_crash_restarts_the_worker_and_open_sessions_reopen_without_host_state_loss(
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn an_externally_killed_worker_is_replaced_too() {
     let mut worker = fault_worker(|_| {});
     let pid = worker.pid().unwrap();
@@ -286,6 +297,7 @@ fn repeated_failures_disable_the_worker_for_the_session() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", windows))]
 fn a_worker_over_its_memory_cap_dies_and_is_replaced() {
     let mut worker = fault_worker(|spec| spec.memory_bytes = Some(512 << 20));
     assert_eq!(
@@ -331,6 +343,7 @@ fn output_larger_than_the_arena_is_a_limit_error() {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn resident_kib(pid: u32) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let line = status
@@ -341,6 +354,7 @@ fn resident_kib(pid: u32) -> u64 {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_ten_thousand_entry_listing_pages_without_worker_memory_growth() {
     let mut worker = fault_worker(|_| {});
     let pid = worker.pid().unwrap();
@@ -392,6 +406,7 @@ fn a_worker_outlives_the_thread_that_started_it() {
 }
 
 #[test]
+#[cfg(unix)]
 fn writable_source_descriptors_are_refused() {
     struct Writable(std::fs::File);
     impl ByteSource for Writable {
@@ -431,4 +446,52 @@ fn the_hello_runs_under_the_start_deadline_not_the_probe_deadline() {
             _
         ))
     ));
+}
+
+#[cfg(windows)]
+#[test]
+fn requiring_os_confinement_refuses_a_process_isolation_launch() {
+    let spec = WorkerSpec::new(env!("CARGO_BIN_EXE_png-worker").into());
+    assert!(matches!(
+        WorkerProvider::start(spec),
+        Err(lt_format_host::worker::StartError::ConfinementUnavailable)
+    ));
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn an_ungranted_file_operation_is_denied_before_the_hello() {
+    let bytes = fixtures::png(300, 200);
+    let (fixture, source) = file(&bytes);
+    let mut spec = spec(env!("CARGO_BIN_EXE_png-worker"));
+    spec.env.push((
+        "LT_TEST_UNGRANTED_FILE".into(),
+        fixture.path().as_os_str().into(),
+    ));
+    let mut worker = WorkerProvider::start(spec).unwrap();
+    let frame = decode(&mut worker, source, FULL, u64::MAX).unwrap();
+    assert_eq!(hex(frame_hash(&frame)), STORED);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_loose_reader_page_keeps_its_file_handle() {
+    use lt_format_host::book::Book;
+    use lt_format_host::registry::{Executor, Registration, Registry};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("image.png");
+    std::fs::write(&path, fixtures::png(300, 200)).unwrap();
+    let mut spec = spec(env!("CARGO_BIN_EXE_png-worker"));
+    spec.spool_bytes = 0;
+    let mut stills = Registry::default();
+    stills
+        .register(Registration {
+            provider: Box::new(WorkerProvider::start(spec).unwrap()),
+            executor: Executor::Worker,
+            priority: 0,
+        })
+        .unwrap();
+    let mut book = Book::open(&path, &mut Registry::default(), stills).unwrap();
+    assert_eq!(hex(frame_hash(&book.decode(0).unwrap().frame)), STORED);
 }

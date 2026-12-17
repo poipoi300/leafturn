@@ -396,6 +396,11 @@ impl ByteSource for SharedFile {
     fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.0.descriptor()
     }
+
+    #[cfg(windows)]
+    fn handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        self.0.handle()
+    }
 }
 
 /// Starts the PDF worker at `program` and registers it as the document
