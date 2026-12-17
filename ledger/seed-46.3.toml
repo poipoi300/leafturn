@@ -408,7 +408,7 @@ tier = "P0"
 ids = ["cfg.Image.Standard.UseWicInformation"]
 tier = "P3"
 platforms = ["windows"]
-note = "WIC is Windows only; other platforms always use Leafturn's own header sniffer."
+note = "Linux and macOS decline this Windows Imaging Component setting and use Leafturn's own header sniffer."
 
 [[rules]]
 ids = ["cfg.Image.Standard.IsAllFileSupported"]
@@ -434,7 +434,7 @@ prefix = "cfg.Susie."
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-note = "Susie plugins are 32-bit Windows DLLs; other platforms import the value and decline the feature."
+note = "Linux and macOS decline import of these settings because Susie uses the Windows DLL ABI."
 
 [[rules]]
 prefix = "cfg.History."
@@ -911,7 +911,7 @@ owner = "lt-catalog"
 ids = ["archive.SusieArchive"]
 tier = "P3"
 platforms = ["windows"]
-note = "Opens whatever a user's .spi plugins handle, through the out-of-process Windows host only."
+note = "Susie archive support uses a Windows helper. Linux and macOS decline the Windows DLL ABI."
 
 [[rules]]
 prefix = "effect."
@@ -1238,12 +1238,12 @@ owner = "lt-script"
 prefix = "api.SusiePlugin"
 tier = "P3"
 platforms = ["windows"]
-note = "Reflects Windows Susie plugins; other platforms expose empty collections."
+note = "Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 
 [[rules]]
 ids = ["api.nv.SusiePluginCollection"]
 tier = "P3"
-note = "Present on every platform so scripts load; the collections are empty where Susie is unavailable."
+note = "Present on every platform so scripts load. Linux and macOS expose empty collections because Susie uses the Windows DLL ABI."
 
 [[rules]]
 prefix = "api.Debug."
@@ -1255,7 +1255,7 @@ prefix = "susie."
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-note = "Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+note = "Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 
 # --- save files (§2.9) and command line (§2.10) ----------------------------
 

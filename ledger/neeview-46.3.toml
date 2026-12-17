@@ -7173,7 +7173,7 @@ source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "`Config.Image.Standard.UseWicInformation` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. WIC is Windows only; other platforms always use Leafturn's own header sniffer."
+expected = "`Config.Image.Standard.UseWicInformation` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Linux and macOS decline this Windows Imaging Component setting and use Leafturn's own header sniffer."
 tests = []
 
 [rows.defaults]
@@ -7801,7 +7801,7 @@ source = "NeeView/Config/SusieConfig.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "`Config.Susie.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Susie plugins are 32-bit Windows DLLs; other platforms import the value and decline the feature."
+expected = "`Config.Susie.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Linux and macOS decline import of these settings because Susie uses the Windows DLL ABI."
 tests = []
 
 [rows.defaults]
@@ -7819,7 +7819,7 @@ source = "NeeView/Config/SusieConfig.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "`Config.Susie.SusiePluginPath` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default ``. Susie plugins are 32-bit Windows DLLs; other platforms import the value and decline the feature."
+expected = "`Config.Susie.SusiePluginPath` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default ``. Linux and macOS decline import of these settings because Susie uses the Windows DLL ABI."
 tests = []
 
 [rows.defaults]
@@ -7837,7 +7837,7 @@ source = "NeeView/Config/SusieConfig.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "`Config.Susie.IsFirstOrderSusieImage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Susie plugins are 32-bit Windows DLLs; other platforms import the value and decline the feature."
+expected = "`Config.Susie.IsFirstOrderSusieImage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Linux and macOS decline import of these settings because Susie uses the Windows DLL ABI."
 tests = []
 
 [rows.defaults]
@@ -7855,7 +7855,7 @@ source = "NeeView/Config/SusieConfig.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "`Config.Susie.IsFirstOrderSusieArchive` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Susie plugins are 32-bit Windows DLLs; other platforms import the value and decline the feature."
+expected = "`Config.Susie.IsFirstOrderSusieArchive` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Linux and macOS decline import of these settings because Susie uses the Windows DLL ABI."
 tests = []
 
 [rows.defaults]
@@ -19294,7 +19294,7 @@ source = "NeeView/Archiver/ArchiveType.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "`ArchiveType.SusieArchive` is accepted wherever upstream stores it and selects the 46.3 behaviour. Opens whatever a user's .spi plugins handle, through the out-of-process Windows host only."
+expected = "`ArchiveType.SusieArchive` is accepted wherever upstream stores it and selects the 46.3 behaviour. Susie archive support uses a Windows helper. Linux and macOS decline the Windows DLL ABI."
 tests = []
 
 [rows.defaults]
@@ -21803,7 +21803,7 @@ source = "NeeView/Script/CommandHost.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Scripts can read `SusiePluginCollection` on the `nv` host object with the upstream type and semantics. Present on every platform so scripts load; the collections are empty where Susie is unavailable."
+expected = "Scripts can read `SusiePluginCollection` on the `nv` host object with the upstream type and semantics. Present on every platform so scripts load. Linux and macOS expose empty collections because Susie uses the Windows DLL ABI."
 tests = []
 
 [rows.defaults]
@@ -24468,7 +24468,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read `Name` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read `Name` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24487,7 +24487,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read `Path` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read `Path` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24506,7 +24506,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read `ApiVersion` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read `ApiVersion` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24525,7 +24525,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read `PluginVersion` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read `PluginVersion` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24544,7 +24544,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read `PluginType` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read `PluginType` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24563,7 +24563,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read `DetailText` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read `DetailText` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24582,7 +24582,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read `HasConfigDialog` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read `HasConfigDialog` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24601,7 +24601,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read and assign `IsEnabled` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read and assign `IsEnabled` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24620,7 +24620,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read and assign `IsCacheEnabled` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read and assign `IsCacheEnabled` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24639,7 +24639,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read and assign `IsPreExtract` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read and assign `IsPreExtract` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24658,7 +24658,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read and assign `Extensions` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read and assign `Extensions` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24677,7 +24677,7 @@ source = "NeeView/Script/SusiePluginAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can call `ShowConfigDialog` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can call `ShowConfigDialog` on `SusiePluginAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24696,7 +24696,7 @@ source = "NeeView/Script/SusiePluginCollectionAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read `INPlugins` on `SusiePluginCollectionAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read `INPlugins` on `SusiePluginCollectionAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -24715,7 +24715,7 @@ source = "NeeView/Script/SusiePluginCollectionAccessor.cs"
 tier = "P3"
 owner = "lt-script"
 platforms = ["windows"]
-expected = "Scripts can read `AMPlugins` on `SusiePluginCollectionAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins; other platforms expose empty collections."
+expected = "Scripts can read `AMPlugins` on `SusiePluginCollectionAccessor` objects with the upstream type and semantics. Reflects Windows Susie plugins. Linux and macOS decline the Windows DLL ABI and expose empty collections."
 tests = []
 
 [rows.defaults]
@@ -25019,7 +25019,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `Initialize` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `Initialize` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25038,7 +25038,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `GetPlugin` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `GetPlugin` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25057,7 +25057,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `SetPlugin` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `SetPlugin` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25076,7 +25076,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `SetPluginOrder` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `SetPluginOrder` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25095,7 +25095,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `GetImagePlugin` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `GetImagePlugin` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25114,7 +25114,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `GetArchivePlugin` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `GetArchivePlugin` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25133,7 +25133,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `ShowConfigurationDlg` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `ShowConfigurationDlg` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25152,7 +25152,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `GetImage` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `GetImage` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25171,7 +25171,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `GetArchiveEntries` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `GetArchiveEntries` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25190,7 +25190,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `ExtractArchiveEntry` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `ExtractArchiveEntry` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]
@@ -25209,7 +25209,7 @@ source = "NeeView.Susie/NeeView/Susie/IRemoteSusiePlugin.cs"
 tier = "P3"
 owner = "lt-format-host"
 platforms = ["windows"]
-expected = "The Susie host process answers `ExtractArchiveEntryToFolder` for 32-bit era .spi plugins. Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+expected = "The Susie host process answers `ExtractArchiveEntryToFolder` for 32-bit era .spi plugins. Windows uses an opt-in helper. Linux and macOS decline the Windows DLL ABI, and configuration dialogs require a Win32 window handle."
 tests = []
 
 [rows.defaults]

@@ -5780,6 +5780,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lt-wic-worker"
+version = "0.1.0"
+dependencies = [
+ "lt-codec-worker",
+ "lt-format-api",
+ "lt-format-host",
+ "tempfile",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "luau0-src"
 version = "0.24.1+luau748"
 source = "registry+https://github.com/rust-lang/crates.io-index"
