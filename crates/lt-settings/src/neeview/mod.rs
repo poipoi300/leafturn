@@ -368,7 +368,11 @@ pub fn dry_run(
             let stem = name.strip_suffix(SCRIPT_EXTENSION)?;
             let source = commands::decode_script(bytes);
             if legacy_scripts.len() < LISTED_SCRIPTS {
-                legacy_scripts.push(ScriptGuidance::new(format!("Scripts/{name}"), &source));
+                legacy_scripts.push(ScriptGuidance::new(
+                    format!("Scripts/{name}"),
+                    &source,
+                    schema,
+                ));
             } else {
                 legacy_scripts_not_listed += 1;
             }

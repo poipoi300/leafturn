@@ -103,7 +103,6 @@ impl Script {
             .map_err(|error| error.to_string())
     }
 
-    #[cfg(feature = "worker")]
     pub(crate) const fn digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -140,7 +139,8 @@ pub enum Refusal {
     /// The text changed since its review.
     #[error("the script changed since its review")]
     Changed,
-    /// The text changed and now asks for grants its review did not allow.
+    /// The run, or the changed text, needs grants its current review does
+    /// not allow.
     #[error("the script asks for grants its review did not allow")]
     GrantsExpanded,
 }

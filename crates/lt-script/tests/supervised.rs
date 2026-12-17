@@ -549,3 +549,75 @@ fn populating_the_vm_with_arguments_respects_its_heap_limit() {
     );
     assert!(reader.batches.is_empty());
 }
+
+#[test]
+fn step_wise_supervised_runs_recheck_review_and_skip_cancelled_spawns() {
+    let worker = worker();
+    let mut host = ScriptHost::new(Limits {
+        time: TIME,
+        ..Limits::default()
+    });
+    let source = "-- @grant message\nnv.ShowMessage('stepped')";
+    let script = worker
+        .load("Step", source, TIME, &CancelToken::new())
+        .unwrap();
+    host.insert(script);
+    host.approve("Step", BTreeSet::from([Grant::Message]))
+        .unwrap();
+
+    // Normal supervised step on a background thread commits and drains via take_runs.
+    let mut dispatch = host.begin(call("Step"), CancelToken::new());
+    let ready = dispatch.next(&host).unwrap().unwrap();
+    let executed = std::thread::scope(|scope| {
+        scope
+            .spawn(|| ready.run_supervised(Snapshot::default(), &worker))
+            .join()
+            .unwrap()
+    });
+    let commit = dispatch.finish(&host, executed).unwrap().unwrap();
+    assert_eq!(
+        commit.batch.operations,
+        [Operation::Message("stepped".to_owned())]
+    );
+    assert_eq!(
+        dispatch.take_runs()[0].outcome,
+        Outcome::Completed { operations: 1 }
+    );
+    dispatch.raise(&commit.cause, []).unwrap();
+    assert!(dispatch.next(&host).unwrap().is_none());
+
+    // Revoking mid-run refuses the supervised batch on finish.
+    let mut dispatch = host.begin(call("Step"), CancelToken::new());
+    let ready = dispatch.next(&host).unwrap().unwrap();
+    let executed = std::thread::scope(|scope| {
+        scope
+            .spawn(|| ready.run_supervised(Snapshot::default(), &worker))
+            .join()
+            .unwrap()
+    });
+    assert!(host.revoke("Step"));
+    assert!(dispatch.finish(&host, executed).unwrap().is_none());
+    assert_eq!(
+        dispatch.into_runs()[0].outcome,
+        Outcome::Refused(Refusal::Unreviewed)
+    );
+
+    // Raising the token between next and run_supervised skips spawning the worker.
+    host.approve("Step", BTreeSet::from([Grant::Message]))
+        .unwrap();
+    let unavailable = ScriptWorker::new(
+        std::path::Path::new(env!("CARGO_BIN_EXE_lt-script-worker"))
+            .with_extension("unavailable-fixture"),
+    )
+    .unwrap();
+    let cancel = CancelToken::new();
+    let mut dispatch = host.begin(call("Step"), cancel.clone());
+    let ready = dispatch.next(&host).unwrap().unwrap();
+    cancel.cancel();
+    let executed = ready.run_supervised(Snapshot::default(), &unavailable);
+    assert!(dispatch.finish(&host, executed).unwrap().is_none());
+    assert_eq!(
+        dispatch.into_runs()[0].outcome,
+        Outcome::Failed(ScriptError::Cancelled)
+    );
+}

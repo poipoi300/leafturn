@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::runtime::{self, ScriptError};
 use crate::script::{Approval, Refusal, Script, UndeclaredGrant};
-use crate::snapshot::{Batch, Scalar, Snapshot};
+use crate::snapshot::{Batch, Operation, Scalar, Snapshot};
 use crate::{Grant, Trigger};
 
 /// Resource limits for one run.
@@ -26,9 +26,10 @@ pub struct Limits {
     pub operations: usize,
     /// Bytes of text one batch may hold, across setting values and messages.
     pub text: usize,
-    /// Scripts one `dispatch` runs, the first included. Triggers raised
-    /// past it are `Skipped`, so a cascade of scripts that do not re-enter
-    /// themselves still ends within `runs` times `time`.
+    /// Scripts one dispatch runs, the first included, whether it blocks or
+    /// goes a step at a time. Triggers raised past it are `Skipped`, so a
+    /// cascade of scripts that do not re-enter themselves still ends within
+    /// `runs` times `time`.
     pub runs: usize,
 }
 
@@ -145,22 +146,6 @@ struct Entry {
     approval: Option<Approval>,
 }
 
-enum Executor<'a> {
-    InProcess(&'a CancelToken),
-    #[cfg(all(unix, feature = "worker"))]
-    Worker(&'a crate::ScriptWorker, &'a CancelToken),
-}
-
-impl Executor<'_> {
-    fn cancel(&self) -> &CancelToken {
-        match self {
-            Self::InProcess(cancel) => cancel,
-            #[cfg(all(unix, feature = "worker"))]
-            Self::Worker(_, cancel) => cancel,
-        }
-    }
-}
-
 impl Entry {
     fn gate(&self) -> Result<&BTreeSet<Grant>, Refusal> {
         self.approval
@@ -170,17 +155,31 @@ impl Entry {
     }
 }
 
+/// Ids that tie a dispatch to its host and a run to its dispatch, unique
+/// within the process.
+fn fresh_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The scripts a profile has, by stem, and their reviews.
-#[derive(Default)]
 pub struct ScriptHost {
+    id: u64,
     scripts: BTreeMap<String, Entry>,
     limits: Limits,
+}
+
+impl Default for ScriptHost {
+    fn default() -> Self {
+        Self::new(Limits::default())
+    }
 }
 
 impl ScriptHost {
     /// A host without scripts, running each with `limits`.
     pub fn new(limits: Limits) -> Self {
         Self {
+            id: fresh_id(),
             scripts: BTreeMap::new(),
             limits,
         }
@@ -220,6 +219,22 @@ impl ScriptHost {
         self.scripts.get(stem).map(Entry::gate)
     }
 
+    /// Starts a dispatch of `call` that the caller drives a step at a time:
+    /// the host's reviews may change between steps, and the caller takes the
+    /// snapshot, executes each run where it likes and applies each batch.
+    /// `cancel` stops every run of the dispatch.
+    pub fn begin(&self, call: Call, cancel: CancelToken) -> Dispatch {
+        Dispatch {
+            host: self.id,
+            id: fresh_id(),
+            queue: VecDeque::from([(call, Vec::new())]),
+            budget: self.limits.runs,
+            cancel,
+            state: State::Idle,
+            runs: Vec::new(),
+        }
+    }
+
     /// Runs the script `call` names, then each script its commits trigger,
     /// in order. A run whose script already ran earlier in its chain is
     /// suppressed, so no handler re-enters itself through what it caused and
@@ -230,7 +245,9 @@ impl ScriptHost {
         coordinator: &mut impl Coordinator,
         cancel: &CancelToken,
     ) -> Vec<Run> {
-        self.dispatch_with(call, coordinator, Executor::InProcess(cancel))
+        self.drive(call, coordinator, cancel, |ready, snapshot| {
+            ready.run(snapshot)
+        })
     }
 
     /// Runs approved source in a fresh supervised worker for each callback.
@@ -244,104 +261,361 @@ impl ScriptHost {
         cancel: &CancelToken,
         worker: &crate::ScriptWorker,
     ) -> Vec<Run> {
-        self.dispatch_with(call, coordinator, Executor::Worker(worker, cancel))
+        self.drive(call, coordinator, cancel, |ready, snapshot| {
+            ready.run_supervised(snapshot, worker)
+        })
     }
 
-    fn dispatch_with(
+    /// A whole dispatch on this thread, with the coordinator taking each
+    /// snapshot and applying each batch as soon as its run ends.
+    fn drive(
         &self,
         call: Call,
         coordinator: &mut impl Coordinator,
-        executor: Executor<'_>,
+        cancel: &CancelToken,
+        execute: impl Fn(Ready, Snapshot) -> Executed,
     ) -> Vec<Run> {
-        let mut runs = Vec::new();
-        let mut budget = self.limits.runs;
-        let mut queue = VecDeque::from([(call, Vec::new())]);
-        while let Some((call, chain)) = queue.pop_front() {
-            let Some(entry) = self.scripts.get(call.trigger.stem()) else {
-                continue;
-            };
-            let (outcome, raised) =
-                self.attempt(entry, &call, &chain, coordinator, &executor, &mut budget);
-            if !raised.is_empty() {
-                let mut next = chain.clone();
-                next.push(call.trigger.clone());
-                queue.extend(raised.into_iter().map(|raised| (raised, next.clone())));
+        const STEPS: &str = "this host began the dispatch and finishes each run before the next";
+        let mut dispatch = self.begin(call, cancel.clone());
+        while let Some(ready) = dispatch.next(self).expect(STEPS) {
+            let executed = execute(ready, coordinator.snapshot());
+            if let Some(Commit { batch, cause }) = dispatch.finish(self, executed).expect(STEPS) {
+                let raised = coordinator.commit(batch);
+                dispatch.raise(&cause, raised).expect(STEPS);
             }
-            runs.push(Run {
-                trigger: call.trigger,
-                chain,
-                outcome,
-            });
         }
-        runs
+        dispatch.into_runs()
     }
 
-    fn attempt(
+    /// Whether the review a run started under still allows its batch: the
+    /// script's current text is the text that ran, still approved with every
+    /// grant the run had.
+    fn recheck(
         &self,
-        entry: &Entry,
-        call: &Call,
+        stem: &str,
+        digest: [u8; 32],
+        grants: &BTreeSet<Grant>,
+    ) -> Result<(), Refusal> {
+        let entry = self.scripts.get(stem).ok_or(Refusal::Unreviewed)?;
+        let allowed = entry.gate()?;
+        if entry.script.digest() != digest {
+            Err(Refusal::Changed)
+        } else if grants.is_subset(allowed) {
+            Ok(())
+        } else {
+            Err(Refusal::GrantsExpanded)
+        }
+    }
+}
+
+/// Why a dispatch refused a step. Each is a mistake in the caller's loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DispatchError {
+    /// The dispatch began on another host.
+    #[error("the dispatch began on another host")]
+    OtherHost,
+    /// The run or the cause came from another dispatch.
+    #[error("the run or cause belongs to another dispatch")]
+    OtherDispatch,
+    /// A run is still in flight, or its commit has not been applied yet.
+    #[error("a run is in flight or its commit has not been applied; finish it first")]
+    InFlight,
+}
+
+/// One call and the runs its commits trigger, driven by the caller one run
+/// at a time: [`Dispatch::next`] hands out a [`Ready`] run, the caller runs
+/// it against a snapshot, [`Dispatch::finish`] returns the batch to apply,
+/// and [`Dispatch::raise`] queues what applying it raised. Within one
+/// dispatch, [`Dispatch::next`] refuses until the previous run finishes and
+/// any commit it returned has been applied and passed to [`Dispatch::raise`].
+/// Dropping a [`Ready`], [`Executed`] or [`Commit`] without completing its
+/// step leaves the dispatch waiting; drop the dispatch to abandon it. The
+/// checks, the run budget and the record of runs stay with the dispatch, so
+/// they match [`ScriptHost::dispatch`], which is this loop on one thread.
+#[derive(Debug)]
+pub struct Dispatch {
+    host: u64,
+    id: u64,
+    queue: VecDeque<(Call, Vec<Trigger>)>,
+    budget: usize,
+    cancel: CancelToken,
+    state: State,
+    runs: Vec<Run>,
+}
+
+/// Where a dispatch is in its one-run-at-a-time cycle.
+#[derive(Debug)]
+enum State {
+    /// Ready to hand out the next queued run.
+    Idle,
+    /// Waiting for [`Dispatch::finish`] on this run.
+    Running(InFlight),
+    /// Waiting for [`Dispatch::raise`] with this commit's [`Cause`] so the
+    /// next snapshot sees its effects.
+    AwaitingApply(u64),
+}
+
+/// The run a [`Ready`] stands for, as the dispatch handed it out.
+#[derive(Debug)]
+struct InFlight {
+    ticket: u64,
+    trigger: Trigger,
+    chain: Vec<Trigger>,
+    digest: [u8; 32],
+    grants: BTreeSet<Grant>,
+}
+
+impl Dispatch {
+    /// Takes queued triggers in order, records each that ends without
+    /// running (suppressed, refused by the host's current review, skipped
+    /// past the run budget, or cancelled before it starts), and returns the
+    /// first that may run. A trigger that names no script leaves no record.
+    /// `None` means nothing is queued: the dispatch ends unless a later
+    /// commit raises more.
+    pub fn next(&mut self, host: &ScriptHost) -> Result<Option<Ready>, DispatchError> {
+        if host.id != self.host {
+            return Err(DispatchError::OtherHost);
+        }
+        if !matches!(self.state, State::Idle) {
+            return Err(DispatchError::InFlight);
+        }
+        while let Some((call, chain)) = self.queue.pop_front() {
+            let Some(entry) = host.scripts.get(call.trigger.stem()) else {
+                continue;
+            };
+            match self.check(entry, &call.trigger, &chain) {
+                Err(outcome) => self.runs.push(Run {
+                    trigger: call.trigger,
+                    chain,
+                    outcome,
+                }),
+                Ok(grants) => {
+                    let ticket = fresh_id();
+                    self.state = State::Running(InFlight {
+                        ticket,
+                        trigger: call.trigger,
+                        chain,
+                        digest: entry.script.digest(),
+                        grants: grants.clone(),
+                    });
+                    return Ok(Some(Ready {
+                        ticket,
+                        script: entry.script.clone(),
+                        grants: grants.clone(),
+                        args: call.args,
+                        limits: host.limits,
+                        cancel: self.cancel.clone(),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The grants a run gets, or how it ends without running.
+    fn check<'a>(
+        &mut self,
+        entry: &'a Entry,
+        trigger: &Trigger,
         chain: &[Trigger],
-        coordinator: &mut impl Coordinator,
-        executor: &Executor<'_>,
-        budget: &mut usize,
-    ) -> (Outcome, Vec<Call>) {
+    ) -> Result<&'a BTreeSet<Grant>, Outcome> {
         // A script is one handler, whether its event or its own command
         // started it.
-        let stem = call.trigger.stem();
+        let stem = trigger.stem();
         if chain.iter().any(|earlier| earlier.stem() == stem) {
-            return (Outcome::Suppressed, Vec::new());
+            return Err(Outcome::Suppressed);
         }
-        let grants = match entry.gate() {
-            Ok(grants) => grants,
-            Err(refusal) => return (Outcome::Refused(refusal), Vec::new()),
-        };
-        let Some(left) = budget.checked_sub(1) else {
-            return (Outcome::Skipped, Vec::new());
-        };
-        *budget = left;
-        let cancel = executor.cancel();
-        if cancel.is_cancelled() {
-            return (Outcome::Failed(ScriptError::Cancelled), Vec::new());
+        let grants = entry.gate().map_err(Outcome::Refused)?;
+        self.budget = self.budget.checked_sub(1).ok_or(Outcome::Skipped)?;
+        if self.cancel.is_cancelled() {
+            return Err(Outcome::Failed(ScriptError::Cancelled));
         }
-        let snapshot = coordinator.snapshot();
-        let result = match executor {
-            Executor::InProcess(_) => runtime::run(
-                &entry.script,
-                grants,
-                snapshot,
-                &call.args,
-                &self.limits,
-                cancel,
-            ),
-            #[cfg(all(unix, feature = "worker"))]
-            Executor::Worker(worker, _) => worker.run(
-                &entry.script,
-                grants,
-                &snapshot,
-                &call.args,
-                self.limits,
-                cancel,
-            ),
+        Ok(grants)
+    }
+
+    /// Ends the run in flight and records it. A failed run, a raised token
+    /// or a review that no longer allows the text and grants that ran
+    /// commits nothing; otherwise returns the run's batch, unless it is
+    /// empty, for the caller to apply before the next run. When a commit is
+    /// returned, [`Dispatch::next`] refuses until [`Dispatch::raise`] is
+    /// called with its [`Cause`].
+    pub fn finish(
+        &mut self,
+        host: &ScriptHost,
+        executed: Executed,
+    ) -> Result<Option<Commit>, DispatchError> {
+        if host.id != self.host {
+            return Err(DispatchError::OtherHost);
+        }
+        let InFlight {
+            trigger,
+            chain,
+            digest,
+            grants,
+            ..
+        } = match std::mem::replace(&mut self.state, State::Idle) {
+            State::Running(in_flight) if in_flight.ticket == executed.ticket => in_flight,
+            other => {
+                self.state = other;
+                return Err(DispatchError::OtherDispatch);
+            }
         };
         // A cancellation that lands after the last safepoint still keeps the
         // batch from the coordinator.
-        let operations = match result {
-            Ok(_) if cancel.is_cancelled() => Err(ScriptError::Cancelled),
+        let result = match executed.result {
+            Ok(_) if self.cancel.is_cancelled() => Err(ScriptError::Cancelled),
             other => other,
         };
-        match operations {
-            Err(error) => (Outcome::Failed(error), Vec::new()),
-            Ok(operations) if operations.is_empty() => {
-                (Outcome::Completed { operations: 0 }, Vec::new())
-            }
-            Ok(operations) => {
-                let count = operations.len();
-                let raised = coordinator.commit(Batch {
-                    trigger: call.trigger.clone(),
-                    operations,
-                });
-                (Outcome::Completed { operations: count }, raised)
-            }
+        let (outcome, commit) = match result {
+            Err(error) => (Outcome::Failed(error), None),
+            Ok(operations) => match host.recheck(trigger.stem(), digest, &grants) {
+                Err(refusal) => (Outcome::Refused(refusal), None),
+                Ok(()) if operations.is_empty() => (Outcome::Completed { operations: 0 }, None),
+                Ok(()) => {
+                    let mut caused = chain.clone();
+                    caused.push(trigger.clone());
+                    let outcome = Outcome::Completed {
+                        operations: operations.len(),
+                    };
+                    let commit_id = fresh_id();
+                    self.state = State::AwaitingApply(commit_id);
+                    let commit = Commit {
+                        batch: Batch {
+                            trigger: trigger.clone(),
+                            operations,
+                        },
+                        cause: Cause {
+                            dispatch: self.id,
+                            commit: commit_id,
+                            chain: caused,
+                        },
+                    };
+                    (outcome, Some(commit))
+                }
+            },
+        };
+        self.runs.push(Run {
+            trigger,
+            chain,
+            outcome,
+        });
+        Ok(commit)
+    }
+
+    /// Queues the triggers that applying a commit raised, in order, each
+    /// with the chain behind that commit. Calling this with the pending
+    /// commit's [`Cause`] marks the commit applied so [`Dispatch::next`] may
+    /// proceed. Later triggers for the same commit (such as a page change
+    /// once its page has loaded) may be passed with a cloned cause at any
+    /// time, even while another run is in flight.
+    pub fn raise(
+        &mut self,
+        cause: &Cause,
+        calls: impl IntoIterator<Item = Call>,
+    ) -> Result<(), DispatchError> {
+        if cause.dispatch != self.id {
+            return Err(DispatchError::OtherDispatch);
+        }
+        if matches!(self.state, State::AwaitingApply(id) if id == cause.commit) {
+            self.state = State::Idle;
+        }
+        self.queue
+            .extend(calls.into_iter().map(|call| (call, cause.chain.clone())));
+        Ok(())
+    }
+
+    /// Takes the runs recorded so far, in the order they ended, without
+    /// ending the dispatch.
+    pub fn take_runs(&mut self) -> Vec<Run> {
+        std::mem::take(&mut self.runs)
+    }
+
+    /// The remaining recorded runs, in the order they ended.
+    pub fn into_runs(self) -> Vec<Run> {
+        self.runs
+    }
+}
+
+/// An approved run waiting for its snapshot. It owns what the run needs,
+/// so it can execute on another thread while the host stays free.
+#[derive(Debug)]
+pub struct Ready {
+    ticket: u64,
+    script: Script,
+    grants: BTreeSet<Grant>,
+    args: Vec<Scalar>,
+    limits: Limits,
+    cancel: CancelToken,
+}
+
+impl Ready {
+    /// Runs the script in this process against `snapshot`. A raised token
+    /// ends the run before it starts.
+    pub fn run(self, snapshot: Snapshot) -> Executed {
+        self.execute(|ready| {
+            runtime::run(
+                &ready.script,
+                &ready.grants,
+                snapshot,
+                &ready.args,
+                &ready.limits,
+                &ready.cancel,
+            )
+        })
+    }
+
+    /// Runs the script in a fresh supervised worker against `snapshot`. A
+    /// raised token ends the run before the worker starts.
+    #[cfg(all(unix, feature = "worker"))]
+    pub fn run_supervised(self, snapshot: Snapshot, worker: &crate::ScriptWorker) -> Executed {
+        self.execute(|ready| {
+            worker.run(
+                &ready.script,
+                &ready.grants,
+                &snapshot,
+                &ready.args,
+                ready.limits,
+                &ready.cancel,
+            )
+        })
+    }
+
+    fn execute(self, run: impl FnOnce(&Self) -> Result<Vec<Operation>, ScriptError>) -> Executed {
+        let result = if self.cancel.is_cancelled() {
+            Err(ScriptError::Cancelled)
+        } else {
+            run(&self)
+        };
+        Executed {
+            ticket: self.ticket,
+            result,
         }
     }
+}
+
+/// What a [`Ready`] run produced, for [`Dispatch::finish`] to judge. Only a
+/// run makes one.
+#[derive(Debug)]
+pub struct Executed {
+    ticket: u64,
+    result: Result<Vec<Operation>, ScriptError>,
+}
+
+/// A batch to apply, with what caused it.
+#[derive(Debug)]
+pub struct Commit {
+    /// The operations to apply in order, without interleaving other changes.
+    pub batch: Batch,
+    /// What to pass to [`Dispatch::raise`] with the triggers applying the
+    /// batch raises.
+    pub cause: Cause,
+}
+
+/// The chain of triggers behind a commit, so the triggers it raises keep
+/// suppression however late they arrive.
+#[derive(Clone, Debug)]
+pub struct Cause {
+    dispatch: u64,
+    commit: u64,
+    chain: Vec<Trigger>,
 }
