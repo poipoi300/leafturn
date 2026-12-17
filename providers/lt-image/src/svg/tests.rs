@@ -251,7 +251,7 @@ fn intrinsic_sizes_round_up_and_huge_ones_are_bounded() {
 
 /// What one pass of resvg draws, straight.
 fn one_pass(svg: &str, width: u32, height: u32) -> Vec<u8> {
-    let tree = parse(svg, SvgFonts::None).unwrap();
+    let tree = parse(svg, || SvgFonts::None.database()).unwrap();
     let mut whole = Pixmap::new(width, height).unwrap();
     resvg::render(&tree, Transform::identity(), &mut whole.as_mut());
     whole
@@ -305,16 +305,18 @@ fn verdict(svg: &str, target: DecodeTarget) -> Result<u32, ProviderError> {
 /// The nanoseconds rendering `svg` at `target` is priced at, however long,
 /// and the rows of its bands; refused only when its bands cannot fit.
 fn priced(svg: &str, target: DecodeTarget) -> Result<(u64, u32), ProviderError> {
-    let tree = super::deep(|| parse(svg, SvgFonts::None))?;
+    let tree = super::deep(false, || parse(svg, || SvgFonts::None.database()))?;
     let (width, height) = super::intrinsic(&tree);
     let size = match target {
         DecodeTarget::Scaled(edge) => lt_format_api::vector_size(width, height, edge),
         _ => (width, height),
     };
-    let rows = super::deep(|| super::Render::plan(&tree, size).map(|render| render.rows));
+    let rows = super::deep(false, || {
+        super::Render::plan(&tree, size).map(|render| render.rows)
+    });
     if !matches!(rows, Err(ProviderError::LimitExceeded(Limit::Deadline))) {
         let rows = rows?;
-        let nanos = super::deep(|| {
+        let nanos = super::deep(false, || {
             let transform = super::scale(&tree, size);
             let mut plan = super::plan::plan(tree.root(), transform, size.0)?;
             let bands = super::plan::Bands {
@@ -775,7 +777,7 @@ fn entity_and_reference_bombs_stop_before_they_grow() {
         "<g/>".repeat(1 << 20)
     );
     assert_eq!(
-        parse(&dense, SvgFonts::None).map(drop),
+        parse(&dense, || SvgFonts::None.database()).map(drop),
         Err(ProviderError::LimitExceeded(Limit::Memory))
     );
 }

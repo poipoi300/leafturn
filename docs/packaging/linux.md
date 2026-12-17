@@ -88,6 +88,7 @@ The tarball's top directory `leafturn-<version>-x86_64-linux/` is an install pre
 ```text
 bin/lt-app                                           0755
 bin/lt-archive-worker                                0755  (beside lt-app for RAR/CBR, 7z/CB7, TAR/CBT, and LHA/LZH)
+bin/lt-svg-worker                                    0755  (beside lt-app for SVG)
 share/applications/io.github.poipoi300.Leafturn.desktop
 share/metainfo/io.github.poipoi300.Leafturn.metainfo.xml
 share/icons/hicolor/scalable/apps/io.github.poipoi300.Leafturn.svg
@@ -95,7 +96,8 @@ share/licenses/io.github.poipoi300.Leafturn/{NOTICE,LICENSE-MIT,LICENSE-APACHE,T
 ```
 
 `THIRD-PARTY-NOTICES.txt` is generated from `cargo metadata` for the Linux target. It lists every
-crate linked into `lt-app` and `lt-archive-worker` (normal dependencies, excluding workspace crates and
+crate from the `lt-app` package (which also builds `lt-svg-worker`) and `lt-archive-worker`
+(normal dependencies, excluding workspace crates and
 procedural macros) with its licence expression, followed by each licence text the crates ship,
 printed once. The measured build lists 645 crates and the file is about 1 MB. It covers Rust crates
 only. System libraries are linked dynamically and not shipped.
@@ -131,6 +133,10 @@ symbols such as `cosh`. `lt-archive-worker` needs `GLIBC_2.34`.
 `libvulkan.so.1`, `libwayland-client.so.0` and `libEGL.so.1` at run time. `lt-archive-worker` links
 `libarchive.so.13`. A release tarball with a useful floor must therefore be built on the oldest
 distribution it promises to support. That build host is not chosen yet (see below).
+
+The tarball and Flatpak render SVG through `lt-svg-worker` beside `lt-app`.
+SVG rendering requires a kernel that permits the worker's Landlock and
+seccomp setup.
 
 ### Signing identity
 

@@ -12,7 +12,7 @@ mod vp8l;
 pub use animated::AnimatedProvider;
 #[cfg(feature = "fixtures")]
 pub use animated::fixtures;
-pub use svg::{MAX_SVG_BYTES, SvgFonts, SvgProvider};
+pub use svg::{MAX_SVG_BYTES, MAX_SVG_FRAME_BYTES, MAX_SVG_TRANSFER_BYTES, SvgFonts, SvgProvider};
 
 use std::io::{Read, Seek, SeekFrom};
 

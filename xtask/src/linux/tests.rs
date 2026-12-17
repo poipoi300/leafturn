@@ -55,7 +55,7 @@ fn problems(root: &Path) -> Vec<String> {
 fn programs(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    for program in release::SHIPPED {
+    for program in ["lt-app", "lt-archive-worker", "lt-svg-worker"] {
         fs::write(bin.join(program), format!("#!/bin/sh\necho {program}\n")).unwrap();
     }
     bin
@@ -108,7 +108,11 @@ fn linux_release_inventory_matches_signed_reader_artifacts() {
     assert!(!permissions.iter().any(|p| p.starts_with("--filesystem")));
     assert!(!permissions.contains(&"--share=network"));
 
-    let notices = notices::render(&notices::metadata(&root).unwrap(), &release::SHIPPED).unwrap();
+    let notices = notices::render(
+        &notices::metadata(&root).unwrap(),
+        &release::NOTICE_PACKAGES,
+    )
+    .unwrap();
     let version = &package_info.version;
     // Every lane checks the tarball, checksums, status parsing and install
     // with the digest stand-in; Linux also signs and verifies with GnuPG.
@@ -198,6 +202,11 @@ fn signed_release_smoke(
         report
             .members
             .contains(&(format!("{top}/bin/lt-app"), 0o755))
+    );
+    assert!(
+        report
+            .members
+            .contains(&(format!("{top}/bin/lt-svg-worker"), 0o755))
     );
     for file in &inventory.tarball.files {
         let installed = prefix.join(&file.path);
@@ -669,11 +678,21 @@ fn tampered_releases_are_refused() {
     };
 
     let mut altered = good.clone();
-    altered[0].1 = 0o700;
-    altered[2].2 = b"[Desktop Entry]\n".to_vec();
-    altered[1].2.clear();
-    let last = altered.len() - 1;
-    altered[last].2 = b"not notices".to_vec();
+    // Pick each file by name: the inventory grows as helpers are added.
+    let at = |files: &[(String, u32, Vec<u8>)], suffix: &str| {
+        files
+            .iter()
+            .position(|(path, _, _)| path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("the release has no {suffix}"))
+    };
+    let app = at(&altered, "bin/lt-app");
+    altered[app].1 = 0o700;
+    let desktop = at(&altered, ".desktop");
+    altered[desktop].2 = b"[Desktop Entry]\n".to_vec();
+    let archive = at(&altered, "bin/lt-archive-worker");
+    altered[archive].2.clear();
+    let notices = at(&altered, "THIRD-PARTY-NOTICES.txt");
+    altered[notices].2 = b"not notices".to_vec();
     altered.push(("bin/stray".to_owned(), 0o755, b"x".to_vec()));
     altered.retain(|(path, _, _)| !path.ends_with("LICENSE-MIT"));
     let out = release(altered, false);

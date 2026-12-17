@@ -42,6 +42,11 @@ from = "build:lt-archive-worker"
 mode = 0o755
 
 [[tarball.files]]
+path = "bin/lt-svg-worker"
+from = "build:lt-svg-worker"
+mode = 0o755
+
+[[tarball.files]]
 path = "share/applications/io.github.poipoi300.Leafturn.desktop"
 from = "packaging/linux/io.github.poipoi300.Leafturn.desktop"
 mode = 0o644

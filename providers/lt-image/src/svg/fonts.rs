@@ -26,11 +26,11 @@
 //! up once in an index of the faces' family names instead, and reports how
 //! many names the query compares and how many each span keeps.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use resvg::tiny_skia::{Path, PathBuilder};
-use resvg::usvg::fontdb::{Database, Family, ID};
+use resvg::usvg::fontdb::{Database, Family, ID, Source};
 use svgtypes::FontFamily;
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
@@ -57,6 +57,109 @@ pub(super) fn system() -> Database {
         database.remove_face(id);
     }
     database
+}
+
+/// Keep font bytes available across confinement without reopening any files.
+pub(super) fn snapshot(system: &Database) -> Database {
+    snapshot_with_budget(system, 256 << 20)
+}
+
+fn snapshot_with_budget(system: &Database, mut remaining: usize) -> Database {
+    let mut database = Database::new();
+    database.set_serif_family(system.family_name(&Family::Serif));
+    database.set_sans_serif_family(system.family_name(&Family::SansSerif));
+    database.set_cursive_family(system.family_name(&Family::Cursive));
+    database.set_fantasy_family(system.family_name(&Family::Fantasy));
+    database.set_monospace_family(system.family_name(&Family::Monospace));
+
+    let generic = [
+        Family::Serif,
+        Family::SansSerif,
+        Family::Cursive,
+        Family::Fantasy,
+        Family::Monospace,
+    ]
+    .map(|family| system.family_name(&family).to_owned());
+    let mut ordered = BTreeMap::new();
+    for face in system.faces() {
+        if let Some(path) = font_path(&face.source) {
+            let is_generic = face.families.iter().any(|(name, _)| generic.contains(name));
+            ordered.insert((!is_generic, path), face.id);
+        }
+    }
+
+    // Retain generic-family files first, then choose by path when the font
+    // collection is larger than the worker's independent font budget.
+    let mut files = HashMap::new();
+    for ((_, path), id) in ordered {
+        files.entry(path).or_insert_with(|| {
+            system.with_face_data(id, |bytes, _| {
+                if bytes.len() > remaining {
+                    return None;
+                }
+                remaining -= bytes.len();
+                Some(Arc::new(bytes.to_vec()))
+            })?
+        });
+    }
+
+    // Preserve the original fallback order among the retained faces.
+    for face in system.faces() {
+        if let Some(bytes) = font_path(&face.source)
+            .and_then(|path| files.get(path))
+            .and_then(Option::as_ref)
+            && !pictures(bytes, face.index)
+        {
+            let mut face = face.clone();
+            face.source = Source::Binary(bytes.clone());
+            database.push_face_info(face);
+        }
+    }
+    database
+}
+
+fn font_path(source: &Source) -> Option<&std::path::Path> {
+    match source {
+        Source::File(path) | Source::SharedFile(path, _) => Some(path),
+        Source::Binary(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_selects_generic_then_path_order_and_preserves_fallback_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = include_bytes!("../../../../fixtures/svg/worker-glyph.ttf");
+        let mut fonts = Database::new();
+        fonts.set_serif_family("Preferred");
+        for (name, file) in [
+            ("Fallback B", "b.ttf"),
+            ("Fallback A", "a.ttf"),
+            ("Preferred", "z.ttf"),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, bytes).unwrap();
+            fonts.load_font_file(path).unwrap();
+            let mut face = fonts.faces().last().unwrap().clone();
+            fonts.remove_face(face.id);
+            face.families[0].0 = name.to_owned();
+            fonts.push_face_info(face);
+        }
+        let retained = snapshot_with_budget(&fonts, bytes.len() * 2);
+        let names: Vec<_> = retained
+            .faces()
+            .map(|face| face.families[0].0.as_str())
+            .collect();
+        assert_eq!(names, ["Fallback A", "Preferred"]);
+        assert!(
+            retained
+                .faces()
+                .all(|face| matches!(face.source, Source::Binary(_)))
+        );
+    }
 }
 
 /// Whether a face draws color glyphs, or does not parse at all.

@@ -48,3 +48,6 @@ rusqlite = { version = "0.43", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = "0.14"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lt-codec-worker = { path = "../../workers/lt-codec-worker", version = "0.1.0" }
