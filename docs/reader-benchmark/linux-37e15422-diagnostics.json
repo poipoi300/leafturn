@@ -1,0 +1,74 @@
+[
+  {
+    "trial": "1-low",
+    "arguments": "--low-memory",
+    "proc": {"process": true, "peak_charged_mib": 155.954, "charged_cap_mib": 156.0, "peak_tracked_mib": 14.0, "tracked_cap_mib": 96.0},
+    "draw": {"n": 187, "p50": 0.882, "p95": 2.452, "p99": 3.65, "max": 4.519},
+    "present": {"n": 187, "p50": 0.494, "p95": 1.576, "p99": 2.137, "max": 2.346},
+    "full_ms": [115.108, 117.728, 134.145, 189.483, 131.823, 128.219, 120.956, 191.904, 115.851, 130.751, 119.678, 187.876, 205.294, 117.767, 181.007, 136.594, 116.669, 116.894, 181.98, 136.229, 119.792],
+    "ready": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+  },
+  {
+    "trial": "2-d42",
+    "arguments": "--prefetch-mib 42",
+    "proc": {"process": true, "peak_charged_mib": 290.496, "charged_cap_mib": 416.0, "peak_tracked_mib": 14.0, "tracked_cap_mib": 256.0},
+    "draw": {"n": 179, "p50": 0.926, "p95": 3.581, "p99": 7.321, "max": 8.331},
+    "present": {"n": 179, "p50": 0.595, "p95": 2.257, "p99": 4.894, "max": 5.011},
+    "full_ms": [149.224, 186.424, 148.008, 152.969, 156.834, 142.658, 157.177, 127.195, 152.298, 136.617, 202.357, 148.516, 220.36, 133.12, 147.431, 138.346, 130.814, 121.673, 138.787, 120.072, 133.454],
+    "ready": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+  },
+  {
+    "trial": "3-l112",
+    "arguments": "--low-memory --prefetch-mib 112",
+    "proc": {"process": true, "peak_charged_mib": 155.954, "charged_cap_mib": 156.0, "peak_tracked_mib": 14.0, "tracked_cap_mib": 96.0},
+    "draw": {"n": 190, "p50": 0.873, "p95": 2.532, "p99": 3.151, "max": 3.659},
+    "present": {"n": 190, "p50": 0.476, "p95": 1.466, "p99": 1.803, "max": 2.312},
+    "full_ms": [119.39, 116.975, 115.703, 185.349, 131.623, 128.981, 131.106, 183.863, 115.788, 135.975, 131.172, 179.535, 184.363, 116.953, 202.944, 135.189, 138.056, 137.139, 189.75, 143.099, 128.383],
+    "ready": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+  },
+  {
+    "trial": "4-d96",
+    "arguments": "--decode-cache-mib 96",
+    "proc": {"process": true, "peak_charged_mib": 163.341, "charged_cap_mib": 288.0, "peak_tracked_mib": 14.0, "tracked_cap_mib": 256.0},
+    "draw": {"n": 176, "p50": 1.098, "p95": 4.035, "p99": 5.872, "max": 6.878},
+    "present": {"n": 176, "p50": 0.702, "p95": 2.093, "p99": 3.885, "max": 4.811},
+    "full_ms": [134.966, 141.357, 192.714, 136.403, 119.461, 129.026, 121.001, 136.605, 131.828, 176.198, 182.138, 140.426, 156.922, 136.331, 122.548, 132.742, 171.42, 138.266, 175.835, 149.381, 183.598],
+    "ready": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+  },
+  {
+    "trial": "5-l224",
+    "arguments": "--low-memory --decode-cache-mib 224",
+    "proc": {"process": true, "peak_charged_mib": 282.623, "charged_cap_mib": 284.0, "peak_tracked_mib": 14.0, "tracked_cap_mib": 96.0},
+    "draw": {"n": 198, "p50": 1.131, "p95": 3.604, "p99": 8.076, "max": 8.985},
+    "present": {"n": 198, "p50": 0.757, "p95": 2.981, "p99": 5.656, "max": 6.182},
+    "full_ms": [174.788, 167.556, 206.626, 229.796, 151.484, 170.392, 164.074, 210.874, 153.938, 211.657, 174.606, 363.621, 257.901, 171.779, 323.22, 198.603, 206.117, 163.548, 208.062, 143.5, 152.056],
+    "ready": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+  },
+  {
+    "trial": "6-d0",
+    "arguments": "--prefetch-mib 0",
+    "proc": {"process": true, "peak_charged_mib": 293.356, "charged_cap_mib": 416.0, "peak_tracked_mib": 14.0, "tracked_cap_mib": 256.0},
+    "draw": {"n": 182, "p50": 1.213, "p95": 3.566, "p99": 6.317, "max": 8.355},
+    "present": {"n": 182, "p50": 0.743, "p95": 2.629, "p99": 5.709, "max": 6.72},
+    "full_ms": [137.884, 170.506, 157.778, 184.601, 168.111, 199.395, 175.811, 143.95, 170.898, 189.7, 165.003, 289.989, 129.856, 141.549, 138.698, 183.156, 141.702, 190.091, 164.126, 150.768, 127.836],
+    "ready": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+  },
+  {
+    "trial": "7-l224p112",
+    "arguments": "--low-memory --decode-cache-mib 224 --prefetch-mib 112",
+    "proc": {"process": true, "peak_charged_mib": 257.926, "charged_cap_mib": 284.0, "peak_tracked_mib": 14.0, "tracked_cap_mib": 96.0},
+    "draw": {"n": 76, "p50": 1.06, "p95": 3.879, "p99": 6.947, "max": 6.947},
+    "present": {"n": 76, "p50": 0.709, "p95": 2.347, "p99": 3.278, "max": 3.278},
+    "full_ms": [19.436, 19.827, 19.907, 23.344, 20.195, 19.718, 19.517, 20.216, 19.75, 20.236, 20.317, 22.698, 20.418, 21.031, 20.39, 23.743, 20.303, 20.067, 19.999, 20.523, 19.427],
+    "ready": [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true]
+  },
+  {
+    "trial": "8-default",
+    "arguments": "",
+    "proc": {"process": true, "peak_charged_mib": 257.926, "charged_cap_mib": 416.0, "peak_tracked_mib": 14.0, "tracked_cap_mib": 256.0},
+    "draw": {"n": 78, "p50": 1.157, "p95": 5.767, "p99": 11.575, "max": 11.575},
+    "present": {"n": 78, "p50": 0.902, "p95": 3.283, "p99": 7.081, "max": 7.081},
+    "full_ms": [19.805, 19.454, 20.948, 19.899, 20.369, 19.746, 19.603, 19.28, 19.265, 20.323, 22.686, 39.535, 20.388, 19.415, 27.748, 20.516, 37.364, 22.599, 19.533, 21.965, 19.986],
+    "ready": [true, true, true, true, true, true, true, true, true, true, true, false, true, true, false, true, false, true, true, true, true]
+  }
+]
