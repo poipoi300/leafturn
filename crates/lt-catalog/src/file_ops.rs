@@ -1133,6 +1133,30 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Publishes a staged directory without replacing an existing destination.
+/// Filesystems without an exclusive rename primitive return an error.
+pub fn publish_directory(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        rename_no_replace(from, to)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    )))]
+    {
+        let _ = (from, to);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// Renames `from` to `to`, failing with [`io::ErrorKind::AlreadyExists`]
 /// rather than replacing anything at `to`.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]

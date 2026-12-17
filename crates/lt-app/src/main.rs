@@ -58,6 +58,7 @@ mod archive;
 mod book_open;
 mod bookmark;
 mod import;
+mod library_cli;
 mod pdf;
 #[cfg(test)]
 mod reader_benchmark_tests;
@@ -273,6 +274,7 @@ fn arguments() -> clap::Command {
                 .help("Start with the high-contrast, motion-free theme"),
         )
         .subcommand(import::command())
+        .subcommand(library_cli::command())
 }
 
 fn parse_code_page(label: &str) -> Result<&'static Encoding, String> {
@@ -517,6 +519,15 @@ fn main() -> ExitCode {
     let args = arguments().get_matches();
     if let Some(("import", sub)) = args.subcommand() {
         return import::run(sub);
+    }
+    if let Some(("library", sub)) = args.subcommand() {
+        if args.ids().any(|id| {
+            args.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
+        }) {
+            eprintln!("Put library options after `lt-app library`.");
+            return ExitCode::from(2);
+        }
+        return library_cli::run(sub);
     }
     let profile = match selected_profile(&args) {
         Ok(profile) => profile,

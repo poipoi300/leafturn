@@ -270,7 +270,8 @@ pub enum StoreError {
     },
 }
 
-/// Owns the catalog's write connection. Hand it to the library coordinator.
+/// A connection to the library database. Hand a writable connection to the
+/// library coordinator.
 pub struct Catalog {
     pub(crate) connection: Connection,
 }
@@ -280,6 +281,13 @@ impl Catalog {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             connection: schema::open(path)?,
+        })
+    }
+
+    /// Opens a current library without creating it or applying migrations.
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        Ok(Self {
+            connection: schema::open_read_only(path)?,
         })
     }
 

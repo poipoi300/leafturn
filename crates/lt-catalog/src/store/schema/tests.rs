@@ -31,6 +31,41 @@ fn the_schema_version_counts_the_migrations() {
 }
 
 #[test]
+fn read_only_requires_an_existing_current_leafturn_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite");
+    assert!(Catalog::open_read_only(&path).is_err());
+    assert!(!path.exists());
+
+    drop(library_at(&path, 1));
+    assert!(matches!(
+        Catalog::open_read_only(&path),
+        Err(StoreError::SchemaVersion(1))
+    ));
+    assert_eq!(version(&Connection::open(&path).unwrap()), 1);
+    assert!(!directory.path().join("library.sqlite.v1.previous").exists());
+
+    drop(Catalog::open(&path).unwrap());
+    let mut readonly = Catalog::open_read_only(&path).unwrap();
+    assert!(readonly.bookmarks().unwrap().is_empty());
+    assert!(
+        readonly
+            .write(|writer| writer.add_bookmark_folder(None, "No", None))
+            .is_err()
+    );
+
+    let foreign = directory.path().join("foreign.sqlite");
+    Connection::open(&foreign)
+        .unwrap()
+        .execute("CREATE TABLE other (id INTEGER)", [])
+        .unwrap();
+    assert!(matches!(
+        Catalog::open_read_only(&foreign),
+        Err(StoreError::ForeignDatabase)
+    ));
+}
+
+#[test]
 fn migration_versions_and_backup_remain_consistent_after_rollback() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("library.sqlite");

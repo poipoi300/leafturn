@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use lt_i18n::Language;
 use lt_theme::{BackgroundMode, CanvasColors, Density, OptIn, ThemeType};
 
-pub use schema::{DecodeError, EncodeError, SettingIssue};
+pub use schema::{DecodeError, EncodeError, SCHEMA_VERSION, SettingIssue};
 pub use store::{LoadError, LoadOutcome, SaveError, SettingsFile, UnreadableSettings};
 
 /// The persisted reader configuration.

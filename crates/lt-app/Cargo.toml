@@ -16,6 +16,7 @@ lt-catalog = { path = "../lt-catalog", version = "0.1.0" }
 lt-command = { path = "../lt-command", version = "0.1.0" }
 lt-core.workspace = true
 lt-input = { path = "../lt-input", version = "0.1.0" }
+lt-layout = { path = "../lt-layout", version = "0.1.0" }
 gpui-kit.workspace = true
 lt-ui.workspace = true
 lt-sched = { path = "../lt-sched", version = "0.1.0" }
@@ -28,6 +29,8 @@ lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
 lt-provider-zip.workspace = true
 lt-raster.workspace = true
 lt-settings = { path = "../lt-settings", version = "0.1.0" }
+lt-source.workspace = true
+tempfile = "3.27.0"
 
 [dev-dependencies]
 # blocking 1.7.0 keeps idle pool threads alive, each waking every 500 ms
@@ -39,10 +42,9 @@ blocking = "~1.6.2"
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 image = { workspace = true, features = ["jpeg", "png"] }
-tempfile = "3.27.0"
-lt-source.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 pollster.workspace = true
+rusqlite = { version = "0.43", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = "0.14"

@@ -21,7 +21,9 @@ impl BookmarkNodeId {
         self.0
     }
 
-    pub(crate) const fn new(id: i64) -> Self {
+    /// Reconstructs an ID previously returned by the catalog.
+    #[must_use]
+    pub const fn new(id: i64) -> Self {
         Self(id)
     }
 }

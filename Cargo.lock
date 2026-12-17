@@ -5235,6 +5235,7 @@ dependencies = [
  "lt-i18n",
  "lt-image",
  "lt-input",
+ "lt-layout",
  "lt-platform",
  "lt-png",
  "lt-provider-zip",
@@ -5244,6 +5245,7 @@ dependencies = [
  "lt-source",
  "lt-ui",
  "pollster 0.4.0",
+ "rusqlite",
  "tempfile",
  "x11rb 0.14.0",
 ]
