@@ -1092,6 +1092,7 @@ fn a_settings_file_neeview_cannot_load_stages_and_resets_nothing() {
     for faulty in [
         r#"{ "Format": "NeeView/46.3.0", "Config": 7 }"#,
         r#"{ "Format": "NeeView/46.3.0", "Commands": [] }"#,
+        r#"{ "Format": "NeeView/46.3.0", "Commands": { "Gone": { "IsShowMessage": "yes" } } }"#,
         r#"{ "Format": "NeeView/46.3.0", "Config": {}, "DragActions": { "Move": 7 } }"#,
         r#"{ "Format": "NeeView/46.3.0", "Config": {}, "DragActions": { "Move": { "Parameter": 7 } } }"#,
         // NeeView reads every entry before it looks a name up.
@@ -1138,6 +1139,272 @@ fn a_settings_file_neeview_cannot_load_stages_and_resets_nothing() {
             "{faulty}"
         );
     }
+}
+
+#[test]
+fn command_memento_faults_reject_the_settings_file_before_restore() {
+    // Synthetic inputs derived from CommandElementMemento and
+    // JsonCommandParameterConverter at the pinned NeeView 46.3 revision.
+    for (memento, suffix) in [
+        ("7", ""),
+        (r#"{"ShortCutKey": false}"#, ".ShortCutKey"),
+        (r#"{"TouchGesture": []}"#, ".TouchGesture"),
+        (r#"{"MouseGesture": 1}"#, ".MouseGesture"),
+        (r#"{"IsShowMessage": "yes"}"#, ".IsShowMessage"),
+        (r#"{"Parameter": 7}"#, ".Parameter"),
+        (r#"{"Parameter": {}}"#, ".Parameter"),
+        (r#"{"Parameter": {"$type": null}}"#, ".Parameter"),
+        (r#"{"Parameter": {"$type": "Foreign"}}"#, ".Parameter"),
+        (
+            r#"{"Parameter": {"IsReverse": true, "$type": "Reversible"}}"#,
+            ".Parameter",
+        ),
+        (
+            r#"{"Parameter": {"$type": "Reversible", "IsReverse": null}}"#,
+            ".Parameter.IsReverse",
+        ),
+        (
+            r#"{"Parameter": {"$type": "MoveSizePage", "Size": 2147483648}}"#,
+            ".Parameter.Size",
+        ),
+        (r#"{"Parameter": {"Type": 7, "Value": {}}}"#, ".Parameter"),
+        (
+            r#"{"Parameter": {"Type": "Foreign", "Value": []}}"#,
+            ".Parameter",
+        ),
+        (
+            r#"{"Parameter": {"Type": null, "Value": {}, "Extra": 1}}"#,
+            ".Parameter",
+        ),
+        (
+            r#"{"Parameter": {"Type": "ExportImageAsCommandParameter", "Value": {"QualityLevel": "bad"}}}"#,
+            ".Parameter.Value.QualityLevel",
+        ),
+        (
+            r#"{"Parameter": {"Type": "MovePlaylsitItemInBookCommandParameter", "Value": {"IsLoop": 7}}}"#,
+            ".Parameter.Value.IsLoop",
+        ),
+    ] {
+        let document = format!(
+            r#"{{ "Format": "NeeView/46.3.0", "Config": {{ "History": {{ "LimitSize": 100 }} }},
+                "Commands": {{ "NextPage": {{ "ShortCutKey": "A" }}, "Foreign": {memento} }} }}"#
+        );
+        let profile = Profile::from_files([
+            ("UserSetting.json".to_owned(), document.into_bytes()),
+            (
+                "History.json".to_owned(),
+                br#"{ "Format": "NeeView.History/46.3.0", "Items": [{ "Path": "D:\\Book.zip" }] }"#
+                    .to_vec(),
+            ),
+        ]);
+        let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+        assert_eq!(plan.whole, Whole::default(), "{memento}");
+        assert!(plan.settings.values.is_empty(), "{memento}");
+        assert!(plan.keymap.commands.is_empty(), "{memento}");
+        assert_eq!(plan.report.counts["history entries"], 1);
+        assert_eq!(plan.report.unmapped.len(), 1, "{memento}");
+        let fault = &plan.report.unmapped[0];
+        assert_eq!(fault.at, format!("Commands.Foreign{suffix}"));
+        assert!(matches!(fault.why, Why::WrongType { .. }), "{fault:?}");
+    }
+}
+
+#[test]
+fn a_command_rename_cannot_hide_a_malformed_legacy_memento() {
+    let document = r#"{ "Format": "NeeView/45.3.0", "Config": { "History": { "LimitSize": 100 } },
+        "Commands": { "AutoScrollOn": { "ShortCutKey": 17 }, "ToggleAutoScroll": { "ShortCutKey": "A" } } }"#;
+    let profile =
+        Profile::from_files([("UserSetting.json".to_owned(), document.as_bytes().to_vec())]);
+    let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+    assert_eq!(plan.whole, Whole::default());
+    assert!(plan.settings.values.is_empty());
+    assert!(plan.keymap.commands.is_empty());
+    assert_eq!(plan.report.unmapped.len(), 1);
+    assert_eq!(
+        plan.report.unmapped[0].at,
+        "Commands.AutoScrollOn.ShortCutKey"
+    );
+    assert!(matches!(plan.report.unmapped[0].why, Why::WrongType { .. }));
+}
+
+#[test]
+fn export_migration_uses_the_values_the_converter_reads() {
+    for (parameter, quality, folder) in [
+        (
+            r#"{"$type": "ExportImageAs", "QualityLevel": "ignored", "Extra": 7}"#,
+            0,
+            "",
+        ),
+        (r#"{"$type": "ExportImageAs", "QualityLevel": 95}"#, 0, ""),
+        (
+            r#"{"Type": "ExportImageAsCommandParameter", "Value": {"QualityLevel": 90, "ExportFolder": "D:\\out"}}"#,
+            90,
+            r"D:\out",
+        ),
+    ] {
+        let document = format!(
+            r#"{{ "Format": "NeeView/45.3.0", "Commands": {{
+                "NextPage": {{ "ShortCutKey": "A" }}, "ExportImageAs": {{ "Parameter": {parameter} }}
+            }} }}"#
+        );
+        let profile = Profile::from_files([("UserSetting.json".to_owned(), document.into_bytes())]);
+        let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+        assert!(plan.whole.settings && plan.whole.commands, "{parameter}");
+        assert_eq!(plan.keymap.commands["NextPage"].binding.shortcut, "A");
+        assert_eq!(
+            plan.settings.values["Book.ExportImageParameter.QualityLevel"],
+            quality
+        );
+        assert_eq!(
+            plan.settings.values["Book.ExportImageParameter.ExportFolder"],
+            folder,
+        );
+    }
+}
+
+#[test]
+fn migration_treats_unknown_legacy_parameters_as_unset() {
+    for class in [r#""Foreign""#, "null"] {
+        let document = format!(
+            r#"{{ "Format": "NeeView/40.4.0", "Commands": {{
+            "TogglePageMode": {{ "ShortCutKey": "T", "Parameter": {{ "Type": {class}, "Value": {{}} }} }}
+        }} }}"#
+        );
+        let plan = import(&[("UserSetting.json", &document)]);
+        assert!(plan.whole.commands);
+        let parameter = plan.keymap.commands["TogglePageMode"]
+            .binding
+            .parameter
+            .as_ref()
+            .unwrap();
+        assert_eq!(parameter["IsLoop"], false, "{class}");
+    }
+}
+
+#[test]
+fn export_migration_cannot_hide_a_malformed_destination() {
+    for quality in [r#""bad""#, "2147483648"] {
+        let document = format!(
+            r#"{{ "Format": "NeeView/45.3.0",
+            "Config": {{ "Book": {{ "ExportImageParameter": {{ "QualityLevel": {quality} }} }} }},
+            "Commands": {{ "ExportImageAs": {{ "Parameter": {{ "$type": "ExportImageAs" }} }} }} }}"#
+        );
+        let profile = Profile::from_files([("UserSetting.json".to_owned(), document.into_bytes())]);
+        let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+        assert_eq!(plan.whole, Whole::default(), "{quality}");
+        assert!(plan.report.unmapped.iter().any(|item| {
+            item.at == "Config.Book.ExportImageParameter.QualityLevel"
+                && matches!(item.why, Why::WrongType { .. })
+        }));
+    }
+}
+
+#[test]
+fn an_invalid_parameter_keeps_diagnostics_for_unknown_members() {
+    let plan = import(&[(
+        "UserSetting.json",
+        r#"{ "Format": "NeeView/46.3.0", "Commands": {
+            "PrevPage": { "Parameter": { "$type": "Reversible", "IsReverse": 7, "Extra": 7 } }
+        } }"#,
+    )]);
+    assert_eq!(plan.whole, Whole::default());
+    let unmapped: Vec<_> = plan
+        .report
+        .unmapped
+        .iter()
+        .map(|item| (item.at.as_str(), &item.why))
+        .collect();
+    assert_eq!(
+        unmapped,
+        [
+            (
+                "Commands.PrevPage.Parameter.IsReverse",
+                &Why::WrongType {
+                    expected: "a boolean"
+                }
+            ),
+            ("Commands.PrevPage.Parameter.Extra", &Why::UnknownKey),
+        ]
+    );
+}
+
+#[test]
+fn a_command_memento_fault_keeps_independent_settings_diagnostics() {
+    let plan = import(&[(
+        "UserSetting.json",
+        r#"{ "Format": "NeeView/46.3.0", "Config": 7,
+            "Commands": { "NextPage": { "ShortCutKey": false, "Extra": 7 }, "Unknown": {} } }"#,
+    )]);
+    assert_eq!(plan.whole, Whole::default());
+    assert_eq!(plan.report.unmapped.len(), 4);
+    let unmapped: BTreeMap<_, _> = plan
+        .report
+        .unmapped
+        .iter()
+        .map(|item| (item.at.as_str(), &item.why))
+        .collect();
+    assert_eq!(unmapped.len(), 4);
+    assert_eq!(
+        unmapped["Config"],
+        &Why::WrongType {
+            expected: "an object"
+        }
+    );
+    assert_eq!(
+        unmapped["Commands.NextPage.ShortCutKey"],
+        &Why::WrongType {
+            expected: "a string"
+        }
+    );
+    assert_eq!(unmapped["Commands.Unknown"], &Why::UnknownCommand);
+    assert_eq!(unmapped["Commands.NextPage.Extra"], &Why::UnknownKey);
+}
+
+#[test]
+fn valid_unknown_command_mementos_leave_the_rest_of_the_file_importable() {
+    let document = r#"{ "Format": "NeeView/46.3.0", "Config": { "History": { "LimitSize": 100 } },
+        "Commands": {
+            "NextPage": { "ShortCutKey": "A" },
+            "Foreign": { "IsShowMessage": null, "Parameter": null, "Extra": 7 },
+            "ForeignNull": null,
+            "ForeignClass": { "Parameter": { "Type": "Foreign", "Value": { "IsLoop": 7 } } },
+            "ForeignNullClass": { "Parameter": { "Type": null, "Value": {} } },
+            "ForeignModern": { "Parameter": { "$type": "ExportImageAs", "QualityLevel": "ignored" } },
+            "ForeignEnum": { "Parameter": { "$type": "Toggle", "ToggleMode": null } },
+            "ForeignInt": { "Parameter": { "$type": "MoveSizePage", "Size": 2147483647 } },
+            "ForeignTypo": { "Parameter": { "Type": "MovePlaylsitItemInBookCommandParameter", "Value": { "IsLoop": true } } },
+            "ExportImageAs": { "Parameter": { "$type": "ExportImageAs", "QualityLevel": "ignored" } }
+        } }"#;
+    let profile =
+        Profile::from_files([("UserSetting.json".to_owned(), document.as_bytes().to_vec())]);
+    let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+    assert!(plan.whole.settings && plan.whole.commands);
+    assert_eq!(plan.settings.values["History.LimitSize"], 100);
+    assert_eq!(plan.keymap.commands.len(), 1);
+    assert_eq!(plan.keymap.commands["NextPage"].binding.shortcut, "A");
+    let unmapped: Vec<_> = plan
+        .report
+        .unmapped
+        .iter()
+        .map(|item| (item.at.as_str(), &item.why))
+        .collect();
+    assert_eq!(
+        unmapped,
+        [
+            ("Commands.Foreign", &Why::UnknownCommand),
+            ("Commands.ForeignNull", &Why::UnknownCommand),
+            ("Commands.ForeignClass", &Why::UnknownCommand),
+            ("Commands.ForeignNullClass", &Why::UnknownCommand),
+            ("Commands.ForeignModern", &Why::UnknownCommand),
+            ("Commands.ForeignEnum", &Why::UnknownCommand),
+            ("Commands.ForeignInt", &Why::UnknownCommand),
+            ("Commands.ForeignTypo", &Why::UnknownCommand),
+            (
+                "Commands.ExportImageAs.Parameter.QualityLevel",
+                &Why::IgnoredByUpstream
+            ),
+        ]
+    );
 }
 
 #[test]

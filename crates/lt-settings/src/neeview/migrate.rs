@@ -1,5 +1,5 @@
-//! Version steps for `UserSetting.json`, applied to the JSON before it is
-//! checked against the 46.3 schema.
+//! Version steps for `UserSetting.json`, applied before the migrated settings
+//! and bindings are staged.
 //!
 //! Each step is the corresponding block of `UserSettingValidator.Validate`
 //! (`NeeView/SaveData/UserSettingValidator.cs`, 46.3), with the same version
@@ -11,9 +11,9 @@
 
 use serde_json::{Map, Value, json};
 
-use super::commands::{default_parameter, split_clone};
+use super::commands::{CommandParameter, default_parameter, split_clone, wire_type_fault};
 use super::format::FormatVersion;
-use super::report::Report;
+use super::report::{Report, Why};
 use super::schema::{JsonAccess, NullForward, Schema};
 use super::source::USER_SETTING;
 
@@ -268,6 +268,67 @@ impl Document<'_> {
         }
         None
     }
+
+    fn migrate_export_image_as(&mut self, report: &mut Report) {
+        let schema = self.schema;
+        let Some(memento) = self
+            .commands()
+            .and_then(|commands| commands.get_mut("ExportImageAs"))
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        let Some(value) = memento.get("Parameter") else {
+            return;
+        };
+        let Ok(Some(parameter)) = CommandParameter::read(value, schema) else {
+            return;
+        };
+        if parameter.discriminator != "ExportImageAs" {
+            return;
+        }
+
+        // Validate() copies the old parameter object's two backing properties,
+        // including their initial values when the converter left them unset.
+        let mut settings = [
+            ("ExportFolder", Value::from("")),
+            ("QualityLevel", Value::from(0)),
+        ];
+        for (name, value) in parameter.members() {
+            let why = match parameter.readable_property(name) {
+                Ok(_) => {
+                    if let Some((_, setting)) =
+                        settings.iter_mut().find(|(key, _)| *key == name.as_str())
+                        && !value.is_null()
+                    {
+                        *setting = value.clone();
+                    }
+                    continue;
+                }
+                Err(why) => why,
+            };
+            report.unmapped(
+                USER_SETTING,
+                format!("Commands.ExportImageAs.Parameter.{name}"),
+                value,
+                why,
+            );
+        }
+        memento.shift_remove("Parameter");
+        for (name, value) in settings {
+            let path = format!("Book.ExportImageParameter.{name}");
+            // NeeView reads the destination settings before Validate() can
+            // replace them. Keep the diagnostic even when migration writes
+            // the replacement for the remaining report pass.
+            if let Some(current) = self.config(&path)
+                && let Some(property) = schema.config.get(&path)
+                && let Some(why) = wire_type_fault(current, &property.value, schema)
+            {
+                report.unmapped(USER_SETTING, format!("Config.{path}"), current, why);
+            }
+            self.set_config(&path, value);
+        }
+    }
 }
 
 /// Retired boolean properties whose setter picks a member of the successor's
@@ -471,11 +532,20 @@ pub(crate) fn migrate(
             }
         } else if let Some(commands) = document.commands() {
             for name in ["TogglePageMode", "TogglePageModeReverse"] {
-                if let Some(memento) = commands
-                    .get_mut(name)
-                    .and_then(Value::as_object_mut)
-                    .filter(|memento| memento.get("Parameter").is_none_or(Value::is_null))
-                {
+                if let Some(memento) = commands.get_mut(name).and_then(Value::as_object_mut) {
+                    if let Some(parameter) =
+                        memento.get("Parameter").filter(|value| !value.is_null())
+                    {
+                        if !matches!(CommandParameter::read(parameter, schema), Ok(None)) {
+                            continue;
+                        }
+                        report.unmapped(
+                            USER_SETTING,
+                            format!("Commands.{name}.Parameter"),
+                            parameter,
+                            Why::ParameterMismatch,
+                        );
+                    }
                     memento.insert(
                         "Parameter".to_owned(),
                         json!({ "$type": "TogglePageMode", "IsLoop": false }),
@@ -556,23 +626,7 @@ pub(crate) fn migrate(
                 }
             }
         }
-        let export = document
-            .parameter_properties("ExportImageAs", "ExportImageAs")
-            .map(std::mem::take);
-        if let Some(mut export) = export {
-            for name in ["ExportFolder", "QualityLevel"] {
-                if let Some(value) = export.shift_remove(name) {
-                    document.set_config(&format!("Book.ExportImageParameter.{name}"), value);
-                }
-            }
-            if let Some(memento) = document
-                .commands()
-                .and_then(|commands| commands.get_mut("ExportImageAs"))
-                .and_then(Value::as_object_mut)
-            {
-                memento.shift_remove("Parameter");
-            }
-        }
+        document.migrate_export_image_as(report);
     }
     if format.up_to(46, 0, 4134) {
         let hide = document.config_or_default("Slider.IsHidePageSliderInAutoHideMode");
@@ -824,8 +878,7 @@ mod tests {
                     "WindowTitle": { "WindowTitleFormat1": "$Book ($Page / $PageMax) - $FullName $SizeEx $ViewScale" }
                 },
                 "Commands": {
-                    "OpenExternalApp": { "Parameter": { "$type": "OpenExternalApp", "Command": "$NeeView", "Parameter": "\"$File\" $Uri" } },
-                    "ExportImageAs": { "Parameter": { "$type": "ExportImageAs", "ExportFolder": "D:\\out", "QualityLevel": 90 } }
+                    "OpenExternalApp": { "Parameter": { "$type": "OpenExternalApp", "Command": "$NeeView", "Parameter": "\"$File\" $Uri" } }
                 }
             }),
         );
@@ -843,10 +896,6 @@ mod tests {
             "{Book} ({Page}{Part: (#)} / {PageMax}) - {EntryPath:/ > } {Size}{Bits: x #} {ViewScale:#%}"
         );
         assert_eq!(
-            config["Book"]["ExportImageParameter"],
-            json!({ "ExportFolder": "D:\\out", "QualityLevel": 90 })
-        );
-        assert_eq!(
             document["Commands"]["OpenExternalApp"]["Parameter"]["Command"],
             "{NeeView}"
         );
@@ -854,7 +903,6 @@ mod tests {
             document["Commands"]["OpenExternalApp"]["Parameter"]["Parameter"],
             "\"{File}\" {Uri}"
         );
-        assert_eq!(document["Commands"]["ExportImageAs"], json!({}));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 
 use super::report::{DeclineCategory, Report, Why};
-use super::schema::{Kind, Schema};
+use super::schema::{JsonAccess, Kind, Parameter, ParameterProperty, Schema, ValueType};
 use super::settings::{StagedSettings, check};
 use super::source::USER_SETTING;
 
@@ -411,35 +411,6 @@ impl Resolver<'_> {
     /// Normalises both parameter spellings to `(discriminator, properties)`:
     /// `{"$type": "Reversible", …}` and the pre-46
     /// `{"Type": "ReversibleCommandParameter", "Value": {…}}`.
-    fn parameter_parts<'v>(
-        &self,
-        value: &'v Value,
-    ) -> Option<(String, Vec<(&'v String, &'v Value)>)> {
-        let object = value.as_object()?;
-        if let Some(discriminator) = object.get("$type").and_then(Value::as_str) {
-            return Some((
-                discriminator.to_owned(),
-                object.iter().filter(|(name, _)| *name != "$type").collect(),
-            ));
-        }
-        let class = match object.get("Type").and_then(Value::as_str)? {
-            // Misspelt by NeeView 41.
-            "MovePlaylsitItemInBookCommandParameter" => "MovePlaylistItemInBookCommandParameter",
-            class => class,
-        };
-        let discriminator = self
-            .schema
-            .parameters
-            .iter()
-            .find(|(_, parameter)| parameter.class == class)?
-            .0
-            .clone();
-        Some((
-            discriminator,
-            object.get("Value")?.as_object()?.iter().collect(),
-        ))
-    }
-
     fn apply_parameter(
         &self,
         binding: &mut Binding,
@@ -453,29 +424,23 @@ impl Resolver<'_> {
             report.unmapped(USER_SETTING, at, value, Why::SharedParameter);
             return;
         }
-        let parts = self
-            .parameter_parts(value)
-            .filter(|(discriminator, _)| Some(discriminator.as_str()) == expected);
-        let (Some((discriminator, properties)), Some(Value::Object(resolved))) =
-            (parts, binding.parameter.as_mut())
+        let parameter = CommandParameter::read(value, self.schema)
+            .ok()
+            .flatten()
+            .filter(|parameter| Some(parameter.discriminator) == expected);
+        let (Some(parameter), Some(Value::Object(resolved))) =
+            (parameter, binding.parameter.as_mut())
         else {
             report.unmapped(USER_SETTING, at, value, Why::ParameterMismatch);
             return;
         };
-        let Some(known) = self.schema.parameters.get(&discriminator) else {
-            report.unmapped(USER_SETTING, at, value, Why::ParameterMismatch);
-            return;
-        };
-        let known = &known.properties;
-        for (name, property_value) in properties {
-            let Some(property) = known.iter().find(|property| property.name == *name) else {
-                report.unmapped(
-                    USER_SETTING,
-                    format!("{at}.{name}"),
-                    property_value,
-                    Why::UnknownKey,
-                );
-                continue;
+        for (name, property_value) in parameter.members() {
+            let property = match parameter.readable_property(name) {
+                Ok(property) => property,
+                Err(why) => {
+                    report.unmapped(USER_SETTING, format!("{at}.{name}"), property_value, why);
+                    continue;
+                }
             };
             match check(property_value, &property.value, self.schema) {
                 Ok(()) => {
@@ -490,6 +455,211 @@ impl Resolver<'_> {
             }
         }
     }
+}
+
+/// The two wire forms in `JsonCommandParameterConverter.Read` and `ReadLegacy`.
+pub(super) struct CommandParameter<'v, 's> {
+    pub(super) discriminator: &'s str,
+    definition: &'s Parameter,
+    body: &'v Map<String, Value>,
+    legacy: bool,
+}
+
+impl<'v, 's> CommandParameter<'v, 's> {
+    pub(super) fn read(value: &'v Value, schema: &'s Schema) -> Result<Option<Self>, &'static str> {
+        let tagged = "an object that starts with `$type` or `Type`";
+        let object = value.as_object().ok_or(tagged)?;
+        let mut members = object.iter();
+        match members.next() {
+            Some((tag, name)) if tag == "$type" => {
+                let (discriminator, definition) = name
+                    .as_str()
+                    .and_then(|name| schema.parameters.get_key_value(name))
+                    .ok_or("a known `$type` for the command parameter")?;
+                Ok(Some(Self {
+                    discriminator,
+                    definition,
+                    body: object,
+                    legacy: false,
+                }))
+            }
+            Some((tag, name @ (Value::String(_) | Value::Null))) if tag == "Type" => {
+                let expected = "only a `Value` object after `Type`";
+                let (Some((member, Value::Object(body))), None) = (members.next(), members.next())
+                else {
+                    return Err(expected);
+                };
+                if member != "Value" {
+                    return Err(expected);
+                }
+                let class = match name.as_str() {
+                    // Misspelt by NeeView 41.
+                    Some("MovePlaylsitItemInBookCommandParameter") => {
+                        Some("MovePlaylistItemInBookCommandParameter")
+                    }
+                    class => class,
+                };
+                // Unknown legacy classes, including null, skip their body.
+                Ok(schema
+                    .parameters
+                    .iter()
+                    .find(|(_, parameter)| Some(parameter.class.as_str()) == class)
+                    .map(|(discriminator, definition)| Self {
+                        discriminator,
+                        definition,
+                        body,
+                        legacy: true,
+                    }))
+            }
+            _ => Err(tagged),
+        }
+    }
+
+    pub(super) fn members(&self) -> impl Iterator<Item = (&'v String, &'v Value)> {
+        self.body.iter().skip(usize::from(!self.legacy))
+    }
+
+    pub(super) fn readable_property(&self, name: &str) -> Result<&'s ParameterProperty, Why> {
+        let property = self
+            .definition
+            .properties
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or(Why::UnknownKey)?;
+        // DiffJsonConverter.ReadInner skips WhenWriting members. The legacy
+        // reader uses JsonSerializer.Deserialize, which still reads them.
+        match property.json {
+            JsonAccess::Rw => Ok(property),
+            JsonAccess::Read if self.legacy => Ok(property),
+            _ => Err(Why::IgnoredByUpstream),
+        }
+    }
+
+    fn member_path(&self, at: &str, name: &str) -> String {
+        let wrapper = if self.legacy { ".Value" } else { "" };
+        format!("{at}{wrapper}.{name}")
+    }
+
+    fn validate_types(&self, at: &str, schema: &Schema, report: &mut Report) -> bool {
+        let mut valid = true;
+        for (name, value) in self.members() {
+            let Ok(property) = self.readable_property(name) else {
+                continue;
+            };
+            if let Some(why) = wire_type_fault(value, &property.value, schema) {
+                report.unmapped(USER_SETTING, self.member_path(at, name), value, why);
+                valid = false;
+            }
+        }
+        valid
+    }
+}
+
+/// The command parameter and export destination integer properties are C# `int`.
+pub(super) fn wire_type_fault(value: &Value, ty: &ValueType, schema: &Schema) -> Option<Why> {
+    match check(value, ty, schema) {
+        Err((why @ Why::WrongType { .. }, _)) => Some(why),
+        Ok(())
+            if ty.kind == Kind::Int
+                && !value.is_null()
+                && !value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()) =>
+        {
+            Some(Why::WrongType {
+                expected: "a signed 32-bit integer",
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_memento_field(field: &str) -> bool {
+    matches!(
+        field,
+        "ShortCutKey" | "TouchGesture" | "MouseGesture" | "IsShowMessage" | "Parameter"
+    )
+}
+
+/// `UserSettingTools.Load` deserialises the entire command dictionary before
+/// migration can rename entries and before restore looks up command names.
+/// Rejected entries mark the whole file mistyped. Remove them from the
+/// remaining diagnostic pass so their faults are reported only once.
+pub(crate) fn validate_command_mementos(
+    document: &mut Map<String, Value>,
+    schema: &Schema,
+    report: &mut Report,
+) {
+    let Some(commands) = document.get_mut("Commands").and_then(Value::as_object_mut) else {
+        return;
+    };
+    commands.retain(|name, value| {
+        let Some(memento) = value.as_object() else {
+            if value.is_null() {
+                return true;
+            }
+            report.unmapped(
+                USER_SETTING,
+                format!("Commands.{name}"),
+                value,
+                Why::WrongType {
+                    expected: "an object",
+                },
+            );
+            return false;
+        };
+        let mut valid = true;
+        for (field, value) in memento.iter().filter(|(_, value)| !value.is_null()) {
+            let expected = match field.as_str() {
+                "ShortCutKey" | "TouchGesture" | "MouseGesture" if !value.is_string() => "a string",
+                "IsShowMessage" if !value.is_boolean() => "a boolean",
+                "Parameter" => {
+                    let at = format!("Commands.{name}.Parameter");
+                    valid &= match CommandParameter::read(value, schema) {
+                        Ok(Some(parameter)) => parameter.validate_types(&at, schema, report),
+                        Ok(None) => true,
+                        Err(expected) => {
+                            report.unmapped(USER_SETTING, at, value, Why::WrongType { expected });
+                            false
+                        }
+                    };
+                    continue;
+                }
+                _ => continue,
+            };
+            report.unmapped(
+                USER_SETTING,
+                format!("Commands.{name}.{field}"),
+                value,
+                Why::WrongType { expected },
+            );
+            valid = false;
+        }
+        if !valid {
+            for (field, value) in memento.iter().filter(|(field, _)| !is_memento_field(field)) {
+                report.unmapped(
+                    USER_SETTING,
+                    format!("Commands.{name}.{field}"),
+                    value,
+                    Why::UnknownKey,
+                );
+            }
+            if let Some(value) = memento.get("Parameter")
+                && let Ok(Some(parameter)) = CommandParameter::read(value, schema)
+            {
+                let at = format!("Commands.{name}.Parameter");
+                for (field, value) in parameter.members() {
+                    if let Err(why) = parameter.readable_property(field) {
+                        report.unmapped(
+                            USER_SETTING,
+                            parameter.member_path(&at, field),
+                            value,
+                            why,
+                        );
+                    }
+                }
+            }
+        }
+        valid
+    });
 }
 
 /// A top-level table of the document. Absent or null is empty; anything but
@@ -681,11 +851,7 @@ pub(crate) fn read_keymap(
         };
         let mut binding = default.clone();
         for (field, value) in memento {
-            let known = matches!(
-                field.as_str(),
-                "ShortCutKey" | "TouchGesture" | "MouseGesture" | "IsShowMessage" | "Parameter"
-            );
-            if known && value.is_null() {
+            if is_memento_field(field) && value.is_null() {
                 continue;
             }
             let at = format!("{at}.{field}");
