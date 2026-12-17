@@ -327,6 +327,26 @@ impl ReaderLaunch {
         }
     }
 
+    /// `playlist.page.toggle` with `mode` on the page `window` shows.
+    fn toggle_playlist_page(&self, mode: ToggleMode, window: ReaderWindow, cx: &mut App) {
+        let Some(playlist) = ActiveBooks::playlist(window.window_id(), cx) else {
+            return;
+        };
+        let Ok(current) = window.read(cx).map(ReaderView::playlist_page) else {
+            return;
+        };
+        match playlist.toggle(current, mode) {
+            crate::playlist::Outcome::Done(_) => {
+                let _ = window.update(cx, |_, _, cx| cx.notify());
+            }
+            crate::playlist::Outcome::Refused(DisabledReason::Loading) => {}
+            crate::playlist::Outcome::Refused(reason) => {
+                eprintln!("Cannot change the playlist now — {reason:?}");
+            }
+            crate::playlist::Outcome::Failed(error) => eprintln!("{error}"),
+        }
+    }
+
     /// Asks the active reader window for folders to open.
     fn prompt(&self, directory: bool, cx: &mut App) {
         if let Some(window) = ReaderWindow::active(cx) {
@@ -573,6 +593,8 @@ impl ReaderLaunch {
         let this = self.edited(cx);
         let filename_language = prepared_language.unwrap_or_else(|| this.filename_language(reload));
         let (progress, position) = ActiveBooks::record(id, &path, filename_language, cx);
+        let playlist = this.library.clone().map(crate::playlist::BookPlaylist::new);
+        ActiveBooks::set_playlist(id, playlist.clone(), cx);
         let theme = this.theme.clone();
         let banner = this.plugins.banner();
         let options = this.options();
@@ -623,6 +645,7 @@ impl ReaderLaunch {
                         };
                         reader.journal = reports;
                         reader.position = position;
+                        reader.playlist = playlist;
                         Ok((count, root, folder, reader, preview))
                     })()
                     .map_err(|error: String| (Status::Failed, error)),
@@ -702,6 +725,7 @@ impl ReaderLaunch {
                 thumbnails: self.thumbnails.clone(),
                 title: window_title,
                 pending,
+                playlist: None,
             },
         })
     }
@@ -2009,6 +2033,100 @@ PresetPageReadOrder = "LeftToRight"
 
         run(&mut app, "LoadAs");
         assert!(app.did_prompt_for_paths());
+        app.update(|cx| cx.shutdown());
+    }
+
+    /// `TogglePlaylistItem` keeps the page on screen in the current playlist
+    /// and the in-book moves come back to it, from the palette as from a
+    /// key.
+    #[test]
+    fn the_playlist_toggle_marks_the_page_and_the_in_book_moves_return_to_it() {
+        use lt_ui::reader::{PaletteRow, Unavailable};
+
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let series = series(directory.path());
+        let vol_2 = series.join("Vol 2.cbz");
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--library".as_ref(),
+                library.as_os_str(),
+                vol_2.as_os_str(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(vol_2.clone(), launch.clone(), cx).unwrap()
+        });
+        let settle = |app: &mut gpui_kit::TestAppContext| {
+            for _ in 0..3 {
+                app.run_until_parked();
+                app.update_window(window.into(), |_, window, cx| {
+                    window.activate_window();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+            }
+        };
+        settle(&mut app);
+        let find = |app: &mut gpui_kit::TestAppContext, query: &str| -> PaletteRow {
+            app.simulate_keystrokes(window.into(), "ctrl-shift-p");
+            app.simulate_input(window.into(), query);
+            settle(app);
+            let row = app.update(|cx| {
+                window
+                    .update(cx, |view, _, _| view.palette_rows().0[0].clone())
+                    .unwrap()
+            });
+            app.simulate_keystrokes(window.into(), "escape");
+            row
+        };
+        let run = |app: &mut gpui_kit::TestAppContext, query: &str| {
+            app.simulate_keystrokes(window.into(), "ctrl-shift-p");
+            app.simulate_input(window.into(), query);
+            settle(app);
+            app.simulate_keystrokes(window.into(), "enter");
+            settle(app);
+        };
+        let marked = |app: &mut gpui_kit::TestAppContext| find(app, "TogglePlaylistItem").checked;
+
+        let toggle = find(&mut app, "TogglePlaylistItem");
+        assert_eq!(
+            (toggle.id, toggle.checked, toggle.availability),
+            (CommandId::PlaylistPageToggle, Some(false), Ok(()))
+        );
+        assert_eq!(
+            find(&mut app, "NextPlaylistItemInBook").availability,
+            Err(Unavailable::Disabled(DisabledReason::NoPlaylistMarks))
+        );
+
+        app.simulate_keystrokes(window.into(), "ctrl-m");
+        settle(&mut app);
+        assert_eq!(marked(&mut app), Some(true));
+        let catalog = lt_catalog::store::Catalog::open_read_only(&library).unwrap();
+        let playlist = catalog
+            .find_playlist(crate::playlist::CURRENT)
+            .unwrap()
+            .unwrap();
+        let entries = catalog.playlist_entries(playlist).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].mark.is_some(), "the entry is pinned to its page");
+
+        run(&mut app, "LastPage");
+        assert_eq!(marked(&mut app), Some(false));
+        assert_eq!(
+            find(&mut app, "PrevPlaylistItemInBook").availability,
+            Ok(())
+        );
+        run(&mut app, "PrevPlaylistItemInBook");
+        assert_eq!(marked(&mut app), Some(true), "back on the marked page");
+
+        run(&mut app, "TogglePlaylistItem");
+        assert_eq!(marked(&mut app), Some(false));
+        assert!(catalog.playlist_entries(playlist).unwrap().is_empty());
         app.update(|cx| cx.shutdown());
     }
 

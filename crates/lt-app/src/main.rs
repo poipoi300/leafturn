@@ -60,6 +60,7 @@ mod bookmark;
 mod import;
 mod library_cli;
 mod pdf;
+mod playlist;
 mod plugins;
 #[cfg(test)]
 mod reader_benchmark_tests;
@@ -1004,6 +1005,8 @@ struct ReaderBook {
     title: Option<String>,
     /// Remembered distant ZIP page shown provisionally before `finish_listing`.
     pending: Option<Box<remember::PendingResume>>,
+    /// The current playlist's marks in this book, if the library is open.
+    playlist: Option<playlist::BookPlaylist>,
 }
 
 impl ReaderBook {
@@ -1066,6 +1069,9 @@ impl ScheduledBook for ReaderBook {
             },
             shown.setting.sort_mode,
         ));
+        if let Some(playlist) = &self.playlist {
+            playlist.shown(&self.book, shown.index);
+        }
         if let Some(journal) = &self.journal
             && let Some(reading) = remember::reading(&self.book, &shown)
         {
@@ -1073,9 +1079,16 @@ impl ScheduledBook for ReaderBook {
         }
     }
 
+    /// The listing, with the playlist's marks resolved against it the first
+    /// time it is complete, so the reader that receives it draws them.
     fn listing(&self) -> Option<Arc<dyn PageListing>> {
         if self.pending.is_some() {
             return None;
+        }
+        if let Some(playlist) = &self.playlist
+            && self.book.is_listing_complete()
+        {
+            playlist.resolve(&self.book);
         }
         Some(self.book.listing())
     }
@@ -2189,6 +2202,7 @@ mod tests {
             thumbnails: None,
             title: None,
             pending: None,
+            playlist: None,
         }
     }
 

@@ -31,7 +31,10 @@ use crate::{
         Started, Trash,
     },
     library::Timestamp,
-    store::{Catalog, ReadingMemory, RecentBook, SavedOccurrence, StoreError, normalize},
+    store::{
+        Catalog, PageChange, PageEntries, PageToggle, ReadingMemory, RecentBook, SavedOccurrence,
+        StoreError, normalize,
+    },
 };
 
 /// When the journal writes, and whether it writes at all.
@@ -104,6 +107,10 @@ enum Message {
         mpsc::Sender<Result<bool, StoreError>>,
     ),
     IsBookmarked(PathBuf, mpsc::Sender<Result<bool, StoreError>>),
+    PlaylistPage(
+        Box<PlaylistPageRequest>,
+        mpsc::Sender<Result<PageToggle, StoreError>>,
+    ),
     SpreadShift(PathBuf, mpsc::Sender<Result<Option<bool>, StoreError>>),
     SetSpreadShift(PathBuf, Option<bool>),
     Recent(mpsc::Sender<Result<Vec<RecentBook>, StoreError>>),
@@ -141,6 +148,20 @@ pub enum BookmarkChange {
     On,
     /// Clear the book's bookmark.
     Off,
+}
+
+/// A `TogglePlaylistItem` for the page a reader shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistPageRequest {
+    /// The playlist's file name, such as `Default.nvpls`. It is created on
+    /// first use.
+    pub playlist: String,
+    /// The page. Its root is the book, which is recorded if it is new.
+    pub locator: PageLocator,
+    /// The entries the reader placed in the book, on the page and off it.
+    pub placed: PageEntries,
+    /// What to do to the page.
+    pub change: PageChange,
 }
 
 /// Reading memory could not be written or read.
@@ -306,6 +327,24 @@ impl JournalHandle {
         let (reply, answer) = mpsc::channel();
         self.sender
             .send(Message::IsBookmarked(path, reply))
+            .map_err(|_| JournalError::Stopped)?;
+        Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
+    }
+
+    /// Adds the page a reader shows to a playlist or removes it, as
+    /// [`crate::store::Writer::change_page`] does, recording the book and
+    /// creating the playlist when they are new. The change is durable on
+    /// return and is made even when the journal does not save history, as
+    /// a bookmark is.
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog failure, including a refused playlist or page
+    /// name, or that the journal stopped.
+    pub fn playlist_page(&self, request: PlaylistPageRequest) -> Result<PageToggle, JournalError> {
+        let (reply, answer) = mpsc::channel();
+        self.sender
+            .send(Message::PlaylistPage(Box::new(request), reply))
             .map_err(|_| JournalError::Stopped)?;
         Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
     }
@@ -512,6 +551,9 @@ fn run(
             Ok(Message::Bookmark(path, change, reply)) => {
                 let _ = reply.send(change_bookmark(&mut catalog, &path, change));
             }
+            Ok(Message::PlaylistPage(request, reply)) => {
+                let _ = reply.send(change_playlist_page(&mut catalog, &request));
+            }
             Ok(Message::IsBookmarked(path, reply)) => {
                 let answer = catalog.find_native(&path).and_then(|found| match found {
                     Some(id) => catalog.is_bookmarked(id),
@@ -712,6 +754,24 @@ fn change_bookmark(
         };
         writer.set_bookmark(id, bookmarked.then(now))?;
         Ok(bookmarked)
+    })
+}
+
+fn change_playlist_page(
+    catalog: &mut Catalog,
+    request: &PlaylistPageRequest,
+) -> Result<PageToggle, StoreError> {
+    catalog.write(|writer| {
+        let playlist = writer.playlist_named(&request.playlist)?;
+        let book = writer.native_book(&request.locator.root.path)?;
+        writer.change_page(
+            playlist,
+            book,
+            &request.locator,
+            &request.placed,
+            request.change,
+            now(),
+        )
     })
 }
 

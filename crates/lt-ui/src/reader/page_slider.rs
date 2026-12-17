@@ -72,6 +72,15 @@ const THUMB: f32 = 14.0;
 const RAIL: f32 = 4.0;
 /// Width of the keyboard focus outline. The track always reserves it.
 const BORDER: f32 = 2.0;
+/// A playlist mark: NeeView strokes a 3 px line from 6 px above the track's
+/// centre to 1 px below it.
+const MARK_WIDTH: f32 = 3.0;
+const MARK_ABOVE: f32 = 6.0;
+const MARK_HEIGHT: f32 = 7.0;
+/// NeeView draws the marks gray whatever the theme. Leafturn draws them in
+/// the bar's ink at the strength of its secondary text, so they read on
+/// every theme and on the part of the track already read.
+const MARK_ALPHA: f32 = alpha::MUTED_TEXT;
 /// The side of the square the preview fits its thumbnail in.
 const PREVIEW: f32 = 160.0;
 /// The preview's padding, and its gap above the track.
@@ -1109,6 +1118,7 @@ impl ReaderView {
         surface: Hsla,
         colors: SliderColors,
         (placement, right): (ChromePlacement, f32),
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let background = match placement {
@@ -1160,7 +1170,13 @@ impl ReaderView {
         };
         Some(
             bar.children((layout == SliderIndexLayout::Left).then(label))
-                .child(self.page_slider_track(scale, index, ink, surface, colors, cx))
+                .child(self.page_slider_track(
+                    (scale, index),
+                    &self.playlist_ticks(window, cx),
+                    (ink, surface),
+                    colors,
+                    cx,
+                ))
                 .children((layout == SliderIndexLayout::Right).then(label)),
         )
     }
@@ -1169,10 +1185,9 @@ impl ReaderView {
     /// slider.
     fn page_slider_track(
         &self,
-        scale: Scale,
-        index: usize,
-        ink: Hsla,
-        surface: Hsla,
+        (scale, index): (Scale, usize),
+        marks: &[f32],
+        (ink, surface): (Hsla, Hsla),
         colors: SliderColors,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -1223,6 +1238,18 @@ impl ReaderView {
                     .rounded_full()
                     .bg(colors.mark),
             )
+            // The marks lie between the thumb's half-widths, as the thumb's
+            // centre does, and under it.
+            .children(marks.iter().map(|&at| {
+                div()
+                    .absolute()
+                    .left(relative(at))
+                    .ml(px(-MARK_WIDTH / 2.0))
+                    .top(px((track_height - 2.0 * BORDER) / 2.0 - MARK_ABOVE))
+                    .w(px(MARK_WIDTH))
+                    .h(px(MARK_HEIGHT))
+                    .bg(ink.opacity(MARK_ALPHA))
+            }))
             .child(
                 div()
                     .absolute()

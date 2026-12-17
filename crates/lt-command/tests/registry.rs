@@ -392,7 +392,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 101);
+    assert_eq!(published.len(), 104);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -406,6 +406,8 @@ fn reading_command_roster_uses_unique_typed_ids() {
             has_next_book: true,
             has_parent: true,
             can_bookmark: true,
+            can_playlist: true,
+            has_playlist_marks: true,
             loupe_active: true,
             slideshow_playing: true,
             ..BookState::default()
@@ -557,7 +559,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 93);
+    assert_eq!(aliases.len(), 96);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -637,6 +639,12 @@ fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
     Some(match row.get("parameter").and_then(Value::as_str) {
         Some("Reversible") => Reversible(boolean("IsReverse")),
         Some("TogglePageMode") => PageModeLoop(boolean("IsLoop")),
+        Some("MovePlaylistItemInBook") => {
+            // The in-book moves take NeeView's defaults until the parameter
+            // has a typed argument: no wrap, and the ends are not marks.
+            assert!(!boolean("IsLoop") && !boolean("IsIncludeTerminal"));
+            return None;
+        }
         Some("Toggle" | "ToggleBookmark") => {
             assert_eq!(value("ToggleMode").as_str(), Some("Toggle"));
             Toggle(ToggleMode::Toggle)
@@ -1670,4 +1678,73 @@ fn leafturns_directional_keys_swap_with_the_reading_order() {
             assert_eq!(shortcut.argument, Some(Argument::Reversible(false)));
         }
     }
+}
+
+#[test]
+fn playlist_commands_need_a_library_and_marks_and_check_the_current_page() {
+    use CommandId::{NextPlaylistMark, PlaylistPageToggle, PreviousPlaylistMark};
+
+    let mut state = ReaderState {
+        book: Some(BookState {
+            page_count: 3,
+            ..BookState::default()
+        }),
+        window: Some(WindowState::default()),
+        ..ReaderState::default()
+    };
+    assert_eq!(
+        PlaylistPageToggle.spec().enabled(&state),
+        Err(DisabledReason::NoLibrary)
+    );
+    for id in [PreviousPlaylistMark, NextPlaylistMark] {
+        assert_eq!(
+            id.spec().enabled(&state),
+            Err(DisabledReason::NoPlaylistMarks)
+        );
+    }
+    assert_eq!(PlaylistPageToggle.spec().checked(&state), Some(false));
+
+    let book = state.book.as_mut().unwrap();
+    book.can_playlist = true;
+    book.has_playlist_marks = true;
+    book.playlist_page = true;
+    for id in [PlaylistPageToggle, PreviousPlaylistMark, NextPlaylistMark] {
+        assert_eq!(id.spec().enabled(&state), Ok(()), "{id}");
+    }
+    assert_eq!(PlaylistPageToggle.spec().checked(&state), Some(true));
+    assert_eq!(PreviousPlaylistMark.spec().checked(&state), None);
+
+    state.book.as_mut().unwrap().page_count = 0;
+    assert_eq!(
+        PlaylistPageToggle.spec().enabled(&state),
+        Err(DisabledReason::NoPages)
+    );
+    state.loading = true;
+    assert_eq!(
+        NextPlaylistMark.spec().enabled(&state),
+        Err(DisabledReason::Loading)
+    );
+
+    // NeeView's name for the toggle, and the retired page-mark names of
+    // NeeView 37 for the moves, reach the commands.
+    for (old, id) in [
+        ("PrevPagemarkInBook", PreviousPlaylistMark),
+        ("NextPagemarkInBook", NextPlaylistMark),
+        ("TogglePlaylistItem", PlaylistPageToggle),
+    ] {
+        let invocation = resolve_neeview(old)
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(invocation.id(), id, "{old}");
+    }
+    assert_eq!(
+        PlaylistPageToggle
+            .spec()
+            .invocation(None)
+            .unwrap()
+            .argument(),
+        Some(Argument::Toggle(ToggleMode::Toggle))
+    );
 }

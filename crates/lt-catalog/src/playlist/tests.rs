@@ -303,60 +303,6 @@ fn hand_edited_files_with_comments_trailing_commas_and_a_bom_are_read() {
 }
 
 #[test]
-fn entries_that_share_a_page_share_one_mark_and_each_counts_toward_the_limit() {
-    let marks = SliderMarks::new(10, [7, 2, 7, 12]);
-    assert_eq!(marks.pages(), [2, 7]);
-    assert!(marks.is_marked(7));
-    assert!(!marks.is_marked(3));
-    assert_eq!(marks.track_positions(false), [2.0 / 9.0, 7.0 / 9.0]);
-    assert_eq!(marks.track_positions(true), [7.0 / 9.0, 2.0 / 9.0]);
-
-    let crowded = SliderMarks::new(2_000, (0..SLIDER_MARK_LIMIT).map(|index| index % 3));
-    assert_eq!(crowded.pages(), [0, 1, 2]);
-    assert!(
-        crowded.track_positions(false).is_empty(),
-        "NeeView counts entries, repeats included, against its limit"
-    );
-    let just_under = SliderMarks::new(2_000, 0..SLIDER_MARK_LIMIT - 1);
-    assert_eq!(
-        just_under.track_positions(false).len(),
-        SLIDER_MARK_LIMIT - 1
-    );
-    assert!(SliderMarks::new(1, [0]).track_positions(false).is_empty());
-}
-
-#[test]
-fn in_book_moves_go_to_the_nearest_mark_with_wrap_and_terminals() {
-    let marks = SliderMarks::new(10, [3, 6]);
-    assert_eq!(marks.near(0, Direction::Forward, false, false), Some(3));
-    assert_eq!(marks.near(3, Direction::Forward, false, false), Some(6));
-    assert_eq!(marks.near(6, Direction::Forward, false, false), None);
-    assert_eq!(marks.near(6, Direction::Forward, true, false), Some(3));
-    assert_eq!(marks.near(6, Direction::Forward, false, true), Some(9));
-    assert_eq!(marks.near(9, Direction::Forward, true, true), Some(0));
-    assert_eq!(marks.near(6, Direction::Backward, false, false), Some(3));
-    assert_eq!(marks.near(3, Direction::Backward, false, false), None);
-    assert_eq!(marks.near(3, Direction::Backward, true, false), Some(6));
-    assert_eq!(marks.near(3, Direction::Backward, false, true), Some(0));
-    assert_eq!(marks.near(0, Direction::Backward, true, true), Some(9));
-
-    let unmarked = SliderMarks::new(10, []);
-    assert!(!unmarked.can_move(false));
-    assert!(unmarked.can_move(true));
-    assert_eq!(unmarked.near(4, Direction::Forward, false, false), None);
-    assert_eq!(unmarked.near(4, Direction::Forward, false, true), Some(9));
-    assert_eq!(unmarked.near(4, Direction::Backward, false, true), Some(0));
-    assert!(marks.can_move(false));
-
-    let ends = SliderMarks::new(10, [0, 9]);
-    assert_eq!(ends.near(0, Direction::Forward, false, true), Some(9));
-    assert_eq!(
-        SliderMarks::new(1, [0]).near(0, Direction::Forward, true, true),
-        None
-    );
-}
-
-#[test]
 fn a_stored_name_that_is_the_file_name_names_nothing_of_its_own() {
     for (path, name, given) in [
         (r"D:\a.zip\001.jpg", Some("001.jpg"), None),

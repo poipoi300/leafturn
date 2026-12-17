@@ -7,12 +7,13 @@ use std::{path::PathBuf, sync::Arc};
 
 use common::{absolute, spelled};
 use lt_catalog::{
+    journal::{Journal, JournalConfig, PlaylistPageRequest},
     library::Timestamp,
     playlist::{Direction, PlaylistFile, PlaylistFileItem},
     resume::{NameMatches, OpenedPages},
     store::{
         BookId, Catalog, DecodeIdentity, EntryId, LocationState, MarkablePages, NewEntry,
-        PlaylistEntry, PlaylistId, StoreError,
+        PageChange, PageEntries, PageToggle, PlaylistEntry, PlaylistId, StoreError,
     },
 };
 use lt_core::locator::{
@@ -1026,4 +1027,211 @@ fn loading_a_playlist_keeps_the_hint_an_import_mapped() {
         catalog.playlist_entries(playlist).unwrap()[0].place.state,
         LocationState::MappedHint(mapped)
     );
+}
+
+#[test]
+fn a_page_change_acts_on_the_entries_the_reader_drew_there() {
+    let (_directory, mut catalog) = catalog();
+    let book = Opened::new(absolute("/books/moved.cbz"), &["001.png", "002.png"]);
+    let (playlist, other, book_id) = catalog
+        .write(|writer| {
+            Ok((
+                writer.create_playlist("Default.nvpls")?,
+                writer.create_playlist("Other.nvpls")?,
+                writer.native_book(&book.root.path)?,
+            ))
+        })
+        .unwrap();
+    let change = |catalog: &mut Catalog, index: usize, placed: PageEntries, change: PageChange| {
+        catalog
+            .write(|writer| {
+                writer.change_page(
+                    playlist,
+                    book_id,
+                    &book.page(index),
+                    &placed,
+                    change,
+                    Timestamp(3),
+                )
+            })
+            .unwrap()
+    };
+    let here = |here: &[EntryId]| PageEntries {
+        here: here.to_vec(),
+        elsewhere: Vec::new(),
+    };
+    let pin = |catalog: &mut Catalog, name: &str, page: usize| {
+        catalog
+            .write(|writer| {
+                let mut locator = book.page(page);
+                locator.occurrence.selector = PageSelector::Member {
+                    raw_name: Arc::from(name.as_bytes()),
+                    duplicate: 0,
+                };
+                let place =
+                    writer.native_location(&absolute(&format!("/books/moved.cbz/{name}")))?;
+                let ids = writer.insert_entries(playlist, None, &[entry(place)])?;
+                writer.set_page_mark(ids[0], book_id, &locator, Timestamp(1))?;
+                Ok(ids[0])
+            })
+            .unwrap()
+    };
+
+    // An entry pinned under the page's old name, which the reader followed
+    // to page 1 by its evidence, is the page's entry: toggling removes it
+    // instead of adding a second one.
+    let moved = pin(&mut catalog, "old name.png", 1);
+    assert_eq!(
+        change(&mut catalog, 1, here(&[moved]), PageChange::Toggle),
+        PageToggle {
+            removed: Some(moved),
+            entries: Vec::new(),
+        }
+    );
+    assert!(catalog.playlist_entries(playlist).unwrap().is_empty());
+
+    // On adds once and then keeps the page as it is; Off removes the first
+    // of two entries and the page stays marked by the second.
+    let added = change(&mut catalog, 0, here(&[]), PageChange::On);
+    let [first] = added.entries[..] else {
+        panic!("On adds an absent page: {added:?}");
+    };
+    assert_eq!(added.removed, None);
+    assert_eq!(
+        change(&mut catalog, 0, here(&[first]), PageChange::On),
+        PageToggle {
+            removed: None,
+            entries: vec![first],
+        }
+    );
+    let second = change(&mut catalog, 0, here(&[]), PageChange::Toggle);
+    assert_eq!(
+        second.removed,
+        Some(first),
+        "an entry pinned to the page that the reader placed nowhere else is the page's"
+    );
+    let again = change(&mut catalog, 0, here(&[]), PageChange::Toggle).entries[0];
+    let place = catalog.playlist_entry(again).unwrap().unwrap().place.id;
+    let repeat = catalog
+        .write(|writer| {
+            let ids = writer.insert_entries(playlist, None, &[entry(place)])?;
+            writer.set_page_mark(ids[0], book_id, &book.page(0), Timestamp(4))?;
+            Ok(ids[0])
+        })
+        .unwrap();
+    assert_eq!(
+        change(&mut catalog, 0, here(&[repeat, again]), PageChange::Off),
+        PageToggle {
+            removed: Some(again),
+            entries: vec![repeat],
+        },
+        "the first entry by position goes, whatever order the reader lists"
+    );
+    assert_eq!(
+        change(&mut catalog, 1, here(&[]), PageChange::Off),
+        PageToggle {
+            removed: None,
+            entries: Vec::new(),
+        }
+    );
+
+    // An entry of another playlist is never this playlist's to remove.
+    let foreign = catalog
+        .write(|writer| {
+            let ids = writer.insert_entries(other, None, &[entry(place)])?;
+            Ok(ids[0])
+        })
+        .unwrap();
+    let toggled = change(&mut catalog, 1, here(&[foreign]), PageChange::Toggle);
+    assert!(toggled.removed.is_none() && toggled.marked());
+    assert_eq!(catalog.playlist_entries(other).unwrap().len(), 1);
+}
+
+#[test]
+fn an_entry_the_reader_placed_elsewhere_is_not_the_page_its_old_name_now_names() {
+    let (_directory, mut catalog) = catalog();
+    let book = Opened::new(absolute("/books/renumbered"), &["006.png", "007.png"]);
+    let (playlist, book_id) = catalog
+        .write(|writer| {
+            Ok((
+                writer.create_playlist("Default.nvpls")?,
+                writer.native_book(&book.root.path)?,
+            ))
+        })
+        .unwrap();
+    // Pinned to `006.png`, which was renamed `007.png` while another file
+    // took its name. The reader follows the entry to `007.png`.
+    let followed = catalog
+        .write(|writer| {
+            let place = writer.native_location(&absolute("/books/renumbered/006.png"))?;
+            let ids = writer.insert_entries(playlist, None, &[entry(place)])?;
+            writer.set_page_mark(ids[0], book_id, &book.page(0), Timestamp(1))?;
+            Ok(ids[0])
+        })
+        .unwrap();
+    let toggled = catalog
+        .write(|writer| {
+            writer.change_page(
+                playlist,
+                book_id,
+                &book.page(0),
+                &PageEntries {
+                    here: Vec::new(),
+                    elsewhere: vec![followed],
+                },
+                PageChange::Toggle,
+                Timestamp(2),
+            )
+        })
+        .unwrap();
+    assert_eq!(toggled.removed, None, "the followed entry stays");
+    assert!(toggled.marked() && !toggled.entries.contains(&followed));
+    let entries = catalog.playlist_entries(playlist).unwrap();
+    assert_eq!(
+        entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        [followed, toggled.entries[0]]
+    );
+}
+
+#[test]
+fn the_journal_changes_a_page_of_a_playlist_it_creates_on_first_use() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite");
+    let journal = Journal::start(Catalog::open(&path).unwrap(), JournalConfig::default());
+    let handle = journal.handle();
+    let book = Opened::new(absolute("/books/journal.cbz"), &["001.png"]);
+    let request = |here: Vec<EntryId>| PlaylistPageRequest {
+        playlist: "Default.nvpls".to_owned(),
+        locator: book.page(0),
+        placed: PageEntries {
+            here,
+            elsewhere: Vec::new(),
+        },
+        change: PageChange::Toggle,
+    };
+    let added = handle.playlist_page(request(Vec::new())).unwrap();
+    let [entry] = added.entries[..] else {
+        panic!("the page is added: {added:?}");
+    };
+    let catalog = Catalog::open_read_only(&path).unwrap();
+    let playlist = catalog.find_playlist("Default.nvpls").unwrap().unwrap();
+    let book_id = catalog.find_native(&book.root.path).unwrap().unwrap();
+    let listed = catalog.playlist_entries(playlist).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].mark.as_ref().unwrap().book, book_id);
+    assert_eq!(
+        catalog.page_marks(playlist, book_id).unwrap(),
+        [(entry, book.page(0))]
+    );
+
+    let removed = handle.playlist_page(request(vec![entry])).unwrap();
+    assert_eq!((removed.removed, removed.marked()), (Some(entry), false));
+    assert!(catalog.playlist_entries(playlist).unwrap().is_empty());
+
+    let refused = handle.playlist_page(PlaylistPageRequest {
+        playlist: "no extension".to_owned(),
+        ..request(Vec::new())
+    });
+    assert!(refused.is_err(), "{refused:?}");
+    journal.close().unwrap();
 }
