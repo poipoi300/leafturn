@@ -103,7 +103,8 @@ impl Script {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) const fn digest(&self) -> [u8; 32] {
+    /// The SHA-256 of [`Self::source`], which a review approves.
+    pub const fn digest(&self) -> [u8; 32] {
         self.digest
     }
 
@@ -223,7 +224,7 @@ fn parse_header(source: &str) -> Result<Header, LoadError> {
 }
 
 /// Lines as Luau's lexer ends a `--` comment: at `\n`, `\r\n` or a bare `\r`.
-fn lines(source: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn lines(source: &str) -> impl Iterator<Item = &str> {
     source
         .split('\n')
         .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))

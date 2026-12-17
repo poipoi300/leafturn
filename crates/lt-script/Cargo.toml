@@ -8,6 +8,8 @@ publish.workspace = true
 [features]
 default = ["runtime"]
 runtime = ["dep:mlua", "dep:sha2", "dep:thiserror"]
+# The profile's scripts folder and its saved reviews.
+registry = ["runtime", "dep:rustix", "dep:serde", "dep:serde_json"]
 worker = ["runtime", "dep:rustix", "dep:serde", "dep:serde_json", "dep:landlock", "dep:libc", "dep:lt-codec-worker", "dep:seccompiler"]
 
 [dependencies]
@@ -39,8 +41,18 @@ name = "scripts"
 required-features = ["runtime"]
 
 [[test]]
+name = "registry"
+required-features = ["registry"]
+
+[[test]]
 name = "supervised"
 required-features = ["worker"]
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
 
 [lints]
 workspace = true
