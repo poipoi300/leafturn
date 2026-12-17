@@ -60,6 +60,7 @@ mod bookmark;
 mod import;
 mod library_cli;
 mod pdf;
+mod plugins;
 #[cfg(test)]
 mod reader_benchmark_tests;
 mod reader_window;
@@ -71,6 +72,7 @@ mod session;
 mod svg;
 mod thumbnails;
 use book_open::{Opening, ReaderLaunch};
+use plugins::StillProviders;
 
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
@@ -100,6 +102,7 @@ fn arguments() -> clap::Command {
                 .value_parser(["on", "off"])
                 .help("Open every book in a new window, which is what a bare --new-window and =on do; =off uses the selected window"),
         )
+        .arg(plugins::plugin_dir_arg())
         .arg(
             Arg::new("portable")
                 .long("portable")
@@ -279,6 +282,7 @@ fn arguments() -> clap::Command {
         )
         .subcommand(import::command())
         .subcommand(library_cli::command())
+        .subcommand(plugins::command())
 }
 
 fn parse_code_page(label: &str) -> Result<&'static Encoding, String> {
@@ -524,6 +528,15 @@ fn main() -> ExitCode {
     if let Some(("import", sub)) = args.subcommand() {
         return import::run(sub);
     }
+    if let Some(("plugins", sub)) = args.subcommand() {
+        if args.ids().any(|id| {
+            args.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
+        }) {
+            eprintln!("Put plugin options after `lt-app plugins`.");
+            return ExitCode::from(2);
+        }
+        return plugins::run(sub);
+    }
     if let Some(("library", sub)) = args.subcommand() {
         if args.ids().any(|id| {
             args.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
@@ -576,11 +589,13 @@ fn main() -> ExitCode {
         eprintln!("{reasons}\n{}", arguments().render_usage());
         return ExitCode::from(2);
     }
-    // An explicit import needs the profile before participating in the
-    // ordinary hand-off. Keep that hand-off available when the reader opens.
+    // Such a launch keeps the hand-off available to later launches once the
+    // reader opens.
     let mut _profile_lock = None;
-    if explicit_import {
-        match import::session_lock(target.as_ref().expect("explicit import requires a profile")) {
+    if locks_before_hand_off(&args)
+        && let Some(target) = &target
+    {
+        match import::session_lock(target) {
             Ok(lock) => _profile_lock = Some(lock),
             Err(error) => {
                 eprintln!("{error}");
@@ -588,7 +603,6 @@ fn main() -> ExitCode {
             }
         }
     }
-    // A measurement run is its own program, never the one a book is sent to.
     let primary = if probe.is_some() {
         None
     } else {
@@ -597,7 +611,9 @@ fn main() -> ExitCode {
             None => return ExitCode::SUCCESS,
         }
     };
-    if !explicit_import && let Some(target) = &target {
+    if _profile_lock.is_none()
+        && let Some(target) = &target
+    {
         match import::session_lock(target) {
             Ok(lock) => _profile_lock = Some(lock),
             Err(error) => {
@@ -624,6 +640,16 @@ fn main() -> ExitCode {
         }
     };
     run(request, load, wizard, probe, primary)
+}
+
+/// Whether a launch takes its profile before it would hand its books to a
+/// running program, and so never does: it fails while another holds the
+/// profile, and otherwise becomes the program later launches hand theirs
+/// to. An explicit import needs the profile first. A launch with its own
+/// plugin directories must not hand its books over, as the running program
+/// would open them without its plugins.
+fn locks_before_hand_off(args: &clap::ArgMatches) -> bool {
+    args.get_flag("import-wizard") || args.contains_id("plugin-dir")
 }
 
 /// A hidden measurement run: the reader windows, scripted and recorded.
@@ -730,7 +756,7 @@ fn start_reader(
     failed: &Arc<AtomicBool>,
     cx: &mut gpui_kit::App,
 ) -> Result<(), String> {
-    let launch = launch.with_library();
+    let launch = launch.with_library().with_plugins();
     launch.bind_open(cx);
     let windows = session::start(&launch, request, probe.as_ref().map(|p| p.windows), cx)
         .map_err(|error| error.to_string())?;
@@ -959,7 +985,7 @@ fn page_ordering(mode: PageSortMode) -> PageOrdering {
 struct ReaderBook {
     book: OpenedBook,
     policy: StillPolicy,
-    svg_enabled: bool,
+    providers: StillProviders,
     provider: Arc<str>,
     /// The per-book options resolved after consulting the journal.
     initial: Option<BookSetting>,
@@ -1060,7 +1086,7 @@ impl ScheduledBook for ReaderBook {
             OpenedBook::Standard(book) => Some(Arc::new(thumbnails::BookThumbnails {
                 reader: book.page_reader(),
                 policy: self.policy.clone(),
-                svg_enabled: self.svg_enabled,
+                providers: self.providers.clone(),
                 provider: Arc::clone(&self.provider),
                 cache: self.thumbnails.clone(),
             })),
@@ -1175,7 +1201,7 @@ impl ScheduledBook for ReaderBook {
             frame,
         };
         let policy = self.policy.clone();
-        let svg_enabled = self.svg_enabled;
+        let providers = self.providers.clone();
         let guard = page.read_guard();
         let data = Arc::new(move |cancelled, progress: ArchiveProgress| {
             let quality = match quality {
@@ -1185,7 +1211,7 @@ impl ScheduledBook for ReaderBook {
             };
             let mut decoded = page
                 .decode_with_member_progress(
-                    &mut stills_with_svg(policy.clone(), svg_enabled),
+                    &mut stills_with(policy.clone(), &providers),
                     quality,
                     budget,
                     cancelled,
@@ -1198,7 +1224,7 @@ impl ScheduledBook for ReaderBook {
                     regions,
                     Arc::clone(&page),
                     policy.clone(),
-                    svg_enabled,
+                    providers.clone(),
                     budget,
                     input,
                 )
@@ -1209,7 +1235,7 @@ impl ScheduledBook for ReaderBook {
                 page.name().to_owned(),
                 quality,
                 input,
-                Some((&page, &policy, svg_enabled)),
+                Some((&page, &policy, &providers)),
             )
             .map_err(DecodeFailure::Page)
         });
@@ -1361,26 +1387,29 @@ fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, archive_member:
 
 #[cfg(test)]
 fn still_version(policy: &StillPolicy) -> Arc<str> {
-    still_version_with_svg(policy, true)
+    still_version_with(policy, &StillProviders::builtin(true))
 }
 
-fn still_version_with_svg(policy: &StillPolicy, svg_enabled: bool) -> Arc<str> {
+/// What decoded pages are cached under: the providers that decode them,
+/// the started plugins' payload hashes included, and the policy.
+fn still_version_with(policy: &StillPolicy, providers: &StillProviders) -> Arc<str> {
     let png = lt_png::PngProvider::default();
     let image = lt_image::ImageProvider::default();
-    let svg = if svg_enabled {
+    let svg = if providers.svg {
         let svg = lt_image::SvgProvider::default();
         format!("{}@{};", svg.info().id, svg.info().version)
     } else {
         String::from("svg:off;")
     };
     format!(
-        "{}@{};{}@{};{svg}{:?};{};icc-srgb-v1",
+        "{}@{};{}@{};{svg}{:?};{};icc-srgb-v1;plugins:{}",
         png.info().id,
         png.info().version,
         image.info().id,
         image.info().version,
         policy.maximum_source_size,
-        policy.use_pixel_aspect
+        policy.use_pixel_aspect,
+        providers.plugins.fingerprint()
     )
     .into()
 }
@@ -1396,10 +1425,12 @@ fn pyramid_bytes(pyramid: &Pyramid) -> u64 {
 
 #[cfg(test)]
 fn stills(policy: StillPolicy) -> Registry {
-    stills_with_svg(policy, true)
+    stills_with(policy, &StillProviders::builtin(true))
 }
 
-fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
+/// A registry of the still-image providers: the built-ins, then the
+/// started plugins, which share one instance across every registry.
+fn stills_with(policy: StillPolicy, providers: &StillProviders) -> Registry {
     let mut stills = Registry::default();
     stills.still_policy = policy;
     register(
@@ -1413,7 +1444,7 @@ fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
         Executor::Builtin,
     );
     scene::register(&mut stills);
-    if svg_enabled {
+    if providers.svg {
         #[cfg(target_os = "linux")]
         register(
             &mut stills,
@@ -1431,6 +1462,7 @@ fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
     if let Some(worker) = video_pages() {
         register(&mut stills, Box::new(worker), Executor::Worker);
     }
+    providers.plugins.register_into(&mut stills);
     stills
 }
 
@@ -1580,7 +1612,7 @@ impl lt_ui::reader::animation::PageAnimation for AppPageAnimation {
 struct AppPageVector {
     page: Arc<PageDecode>,
     policy: StillPolicy,
-    svg_enabled: bool,
+    providers: StillProviders,
     intrinsic: (u32, u32),
     native_size: (u32, u32),
 }
@@ -1639,12 +1671,12 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
         };
         let page = Arc::clone(&self.page);
         let policy = self.policy.clone();
-        let svg_enabled = self.svg_enabled;
+        let providers = self.providers.clone();
         let data = Arc::new(move |cancelled, _| {
             let quality = DecodeQuality::Scaled(edge);
             let decoded = page
                 .decode(
-                    &mut stills_with_svg(policy.clone(), svg_enabled),
+                    &mut stills_with(policy.clone(), &providers),
                     quality,
                     budget,
                     cancelled,
@@ -1657,7 +1689,7 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
             key: DecodeKey {
                 source: root.clone(),
                 member: self.page.member().cloned(),
-                provider: still_version_with_svg(&self.policy, svg_enabled),
+                provider: still_version_with(&self.policy, &self.providers),
                 name: Arc::from(self.page.name()),
                 quality: Quality::Scaled(edge),
             },
@@ -1796,7 +1828,7 @@ fn region_page(
     regions: lt_format_host::book::RegionDecode,
     page: Arc<PageDecode>,
     policy: StillPolicy,
-    svg_enabled: bool,
+    providers: StillProviders,
     mut budget: DecodeBudget,
     input: u64,
 ) -> Result<DecodeOutput, String> {
@@ -1838,7 +1870,7 @@ fn region_page(
         Box::new(move |xs, ys, cancelled| {
             let tile = page
                 .decode_samples(
-                    &mut stills_with_svg(policy.clone(), svg_enabled),
+                    &mut stills_with(policy.clone(), &providers),
                     &regions,
                     xs,
                     ys,
@@ -1876,7 +1908,7 @@ fn display_page(
     name: String,
     quality: DecodeQuality,
     input: u64,
-    source: Option<(&Arc<PageDecode>, &StillPolicy, bool)>,
+    source: Option<(&Arc<PageDecode>, &StillPolicy, &StillProviders)>,
 ) -> Result<DecodeOutput, String> {
     use lt_raster::source::SpriteSource as _;
 
@@ -1954,7 +1986,7 @@ fn display_page(
     let vector = page
         .vector
         .then(|| {
-            let (decode, policy, svg_enabled) = source?;
+            let (decode, policy, providers) = source?;
             let rotated = (5..=8).contains(&page.orientation);
             let intrinsic = if rotated {
                 (page.detail_size.1, page.detail_size.0)
@@ -1964,7 +1996,7 @@ fn display_page(
             Some(Arc::new(AppPageVector {
                 page: Arc::clone(decode),
                 policy: policy.clone(),
-                svg_enabled,
+                providers: providers.clone(),
                 intrinsic,
                 native_size: page.native_size,
             }) as Arc<dyn lt_ui::reader::vector::PageVector>)
@@ -2144,7 +2176,7 @@ mod tests {
         ReaderBook {
             book,
             policy,
-            svg_enabled: true,
+            providers: StillProviders::builtin(true),
             provider,
             initial: None,
             start: None,
@@ -3563,7 +3595,7 @@ mod profile_routing_tests {
         let no_svg = open(
             dir.path(),
             &OpenOptions::default(),
-            stills_with_svg(StillPolicy::default(), false),
+            stills_with(StillPolicy::default(), &StillProviders::builtin(false)),
         )
         .unwrap();
         assert_eq!(no_svg.count(), 3);

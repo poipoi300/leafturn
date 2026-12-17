@@ -412,6 +412,35 @@ fn a_rejected_theme_exposes_its_diagnostic_to_assistive_technology() {
     );
 }
 
+#[test]
+fn the_plugin_banner_stays_until_cleared_and_is_announced_as_status() {
+    use gpui_kit::Element as _;
+
+    let text = "Unsigned plugins are running: Netpbm (org.example.netpbm, Unsigned Wasm)";
+    let strip =
+        plugin_banner(text.into(), gpui_kit::white(), gpui_kit::black(), 40.0).into_element();
+    assert_eq!(strip.a11y_role(), Some(Role::Status));
+    let mut node = Default::default();
+    strip.write_a11y_info(&mut node);
+    assert_eq!(node.label(), Some(text));
+
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Missing".into(),
+            || Err::<(NonZeroUsize, fn(usize) -> PageResult), _>("could not open".into()),
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| assert_eq!(view.plugin_banner(), None));
+    window.update(|view, _, cx| view.set_plugin_banner(Some(text.into()), cx));
+    window.simulate_keystroke("pagedown");
+    window.read(|view, _| assert_eq!(view.plugin_banner(), Some(text)));
+    window.update(|view, _, cx| view.set_plugin_banner(None, cx));
+    window.read(|view, _| assert_eq!(view.plugin_banner(), None));
+}
+
 fn activate_focused(window: &mut TestAppWindow<ReaderView>) {
     window.simulate_keystroke("enter");
     window.simulate_event(KeyUpEvent {

@@ -18,6 +18,7 @@ mod index;
 mod load;
 mod manager;
 mod manifest;
+mod present;
 mod settings;
 mod state;
 mod store;
@@ -39,7 +40,7 @@ pub use discovery::{
 pub use index::{
     FetchPolicy, FileSource, INDEX_SCHEMA, Index, IndexEntry, IndexError, IndexSource, verify_index,
 };
-pub use load::{Granted, Loader, PluginError};
+pub use load::{Granted, Loader, PluginError, RunningPlugins, StartedPlugin};
 pub use manager::{
     Activation, ManagerConfig, ManagerError, OpenWithChoice, PendingReview, PluginDetail,
     PluginManager, PluginStatus, Problem, Review,
@@ -48,6 +49,7 @@ pub use manifest::{
     LICENSE_FILE, MANIFEST_FILE, MANIFEST_SCHEMA, Manifest, ManifestError, PluginKind,
     SIGNATURE_FILE,
 };
+pub use present::{banner, printable};
 pub use settings::{
     MAX_SETTINGS, Resolved, SettingIssue, SettingKind, SettingSpec, SettingValue, SettingsError,
     SettingsSchema, ValueError,

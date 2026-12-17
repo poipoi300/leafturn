@@ -61,9 +61,10 @@ pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
 use super::{
-    OpenOptions, OpenedBook, ReaderBook, open, pdf, reader_policy, remember,
-    still_version_with_svg, stills_with_svg, theme_source,
+    OpenOptions, OpenedBook, ReaderBook, StillProviders, open, pdf, reader_policy, remember,
+    still_version_with, stills_with, theme_source,
 };
+use crate::plugins::{AppPlugins, PluginPaths};
 
 gpui_kit::actions!(
     leafturn,
@@ -102,6 +103,9 @@ pub(super) struct ReaderLaunch {
     thumbnails: Option<Arc<lt_catalog::thumbnails::ThumbnailCache>>,
     /// The profile, the sandbox and the folders granted in it.
     platform: Platform,
+    /// The profile's plugins: found, and once the launch is the program
+    /// that will run, started.
+    plugins: AppPlugins,
 }
 
 /// Why the reader could not start from its saved files.
@@ -194,7 +198,28 @@ impl ReaderLaunch {
                 profile: profile.cloned(),
                 ..Platform::default()
             },
+            plugins: AppPlugins::discover(
+                profile.map(PluginPaths::of).as_ref(),
+                &crate::plugins::command_line_dirs(args),
+            ),
         })
+    }
+
+    /// Starts the plugins the user approved. Like [`Self::with_library`], it
+    /// waits until the launch is the program that will run: a launch that
+    /// hands its books to another, or is refused, runs no plugin.
+    #[must_use]
+    pub fn with_plugins(mut self) -> Self {
+        self.plugins = self.plugins.start();
+        self
+    }
+
+    /// The still-image providers this launch's registries get.
+    fn still_providers(&self) -> StillProviders {
+        StillProviders {
+            svg: self.settings.image_svg.is_enabled,
+            plugins: self.plugins.clone(),
+        }
     }
 
     /// Opens the library that remembers reading. It waits until the launch is
@@ -224,8 +249,9 @@ impl ReaderLaunch {
     pub fn supports(&self, path: &Path) -> bool {
         path.is_dir()
             || self.is_archive(path)
+            || self.plugins.lists(path)
             || is_page(
-                &stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
+                &stills_with(self.still.clone(), &self.still_providers()),
                 path,
             )
     }
@@ -395,7 +421,7 @@ impl ReaderLaunch {
 
     /// The books around `active`, in the order the commands use.
     pub(crate) async fn listing(&self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
-        let stills = stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled);
+        let stills = stills_with(self.still.clone(), &self.still_providers());
         AdjacentBooks::scan(
             &active,
             &FolderOptions::default().exclusions,
@@ -544,6 +570,7 @@ impl ReaderLaunch {
         let filename_language = prepared_language.unwrap_or_else(|| this.filename_language(reload));
         let (progress, position) = ActiveBooks::record(id, &path, filename_language, cx);
         let theme = this.theme.clone();
+        let banner = this.plugins.banner();
         let options = this.options();
         let journal = this.library.as_ref().map(remember::Library::handle);
         if let Some(journal) = journal.clone() {
@@ -616,6 +643,7 @@ impl ReaderLaunch {
             cx,
         );
         reader.select_theme(theme, window, cx);
+        reader.set_plugin_banner(banner, cx);
         reader
     }
 
@@ -646,8 +674,8 @@ impl ReaderLaunch {
         } else {
             NonZeroUsize::new(book.count()).ok_or("This folder has no supported image pages")?
         };
-        let svg_enabled = self.settings.image_svg.is_enabled;
-        let provider = still_version_with_svg(&self.still, svg_enabled);
+        let providers = self.still_providers();
+        let provider = still_version_with(&self.still, &providers);
         let window_title = folder.as_deref().map(title);
         Ok(Prepared {
             count,
@@ -657,7 +685,7 @@ impl ReaderLaunch {
             reader: ReaderBook {
                 book,
                 policy: self.still.clone(),
-                svg_enabled,
+                providers,
                 provider,
                 initial: Some(opened),
                 start,
@@ -706,7 +734,7 @@ impl ReaderLaunch {
             let book = open(
                 path,
                 &self.book,
-                stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
+                stills_with(self.still.clone(), &self.still_providers()),
             )?;
             let book = match filename_language {
                 Some(language) => book.with_filename_language(language),
@@ -794,7 +822,7 @@ impl ReaderLaunch {
         !path.is_dir()
             && !self.is_archive(path)
             && is_page(
-                &stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
+                &stills_with(self.still.clone(), &self.still_providers()),
                 path,
             )
     }

@@ -20,7 +20,7 @@ lt-layout = { path = "../lt-layout", version = "0.1.0" }
 gpui-kit.workspace = true
 lt-ui.workspace = true
 lt-sched = { path = "../lt-sched", version = "0.1.0" }
-lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["pulse"] }
+lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["pulse", "wasm"] }
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
 lt-i18n = { path = "../lt-i18n", version = "0.1.0" }
 lt-platform = { path = "../lt-platform", version = "0.1.0" }
@@ -39,6 +39,8 @@ tempfile = "3.27.0"
 # graph to 1.6, whose idle threads exit. tests/idle_threads.rs holds the
 # reader to it.
 blocking = "~1.6.2"
+# The SDK starter plugin and Netpbm fixtures, built by its build script.
+conformance = { path = "../../providers/conformance", version = "0.1.0" }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 image = { workspace = true, features = ["jpeg", "png"] }

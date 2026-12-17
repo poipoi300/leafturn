@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use conformance::{STARTER_DIR, STARTER_GUEST, fixtures};
-use lt_format_api::{AlphaMode, Frame, FrameShape, PixelFormat};
+use lt_format_api::{AlphaMode, Frame, FrameShape, MediaClass, PixelFormat};
 use lt_format_host::book::{Book, FolderOptions};
 use lt_format_host::conformance::frame_hash;
 use lt_format_host::plugins::{
@@ -343,6 +343,69 @@ fn an_unsigned_wasm_plugin_waits_disabled_and_its_approved_payload_outlasts_an_e
         manager.approval(STARTER_ID).unwrap().grant.memory_mib(),
         512
     );
+}
+
+#[test]
+fn one_started_plugin_serves_every_registry_and_names_what_runs() {
+    let env = Env::new();
+    let loader = Loader::new().with_wasm(WasmRuntime::new(Some(env.cache())).unwrap());
+    starter_package(&env.user().join("netpbm"), STARTER_GUEST, "");
+    let approved = PayloadHash::of(STARTER_GUEST);
+    let mut manager = env.default_manager();
+    let (running, failures) = manager.start_active(&loader, |_| true);
+    assert!(running.is_empty() && failures.is_empty(), "nothing enabled");
+    assert_eq!(running.banner(), None);
+    assert!(env.compiled().is_empty());
+
+    manager.enable(&review(&manager, STARTER_ID)).unwrap();
+    let (running, failures) = manager.start_active(&loader, |_| true);
+    assert!(failures.is_empty(), "{failures:?}");
+    let [started] = running.plugins() else {
+        panic!("one plugin runs: {running:?}");
+    };
+    assert_eq!(
+        (started.id(), started.hash, started.trust),
+        (STARTER_ID, approved, TrustLevel::UserWasm)
+    );
+    assert_eq!(started.provider.info().extensions, ["pgm", "ppm", "pnm"]);
+    assert!(format!("{started:?}").contains(STARTER_ID));
+    assert_eq!(running.fingerprint(), format!("{STARTER_ID}@{approved}"));
+    assert_eq!(
+        running.banner().as_deref(),
+        Some("Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm)")
+    );
+    let ppm = fixtures::ppm(6, 4);
+    for _ in 0..3 {
+        let mut registry = Registry::default();
+        assert!(running.register_into(&mut registry).is_empty());
+        let (provider, frame) = open_and_decode(&mut registry, "page.ppm", &ppm);
+        assert_eq!(provider, STARTER_ID);
+        assert_eq!(frame, rgba(6, 4, fixtures::ppm_rgba(6, 4)));
+        // Taken once per registry, never twice.
+        let refused = running.register_into(&mut registry);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(
+            refused[0].1,
+            PluginError::Registry(format!("provider {STARTER_ID} is already registered"))
+        );
+    }
+    assert_eq!(env.compiled(), [approved.to_string()], "compiled once");
+
+    // An update that asks for more keeps the approved payload running, and
+    // its banner names that payload's level.
+    starter_package(
+        &env.user().join("netpbm"),
+        &rebuilt(STARTER_GUEST, "0.2.0"),
+        "\n[capabilities]\nmemory-mib = 512\n",
+    );
+    manager.rescan();
+    let (running, _) = manager.start_active(&loader, |_| true);
+    assert_eq!(running.fingerprint(), format!("{STARTER_ID}@{approved}"));
+    assert!(running.banner().is_some());
+    // An application starts only the plugins it can serve.
+    let (running, failures) =
+        manager.start_active(&loader, |grant| grant.allows_media(MediaClass::Archive));
+    assert!(running.is_empty() && failures.is_empty());
 }
 
 #[test]

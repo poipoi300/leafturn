@@ -5225,6 +5225,7 @@ dependencies = [
  "async-channel",
  "blocking",
  "clap",
+ "conformance",
  "gpui-kit",
  "image",
  "lt-catalog",

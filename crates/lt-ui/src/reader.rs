@@ -1058,6 +1058,9 @@ pub struct ReaderView {
     /// The cross-fade the visible frame is still part of.
     fade: Option<transition::Fade>,
     status: Option<String>,
+    /// Which unsigned plugins run in this program (RFC 176), shown for as
+    /// long as they do.
+    plugin_banner: Option<gpui_kit::SharedString>,
     progress: String,
     viewport_name: Option<String>,
     /// The polite announcements of completed page changes.
@@ -1610,6 +1613,7 @@ impl ReaderView {
             outgoing: None,
             fade: None,
             status: None,
+            plugin_banner: None,
             progress: String::new(),
             viewport_name: None,
             announcer: accessibility::Announcer::default(),
@@ -1878,6 +1882,19 @@ impl ReaderView {
     #[must_use]
     pub fn status_message(&self) -> Option<&str> {
         self.status.as_deref()
+    }
+
+    /// Keeps `text` on screen above the pages, as RFC 176 asks while an
+    /// unsigned plugin runs; `None` takes it away.
+    pub fn set_plugin_banner(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        self.plugin_banner = text.map(Into::into);
+        cx.notify();
+    }
+
+    /// The plugin banner on screen, if any.
+    #[must_use]
+    pub fn plugin_banner(&self) -> Option<&str> {
+        self.plugin_banner.as_deref()
     }
 
     /// Select a built-in theme or watch and validate a theme file.
@@ -3632,6 +3649,14 @@ impl Render for ReaderView {
                     ),
             );
         }
+        if let Some(banner) = &self.plugin_banner {
+            reader = reader.child(plugin_banner(
+                banner.clone(),
+                ink,
+                appearance.surface(),
+                toolbar_height,
+            ));
+        }
         if let Some(notice) = &self.notice {
             reader = reader.child(notice_toast(notice.text.clone(), ink, appearance.surface()));
         }
@@ -3795,6 +3820,30 @@ fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
         .px_4()
         .py_3()
         .text_size(px(14.0))
+        .child(message)
+}
+
+/// The strip naming the unsigned plugins that run, under the toolbar.
+fn plugin_banner(
+    message: gpui_kit::SharedString,
+    ink: Hsla,
+    surface: Hsla,
+    toolbar_height: f32,
+) -> impl IntoElement {
+    div()
+        .id("plugin-banner")
+        .role(Role::Status)
+        .aria_label(message.clone())
+        .absolute()
+        .top(px(toolbar_height))
+        .left_0()
+        .right_0()
+        .bg(surface)
+        .border_b_1()
+        .border_color(ink.opacity(theme::alpha::DIAGNOSTIC_BORDER))
+        .px_4()
+        .py_1()
+        .text_size(px(13.0))
         .child(message)
 }
 

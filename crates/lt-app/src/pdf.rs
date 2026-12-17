@@ -1600,7 +1600,7 @@ mod tests {
         let mut reader_book = crate::ReaderBook {
             book: opened,
             policy: lt_format_host::still::StillPolicy::default(),
-            svg_enabled: true,
+            providers: crate::StillProviders::builtin(true),
             provider: Arc::from("test.fake-pdf"),
             initial: None,
             start: None,
