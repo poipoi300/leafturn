@@ -47,6 +47,8 @@ mod palette;
 #[cfg(test)]
 mod quarantine_tests;
 #[cfg(test)]
+mod reading_mvp_tests;
+#[cfg(test)]
 mod rebind_tests;
 pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
