@@ -101,9 +101,9 @@ reference machines (PLAN §12): there is no Metal, no Windows capture, no
 integrated-GPU laptop. The Radeon 610M is a conservative stand-in for a Vega 7.
 GPUI caps windows that are not active at 30 fps and a headless compositor never
 focuses them, so probe windows lift that cap; with it on, steady p95 sits at
-42–49 ms. Exposure latency is measured to the paint that draws the detail;
-presentation adds one refresh period, and more in the first frames of a cold
-open (present max 53 ms in the traced 4K run).
+42–49 ms. Exposure latency is measured to the paint that draws the detail. In
+the traced 4K run, the longest GPUI present call took 53 ms. Display
+presentation timing was outside this measurement.
 
 ## Results
 

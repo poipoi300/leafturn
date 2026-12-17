@@ -1,5 +1,9 @@
 # Reader benchmark: first preview, warm turns and memory (#54)
 
+See [Linux measurements at `37e15422`](linux-37e15422.md) for the later CBZ and
+fixture-cold TIFF results on this desktop. This page keeps the historical
+`bc26f41` baseline and its later follow-up results.
+
 This report measures what a reader of a 200-page JPEG comic waits for, end to end
 through the shipping reader on one Linux machine:
 
@@ -140,10 +144,10 @@ reader's creation, which is when the book is asked for. Per run, `pre-main` is e
 ### Warm spread turns (`--probe turns:130`, facing pages, one turn a second)
 
 The table pools five runs per profile, with 114 spread turns each. Every turn input was
-sampled (*Unsampled* 0). *Ready* is the share of spread turns whose spread was already
-decoded before the turn: each page painted within one refresh of the input and was full
-within one refresh after that. *Preview ready* is the share whose previews were already
-decoded, so the turn was readable within one 60 Hz refresh.
+sampled (*Unsampled* 0). *Ready* is the share of spread turns in which each page
+painted within 20 ms of input and reached viewport resolution within 20 ms of its
+first paint. *Preview ready* is the share of turns that were readable within one
+60 Hz refresh. Both are timing proxies for prefetch readiness.
 
 | Profile | Spread turns | Full p50 / p95 / p99 / max (ms) | Readable p50 / p95 | Ready | Preview ready | Stale attached | Superseded dropped | Abandoned | Peak decode charge (cap) MiB | Peak RSS / PSS MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -295,8 +299,8 @@ No verdict depends on the load:
   Radeon 610M under a headless compositor. They are owed on macOS and Windows.
 - **A quiet machine.** The series ran next to other builds (see [Load](#load)).
 - **A cold boot**: shared libraries and the GPU driver stay warm in every OS-cold run.
-- **Presentation**: times are paint starts on the UI thread. The compositor adds up to
-  one refresh period before a frame is on screen.
+- **Presentation**: times are paint starts on the UI thread. Display latency and
+  presentation intervals require compositor or display timestamps.
 - **The ZIP, tile and interactive rows** of #54 for this build. The 24k × 16k tiled TIFF
   and the pan/zoom gates were last measured in [the atlas budget
   report](../atlas-budget/README.md) (#33, #103). The ZIP rows were last measured in
@@ -350,13 +354,10 @@ per second, plus a summary.
   from the start of `main`. The session script records the Unix time just before it
   starts the program, so **exec → readable** adds the time before `main`: dynamic
   loading and the start of the runtime. A turn is timed from the moment the reader
-  queued it. Times are paint starts on the UI thread; presentation adds up to one
-  refresh period.
-- **Ready.** A turn's next spread was ready when every page had two things within one
-  60 Hz refresh (20 ms with slack): its first paint after the input, and the full
-  viewport after that first paint. That means the page's pixels were decoded before the
-  turn, and only the next frame's atlas uploads were left. A page whose detail is
-  decoded after the turn takes a decode, 85 ms or more here.
+  queued it. Times end at the start of the qualifying paint on the UI thread.
+- **Ready.** Each page has 20 ms from input to its first paint and 20 ms from its
+  first paint to viewport resolution. The second window allows time for atlas
+  uploads. The probe records paint timing as a proxy for prefetch readiness.
 - **The turns scenario.** The reader opens the book and settles for 4 s. It then
   switches to facing pages (`page.mode.facing`, NeeView's `WidePage`), waits 2 s, and
   turns forward (`page.next`) once a second. After the last spread it goes back to the
@@ -410,6 +411,9 @@ combined decode cap. In the #196 follow-up, a low-memory run on the original
 200-page fixture reached full viewport resolution on all 114 spread turns.
 
 ## Reproduce
+
+For the historical results above, run these commands from a clean checkout of
+`bc26f410401980d908f3963aa8ae8b2852878678`.
 
 ```sh
 cargo build --release --locked -p lt-app
