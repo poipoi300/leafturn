@@ -161,12 +161,12 @@ it first. `LT_PDFIUM_LIBRARY` points the tests at another copy.
 
 ## Known gaps
 
-* The reader still decodes one still per page. `DocumentBook` gives it a page
-  order, labels and bookmarks, and `Document` renders at a size or a zoom
-  window, but `Book`, the page cache and the page list in `lt-ui` do not use
-  them yet, so opening a PDF in the window, and the zoom-driven re-render and
-  outline rows in the page list, need that wiring.
-* `Config.Archive.Pdf.IsEnabled` and `SupportFileTypes` are not read from the
-  settings file; the provider claims `.pdf` and `%PDF-` unconditionally.
-* Linux only, like every native worker.
+* Linux only, like every native worker; macOS and Windows return an explicit
+  unsupported-platform message until their native worker sandboxes land.
+* Nested PDFs inside folders or archives are not expanded automatically; open
+  the PDF file directly.
+* `Archive.Pdf.SupportFileTypes` and `Archive.Pdf.RenderSize` are configured in
+  `settings.toml` or imported from NeeView's `UserSetting.json`; the settings
+  window exposes `Archive.Pdf.IsEnabled` and has no list/size widget yet.
+* `nv.Config` scripting access waits for #9.
 * PDFium loops in a hostile outline are cut by the entry bound, not detected.
