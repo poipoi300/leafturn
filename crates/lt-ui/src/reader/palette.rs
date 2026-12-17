@@ -418,17 +418,44 @@ impl ReaderView {
         state: &ReaderState,
         cx: &App,
     ) -> Result<(), Unavailable> {
-        let id = spec.id;
+        let enabled = match fixed(spec, alias) {
+            Some(invocation) => invocation.enabled(state),
+            None => spec.enabled(state),
+        };
+        self.command_availability(spec.id, enabled, cx)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn script_command_available(
+        &self,
+        command: Invocation,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        // The navigation path uses the invocation's turn unit and can queue
+        // behind another turn. The palette describes the frame on screen.
+        if matches!(
+            super::input::Owner::of(command.id()),
+            Some(super::input::Owner::Turn)
+        ) {
+            return self.frame.is_some() && !self.commands.is_closed();
+        }
+        let enabled = command.enabled(&self.command_state(window, cx));
+        self.command_availability(command.id(), enabled, cx).is_ok()
+    }
+
+    fn command_availability(
+        &self,
+        id: CommandId,
+        enabled: Result<(), DisabledReason>,
+        cx: &App,
+    ) -> Result<(), Unavailable> {
         let host = cx.try_global::<Host>();
         let owned = reader_runs(id);
         if !owned && !host.is_some_and(|Host(host)| host.runs(id)) {
             return Err(Unavailable::NotYet);
         }
-        match fixed(spec, alias) {
-            Some(invocation) => invocation.enabled(state),
-            None => spec.enabled(state),
-        }
-        .map_err(Unavailable::Disabled)?;
+        enabled.map_err(Unavailable::Disabled)?;
         let here = match id {
             CommandId::TogglePageSort
             | CommandId::SortPagesByEntry

@@ -16,8 +16,7 @@ script API, and no `.d.ts` file as a scripting contract. Scripts are
 0.12 with its `luau` feature. The intended workflow lets a reader edit a
 five-line script, get completion for Leafturn's commands and settings, and
 reload it without a build tool. The headless host lives in `lt-script`.
-Reader integration is pending. Existing NeeView `.nvjs` files are read for
-migration only.
+Existing NeeView `.nvjs` files are read for migration only.
 
 | Rejected | Why |
 | --- | --- |
@@ -150,7 +149,7 @@ the next run launches a fresh child.
 
 The supervised API on other Unix targets uses the Luau sandbox and the
 existing parent deadline and cancellation checks. A Windows supervisor,
-reader integration and packaged qualification are pending. Qualify hard
+desktop profile integration and packaged qualification are pending. Qualify hard
 timeouts and memory recovery on all six target combinations before enabling
 scripts in the reader.
 
@@ -210,6 +209,15 @@ in that dispatch therefore sees every earlier commit, and batches commit in
 event order. Keeping only one dispatch active across concurrent reader events
 is the caller's responsibility. The checks, the budget and the record of runs
 match `dispatch`, which is this loop on one thread.
+
+A Linux reader view can attach a registry backed by a trusted script worker.
+The coordinator takes snapshots and applies batches on the UI thread, and
+runs approved callbacks on a background thread through that worker. It
+handles book open, later page changes, page boundaries and explicit script
+commands. After a batch queues page turns, the next callback waits for a frame
+answering the final turn or a later turn, or for the loader to close.
+The desktop application still needs to supply a profile registry, a review
+workflow and a qualified packaged worker before enabling scripts for users.
 
 Commands are deferred. `Execute` queues a command and returns nothing; the
 command runs after the script, so reads in the same run do not see its
@@ -349,8 +357,10 @@ resolver and parameter bindings, and the NeeView schema in `lt-settings`.
   comma-separated text in those snapshots and an opaque `Size` in the
   importer schema. `View.BaseScale`, which NeeView 40 retired, has no
   declaration; ports write `BookSetting.BaseScale`. Access raises an error if the
-  coordinator leaves a path out. The reader has yet to supply a production
-  script snapshot.
+  coordinator leaves a path out. The reader supplies base scale, its toggle,
+  the canvas mode, the book's page-end action and the slideshow interval.
+  A standalone reader uses its title as the book path and its listing labels
+  as page paths. The current listing has no byte sizes or archive-type flags.
 - `Book.Page` and `Book.ViewPage` always raise their obsolete-member errors
   and have no editor declarations. Use the indexed page lists and check
   for `nil` on out-of-range reads.
@@ -475,8 +485,9 @@ them. The test snapshot fixtures carry NeeView 46.3's setter rules for
 `SlideShow.SlideShowInterval` (lower bound 0.1 s, five decimal places) and
 `System.SearchHistorySize` (lower bound 0), so `MediaVolumeUp` from 0.55 reads
 back and commits 0.6 and `SlideshowSpeedUp` at 1 second commits 0.1 and shows
-`"Slideshow Interval = 0.1 sec."`. Wiring these rules into the production
-reader snapshot remains part of #256.
+`"Slideshow Interval = 0.1 sec."`. The reader rounds base scale and slideshow
+interval writes to five decimal places. Slideshow writes clamp to Leafturn's
+0.5–3600 second playback range, so the overlay and the live timer agree.
 
 ## Ledger
 

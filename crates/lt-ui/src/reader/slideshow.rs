@@ -119,8 +119,17 @@ impl ReaderView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_slideshow_config(settings.to_config(), window, cx);
+    }
+
+    pub(super) fn apply_slideshow_config(
+        &mut self,
+        config: SlideshowConfig,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let before = self.slideshow.model.generation();
-        if self.slideshow.model.set_config(settings.to_config()) {
+        if self.slideshow.model.set_config(config) {
             if !self.slideshow.model.needs_timer() {
                 self.slideshow.timer = None;
             } else if self.slideshow.model.generation() != before {

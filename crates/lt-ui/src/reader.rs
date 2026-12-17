@@ -59,6 +59,8 @@ pub mod plugins;
 pub mod probe;
 mod quick_open;
 mod scheduled;
+#[cfg(any(target_os = "linux", test))]
+pub mod scripts;
 pub mod settings;
 mod slideshow;
 mod strip;
@@ -954,6 +956,8 @@ pub struct ReaderView {
     /// the wait, so it exists only while a page has nothing to show.
     grace: Option<Task<()>>,
     page_end_action: PageEndAction,
+    #[cfg(any(target_os = "linux", test))]
+    scripts: scripts::ScriptCoordinator,
     notice: Option<Notice>,
     notice_serial: u64,
     /// Clears the notice when its time is up. Dropping it cancels the clear.
@@ -1405,6 +1409,8 @@ impl ReaderView {
             let _ = view.update_in(cx, |view, window, cx| {
                 // A stopped loader cannot record positions still in its queue.
                 view.commands.close();
+                #[cfg(any(target_os = "linux", test))]
+                view.detach_scripts();
                 view.pending_strip_position = None;
                 view.stop_slideshow_for_close();
                 view.restate_palette(window, cx);
@@ -1438,6 +1444,8 @@ impl ReaderView {
             placeholder_serial: 0,
             grace: None,
             page_end_action: options.page_end_action,
+            #[cfg(any(target_os = "linux", test))]
+            scripts: scripts::ScriptCoordinator::default(),
             notice: None,
             notice_serial: 0,
             notice_timer: None,
@@ -1974,12 +1982,16 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(any(target_os = "linux", test))]
+        let script_frame = self.before_script_frame(&update);
         self.apply_update(update, window, cx);
         self.resume_slideshow_after_turn(window, cx);
         // Pixels, or an error, may have ended the wait.
         self.sync_placeholder(cx);
         // An open palette states its commands for the frame that arrived.
         self.restate_palette(window, cx);
+        #[cfg(any(target_os = "linux", test))]
+        self.after_script_frame(script_frame, window, cx);
     }
 
     fn apply_update(
@@ -2541,6 +2553,8 @@ impl ReaderView {
             && !self.can_turn(turn, unit)
         {
             self.end_of_book(turn, cx);
+            #[cfg(any(target_os = "linux", test))]
+            self.script_boundary(turn, window, cx);
             return false;
         }
         let strip_window = matches!(command, Command::StripWindow { .. });
