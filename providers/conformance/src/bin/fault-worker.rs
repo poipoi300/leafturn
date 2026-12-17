@@ -1,12 +1,12 @@
 //! The fault-injection provider as a native worker.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn main() -> std::process::ExitCode {
     lt_codec_worker::run(lt_fault::FaultProvider::default())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn main() {
-    eprintln!("native workers are Linux-only in spike D");
+    eprintln!("native worker transport is unavailable on this platform");
     std::process::exit(2);
 }

@@ -590,3 +590,25 @@ fn document_calls_round_trip_and_a_view_lands_in_the_arena() {
     );
     host.finish().unwrap();
 }
+
+#[test]
+fn an_invocation_without_a_channel_does_not_call_the_provider() {
+    struct UnreachableProvider;
+
+    impl FormatProvider for UnreachableProvider {
+        fn info(&self) -> &lt_format_api::ProviderInfo {
+            panic!("provider called before the worker environment was checked");
+        }
+
+        fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+            unreachable!()
+        }
+
+        fn open(&mut self, _: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+            unreachable!()
+        }
+    }
+
+    assert!(std::env::var_os(WORKER_FD_ENV).is_none());
+    assert_eq!(run(UnreachableProvider), ExitCode::FAILURE);
+}

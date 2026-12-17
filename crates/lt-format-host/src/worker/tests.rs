@@ -3,6 +3,10 @@ use lt_format_api::{AlphaMode, DecodeTarget, FrameBuf, OutputContract, PixelForm
 use super::*;
 use crate::source::MemorySource;
 
+fn pixels<'a>(arena: &'a [u8]) -> impl FnOnce(Range<usize>) -> Option<Cow<'a, [u8]>> {
+    move |range| arena.get(range).map(Cow::Borrowed)
+}
+
 fn shape(width: u32, height: u32) -> FrameShape {
     FrameShape {
         width,
@@ -47,11 +51,11 @@ fn output_copies_rows_from_the_arena_through_the_sink() {
         Some(Ok(()))
     );
     assert_eq!(
-        output.write_rows(Some(&mut sink), 1, 4, &arena),
+        output.write_rows(Some(&mut sink), 1, 4, pixels(&arena)),
         Some(Ok(()))
     );
     assert_eq!(
-        output.write_rows(Some(&mut sink), 0, 4, &arena),
+        output.write_rows(Some(&mut sink), 0, 4, pixels(&arena)),
         Some(Ok(()))
     );
     assert_eq!(output.commit(Some(&mut sink)), Some(Ok(())));
@@ -76,13 +80,13 @@ fn output_rejections_are_sticky_and_bounded_by_the_arena() {
     let mut sink = buf(4, 2);
     let mut output = Output::default();
     output.reserve(Some(&mut sink), &shape(4, 2), arena.len());
-    let past = output.write_rows(Some(&mut sink), 2, 4, &arena);
+    let past = output.write_rows(Some(&mut sink), 2, 4, pixels(&arena));
     assert!(
         matches!(past, Some(Err(ProviderError::OutputRejected(message))) if message.contains("shared arena"))
     );
     assert!(
         output
-            .write_rows(Some(&mut sink), 0, 8, &arena)
+            .write_rows(Some(&mut sink), 0, 8, pixels(&arena))
             .unwrap()
             .is_err(),
         "sticky"
@@ -98,7 +102,7 @@ fn output_rejections_are_sticky_and_bounded_by_the_arena() {
         row_bytes: Some(u64::MAX),
         ..Output::default()
     }
-    .write_rows(Some(&mut buf(1, 1)), 2, 1, &arena);
+    .write_rows(Some(&mut buf(1, 1)), 2, 1, pixels(&arena));
     assert!(matches!(
         overflow,
         Some(Err(ProviderError::OutputRejected(_)))
@@ -123,7 +127,7 @@ impl FrameSink for Untouchable {
 #[test]
 fn a_write_without_a_reservation_is_rejected_before_the_sink() {
     let mut output = Output::default();
-    let rejected = output.write_rows(Some(&mut Untouchable), 0, 1, &[0]);
+    let rejected = output.write_rows(Some(&mut Untouchable), 0, 1, pixels(&[0]));
     assert!(
         matches!(rejected, Some(Err(ProviderError::OutputRejected(message))) if message.contains("outside a reservation"))
     );
@@ -136,11 +140,12 @@ fn a_write_without_a_reservation_is_rejected_before_the_sink() {
 #[test]
 fn sink_calls_outside_a_decode_have_no_sink() {
     assert_eq!(Output::default().reserve(None, &shape(1, 1), 1), None);
-    assert_eq!(Output::default().write_rows(None, 0, 1, &[0]), None);
+    assert_eq!(Output::default().write_rows(None, 0, 1, pixels(&[0])), None);
     assert_eq!(Output::default().commit(None), None);
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn confinement_needs_the_report_and_the_kernel_to_agree() {
     let full = Confinement {
         no_new_privs: true,
@@ -180,7 +185,8 @@ fn confinement_needs_the_report_and_the_kernel_to_agree() {
 fn spooled_sources_are_sealed_copies() {
     let bytes: Vec<u8> = (0..=255).cycle().take(3 << 20).collect();
     let fd = spool(&MemorySource(bytes.clone().into()), 4 << 20).unwrap();
-    let mut file = File::from(fd);
+    let mut file = std::fs::File::from(fd);
+    std::io::Seek::rewind(&mut file).unwrap();
     let mut copy = Vec::new();
     file.read_to_end(&mut copy).unwrap();
     assert_eq!(copy, bytes);
@@ -206,6 +212,7 @@ fn the_default_spec_follows_the_plan() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn workers_that_never_say_hello_fail_to_start_with_their_stderr() {
     let missing = WorkerProvider::start(WorkerSpec::new("/nonexistent/worker".into()));
     assert!(matches!(missing, Err(StartError::Spawn(_))));

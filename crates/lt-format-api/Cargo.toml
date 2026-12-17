@@ -13,10 +13,14 @@ thiserror = "2.0.21"
 [target.'cfg(unix)'.dependencies]
 memmap2 = "0.9.12"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", features = ["fs", "net", "std"] }
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "std"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4.3"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 libc = "0.2.191"
 
 [dev-dependencies]

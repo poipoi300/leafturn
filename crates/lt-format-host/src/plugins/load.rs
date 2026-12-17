@@ -202,15 +202,22 @@ impl Loader {
         if cfg!(feature = "wasm") {
             kinds.push(PluginKind::Wasm);
         }
-        if cfg!(all(
+        if Self::supports_native_plugins() {
+            kinds.push(PluginKind::Native);
+        }
+        kinds
+    }
+
+    /// Whether the loader can run a separately installed native plugin with
+    /// host-applied confinement. Bundled worker support is independent of this.
+    #[must_use]
+    pub const fn supports_native_plugins() -> bool {
+        cfg!(all(
             target_os = "linux",
             target_pointer_width = "64",
             target_endian = "little",
             any(target_arch = "x86_64", target_arch = "aarch64")
-        )) {
-            kinds.push(PluginKind::Native);
-        }
-        kinds
+        ))
     }
 
     /// Starts the stored payload `hash` of `kind` within `grant`.

@@ -93,8 +93,13 @@ them, and picture buffers are reserved fallibly, so a hostile size ends in a typ
 abort under the address-space cap. GStreamer and libmpv load plugins from disk and stay
 unconfined; FFmpeg and the synthetic backend are confined by default.
 
-macOS and Windows have neither the transport nor the confinement yet (#175). The intended parity, per the
-spike D design:
+The timed stream and the media pack are Linux-only (#175). The common `lt:format` supervisor also has
+launch paths for bundled codec workers on macOS and Windows. The macOS path uses Seatbelt and an unlinked
+POSIX shared-memory arena. The Windows path uses a local named pipe, section objects, a restricted token
+and a Job Object. Third-party native plugins require verified confinement and remain disabled on both
+platforms. Testing in signed installed packages is tracked in [#175](https://github.com/poipoi300/leafturn/issues/175).
+
+The intended timed-stream parity, per the spike D design:
 
 | Platform | Transport | Confinement |
 | --- | --- | --- |

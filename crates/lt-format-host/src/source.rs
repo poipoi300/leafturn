@@ -329,6 +329,11 @@ impl ByteSource for FileSource {
     fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         Some(self.inner.descriptor())
     }
+
+    #[cfg(windows)]
+    fn handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        Some(self.inner.handle())
+    }
 }
 
 /// Bytes already in memory.
@@ -417,6 +422,11 @@ impl ByteSource for MeteredSource {
     #[cfg(unix)]
     fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.inner.descriptor()
+    }
+
+    #[cfg(windows)]
+    fn handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        self.inner.handle()
     }
 }
 

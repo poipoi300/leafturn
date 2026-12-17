@@ -11,7 +11,10 @@ mod provider;
 mod reader;
 pub mod scene;
 pub mod stream;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod transport;
+#[cfg(windows)]
+#[path = "transport_windows.rs"]
 pub mod transport;
 mod types;
 pub mod wire;

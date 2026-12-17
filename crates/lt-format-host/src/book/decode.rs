@@ -1087,6 +1087,11 @@ impl ByteSource for CancelSource {
     fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.source.descriptor()
     }
+
+    #[cfg(windows)]
+    fn handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        self.source.handle()
+    }
 }
 
 struct CancelSink<'a> {

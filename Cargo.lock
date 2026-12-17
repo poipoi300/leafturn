@@ -5299,6 +5299,7 @@ dependencies = [
  "rustix",
  "seccompiler",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5352,6 +5353,7 @@ dependencies = [
 name = "lt-format-api"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "heck 0.5.0",
  "libc",
  "memmap2",
@@ -5361,6 +5363,7 @@ dependencies = [
  "serde-reflection",
  "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
  "wit-parser 0.263.0",
 ]
 
@@ -5383,6 +5386,7 @@ dependencies = [
  "cap-std",
  "ed25519-compact",
  "encoding_rs",
+ "getrandom 0.4.3",
  "image",
  "libc",
  "libpulse-binding",
@@ -5407,6 +5411,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.2.1+spec-1.1.0",
  "wasmtime",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

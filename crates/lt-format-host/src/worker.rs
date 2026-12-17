@@ -6,37 +6,61 @@
 //! deadline: a worker that misses it is killed. A dead worker restarts after
 //! the backoff schedule, then is disabled for the session, and sessions on
 //! it reopen transparently on the next call, so the host loses no state.
-//! Linux only; macOS (`shm_open`, Seatbelt) and Windows (`DuplicateHandle`,
-//! Job Object) follow the same protocol and are design-only for now.
+//! macOS uses a POSIX shared arena and Seatbelt for bundled workers. Windows
+//! uses a private pipe and section objects with process isolation. Installed
+//! third-party workers still require the Linux sealed launch.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(unix)]
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+#[cfg(not(target_os = "linux"))]
+use std::io::Write;
+use std::ops::Range;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd as BorrowedAttachment, OwnedFd as OwnedAttachment};
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::io::{
+    AsHandle, BorrowedHandle as BorrowedAttachment, OwnedHandle as OwnedAttachment,
+};
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use lt_format_api::scene::{
     MAX_SCENE_GRANTS, MAX_SCENE_SOURCE_BYTES, SceneBounds, is_normalized_buffer_path,
 };
+#[cfg(windows)]
+use lt_format_api::transport::Arena;
 use lt_format_api::transport::Channel;
-use lt_format_api::wire::{
-    Confinement, HostMessage, PROTOCOL_VERSION, WORKER_FD, WORKER_FD_ENV, WireError, WorkerMessage,
-};
+use lt_format_api::wire::{Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage};
+#[cfg(target_os = "linux")]
+use lt_format_api::wire::{WORKER_FD, WORKER_FD_ENV};
 use lt_format_api::{
     ByteSource, DecodeRequest, Description, FormatProvider, FrameShape, FrameSink, Limit, ListPage,
     MAX_READ_BYTES, OutlinePage, PageGeometry, PageView, ProbeResult, ProviderError, ProviderInfo,
     Session,
 };
-use memmap2::Mmap;
+#[cfg(unix)]
+use memmap2::Mmap as Arena;
+#[cfg(target_os = "linux")]
 use rustix::fs::{MemfdFlags, SealFlags};
 
 use crate::deadline::CallDeadlines;
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(all(
     target_os = "linux",
     target_pointer_width = "64",
@@ -44,6 +68,12 @@ use crate::deadline::CallDeadlines;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod sealed;
+#[cfg(target_os = "macos")]
+use macos::Child;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Child;
 
 /// Bytes of worker stderr kept for diagnostics (PLAN §6.3).
 const STDERR_TAIL: usize = 4 << 10;
@@ -59,9 +89,10 @@ pub struct WorkerSpec {
     pub deadlines: CallDeadlines,
     /// Bytes in the shared output arena; the largest frame it can return.
     pub arena_bytes: u64,
-    /// Address-space cap (`RLIMIT_AS`), if any.
+    /// Address-space cap on Unix or process commit limit on Windows.
     pub memory_bytes: Option<u64>,
-    /// Whether the worker must confine itself.
+    /// Whether launch requires OS confinement. Windows currently requires an
+    /// explicit opt-in to process isolation for bundled workers.
     pub confine: bool,
     /// Delay before each restart; one more failure disables the worker.
     pub backoff: Vec<Duration>,
@@ -80,7 +111,9 @@ pub struct WorkerSpec {
 
 impl WorkerSpec {
     /// PLAN §6.3 defaults: restarts after 100 ms, 400 ms and 1.6 s, a 256 MiB
-    /// arena, a 1 GiB address-space cap, and confinement on.
+    /// arena, and confinement on. Linux and Windows start with a 1 GiB
+    /// memory limit. macOS leaves the address-space limit unset because its
+    /// system mappings may already exceed that size at process startup.
     #[must_use]
     pub fn new(program: PathBuf) -> Self {
         Self {
@@ -88,7 +121,7 @@ impl WorkerSpec {
             args: Vec::new(),
             deadlines: CallDeadlines::default(),
             arena_bytes: 256 << 20,
-            memory_bytes: Some(1 << 30),
+            memory_bytes: (!cfg!(target_os = "macos")).then_some(1 << 30),
             confine: true,
             backoff: vec![
                 Duration::from_millis(100),
@@ -117,18 +150,24 @@ pub enum StartError {
     /// Confinement was required and is not in force.
     #[error("worker is not confined: {0:?}")]
     Unconfined(Confinement),
+    /// Only bundled process isolation is available on this platform.
+    #[cfg(windows)]
+    #[error("OS confinement is unavailable for this worker")]
+    ConfinementUnavailable,
 }
 
 /// Whether a worker that had to confine itself did. Its own report must
 /// show every mechanism, because `/proc` also shows filters a child merely
 /// inherited from an already-confined host; `/proc` must agree, because the
 /// report is the worker's word.
+#[cfg(target_os = "linux")]
 pub(crate) const fn confinement_holds(report: &Confinement, kernel: bool) -> bool {
     report.no_new_privs && report.seccomp && report.landlock_abi >= 1 && kernel
 }
 
 /// Whether the kernel shows `child` with no-new-privs and a seccomp filter.
 /// The worker's own report covers Landlock, which `/proc` does not show.
+#[cfg(target_os = "linux")]
 pub(crate) fn kernel_confined(child: &Child) -> bool {
     let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", child.id())) else {
         return false;
@@ -177,7 +216,10 @@ pub struct WorkerStats {
 /// A started worker child with its stderr tail: the part of a worker that
 /// does not depend on which protocol it speaks.
 pub(crate) struct ChildProcess {
+    #[cfg(target_os = "linux")]
     pub(crate) child: Child,
+    #[cfg(not(target_os = "linux"))]
+    child: Child,
     stderr: Arc<Mutex<VecDeque<u8>>>,
     reader: Option<mpsc::Receiver<()>>,
 }
@@ -185,12 +227,13 @@ pub(crate) struct ChildProcess {
 struct Process {
     process: ChildProcess,
     channel: Channel,
-    arena: Mmap,
+    arena: Arena,
 }
 
 /// How long a worker may take to exit after its connection closes.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 enum WorkerLaunch {
     Bundled,
@@ -203,7 +246,9 @@ enum WorkerLaunch {
     Sealed(Arc<sealed::SealedLaunch>),
 }
 
+#[cfg(target_os = "linux")]
 impl WorkerLaunch {
+    #[cfg(target_os = "linux")]
     fn report(&self) -> Option<Confinement> {
         match self {
             Self::Bundled => None,
@@ -218,6 +263,7 @@ impl WorkerLaunch {
     }
 
     /// Runs with stdio, IPC and resource limits installed in the child.
+    #[cfg(target_os = "linux")]
     unsafe fn exec(&self) -> std::io::Result<()> {
         match self {
             Self::Bundled => Ok(()),
@@ -237,6 +283,7 @@ impl ChildProcess {
     /// Starts `program` with `connection` on [`WORKER_FD`], no core dumps, a
     /// parent-death signal and, when given, an address-space cap and a CPU
     /// affinity mask.
+    #[cfg(target_os = "linux")]
     pub(crate) fn spawn(
         program: &std::path::Path,
         args: &[std::ffi::OsString],
@@ -248,6 +295,7 @@ impl ChildProcess {
     }
 
     /// As [`Self::spawn`], with extra environment variables.
+    #[cfg(target_os = "linux")]
     pub(crate) fn spawn_with(
         program: &std::path::Path,
         args: &[std::ffi::OsString],
@@ -267,6 +315,7 @@ impl ChildProcess {
         )
     }
 
+    #[cfg(target_os = "linux")]
     fn spawn_command(
         program: &std::path::Path,
         args: &[std::ffi::OsString],
@@ -353,8 +402,13 @@ impl ChildProcess {
             });
         }
         let mut child = spawn_child(command)?;
+        let pipe = child.stderr.take();
+        Ok(Self::with_stderr(child, pipe))
+    }
+
+    fn with_stderr(child: Child, pipe: Option<impl Read + Send + 'static>) -> Self {
         let stderr = Arc::new(Mutex::new(VecDeque::new()));
-        let reader = child.stderr.take().map(|pipe| {
+        let reader = pipe.map(|pipe| {
             let tail = Arc::clone(&stderr);
             let (done, finished) = mpsc::sync_channel(1);
             std::thread::spawn(move || {
@@ -364,28 +418,35 @@ impl ChildProcess {
             });
             finished
         });
-        Ok(Self {
+        Self {
             child,
             stderr,
             reader,
-        })
+        }
     }
 
     /// Lets the worker exit on its own, killing it if it outlives
     /// [`EXIT_GRACE`], and returns its stderr tail.
-    pub(crate) fn retire(self) -> String {
+    pub(crate) fn retire(#[cfg_attr(target_os = "linux", allow(unused_mut))] mut self) -> String {
         // A pidfd becomes readable when the process exits; `stop` reaps it
         // or kills it if the grace period ran out.
-        let pid = rustix::process::Pid::from_child(&self.child);
-        if let Ok(pidfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
-            let mut ready = [rustix::event::PollFd::new(
-                &pidfd,
-                rustix::event::PollFlags::IN,
-            )];
-            let grace = rustix::time::Timespec::try_from(EXIT_GRACE)
-                .expect("half a second fits a timespec");
-            let _ = rustix::event::poll(&mut ready, Some(&grace));
+        #[cfg(target_os = "linux")]
+        {
+            let pid = rustix::process::Pid::from_child(&self.child);
+            if let Ok(pidfd) =
+                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+            {
+                let mut ready = [rustix::event::PollFd::new(
+                    &pidfd,
+                    rustix::event::PollFlags::IN,
+                )];
+                let grace = rustix::time::Timespec::try_from(EXIT_GRACE)
+                    .expect("half a second fits a timespec");
+                let _ = rustix::event::poll(&mut ready, Some(&grace));
+            }
         }
+        #[cfg(not(target_os = "linux"))]
+        self.child.wait_grace(EXIT_GRACE);
         self.stop()
     }
 
@@ -413,12 +474,32 @@ impl ChildProcess {
 }
 
 impl Process {
+    fn arena_capacity(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.arena.len()
+        }
+        #[cfg(windows)]
+        {
+            self.arena.capacity()
+        }
+    }
+
+    fn published_pixels(&self, range: Range<usize>) -> Option<Cow<'_, [u8]>> {
+        #[cfg(unix)]
+        {
+            self.arena.get(range).map(Cow::Borrowed)
+        }
+        #[cfg(windows)]
+        {
+            self.arena.snapshot(range).map(Cow::Owned)
+        }
+    }
+
     /// Closes the connection and lets the worker exit on its own, killing it
     /// if it outlives the grace period.
     fn retire(self) {
-        // Shutting down a socket the worker already closed is not an error
-        // worth reporting; the wait below settles the process either way.
-        let _ = self.channel.stream().shutdown(std::net::Shutdown::Both);
+        drop(self.channel);
         self.process.retire();
     }
 
@@ -430,6 +511,7 @@ impl Process {
 
 struct Supervisor {
     spec: WorkerSpec,
+    #[cfg(target_os = "linux")]
     launch: WorkerLaunch,
     process: Option<Process>,
     info: Option<ProviderInfo>,
@@ -443,7 +525,8 @@ fn lock(shared: &Mutex<Supervisor>) -> MutexGuard<'_, Supervisor> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn arena(bytes: u64) -> std::io::Result<(File, Mmap)> {
+#[cfg(target_os = "linux")]
+fn arena(bytes: u64) -> std::io::Result<(File, Arena)> {
     let fd = rustix::fs::memfd_create(
         "lt-worker-arena",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -454,11 +537,12 @@ fn arena(bytes: u64) -> std::io::Result<(File, Mmap)> {
     // SAFETY: the memfd is sealed against shrinking, so the mapping keeps its
     // pages; the worker can change their contents, which the host treats as
     // untrusted pixels.
-    let map = unsafe { Mmap::map(&file)? };
+    let map = unsafe { Arena::map(&file)? };
     Ok((file, map))
 }
 
 /// A spawn request for the spawner thread.
+#[cfg(target_os = "linux")]
 type SpawnRequest = (Command, mpsc::SyncSender<std::io::Result<Child>>);
 
 /// Spawns `command` from one thread that lives as long as the process.
@@ -466,6 +550,7 @@ type SpawnRequest = (Command, mpsc::SyncSender<std::io::Result<Child>>);
 /// `PR_SET_PDEATHSIG` fires when the *thread* that forked the child exits,
 /// so a worker started from a short-lived loader or pool thread would die
 /// with that thread. The spawner thread never exits: its sender is a static.
+#[cfg(target_os = "linux")]
 fn spawn_child(command: Command) -> std::io::Result<Child> {
     static SPAWNER: OnceLock<mpsc::Sender<SpawnRequest>> = OnceLock::new();
     let spawner = SPAWNER.get_or_init(|| {
@@ -508,34 +593,50 @@ fn drain(mut stderr: impl Read, tail: &Mutex<VecDeque<u8>>) {
 
 impl Supervisor {
     fn spawn(&mut self) -> Result<(), StartError> {
-        let (arena_file, arena_map) = arena(self.spec.arena_bytes)?;
-        let (ours, theirs) = UnixStream::pair()?;
-        let child = ChildProcess::spawn_command(
-            &self.spec.program,
-            &self.spec.args,
-            &theirs,
-            self.spec.memory_bytes,
-            &[],
-            &self.spec.env,
-            self.launch.clone(),
-        )?;
-        drop(theirs);
+        #[cfg(target_os = "linux")]
+        let (child, channel, backing, arena) = {
+            let (backing, arena) = arena(self.spec.arena_bytes)?;
+            let (ours, theirs) = UnixStream::pair()?;
+            let child = ChildProcess::spawn_command(
+                &self.spec.program,
+                &self.spec.args,
+                &theirs,
+                self.spec.memory_bytes,
+                &[],
+                &self.spec.env,
+                self.launch.clone(),
+            )?;
+            (child, Channel::new(ours), backing, arena)
+        };
+        #[cfg(target_os = "macos")]
+        let (child, channel, backing, arena) = macos::start(&self.spec)?;
+        #[cfg(windows)]
+        let (child, channel, backing, arena) = windows::start(&self.spec)?;
         let process = Process {
             process: child,
-            channel: Channel::new(ours),
-            arena: arena_map,
+            channel,
+            arena,
         };
         self.stats.spawns += 1;
+        #[cfg(target_os = "linux")]
         let host_confinement = self.launch.report();
+        #[cfg(target_os = "linux")]
+        let confine = host_confinement.is_none() && self.spec.confine;
+        #[cfg(not(target_os = "linux"))]
+        let confine = false;
+        #[cfg(unix)]
+        let attachment = backing.as_fd();
+        #[cfg(windows)]
+        let attachment = backing.as_handle();
         let hello = HostMessage::Hello {
             protocol: PROTOCOL_VERSION,
             arena_bytes: self.spec.arena_bytes,
-            confine: host_confinement.is_none() && self.spec.confine,
+            confine,
         };
         let deadline = Instant::now() + self.spec.deadlines.start;
         let ack = process
             .channel
-            .send(&hello, &[arena_file.as_fd()])
+            .send_until(&hello, &[attachment], Some(deadline))
             .and_then(|()| process.channel.recv::<WorkerMessage>(Some(deadline)));
         let (protocol, info, confinement) = match ack {
             Ok((
@@ -544,8 +645,8 @@ impl Supervisor {
                     info,
                     confinement,
                 },
-                _,
-            )) => (protocol, info, confinement),
+                attachments,
+            )) if attachments.is_empty() => (protocol, info, confinement),
             Ok(_) => {
                 return Err(StartError::Hello(
                     WireError::Protocol("expected hello ack"),
@@ -566,9 +667,11 @@ impl Supervisor {
             process.stop();
             return Err(StartError::Identity(info.id, known.id.clone()));
         }
+        #[cfg(target_os = "linux")]
         let confinement = host_confinement.unwrap_or(confinement);
         // The unreaped child retains its PID for this check. For sealed launches,
         // Landlock is attested by the successful pre-exec setup syscall.
+        #[cfg(target_os = "linux")]
         if (self.spec.confine || host_confinement.is_some())
             && !confinement_holds(&confinement, kernel_confined(&process.process.child))
         {
@@ -639,7 +742,7 @@ impl Supervisor {
     fn exchange(
         &mut self,
         request: &HostMessage,
-        fd: Option<BorrowedFd<'_>>,
+        fd: Option<BorrowedAttachment<'_>>,
         deadline: Duration,
         sink: Option<&mut dyn FrameSink>,
     ) -> Result<WorkerMessage, ProviderError> {
@@ -650,21 +753,21 @@ impl Supervisor {
     fn exchange_inner(
         &mut self,
         request: &HostMessage,
-        fd: Option<BorrowedFd<'_>>,
+        fd: Option<BorrowedAttachment<'_>>,
         deadline: Duration,
         mut sink: Option<&mut dyn FrameSink>,
-        grants: Option<&BTreeMap<String, OwnedFd>>,
+        grants: Option<&BTreeMap<String, OwnedAttachment>>,
     ) -> Result<(WorkerMessage, Option<SceneBounds>), ProviderError> {
         self.ensure_running()?;
         let started_at = Instant::now();
         let deadline = started_at + deadline;
         let mut output = Output::default();
         let process = self.process.as_ref().expect("running");
-        let fds: &[BorrowedFd<'_>] = match &fd {
+        let fds: &[BorrowedAttachment<'_>] = match &fd {
             Some(fd) => std::slice::from_ref(fd),
             None => &[],
         };
-        let sent = process.channel.send(request, fds);
+        let sent = process.channel.send_until(request, fds, Some(deadline));
         let mut grant_requests = 0_usize;
         let mut seen_bounds = None;
         let result = sent.and_then(|()| {
@@ -686,11 +789,17 @@ impl Supervisor {
                         .then(|| grants.get(uri))
                         .flatten();
                     let sent = if let Some(granted) = granted {
-                        process
-                            .channel
-                            .send(&HostMessage::Grant { ok: true }, &[granted.as_fd()])
+                        process.channel.send_until(
+                            &HostMessage::Grant { ok: true },
+                            &[borrow_attachment(granted)],
+                            Some(deadline),
+                        )
                     } else {
-                        process.channel.send(&HostMessage::Grant { ok: false }, &[])
+                        process.channel.send_until(
+                            &HostMessage::Grant { ok: false },
+                            &[],
+                            Some(deadline),
+                        )
                     };
                     if let Err(error) = sent {
                         break Err(error);
@@ -706,19 +815,23 @@ impl Supervisor {
                 }
                 let reply = match message {
                     WorkerMessage::Reserve(shape) => {
-                        output.reserve(sink.as_deref_mut(), &shape, process.arena.len())
+                        output.reserve(sink.as_deref_mut(), &shape, process.arena_capacity())
                     }
                     WorkerMessage::WriteRows { first_row, bytes } => {
-                        output.write_rows(sink.as_deref_mut(), first_row, bytes, &process.arena)
+                        output.write_rows(sink.as_deref_mut(), first_row, bytes, |range| {
+                            process.published_pixels(range)
+                        })
                     }
                     WorkerMessage::Commit => output.commit(sink.as_deref_mut()),
                     terminal => break Ok(terminal),
                 };
                 match reply {
                     Some(reply) => {
-                        if let Err(error) =
-                            process.channel.send(&HostMessage::SinkReply(reply), &[])
-                        {
+                        if let Err(error) = process.channel.send_until(
+                            &HostMessage::SinkReply(reply),
+                            &[],
+                            Some(deadline),
+                        ) {
                             break Err(error);
                         }
                     }
@@ -776,12 +889,12 @@ impl Output {
         Some(self.settle(result))
     }
 
-    fn write_rows(
+    fn write_rows<'a>(
         &mut self,
         sink: Option<&mut (dyn FrameSink + '_)>,
         first_row: u32,
         bytes: u64,
-        arena: &[u8],
+        pixels: impl FnOnce(Range<usize>) -> Option<Cow<'a, [u8]>>,
     ) -> Option<Result<(), ProviderError>> {
         let sink = sink?;
         if let Some(error) = &self.rejected {
@@ -799,8 +912,8 @@ impl Output {
                         ..usize::try_from(start.checked_add(bytes)?).ok()?,
                 )
             });
-        let result = match range.and_then(|range| arena.get(range)) {
-            Some(pixels) => sink.write_rows(first_row, pixels),
+        let result = match range.and_then(pixels) {
+            Some(pixels) => sink.write_rows(first_row, &pixels),
             None => Err(ProviderError::OutputRejected(format!(
                 "{bytes} bytes at row {first_row} lie outside the shared arena"
             ))),
@@ -853,7 +966,15 @@ impl WorkerProvider {
     ///
     /// [`StartError`] when the first worker does not come up.
     pub fn start(spec: WorkerSpec) -> Result<Self, StartError> {
-        Self::start_with_launch(spec, WorkerLaunch::Bundled)
+        #[cfg(windows)]
+        if spec.confine {
+            return Err(StartError::ConfinementUnavailable);
+        }
+        Self::start_supervisor(
+            spec,
+            #[cfg(target_os = "linux")]
+            WorkerLaunch::Bundled,
+        )
     }
 
     /// Starts an installed plugin with a sealed executable and a mandatory memory cap.
@@ -864,7 +985,7 @@ impl WorkerProvider {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn start_sealed(
-        payload: OwnedFd,
+        payload: OwnedAttachment,
         memory_bytes: u64,
         deadlines: CallDeadlines,
     ) -> Result<Self, StartError> {
@@ -876,12 +997,16 @@ impl WorkerProvider {
             // payload or returns an error, and this directory cannot be executed.
             ..WorkerSpec::new(PathBuf::from("/"))
         };
-        Self::start_with_launch(spec, WorkerLaunch::Sealed(sealed))
+        Self::start_supervisor(spec, WorkerLaunch::Sealed(sealed))
     }
 
-    fn start_with_launch(spec: WorkerSpec, launch: WorkerLaunch) -> Result<Self, StartError> {
+    fn start_supervisor(
+        spec: WorkerSpec,
+        #[cfg(target_os = "linux")] launch: WorkerLaunch,
+    ) -> Result<Self, StartError> {
         let mut supervisor = Supervisor {
             spec,
+            #[cfg(target_os = "linux")]
             launch,
             process: None,
             info: None,
@@ -924,9 +1049,14 @@ impl WorkerProvider {
     pub fn open_with_grants(
         &self,
         source: Box<dyn ByteSource>,
-        grants: BTreeMap<String, OwnedFd>,
+        grants: BTreeMap<String, OwnedAttachment>,
     ) -> Result<WorkerSession, ProviderError> {
+        #[cfg(target_os = "linux")]
         crate::scene::validate_grants(&grants)?;
+        #[cfg(not(target_os = "linux"))]
+        if !grants.is_empty() {
+            return Err(ProviderError::Unsupported);
+        }
         let len = source.len();
         let scene = self.info.media == [lt_format_api::MediaClass::Model3d];
         let mut spool_bytes = lock(&self.shared).spec.spool_bytes;
@@ -936,6 +1066,7 @@ impl WorkerProvider {
                 return Err(ProviderError::LimitExceeded(Limit::ReadBytes));
             }
         }
+        #[cfg(unix)]
         let fd = match source.descriptor() {
             Some(fd) => {
                 // Seccomp allows write on held descriptors, so a writable one
@@ -951,6 +1082,13 @@ impl WorkerProvider {
                     .map_err(|error| ProviderError::DependencyMissing(error.to_string()))?
             }
             None => spool(&*source, spool_bytes)?,
+        };
+        #[cfg(windows)]
+        let fd = if let Some(handle) = source.handle() {
+            windows::read_only(handle)
+                .map_err(|error| ProviderError::DependencyMissing(error.to_string()))?
+        } else {
+            spool(&*source, spool_bytes)?
         };
         let mut session = WorkerSession {
             shared: Arc::clone(&self.shared),
@@ -974,34 +1112,72 @@ impl WorkerProvider {
     }
 }
 
-/// Copies a source without a descriptor into a sealed memfd.
-pub(crate) fn spool(source: &dyn ByteSource, limit: u64) -> Result<OwnedFd, ProviderError> {
+fn borrow_attachment(attachment: &OwnedAttachment) -> BorrowedAttachment<'_> {
+    #[cfg(unix)]
+    {
+        attachment.as_fd()
+    }
+    #[cfg(windows)]
+    {
+        attachment.as_handle()
+    }
+}
+
+/// Copies a source without a descriptor into an anonymous read-only spool.
+pub(crate) fn spool(source: &dyn ByteSource, limit: u64) -> Result<OwnedAttachment, ProviderError> {
     let io = |error: std::io::Error| ProviderError::DependencyMissing(format!("spool: {error}"));
-    let fd = rustix::fs::memfd_create(
-        "lt-worker-source",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )
-    .map_err(|error| io(error.into()))?;
-    let file = File::from(fd);
+    #[cfg(target_os = "linux")]
+    let file = File::from(
+        rustix::fs::memfd_create(
+            "lt-worker-source",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|error| io(error.into()))?,
+    );
+    #[cfg(target_os = "macos")]
+    let (directory, path, mut file) = {
+        let directory = tempfile::tempdir().map_err(io)?;
+        let path = directory.path().join("source");
+        let file = File::create_new(&path).map_err(io)?;
+        (directory, path, file)
+    };
+    #[cfg(windows)]
+    let mut file = tempfile::tempfile().map_err(io)?;
     let mut buf = vec![0; MAX_READ_BYTES as usize];
-    let mut offset = 0;
+    let mut offset = 0_u64;
     loop {
         let read = source.read_at(offset, &mut buf)?;
         if read == 0 {
             break;
         }
-        if offset + read as u64 > limit {
-            return Err(ProviderError::LimitExceeded(Limit::ReadBytes));
-        }
+        let next = offset
+            .checked_add(read as u64)
+            .filter(|&next| next <= limit)
+            .ok_or(ProviderError::LimitExceeded(Limit::ReadBytes))?;
+        #[cfg(target_os = "linux")]
         std::os::unix::fs::FileExt::write_all_at(&file, &buf[..read], offset).map_err(io)?;
-        offset += read as u64;
+        #[cfg(not(target_os = "linux"))]
+        file.write_all(&buf[..read]).map_err(io)?;
+        offset = next;
     }
-    rustix::fs::fcntl_add_seals(
-        &file,
-        SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
-    )
-    .map_err(|error| io(error.into()))?;
-    Ok(file.into())
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::fcntl_add_seals(
+            &file,
+            SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
+        )
+        .map_err(|error| io(error.into()))?;
+        Ok(file.into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let reader = File::open(path).map_err(io)?;
+        drop(file);
+        directory.close().map_err(io)?;
+        Ok(reader.into())
+    }
+    #[cfg(windows)]
+    windows::read_only(file.as_handle()).map_err(io)
 }
 
 impl FormatProvider for WorkerProvider {
@@ -1039,10 +1215,10 @@ impl FormatProvider for WorkerProvider {
 /// A session that survives worker restarts by reopening its descriptor.
 pub struct WorkerSession {
     shared: Arc<Mutex<Supervisor>>,
-    fd: OwnedFd,
+    fd: OwnedAttachment,
     len: Option<u64>,
     remote: Option<(u64, u32)>,
-    grants: BTreeMap<String, OwnedFd>,
+    grants: BTreeMap<String, OwnedAttachment>,
     scene_bounds: Option<SceneBounds>,
 }
 
@@ -1069,7 +1245,7 @@ impl WorkerSession {
         let deadline = supervisor.spec.deadlines.open;
         let (reply, bounds) = supervisor.exchange_inner(
             &request,
-            Some(self.fd.as_fd()),
+            Some(borrow_attachment(&self.fd)),
             deadline,
             None,
             Some(&self.grants),
@@ -1215,12 +1391,13 @@ impl Session for WorkerSession {
                 if count > max_bytes {
                     return Err(supervisor.violation("member exceeded requested size"));
                 }
-                let arena = &supervisor
+                supervisor
                     .process
                     .as_ref()
                     .expect("worker just replied")
-                    .arena;
-                Ok(arena[..count as usize].to_vec())
+                    .published_pixels(0..count as usize)
+                    .map(Cow::into_owned)
+                    .ok_or_else(|| supervisor.violation("member exceeds shared arena"))
             }
             _ => Err(supervisor.violation("member read answered out of turn")),
         }
@@ -1229,7 +1406,7 @@ impl Session for WorkerSession {
 
 impl Drop for WorkerSession {
     fn drop(&mut self) {
-        let supervisor = lock(&self.shared);
+        let mut supervisor = lock(&self.shared);
         let Some((generation, session)) = self.remote else {
             return;
         };
@@ -1237,9 +1414,17 @@ impl Drop for WorkerSession {
             return;
         }
         if let Some(process) = &supervisor.process {
-            // Close has no reply. A send that fails means the worker is gone,
-            // which the next call detects and handles.
-            let _ = process.channel.send(&HostMessage::Close { session }, &[]);
+            // Close has no reply. A failed write may leave a partial frame,
+            // so the connection cannot be used for another request.
+            let started = Instant::now();
+            let deadline = started + supervisor.spec.deadlines.open;
+            if let Err(error) =
+                process
+                    .channel
+                    .send_until(&HostMessage::Close { session }, &[], Some(deadline))
+            {
+                supervisor.fail(&error, Some((started, deadline)));
+            }
         }
     }
 }

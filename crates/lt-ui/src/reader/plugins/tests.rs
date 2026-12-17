@@ -458,18 +458,28 @@ fn a_blocked_plugin_offers_no_way_on_and_built_ins_turn_off() {
     );
     select(&mut app, window, "org.example.native");
     let tree = app.tree(window);
-    assert_eq!(
-        tree.names(Role::Note),
-        [
-            "Leafturn starts the approved copy of a native plugin and applies \
-          system restrictions and your memory limit before it runs. Enable native plugins only \
-          from publishers you trust."
-        ]
-    );
-    assert_eq!(
-        tree.names(Role::Alert),
-        ["This Leafturn does not run native plugins"]
-    );
+    if lt_format_host::plugins::Loader::supports_native_plugins() {
+        assert_eq!(
+            tree.names(Role::Note),
+            [
+                "Leafturn starts the approved copy of a native plugin and applies \
+              system restrictions and your memory limit before it runs. Enable native plugins only \
+              from publishers you trust."
+            ]
+        );
+        assert_eq!(
+            tree.names(Role::Alert),
+            ["This Leafturn does not run native plugins"]
+        );
+    } else if cfg!(any(target_os = "macos", windows)) {
+        assert!(tree.names(Role::Note).is_empty());
+        assert_eq!(
+            tree.names(Role::Alert),
+            [
+                "Native workers have process isolation only on this platform. Third-party native plugins are disabled."
+            ]
+        );
+    }
 
     select(&mut app, window, "org.leafturn.fake");
     let tree = app.tree(window);

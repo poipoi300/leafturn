@@ -9,12 +9,14 @@ publish.workspace = true
 png = "0.18.1"
 
 # The worker binaries in src/bin.
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 lt-codec-worker = { path = "../../workers/lt-codec-worker", version = "0.1.0" }
 lt-fault = { path = "../lt-fault", version = "0.1.0" }
+lt-png = { path = "../lt-png", version = "0.1.0" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
 lt-pdf = { path = "../lt-pdf", version = "0.1.0", default-features = false }
-lt-png = { path = "../lt-png", version = "0.1.0" }
 
 [build-dependencies]
 wit-component = "0.263.0"
