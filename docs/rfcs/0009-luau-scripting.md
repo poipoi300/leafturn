@@ -87,20 +87,24 @@ names nothing and is refused before it is copied, and an error quotes at
 most 64 bytes of the value it rejects.
 
 The interrupt runs between instructions. Compilation and individual native
-calls can run without a safepoint. `Script::new` and `ScriptHost::dispatch`
-provide the in-process headless API. The caller must keep them off the UI
-thread. The blocking supervised headless API keeps compilation and execution
-in a disposable process.
+calls can run without a safepoint. `Script::new`, `ScriptHost::dispatch`
+and `Ready::run` provide the in-process headless API. The caller must keep
+them off the UI thread. The blocking supervised headless API keeps
+compilation and execution in a disposable process. The steps of a dispatch
+that only check, record and queue (`ScriptHost::begin`, `Dispatch::next`,
+`Dispatch::finish` and `Dispatch::raise`) do not run scripts, so a reader
+may call them on its UI thread.
 
 ### Headless worker protocol
 
 With the `lt-script/worker` feature on Unix, the coordinator supplies an
 absolute path to a trusted local `lt-script-worker` executable.
 `ScriptWorker::load` checks syntax in a child and returns source that can be
-reviewed. `ScriptHost::dispatch_supervised` checks the review before taking a
-snapshot, then launches one child for each runnable callback with private
-standard input and output pipes, discarded standard error, and a cleared
-environment. The worker processes one request and exits.
+reviewed. Every dispatch checks the review before taking a snapshot and again
+before the commit. A supervised dispatch launches one child for each runnable
+callback, through `ScriptHost::dispatch_supervised` or `Ready::run_supervised`,
+with private standard input and output pipes, discarded standard error, and a
+cleared environment. The worker processes one request and exits.
 
 The internal protocol sends one UTF-8 JSON document per pipe, terminated by
 EOF, with a `version` of 1 and a typed `body`. Requests are capped at 8 MiB,
@@ -175,6 +179,33 @@ scripts in the reader.
    so one dispatch runs at most `Limits::runs` scripts and reports the
    triggers after that as `Skipped`.
 
+`ScriptHost::dispatch` holds the coordinator for the whole chain and blocks
+until it ends. A reader whose state lives on its UI thread drives the same
+dispatch a step at a time instead:
+
+- `ScriptHost::begin` starts it with the call and a `CancelToken`.
+- `Dispatch::next` records each queued trigger that ends without running
+  and returns the next approved run as a `Ready`. A `Ready` owns its
+  script, grants, arguments and limits, so it can move to another thread.
+- The reader builds the snapshot and executes the run with `Ready::run` or
+  `Ready::run_supervised`.
+- `Dispatch::finish` checks the token again, then the host's review.
+  Nothing commits when the review was withdrawn or no longer allows the
+  text and grants that ran; the run is then refused. Otherwise `finish`
+  returns the batch with its `Cause`.
+- The reader applies the batch and passes what it raised to
+  `Dispatch::raise` with that cause, whenever it arrives. A page change,
+  for instance, arrives once the page has loaded. The raised triggers keep
+  the chain the cause carries, so suppression holds. `Dispatch::take_runs`
+  drains recorded outcomes without ending the dispatch.
+
+Within one dispatch, one run is in flight at a time, and `Dispatch::next`
+refuses until the previous commit's `Dispatch::raise` arrives. Each snapshot
+in that dispatch therefore sees every earlier commit, and batches commit in
+event order. Keeping only one dispatch active across concurrent reader events
+is the caller's responsibility. The checks, the budget and the record of runs
+match `dispatch`, which is this loop on one thread.
+
 Commands are deferred. `Execute` queues a command and returns nothing; the
 command runs after the script, so reads in the same run do not see its
 effect. NeeView runs a command at once and returns whether it ran. A
@@ -190,7 +221,8 @@ follow the same rule and run from the first start after their review.
 A review approves one exact text, identified by its SHA-256, and allows
 some or all of the grants that text declares. Changing the text refuses
 the script (`Changed`), or `GrantsExpanded` when the new text also asks for
-more grants. Withdrawing the review disables it.
+more grants. A review narrowed while a run is in flight also refuses its
+batch (`GrantsExpanded`). Withdrawing the review disables it.
 
 | Grant | Allows |
 | --- | --- |
@@ -307,8 +339,8 @@ resolver and parameter bindings, and the NeeView schema in `lt-settings`.
 - `nv.Config` describes only the paths exercised by typed snapshots in the
   headless facade and port tests. For example, `ImageCustomSize.Size` is
   comma-separated text in those snapshots and an opaque `Size` in the
-  importer schema. `View.BaseScale` is in the importer schema and has no
-  declaration because the snapshots omit it. Access raises an error if the
+  importer schema. `View.BaseScale`, which NeeView 40 retired, has no
+  declaration; ports write `BookSetting.BaseScale`. Access raises an error if the
   coordinator leaves a path out. The reader has yet to supply a production
   script snapshot.
 - `Book.Page` and `Book.ViewPage` always raise their obsolete-member errors
@@ -331,7 +363,8 @@ run lists the script files as unsupported and shows line-level porting guidance
 in the CLI text and JSON reports and the wizard's Review step. Applying the
 import leaves the scripts in the source directory or backup, unchanged.
 
-The importer shares its decoded text with `lt_script::nvjs_report::Report`.
+The importer shares its decoded text with `lt_script::nvjs_report::Report`
+and replaces each retired setting with the successor its schema names.
 `lt-settings` uses `lt-script` with its default `runtime` feature disabled.
 The analysis takes the profile path and decoded source text. Each listed
 script includes the following details.
@@ -371,6 +404,7 @@ it is not a proof. Nothing is evaluated.
 | `nv.Book.ViewPages[0]`, `nv.Args[0]` | `nv.Book.ViewPages[1]`, `nv.Args[1]`: lists start at 1 |
 | `nv.Args.length` | `#nv.Args` |
 | `nv.Book.Page(i)`, `nv.Book.PageSize` | `nv.Book.Pages[i + 1]`, `#nv.Book.Pages` |
+| `nv.Config.View.BaseScale` and other retired settings | `nv.Config.BookSetting.BaseScale`, the setting NeeView 46.3 names instead; none when it names no single setting |
 | `!=`, `!`, `&&`, `\|\|`, `+` on strings, `var` | `~=`, `not`, `and`, `or`, `..`, `local` |
 | `path.match(/\(A\)/)` | `string.find(path, "%(A%)")` |
 | `nv.Command.X.Patch({...}).Execute()` | `nv.Command.X:Execute(parameter)` with a scalar or a complete parameter table as documented above |
@@ -392,15 +426,43 @@ it is not a proof. Nothing is evaluated.
 
 ## Conformance
 
-NeeView's 22 `SampleScripts/` are no longer a suite to run. Luau ports of
-their patterns live in `crates/lt-script/tests/fixtures/luau/` and are
-compared on the operations they commit, the values they read back and the
-grants they need: the page-change fixture of #56, `MediaVolumeUp`,
-`TogglePageEndAction`, `SlideshowSpeedUp`, `IncreaseCustomWidth`,
-`ToggleFullScreenAndMediaPlay` and `Startup`. Phase 3 completes the set
-against the dispositions on #9: 14 samples port directly, 4 need the
-extended facade, and 4 need a decision (a scoped file check, a chosen
-destination, or an approved external program).
+Each Luau fixture in `crates/lt-script/tests/fixtures/luau/` is named after
+the NeeView 46.3 `SampleScripts/` file it ports. Tests run it through a
+recording coordinator and compare its ordered operations, read-after-write
+values and declared grants with what the upstream script does. A fixture
+that queues a command without a Leafturn action checks that the whole batch
+is discarded, and the page-change fixture from #56 checks event suppression.
+A port writes the replacement NeeView names for a retired member: `Startup`
+sets `ImageCustomSize.AspectRatio`, which the setter of the retired
+`IsUniformed` wrote, because NeeView 46.3 raises for `IsUniformed` at its
+default script error level, and the base-scale ports write
+`BookSetting.BaseScale` for `View.BaseScale`. A callback cannot wait for a
+dialog, so `HelloWorld` and `DumpArgs` show a message instead, and
+`DumpArgs` drops the console log Leafturn does not have.
+
+The [sample dispositions on #9](https://github.com/poipoi300/leafturn/issues/9#issuecomment-7046844912)
+group the 22 samples by porting effort. Some samples need a capability the
+facade does not offer yet, and the report fixtures in
+`crates/lt-script/tests/fixtures/nvjs/` pin the guidance the importer gives
+for each pattern they use:
+
+- a scoped file-existence check, for the `File.Exists` guard the
+  `OnPageChanged` fixture omits;
+- bookshelf navigation, for `GoHome`;
+- book settings and edits to command parameters and bindings, for
+  `OnBookLoaded`;
+- a chosen destination and a file move, for `MoveBookFile`;
+- an approved external-program action, for `OpenMsPaint` and `OpenNeeView`.
+  `OpenNeeView` also saves the settings first, then starts another instance
+  with the archive's path rather than the page's (`ArchivePolicy`
+  `SendArchivePath`), once for a two-page spread (`MultiPagePolicy` `Once`).
+
+The overlay keeps the number a script writes. NeeView's setters round
+`Archive.Media.Volume`, `BookSetting.BaseScale` and
+`SlideShow.SlideShowInterval` to five decimal places and keep the interval
+at 0.1 seconds or more. A read after such a write can differ from NeeView's,
+as can the interval `SlideshowSpeedUp` reports once a step takes it below
+0.1 seconds. #284 tracks applying these rules to the overlay.
 
 ## Ledger
 

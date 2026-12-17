@@ -2,6 +2,7 @@
 //! command batches, resource limits, and the `.nvjs` report.
 
 mod common;
+mod dispatch;
 mod facade;
 mod nvjs;
 mod page_change;

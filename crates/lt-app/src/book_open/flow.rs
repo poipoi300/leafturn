@@ -365,6 +365,7 @@ mod tests {
     };
 
     use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext, VisualTestContext};
+    use lt_format_host::book::FolderRecursion;
     use lt_platform::{
         ActivationQueue, OpenSource,
         instance::{Claim, Handoff, claim},
@@ -867,17 +868,21 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// Gives a folder its permissions back, so the temporary directory can go.
+    #[cfg(unix)]
+    struct Restore(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_mode(&self.0, 0o700);
+        }
+    }
+
     /// A folder the program can enter but not list is what a Flatpak portal
     /// leaves around a picture it was given.
     #[cfg(unix)]
     fn flatpak_grant_and_revocation(directory: &Path) {
-        struct Restore(PathBuf);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                set_mode(&self.0, 0o700);
-            }
-        }
-
         let shots = directory.join("shots");
         std::fs::create_dir(&shots).unwrap();
         for name in ["a.png", "b.png"] {
@@ -1020,5 +1025,260 @@ mod tests {
         app.update(|cx| cx.shutdown());
         #[cfg(unix)]
         flatpak_grant_and_revocation(directory.path());
+    }
+
+    fn address(app: &TestAppContext, window: WindowHandle<ReaderView>) -> Option<PathBuf> {
+        app.update(|cx| ActiveBooks::address(window.window_id(), cx))
+    }
+
+    /// `shots`, holding the pictures `a`, `b` and `c`, in `directory`.
+    fn shots(directory: &Path) -> PathBuf {
+        let shots = directory.join("shots");
+        std::fs::create_dir_all(&shots).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            picture(&shots.join(name));
+        }
+        shots
+    }
+
+    /// Presses `keys` and returns the window title they lead to.
+    fn press(app: &mut TestAppContext, window: WindowHandle<ReaderView>, keys: &str) -> String {
+        app.simulate_keystrokes(window.into(), keys);
+        settle(app, window);
+        title(app, window)
+    }
+
+    /// `window` shows the picture `path` as a book of its own.
+    fn alone(app: &mut TestAppContext, window: WindowHandle<ReaderView>, path: &Path) {
+        settle(app, window);
+        let picture = path.canonicalize().unwrap();
+        assert_eq!(status(app, window), Some(Status::Open(picture.clone())));
+        assert_eq!(address(app, window).as_deref(), Some(path));
+        let name = picture.file_name().unwrap().to_string_lossy();
+        let shown = title(app, window);
+        assert!(shown.ends_with(&format!(" — 1/1 — {name}")), "{shown}");
+    }
+
+    /// The middle picture of a folder, opened from the command line or
+    /// dropped on a window, opens that folder on the picture, and the pages
+    /// turn to the pictures on either side. The window then holds the folder:
+    /// reload opens it again, the book commands step from it, and the library
+    /// remembers it. The picture opened wins over the remembered page.
+    #[test]
+    fn a_picture_opens_its_folder_on_that_picture() {
+        let directory = tempfile::tempdir().unwrap();
+        let photos = directory.path().join("photos");
+        let shots = shots(&photos);
+        let middle = shots.join("b.png");
+        // A folder beside the picture, and a sibling of its folder, for the
+        // book commands to reach.
+        std::fs::create_dir(shots.join("extras")).unwrap();
+        picture(&shots.join("extras/extra.png"));
+        std::fs::create_dir(photos.join("summer")).unwrap();
+        picture(&photos.join("summer/sun.png"));
+        let program = directory.path().join("program");
+        std::fs::create_dir(&program).unwrap();
+        let mut launch = portable(&program);
+        launch.platform.sandbox = Sandbox::None;
+        let mut app = TestAppContext::single();
+        app.update(|cx| launch.bind_open(cx));
+        let on_middle = |app: &mut TestAppContext, window| {
+            settle(app, window);
+            assert_eq!(
+                status(app, window),
+                Some(Status::Open(shots.canonicalize().unwrap()))
+            );
+            assert_eq!(address(app, window), Some(shots.clone()));
+            assert_eq!(title(app, window), "Leafturn — shots — 2/3 — b.png");
+        };
+
+        open(
+            &mut app,
+            &launch,
+            &request(OpenSource::CommandLine, &[&middle], false),
+            Target::Selected,
+        );
+        let window = windows(&app).pop().unwrap();
+        activate(&mut app, window);
+        on_middle(&mut app, window);
+        assert_eq!(
+            press(&mut app, window, "pagedown"),
+            "Leafturn — shots — 3/3 — c.png"
+        );
+        // Reload opens the folder again on its page, not the picture alone.
+        assert_eq!(
+            press(&mut app, window, "f5"),
+            "Leafturn — shots — 3/3 — c.png"
+        );
+        assert_eq!(
+            press(&mut app, window, "pageup pageup"),
+            "Leafturn — shots — 1/3 — a.png"
+        );
+        // The next book is the folder's sibling, not one beside the picture.
+        assert!(press(&mut app, window, "alt-pagedown").starts_with("Leafturn — summer — "));
+
+        // A drop replaces that book. The folder is remembered on `a.png`, and
+        // the picture dropped is where it opens.
+        let dropped = vec![middle.clone()];
+        app.update(|cx| {
+            window
+                .update(cx, |_, _, cx| cx.emit(PathsDropped(dropped)))
+                .unwrap();
+        });
+        app.run_until_parked();
+        assert_eq!(windows(&app), [window]);
+        on_middle(&mut app, window);
+        assert_eq!(
+            press(&mut app, window, "pageup"),
+            "Leafturn — shots — 1/3 — a.png"
+        );
+        assert_eq!(
+            press(&mut app, window, "pagedown pagedown"),
+            "Leafturn — shots — 3/3 — c.png"
+        );
+
+        // The folder itself opens where it was left, so the library keyed the
+        // book by the folder.
+        open(
+            &mut app,
+            &launch,
+            &request(OpenSource::CommandLine, &[&shots], false),
+            Target::Selected,
+        );
+        settle(&mut app, window);
+        assert_eq!(title(&app, window), "Leafturn — shots — 3/3 — c.png");
+
+        // A move asked for while the folder is still opening has no place to
+        // step from yet, so it does nothing.
+        app.update(|cx| {
+            let request = request(OpenSource::CommandLine, &[&middle], false);
+            launch
+                .open_request(&request, Target::Window(window.window_id()), cx)
+                .unwrap();
+            launch.open_adjacent(CommandId::NextBook, window, cx);
+        });
+        on_middle(&mut app, window);
+        app.update(|cx| cx.shutdown());
+    }
+
+    /// A picture's own path decides its folder and its page: a folder named
+    /// like a picture is a folder, a path through `..` names the folder by its
+    /// own name, and a picture of the same name in a subfolder of a recursive
+    /// book is not the one opened.
+    #[test]
+    fn a_picture_path_names_its_folder_and_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let photos = directory.path().join("photos");
+        let shots = shots(&photos);
+        picture(&photos.join("cover.png"));
+        let named = shots.join("d.png");
+        std::fs::create_dir(&named).unwrap();
+        picture(&named.join("inside.png"));
+        // `a/b.png` comes before `b.png` in the recursive listing.
+        let deep = directory.path().join("deep");
+        std::fs::create_dir_all(deep.join("a")).unwrap();
+        picture(&deep.join("b.png"));
+        picture(&deep.join("a/b.png"));
+        let mut launch = ReaderLaunch::default();
+        launch.platform.sandbox = Sandbox::None;
+        let mut app = TestAppContext::single();
+        app.update(|cx| launch.bind_open(cx));
+        let open_from = |app: &mut TestAppContext, launch: &ReaderLaunch, path: &Path| {
+            let request = request(OpenSource::CommandLine, &[path], false);
+            open(app, launch, &request, Target::Selected);
+            let window = windows(app).pop().unwrap();
+            settle(app, window);
+            window
+        };
+
+        let window = open_from(&mut app, &launch, &named);
+        assert_eq!(
+            status(&app, window),
+            Some(Status::Open(named.canonicalize().unwrap()))
+        );
+        open_from(&mut app, &launch, &shots.join("../cover.png"));
+        let canonical = photos.canonicalize().unwrap();
+        assert_eq!(address(&app, window), Some(canonical.clone()));
+        assert_eq!(status(&app, window), Some(Status::Open(canonical)));
+        assert_eq!(title(&app, window), "Leafturn — photos — 1/1 — cover.png");
+
+        let mut recursive = launch.clone();
+        recursive.book.recursion = FolderRecursion::On;
+        open_from(&mut app, &recursive, &deep.join("b.png"));
+        assert_eq!(title(&app, window), "Leafturn — deep — 2/2 — b.png");
+        app.update(|cx| cx.shutdown());
+    }
+
+    /// A picture whose folder cannot show it opens on its own: under a
+    /// sandbox until the user grants the folder, in a folder the reader
+    /// cannot list, and through a link to a picture in another folder. A link
+    /// beside its picture opens the folder on the picture it leads to.
+    #[test]
+    fn a_picture_whose_folder_cannot_be_listed_opens_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let shots = shots(directory.path());
+        let middle = shots.join("b.png");
+        let mut launch = ReaderLaunch::default();
+        launch.platform.sandbox = Sandbox::Flatpak;
+        let mut app = TestAppContext::single();
+        app.update(|cx| launch.bind_open(cx));
+        let open_with = |app: &mut TestAppContext, launch: &ReaderLaunch, path: &Path| {
+            let request = request(OpenSource::Picker, &[path], false);
+            open(app, launch, &request, Target::Selected);
+            let window = windows(app).pop().unwrap();
+            activate(app, window);
+            window
+        };
+
+        // A portal hands over the picture in a folder that lists, but it is
+        // not the user's: the picture stays alone, also on reload.
+        let window = open_with(&mut app, &launch, &middle);
+        alone(&mut app, window, &middle);
+        press(&mut app, window, "f5");
+        alone(&mut app, window, &middle);
+        // Once the user grants the folder, the picture opens with it.
+        launch
+            .platform
+            .grants
+            .lock()
+            .unwrap()
+            .finish(&FileSystem, &middle, Ok(Some(shots.clone())))
+            .unwrap();
+        open_with(&mut app, &launch, &middle);
+        assert_eq!(title(&app, window), "Leafturn — shots — 2/3 — b.png");
+
+        #[cfg(unix)]
+        {
+            let mut plain = launch.clone();
+            plain.platform.sandbox = Sandbox::None;
+            // A link beside its picture is the picture; one to a picture in
+            // another folder is not a page of the folder it is in.
+            let alias = shots.join("alias.png");
+            std::os::unix::fs::symlink("b.png", &alias).unwrap();
+            open_with(&mut app, &plain, &alias);
+            settle(&mut app, window);
+            assert_eq!(address(&app, window), Some(shots.clone()));
+            assert_eq!(title(&app, window), "Leafturn — shots — 2/3 — b.png");
+            // That folder holds a picture named like the link's target, which
+            // is not the picture the link leads to.
+            let elsewhere = directory.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            picture(&elsewhere.join("a.png"));
+            picture(&elsewhere.join("b.png"));
+            let link = elsewhere.join("link.png");
+            std::os::unix::fs::symlink(&middle, &link).unwrap();
+            open_with(&mut app, &plain, &link);
+            alone(&mut app, window, &link);
+
+            let _restore = Restore(shots.clone());
+            set_mode(&shots, 0o300);
+            assert!(
+                std::fs::read_dir(&shots).is_err(),
+                "the permission check needs a user that is not root"
+            );
+            open_with(&mut app, &plain, &middle);
+            alone(&mut app, window, &middle);
+        }
+        app.update(|cx| cx.shutdown());
     }
 }

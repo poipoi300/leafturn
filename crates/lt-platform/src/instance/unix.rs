@@ -14,12 +14,16 @@
 //! Nothing another user controls is trusted. Every directory on the way to a
 //! socket must be a real directory, not a symlink, that this user owns and no
 //! one else may write; `$XDG_RUNTIME_DIR` and the directory holding a runtime
-//! socket must also be closed to everyone else. Each is checked before the
-//! socket is bound, and the socket file is created `0600`. A sender reads
-//! only a lock file this user owns, accepts only a socket path that can be
-//! this profile's, and connects only to a real socket this user owns, so a
-//! planted lock can neither redirect a hand-off nor aim it at another
-//! program's socket.
+//! socket must also be closed to everyone else. Inside Flatpak 1.14+, where
+//! `$XDG_RUNTIME_DIR/app` is a symlink (`../../flatpak/app`) inside the
+//! already-verified private runtime directory, only that exact Flatpak link
+//! (or `/run/flatpak/app`) is resolved to its real `flatpak` and `flatpak/app`
+//! directories so the socket itself is still bound without traversing a
+//! symlink. Each directory is checked before the socket is bound, and the
+//! socket file is created `0600`. A sender reads only a lock file this user
+//! owns, accepts only a socket path that can be this profile's, and connects
+//! only to a real socket this user owns, so a planted lock can neither
+//! redirect a hand-off nor aim it at another program's socket.
 //!
 //! A sender that cannot see the published socket, such as a sandbox given
 //! a native launch's profile, takes it for stale, as it does after logout
@@ -54,6 +58,9 @@ const SUN_PATH: usize = 108;
 const FALLBACK_NAME: &str = "instance.sock";
 /// The runtime subdirectory a native launch keeps its sockets in.
 const NATIVE_DIRECTORY: &str = "leafturn";
+/// The relative symlink Flatpak 1.14+ places at `$XDG_RUNTIME_DIR/app` to
+/// reach `/run/flatpak/app` from `/run/user/<uid>`.
+const FLATPAK_APP_LINK: &str = "../../flatpak/app";
 /// Launches take turns under the instance guard, so a short queue is plenty.
 const BACKLOG: c_int = 16;
 /// The permission bits that let other users into a directory.
@@ -95,23 +102,79 @@ impl Runtime {
         self.flatpak_id.as_deref().filter(|id| plain_name(id))
     }
 
-    /// The directories from the runtime directory down to the one that
-    /// holds sockets, which is last.
+    /// The unprobed directory plan from the runtime directory down to the one
+    /// that holds sockets, which is last, without inspecting the filesystem.
+    #[cfg(test)]
     fn steps(&self) -> Option<Vec<Step>> {
         let base = self.base()?;
+        Some(Self::steps_for(base, self.sandbox(), None))
+    }
+
+    /// The directory plan for this session, resolving Flatpak 1.14+'s
+    /// `$XDG_RUNTIME_DIR/app` symlink (`../../flatpak/app` or
+    /// `/run/flatpak/app`) to `/run/flatpak/app` when present so the socket is
+    /// bound directly without traversing a symlink.
+    fn resolved_steps(&self) -> Option<Vec<Step>> {
+        let base = self.base()?;
+        let sandbox = self.sandbox();
+        let flatpak_app = sandbox.and_then(|_| flatpak_app_symlink(&base, &base.join("app")));
+        Some(Self::steps_for(base, sandbox, flatpak_app))
+    }
+
+    fn steps_for(
+        base: PathBuf,
+        sandbox: Option<&OsStr>,
+        flatpak_app: Option<(PathBuf, PathBuf)>,
+    ) -> Vec<Step> {
         let mut steps = vec![Step::existing(base.clone(), OTHERS)];
-        match self.sandbox() {
-            Some(id) => {
+        match (sandbox, flatpak_app) {
+            (Some(id), Some((flatpak, resolved))) => {
+                let app_dir = resolved.join(id);
+                steps.push(Step::existing(flatpak, OTHERS_WRITE));
+                steps.push(Step::existing(resolved, OTHERS_WRITE));
+                steps.push(Step::made(app_dir, OTHERS));
+            }
+            (Some(id), None) => {
                 let app = base.join("app");
                 // Bubblewrap makes `app` 0755 inside a sandbox, under the
                 // private runtime directory.
                 steps.push(Step::made(app.clone(), OTHERS_WRITE));
                 steps.push(Step::made(app.join(id), OTHERS));
             }
-            None => steps.push(Step::made(base.join(NATIVE_DIRECTORY), OTHERS)),
+            (None, _) => steps.push(Step::made(base.join(NATIVE_DIRECTORY), OTHERS)),
         }
-        Some(steps)
+        steps
     }
+}
+
+/// Resolves Flatpak's `app` symlink target against `base` without touching the
+/// filesystem, accepting only Flatpak's own `../../flatpak/app` or
+/// `/run/flatpak/app` targets.
+fn flatpak_app_target(base: &Path, link: &Path) -> Option<(PathBuf, PathBuf)> {
+    let flatpak = if link == Path::new(FLATPAK_APP_LINK) {
+        // `base` is `<root>/user/<uid>`; two parents up is `<root>` (`/run`).
+        base.parent()?.parent()?.join("flatpak")
+    } else if link == Path::new("/run/flatpak/app") {
+        PathBuf::from("/run/flatpak")
+    } else {
+        return None;
+    };
+    let resolved = flatpak.join("app");
+    Some((flatpak, resolved))
+}
+
+/// Resolves `$XDG_RUNTIME_DIR/app` when `base` is already verified private and
+/// `app` is a symlink this user owns pointing at Flatpak's shared app
+/// directory. Any other symlink is left untouched so `owned_directory`
+/// refuses it.
+fn flatpak_app_symlink(base: &Path, app: &Path) -> Option<(PathBuf, PathBuf)> {
+    owned_directory(base, OTHERS).ok()?;
+    let metadata = fs::symlink_metadata(app).ok()?;
+    if !metadata.file_type().is_symlink() || metadata.uid() != sys::euid() {
+        return None;
+    }
+    let target = fs::read_link(app).ok()?;
+    flatpak_app_target(base, &target)
 }
 
 /// Whether `name` is a single path component: not empty, `.` or `..`, and
@@ -303,7 +366,7 @@ fn clear_stale(path: &Path) -> io::Result<()> {
 /// Where the socket for the canonical instance directory `instance` may go,
 /// best first, each with the directories to secure before binding there.
 fn candidates(instance: &Path, runtime: &Runtime) -> Vec<(PathBuf, Vec<Step>)> {
-    let in_runtime = runtime.steps().map(|steps| {
+    let in_runtime = runtime.resolved_steps().map(|steps| {
         let directory = &steps.last().expect("the runtime directory is a step").path;
         (directory.join(socket_name(instance)), steps)
     });
@@ -484,7 +547,7 @@ mod tests {
     /// Secures the runtime directories and returns where the socket for
     /// `profile` goes in them.
     fn runtime_socket(runtime: &Runtime, profile: &Path) -> PathBuf {
-        let steps = runtime.steps().unwrap();
+        let steps = runtime.resolved_steps().unwrap();
         for step in &steps {
             step.secure().unwrap();
         }
@@ -646,6 +709,170 @@ mod tests {
         // A second `flatpak run` sees the same runtime and profile.
         let sent = handoff(&["book.cbz"]);
         assert_eq!(hand_off(&running, profile.path(), &sandbox, &sent), sent);
+    }
+
+    #[test]
+    fn flatpak_app_symlink_targets_are_narrowly_resolved() {
+        let base = Path::new("/run/user/1000");
+        assert_eq!(
+            flatpak_app_target(base, Path::new(FLATPAK_APP_LINK)),
+            Some((
+                PathBuf::from("/run/flatpak"),
+                PathBuf::from("/run/flatpak/app"),
+            ))
+        );
+        assert_eq!(
+            flatpak_app_target(base, Path::new("/run/flatpak/app")),
+            Some((
+                PathBuf::from("/run/flatpak"),
+                PathBuf::from("/run/flatpak/app"),
+            ))
+        );
+        assert_eq!(
+            flatpak_app_target(Path::new("/"), Path::new(FLATPAK_APP_LINK)),
+            None
+        );
+        assert_eq!(
+            flatpak_app_target(Path::new("/x"), Path::new(FLATPAK_APP_LINK)),
+            None
+        );
+        for other in ["../other", "/tmp/app", "../../flatpak/other"] {
+            assert_eq!(flatpak_app_target(base, Path::new(other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn flatpak_instances_follow_the_shared_app_symlink() {
+        // Flatpak 1.14+ mounts `/run/flatpak/app/<id>` and symlinks
+        // `$XDG_RUNTIME_DIR/app -> ../../flatpak/app` from `/run/user/<uid>`.
+        let root = short();
+        let runtime_dir = root.path().join("user/1000");
+        let flatpak = root.path().join("flatpak");
+        let flatpak_app = flatpak.join("app");
+        let shared = flatpak_app.join(APP_ID);
+        fs::create_dir_all(&runtime_dir).unwrap();
+        chmod(&runtime_dir, 0o700);
+        fs::create_dir_all(&shared).unwrap();
+        // Bubblewrap can leave intermediate directories 0755 while the app dir
+        // itself stays 0700.
+        chmod(&flatpak, 0o755);
+        chmod(&flatpak_app, 0o755);
+        chmod(&shared, 0o700);
+        symlink(FLATPAK_APP_LINK, runtime_dir.join("app")).unwrap();
+
+        // Use a deep profile so the fallback `instance.sock` cannot fit in
+        // `sun_path`: only the resolved Flatpak runtime directory can hold a
+        // Unix socket.
+        let deep_root = short();
+        let profile = deep_root.path().join(vec!["p".repeat(60); 2].join("/"));
+        let sandbox = sandbox(&runtime_dir, APP_ID);
+        let running = primary(&profile, &sandbox);
+        let socket = socket_of(&running);
+        assert_eq!(socket.parent(), Some(shared.as_path()));
+        assert_eq!(mode(&socket), 0o600);
+        let sent = handoff(&["flatpak.cbz"]);
+        assert_eq!(hand_off(&running, &profile, &sandbox, &sent), sent);
+
+        // Stale recovery after an ungraceful exit still rebinds there.
+        std::mem::forget(running.lock);
+        drop(running.server);
+        assert!(socket.exists());
+        let recovered = primary(&profile, &sandbox);
+        assert_eq!(socket_of(&recovered), socket);
+        drop(recovered);
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn untrusted_flatpak_app_symlinks_and_targets_are_refused() {
+        let root = short();
+        let runtime_dir = root.path().join("user/1000");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        chmod(&runtime_dir, 0o700);
+        let profile = short();
+        let fallback = fallback_socket(profile.path());
+        let sandbox_rt = sandbox(&runtime_dir, APP_ID);
+
+        // An `app` symlink pointing anywhere other than Flatpak's own target
+        // is refused and its target stays untouched.
+        let elsewhere = short();
+        symlink(elsewhere.path(), runtime_dir.join("app")).unwrap();
+        let running = primary(profile.path(), &sandbox_rt);
+        assert_eq!(socket_of(&running), fallback);
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        drop(running);
+        fs::remove_file(runtime_dir.join("app")).unwrap();
+
+        // A dangling `app -> ../../flatpak/app` does not create `flatpak/`.
+        symlink(FLATPAK_APP_LINK, runtime_dir.join("app")).unwrap();
+        let flatpak = root.path().join("flatpak");
+        let running = primary(profile.path(), &sandbox_rt);
+        assert_eq!(socket_of(&running), fallback);
+        assert!(!flatpak.exists());
+        drop(running);
+
+        // A symlinked `flatpak` directory is refused without touching its target.
+        symlink(elsewhere.path(), &flatpak).unwrap();
+        let running = primary(profile.path(), &sandbox_rt);
+        assert_eq!(socket_of(&running), fallback);
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        drop(running);
+        fs::remove_file(&flatpak).unwrap();
+
+        // Group-writable `flatpak`, symlinked `flatpak/app`, and group-writable
+        // `flatpak/app` are all refused.
+        let flatpak_app = flatpak.join("app");
+        fs::create_dir(&flatpak).unwrap();
+        chmod(&flatpak, 0o770);
+        fs::create_dir(&flatpak_app).unwrap();
+        chmod(&flatpak_app, 0o700);
+        let running = primary(profile.path(), &sandbox_rt);
+        assert_eq!(socket_of(&running), fallback);
+        assert_eq!(fs::read_dir(&flatpak_app).unwrap().count(), 0);
+        drop(running);
+
+        chmod(&flatpak, 0o700);
+        fs::remove_dir(&flatpak_app).unwrap();
+        symlink(elsewhere.path(), &flatpak_app).unwrap();
+        let running = primary(profile.path(), &sandbox_rt);
+        assert_eq!(socket_of(&running), fallback);
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        drop(running);
+        fs::remove_file(&flatpak_app).unwrap();
+
+        fs::create_dir(&flatpak_app).unwrap();
+        chmod(&flatpak_app, 0o770);
+        let running = primary(profile.path(), &sandbox_rt);
+        assert_eq!(socket_of(&running), fallback);
+        assert_eq!(fs::read_dir(&flatpak_app).unwrap().count(), 0);
+        drop(running);
+
+        // A symlinked or group/world-readable `<id>` directory is refused.
+        chmod(&flatpak_app, 0o700);
+        symlink(elsewhere.path(), flatpak_app.join(APP_ID)).unwrap();
+        let running = primary(profile.path(), &sandbox_rt);
+        assert_eq!(socket_of(&running), fallback);
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        drop(running);
+        fs::remove_file(flatpak_app.join(APP_ID)).unwrap();
+
+        let app_id_dir = flatpak_app.join(APP_ID);
+        fs::create_dir(&app_id_dir).unwrap();
+        chmod(&app_id_dir, 0o755);
+        let running = primary(profile.path(), &sandbox_rt);
+        assert_eq!(socket_of(&running), fallback);
+        assert_eq!(fs::read_dir(&app_id_dir).unwrap().count(), 0);
+        drop(running);
+
+        // An untrusted `$XDG_RUNTIME_DIR` (open to the group) refuses the
+        // `app` symlink even when `flatpak/app/<id>` itself is private.
+        chmod(&app_id_dir, 0o700);
+        chmod(&runtime_dir, 0o770);
+        let running = primary(profile.path(), &sandbox_rt);
+        assert_eq!(socket_of(&running), fallback);
+        assert_eq!(fs::read_dir(&app_id_dir).unwrap().count(), 0);
+        drop(running);
+        chmod(&runtime_dir, 0o700);
     }
 
     #[test]

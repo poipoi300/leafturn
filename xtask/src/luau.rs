@@ -21,8 +21,12 @@ const CONFIG_PATHS: &[&str] = &[
     "Archive.Media.Volume",
     "Background.BackgroundType",
     "Book.PageEndAction",
+    "BookSetting.BaseScale",
+    "ImageCustomSize.AspectRatio",
     "ImageCustomSize.IsEnabled",
     "ImageCustomSize.Size",
+    "ImageResizeFilter.IsEnabled",
+    "ImageResizeFilter.IsUnsharpMaskEnabled",
     "SlideShow.SlideShowInterval",
     "System.SearchHistorySize",
     "View.IsBaseScaleEnabled",
@@ -276,6 +280,7 @@ mod tests {
             "    Volume: number",
             "    BackgroundType: \"Black\" | \"White\" | \"Auto\" | \"Check\" | \"CheckDark\" | \"Custom\"",
             "    PageEndAction: \"None\" | \"NextBook\" | \"Loop\" | \"SeamlessLoop\" | \"Dialog\"",
+            "    AspectRatio: \"None\" | \"Origin\" | \"Ratio_1_1\" | \"Ratio_2_3\" | \"Ratio_4_3\" | \"Ratio_8_9\" | \"Ratio_16_9\" | \"HalfView\" | \"View\"",
             "    IsEnabled: boolean",
             "    Size: string",
             "    SlideShowInterval: number",
@@ -290,9 +295,16 @@ mod tests {
             "NextPage:2",
             "Script_Startup",
             "[\"view.strip.orientation.set\"]",
-            "\n    BaseScale:",
         ] {
             assert!(!generated.contains(omitted), "{omitted}");
+        }
+        // Ports write the base scale where NeeView 40 moved it.
+        for section in [
+            "declare extern type LeafturnConfig_View with\n    IsBaseScaleEnabled: boolean\nend\n",
+            "declare extern type LeafturnConfig_BookSetting with\n    BaseScale: number\nend\n",
+            "declare extern type LeafturnConfig_ImageResizeFilter with\n    IsEnabled: boolean\n    IsUnsharpMaskEnabled: boolean\nend\n",
+        ] {
+            assert!(generated.contains(section), "{section}");
         }
         fs::write(&path, generated.replace('\n', "\r\n")).unwrap();
         task(root, &["luau-definitions", "--check"]).unwrap();

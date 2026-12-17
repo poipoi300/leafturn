@@ -619,6 +619,8 @@ struct LoadedFrame {
 }
 
 enum LoaderUpdate {
+    /// The book opened under another title than the reader was made with.
+    Title(String),
     Frame(Box<LoadedFrame>),
     Error(String),
     StripPositionRecorded(u64),
@@ -1311,6 +1313,11 @@ impl ReaderView {
             move |commands, completed| async move {
                 match open() {
                     Ok((count, book)) => {
+                        if let Some(title) = book.title()
+                            && completed.send(LoaderUpdate::Title(title)).await.is_err()
+                        {
+                            return;
+                        }
                         scheduled::run(count, options, book, client, commands, completed).await
                     }
                     Err(error) => {
@@ -1402,6 +1409,7 @@ impl ReaderView {
             while let Ok(update) = updates.recv().await {
                 if view
                     .update_in(cx, |view, window, cx| match update {
+                        LoaderUpdate::Title(title) => view.retitle(title, window, cx),
                         LoaderUpdate::Frame(frame) => view.apply(Ok(*frame), window, cx),
                         LoaderUpdate::Error(error) => view.apply(Err(error), window, cx),
                         LoaderUpdate::StripPositionRecorded(revision) => {
@@ -1982,6 +1990,14 @@ impl ReaderView {
                 }))
                 .child(label),
         )
+    }
+
+    /// Names the book that opened. It arrives before the book's first frame,
+    /// which adds the progress and the page.
+    fn retitle(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_window_title(&title);
+        self.title = title;
+        cx.notify();
     }
 
     fn apply(

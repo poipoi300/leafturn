@@ -29,7 +29,10 @@ pub use command::{
     StructuredParameter, command_bindings,
 };
 #[cfg(feature = "runtime")]
-pub use host::{Call, CancelToken, Coordinator, Limits, Outcome, ReviewError, Run, ScriptHost};
+pub use host::{
+    Call, CancelToken, Cause, Commit, Coordinator, Dispatch, DispatchError, Executed, Limits,
+    Outcome, Ready, ReviewError, Run, ScriptHost,
+};
 pub use metadata::{Grant, MAX_SOURCE_BYTES, Trigger};
 #[cfg(feature = "runtime")]
 pub use runtime::{NEEVIEW_COMPAT, ScriptError};

@@ -348,9 +348,19 @@ declare extern type LeafturnConfig_SlideShow with
     SlideShowInterval: number
 end
 
+declare extern type LeafturnConfig_ImageResizeFilter with
+    IsEnabled: boolean
+    IsUnsharpMaskEnabled: boolean
+end
+
 declare extern type LeafturnConfig_ImageCustomSize with
+    AspectRatio: "None" | "Origin" | "Ratio_1_1" | "Ratio_2_3" | "Ratio_4_3" | "Ratio_8_9" | "Ratio_16_9" | "HalfView" | "View"
     IsEnabled: boolean
     Size: string
+end
+
+declare extern type LeafturnConfig_BookSetting with
+    BaseScale: number
 end
 
 declare extern type LeafturnConfig_Book with
@@ -373,7 +383,9 @@ declare extern type LeafturnConfig with
     read Archive: LeafturnConfig_Archive
     read Background: LeafturnConfig_Background
     read Book: LeafturnConfig_Book
+    read BookSetting: LeafturnConfig_BookSetting
     read ImageCustomSize: LeafturnConfig_ImageCustomSize
+    read ImageResizeFilter: LeafturnConfig_ImageResizeFilter
     read SlideShow: LeafturnConfig_SlideShow
     read System: LeafturnConfig_System
     read View: LeafturnConfig_View

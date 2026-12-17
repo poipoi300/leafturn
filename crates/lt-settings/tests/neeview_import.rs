@@ -183,6 +183,181 @@ fn legacy_script_guidance_matches_for_directory_and_backup() {
 }
 
 #[test]
+fn legacy_script_guidance_names_the_setting_neeview_retired_each_one_for() {
+    let script = "nv.Config.View.BaseScale += 0.1\n\
+        nv.Config.ImageCustomSize.IsUniformed = false\n\
+        var name = nv.Config.Panels.FontName.split(',')\n\
+        nv.Config.Panels.IsHidePanel = true\n\
+        nv.Config.System.IsSyncUserSetting = true\n\
+        nv.Config.View.IsBaseScaleEnabled = true\n\
+        nv.Config.WindowTittle.WindowTitleFormat1 = '$Book'\n\
+        nv.Config.WindowTittle.UnknownProp = 'x'\n\
+        nv.Config.WindowTittle = 'x'\n\
+        var wt = nv.Config.WindowTittle\n\
+        nv.Config.ImageEffect.HsvEffect.Hue = 90\n\
+        nv.Config.Control.IsVisible = true\n\
+        nv.Config.Pagemark = 'x'\n\
+        nv.Config.Pagemark.PanelListItemStyle = 'Normal'\n\
+        nv.Config.StartUp.LastBookPath = 'x'\n\
+        nv.Config.Theme.PanelColor = 'Light'\n\
+        nv.Config.Book.Excludes = 'a;b'\n\
+        nv.Config.Foo.Bar = 1\n";
+    let files = BTreeMap::from([(
+        "Scripts/Retired.nvjs".to_owned(),
+        script.as_bytes().to_vec(),
+    )]);
+    let plan = dry_run(&Profile::from_files(files), schema(), &no_map(), None).unwrap();
+    let json = serde_json::to_value(&plan.report).unwrap();
+    let script = &json["legacy_scripts"][0];
+    let findings: Vec<_> = script["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| {
+            (
+                finding["line"].as_u64().unwrap(),
+                finding["replacement"].as_str(),
+                finding["grant"].as_str(),
+                finding["note"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            (
+                1,
+                Some("nv.Config.BookSetting.BaseScale"),
+                Some("config"),
+                Some("obsolete since NeeView 40; NeeView names this replacement"),
+            ),
+            (
+                2,
+                Some("nv.Config.ImageCustomSize.AspectRatio"),
+                Some("config"),
+                Some(
+                    "obsolete since NeeView 39; NeeView names this replacement, \
+                     which takes another kind of value"
+                ),
+            ),
+            (
+                3,
+                Some("nv.Config.Fonts.FontName"),
+                None,
+                Some("obsolete since NeeView 39; NeeView names this replacement"),
+            ),
+            (
+                4,
+                None,
+                None,
+                Some(
+                    "obsolete since NeeView 44; NeeView suggests \
+                     IsHideLeftPanel, IsHideRightPanel"
+                ),
+            ),
+            (
+                5,
+                None,
+                None,
+                Some("obsolete since NeeView 46 with no replacement"),
+            ),
+            (
+                6,
+                Some("nv.Config.View.IsBaseScaleEnabled"),
+                Some("config"),
+                None,
+            ),
+            (
+                7,
+                Some("nv.Config.WindowTitle.WindowTitleFormat1"),
+                Some("config"),
+                Some("obsolete since NeeView 39; NeeView names this replacement"),
+            ),
+            (
+                8,
+                None,
+                None,
+                Some("obsolete since NeeView 39; NeeView suggests nv.Config.WindowTitle"),
+            ),
+            (
+                9,
+                None,
+                None,
+                Some("obsolete since NeeView 39; NeeView suggests nv.Config.WindowTitle"),
+            ),
+            (
+                10,
+                Some("nv.Config.WindowTitle"),
+                None,
+                Some("obsolete since NeeView 39; NeeView names this replacement"),
+            ),
+            (
+                11,
+                None,
+                None,
+                Some("obsolete since NeeView 46; NeeView suggests nv.ImageEffect"),
+            ),
+            (
+                12,
+                None,
+                None,
+                Some("obsolete since NeeView 46 with no replacement"),
+            ),
+            (
+                13,
+                None,
+                None,
+                Some("obsolete since NeeView 39; NeeView suggests nv.Config.Playlist"),
+            ),
+            (
+                14,
+                None,
+                None,
+                Some("obsolete since NeeView 39; NeeView suggests nv.Config.Playlist"),
+            ),
+            (15, None, None, Some("obsolete with no replacement")),
+            (
+                16,
+                Some("nv.Config.Theme.ThemeType"),
+                Some("config"),
+                Some("obsolete since NeeView 39; NeeView names this replacement"),
+            ),
+            (
+                17,
+                Some("nv.Config.Book.ExcludeRegexes"),
+                Some("config"),
+                Some("obsolete since NeeView 45; NeeView names this replacement"),
+            ),
+            (18, Some("nv.Config.Foo.Bar"), Some("config"), None),
+        ]
+    );
+    assert_eq!(script["portable"], false);
+    assert_eq!(script["grants"], json!(["config"]));
+    let text = plan.report.to_string();
+    assert!(text.contains(
+        "line 1: nv.Config.View.BaseScale -> nv.Config.BookSetting.BaseScale [config] \
+         (obsolete since NeeView 40; NeeView names this replacement)"
+    ));
+    assert!(text.contains(
+        "line 5: nv.Config.System.IsSyncUserSetting -> no replacement \
+         (obsolete since NeeView 46 with no replacement)"
+    ));
+
+    // A script whose only writes are retired settings with no replacement needs
+    // no grants at all.
+    let dropped = BTreeMap::from([(
+        "Scripts/Dropped.nvjs".to_owned(),
+        b"nv.Config.System.IsSyncUserSetting = true\n".to_vec(),
+    )]);
+    let dropped_plan = dry_run(&Profile::from_files(dropped), schema(), &no_map(), None).unwrap();
+    let dropped_json = serde_json::to_value(&dropped_plan.report).unwrap();
+    let dropped_script = &dropped_json["legacy_scripts"][0];
+    assert_eq!(dropped_script["grants"], json!([]));
+    assert_eq!(dropped_script["findings"][0]["grant"], json!(null));
+    assert_eq!(dropped_script["portable"], false);
+}
+
+#[test]
 fn invalid_legacy_script_stems_need_a_rename_in_the_import_report() {
     let files = BTreeMap::from([
         ("Scripts/Volume:2.nvjs".to_owned(), Vec::new()),

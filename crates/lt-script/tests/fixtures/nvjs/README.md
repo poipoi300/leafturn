@@ -12,3 +12,4 @@ members NeeView 46.3's `SampleScripts/` use (`ref/NeeView`, tag 46.3, commit
 | `Startup.nvjs` | a patched command and setting writes in the command-line example, which is not the `OnStartup` event |
 | `VolumeStep.nvjs` | arguments, a setting written and read back to clamp it, and a message |
 | `Transfer.nvjs` | a file move, an external program, a dialog and the engine globals |
+| `Elsewhere.nvjs` | a settings save, a patched external-program command, a toast and the bookshelf |

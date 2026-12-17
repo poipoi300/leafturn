@@ -1485,9 +1485,11 @@ tests = [
     "test:lt-platform::book_activation_preserves_spaces_unicode_dash_and_unc_paths",
     "test:lt-command::open_reload_and_close_follow_the_window_the_address_and_the_book",
     "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window",
+    "test:lt-app::a_picture_opens_its_folder_on_that_picture",
+    "test:lt-app::a_picture_whose_folder_cannot_be_listed_opens_alone",
 ]
 input_accepted = true
-note = "Not behaviour_matches yet. Ctrl+O (Cmd+O on macOS) and Ctrl+Shift+O open the system's file and folder pickers, which take several choices: the first book replaces the window that asked and each other opens in a window of its own, where NeeView loads them together. A book is also opened by path from the command line, the shell and a drop, as one request. NeeView's `Args[0]` path parameter is not a typed command argument yet; the palette passes it when it lands, and a path reaches the same request today. A file that is not a book is an error in the window that asked, which keeps working, as a failed load does in NeeView."
+note = "Not behaviour_matches yet. Ctrl+O (Cmd+O on macOS) and Ctrl+Shift+O open the system's file and folder pickers, which take several choices: the first book replaces the window that asked and each other opens in a window of its own, where NeeView loads them together. A book is also opened by path from the command line, the shell and a drop, as one request. NeeView's `Args[0]` path parameter is not a typed command argument yet; the palette passes it when it lands, and a path reaches the same request today. A file that is not a book is an error in the window that asked, which keeps working, as a failed load does in NeeView. A picture or video opens the folder that holds it, on that page, as NeeView's `BookAddress` takes a page's folder as the book and the page as its entry; reload and the book commands then act on the folder. A folder the reader cannot list, or one a Flatpak sandbox has not been granted, leaves the page as a book of its own until the folder is granted."
 
 [[rules]]
 ids = ["cmd.ReLoad"]

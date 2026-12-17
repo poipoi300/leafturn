@@ -1,19 +1,27 @@
 //! Luau ports of NeeView 46.3 `SampleScripts/` patterns, compared on the
 //! effects they commit, the values they read back and the grants they need.
 
-use lt_command::{ScriptEvent, resolve_neeview};
+use lt_command::{Argument, CommandId, ScriptEvent};
 use lt_script::{
     Call, CancelToken, Grant, Limits, Operation, Outcome, Refusal, Scalar, Script, ScriptError,
     ScriptHost, Setting, Trigger,
 };
 
-use crate::common::{PAGE_END_ACTIONS, Reader, probe, probe_in, snapshot, snapshot_with};
+use crate::common::{
+    CUSTOM_SIZE_ASPECT_RATIOS, PAGE_END_ACTIONS, Reader, probe, probe_approved, probe_in, snapshot,
+    snapshot_with,
+};
 
 fn set(path: &str, value: Scalar) -> Operation {
     Operation::SetConfig {
         path: path.to_owned(),
         value,
     }
+}
+
+fn assert_grants<const N: usize>(source: &str, grants: [Grant; N]) {
+    let script = Script::new("Probe", source).unwrap();
+    assert_eq!(script.header().grants, grants.into());
 }
 
 fn failure(outcome: Outcome) -> String {
@@ -26,6 +34,7 @@ fn failure(outcome: Outcome) -> String {
 #[test]
 fn a_volume_step_reads_its_own_write_to_clamp_it() {
     let source = include_str!("../fixtures/luau/MediaVolumeUp.luau");
+    assert_grants(source, [Grant::Config]);
     let loud = snapshot_with(&[("Archive.Media.Volume", Setting::Number(0.98))]);
     assert_eq!(
         probe_in(loud, source, Vec::new(), Limits::default()),
@@ -47,8 +56,34 @@ fn a_volume_step_reads_its_own_write_to_clamp_it() {
 }
 
 #[test]
+fn volume_down_only_writes_a_clamp_after_crossing_zero() {
+    let source = include_str!("../fixtures/luau/MediaVolumeDown.luau");
+    assert_grants(source, [Grant::Config]);
+    let path = "Archive.Media.Volume";
+    let zero = set(path, Scalar::Number(0.0));
+    for (volume, expected) in [
+        (0.5, vec![set(path, Scalar::Number(0.45))]),
+        (0.05, vec![zero.clone()]),
+        (0.025, vec![set(path, Scalar::Number(-0.025)), zero]),
+    ] {
+        let state = snapshot_with(&[(path, Setting::Number(volume))]);
+        assert_eq!(
+            probe_in(state, source, Vec::new(), Limits::default()),
+            (
+                Outcome::Completed {
+                    operations: expected.len(),
+                },
+                expected,
+            ),
+            "volume {volume}"
+        );
+    }
+}
+
+#[test]
 fn page_end_action_cycles_its_members_and_reports_the_new_one() {
     let source = include_str!("../fixtures/luau/TogglePageEndAction.luau");
+    assert_grants(source, [Grant::Config, Grant::Message]);
     for (current, next) in [("Loop", "NextBook"), ("Dialog", "None"), ("None", "Loop")] {
         let setting = Setting::Enum {
             value: current,
@@ -71,6 +106,7 @@ fn page_end_action_cycles_its_members_and_reports_the_new_one() {
 #[test]
 fn a_slideshow_interval_reads_back_as_neeview_prints_it() {
     let source = include_str!("../fixtures/luau/SlideshowSpeedUp.luau");
+    assert_grants(source, [Grant::Config, Grant::Message]);
     assert_eq!(
         probe(source, Vec::new(), Limits::default()),
         (
@@ -84,11 +120,36 @@ fn a_slideshow_interval_reads_back_as_neeview_prints_it() {
 }
 
 #[test]
+fn slowing_the_slideshow_reports_the_interval_it_just_wrote() {
+    let source = include_str!("../fixtures/luau/SlideshowSpeedDown.luau");
+    assert_grants(source, [Grant::Config, Grant::Message]);
+    let path = "SlideShow.SlideShowInterval";
+    for (interval, next, message) in [
+        (5.0, 6.0, "Slideshow Interval = 6 sec."),
+        (5.25, 6.25, "Slideshow Interval = 6.25 sec."),
+    ] {
+        let state = snapshot_with(&[(path, Setting::Number(interval))]);
+        assert_eq!(
+            probe_in(state, source, Vec::new(), Limits::default()),
+            (
+                Outcome::Completed { operations: 2 },
+                vec![
+                    set(path, Scalar::Number(next)),
+                    Operation::Message(message.to_owned()),
+                ]
+            ),
+            "interval {interval}"
+        );
+    }
+}
+
+#[test]
 fn a_custom_width_step_comes_from_the_arguments() {
     let source = include_str!("../fixtures/luau/IncreaseCustomWidth.luau");
+    assert_grants(source, [Grant::Config]);
     for (args, size) in [
-        (vec![Scalar::Text("32".to_owned())], "544,512"),
-        (Vec::new(), "522,512"),
+        (vec![Scalar::Text("32".to_owned())], "288,256"),
+        (Vec::new(), "266,256"),
     ] {
         assert_eq!(
             probe(source, args, Limits::default()),
@@ -108,20 +169,245 @@ fn a_custom_width_step_comes_from_the_arguments() {
 }
 
 #[test]
-fn a_toggle_writes_the_opposite_of_what_it_reads() {
-    let source = "-- @grant config\nnv.Config.View.IsBaseScaleEnabled = not nv.Config.View.IsBaseScaleEnabled\n";
+fn base_scale_toggle_writes_the_opposite_of_either_snapshot_value() {
+    let source = include_str!("../fixtures/luau/ToggleIsBaseScaleEnabled.luau");
+    assert_grants(source, [Grant::Config]);
+    let path = "View.IsBaseScaleEnabled";
+    for enabled in [false, true] {
+        let state = snapshot_with(&[(path, Setting::Bool(enabled))]);
+        assert_eq!(
+            probe_in(state, source, Vec::new(), Limits::default()),
+            (
+                Outcome::Completed { operations: 1 },
+                vec![set(path, Scalar::Bool(!enabled))]
+            ),
+            "enabled {enabled}"
+        );
+    }
+}
+
+#[test]
+fn base_scale_steps_write_the_book_setting_only_while_base_scaling_is_on() {
+    let up = include_str!("../fixtures/luau/BaseScaleUp.luau");
+    let down = include_str!("../fixtures/luau/BaseScaleDown.luau");
+    let path = "BookSetting.BaseScale";
+    // NeeView does not clamp a script's write, so 0.1 steps down to 0.
+    for (source, scale, next) in [
+        (up, 1.5, 1.5 + 0.1),
+        (up, 0.7, 0.7 + 0.1),
+        (down, 1.5, 1.5 - 0.1),
+        (down, 0.1, 0.0),
+    ] {
+        assert_grants(source, [Grant::Config]);
+        for enabled in [true, false] {
+            let state = snapshot_with(&[
+                (path, Setting::Number(scale)),
+                ("View.IsBaseScaleEnabled", Setting::Bool(enabled)),
+            ]);
+            let expected = if enabled {
+                vec![set(path, Scalar::Number(next))]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                probe_in(state, source, Vec::new(), Limits::default()),
+                (
+                    Outcome::Completed {
+                        operations: expected.len(),
+                    },
+                    expected,
+                ),
+                "scale {scale}, enabled {enabled}"
+            );
+        }
+    }
+}
+
+#[test]
+fn resetting_the_base_scale_ignores_whether_base_scaling_is_on() {
+    let source = include_str!("../fixtures/luau/ResetBaseScale.luau");
+    assert_grants(source, [Grant::Config]);
+    let path = "BookSetting.BaseScale";
+    for enabled in [true, false] {
+        let state = snapshot_with(&[
+            (path, Setting::Number(1.7)),
+            ("View.IsBaseScaleEnabled", Setting::Bool(enabled)),
+        ]);
+        assert_eq!(
+            probe_in(state, source, Vec::new(), Limits::default()),
+            (
+                Outcome::Completed { operations: 1 },
+                vec![set(path, Scalar::Number(1.0))]
+            ),
+            "enabled {enabled}"
+        );
+    }
+}
+
+#[test]
+fn the_unsharp_mask_switches_only_while_the_resize_filter_is_on() {
+    let source = include_str!("../fixtures/luau/ToggleUnsharpMask.luau");
+    assert_grants(source, [Grant::Config, Grant::Message]);
+    let filter = "ImageResizeFilter.IsEnabled";
+    let mask = "ImageResizeFilter.IsUnsharpMaskEnabled";
+    let message = |text: &str| Operation::Message(text.to_owned());
+    for (filtering, masking, expected) in [
+        (
+            true,
+            false,
+            vec![set(mask, Scalar::Bool(true)), message("UnsharpMask ON")],
+        ),
+        (
+            true,
+            true,
+            vec![set(mask, Scalar::Bool(false)), message("UnsharpMask OFF")],
+        ),
+        (false, true, vec![message("ResizeFilter is not active")]),
+    ] {
+        let state = || {
+            snapshot_with(&[
+                (filter, Setting::Bool(filtering)),
+                (mask, Setting::Bool(masking)),
+            ])
+        };
+        assert_eq!(
+            probe_in(state(), source, Vec::new(), Limits::default()),
+            (
+                Outcome::Completed {
+                    operations: expected.len(),
+                },
+                expected,
+            ),
+            "filter {filtering}, mask {masking}"
+        );
+        // A review without `config` still lets the warning through.
+        let (outcome, operations) = probe_approved(
+            state(),
+            source,
+            Vec::new(),
+            Limits::default(),
+            [Grant::Message].into(),
+        );
+        if filtering {
+            let reason = failure(outcome);
+            assert!(reason.contains("needs the `config` grant"), "{reason}");
+            assert!(operations.is_empty());
+        } else {
+            assert_eq!(
+                (outcome, operations),
+                (
+                    Outcome::Completed { operations: 1 },
+                    vec![message("ResizeFilter is not active")]
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn the_aspect_ratio_cycles_through_every_member_while_custom_size_is_on() {
+    let source = include_str!("../fixtures/luau/ToggleAcpectRatio.luau");
+    assert_grants(source, [Grant::Config, Grant::Message]);
+    let path = "ImageCustomSize.AspectRatio";
+    let ratio = |value| Setting::Enum {
+        value,
+        members: CUSTOM_SIZE_ASPECT_RATIOS,
+    };
+    let following = CUSTOM_SIZE_ASPECT_RATIOS.iter().cycle().skip(1);
+    for (&current, &next) in CUSTOM_SIZE_ASPECT_RATIOS.iter().zip(following) {
+        let state = snapshot_with(&[
+            ("ImageCustomSize.IsEnabled", Setting::Bool(true)),
+            (path, ratio(current)),
+        ]);
+        assert_eq!(
+            probe_in(state, source, Vec::new(), Limits::default()),
+            (
+                Outcome::Completed { operations: 2 },
+                vec![
+                    set(path, Scalar::Text(next.to_owned())),
+                    Operation::Message(next.to_owned()),
+                ]
+            ),
+            "from {current}"
+        );
+    }
+    // NeeView has no such member; the cycle starts again, as upstream's
+    // indexOf of -1 does.
+    let state = snapshot_with(&[
+        ("ImageCustomSize.IsEnabled", Setting::Bool(true)),
+        (path, ratio("Ratio_5_4")),
+    ]);
+    assert_eq!(
+        probe_in(state, source, Vec::new(), Limits::default()),
+        (
+            Outcome::Completed { operations: 2 },
+            vec![
+                set(path, Scalar::Text("None".to_owned())),
+                Operation::Message("None".to_owned()),
+            ]
+        )
+    );
+    let state = snapshot_with(&[(path, ratio("Ratio_4_3"))]);
+    assert_eq!(
+        probe_in(state, source, Vec::new(), Limits::default()),
+        (
+            Outcome::Completed { operations: 1 },
+            vec![Operation::Message("CustomSize is not active".to_owned())]
+        )
+    );
+}
+
+#[test]
+fn hello_world_greets_with_a_message_and_ignores_binding_tags_in_the_header() {
+    let source = include_str!("../fixtures/luau/HelloWorld.luau");
+    let script = Script::new("HelloWorld", source).unwrap();
+    assert_eq!(script.header().name.as_deref(), Some("Hello, World!"));
+    assert_eq!(
+        script.header().description.as_deref(),
+        Some("Greets the reader.")
+    );
+    assert_eq!(script.header().grants, [Grant::Message].into());
     assert_eq!(
         probe(source, Vec::new(), Limits::default()),
         (
             Outcome::Completed { operations: 1 },
-            vec![set("View.IsBaseScaleEnabled", Scalar::Bool(false))]
+            vec![Operation::Message("Hello, World!".to_owned())]
         )
+    );
+}
+
+#[test]
+fn dump_args_shows_the_first_argument_whatever_its_type() {
+    let source = include_str!("../fixtures/luau/DumpArgs.luau");
+    assert_grants(source, [Grant::Message]);
+    for (args, shown) in [
+        (
+            vec![Scalar::Text("cover.png".to_owned()), Scalar::Bool(true)],
+            "cover.png",
+        ),
+        (vec![Scalar::Bool(true), Scalar::Integer(2)], "true"),
+        (vec![Scalar::Number(1.5)], "1.5"),
+        (vec![Scalar::Integer(2)], "2"),
+    ] {
+        assert_eq!(
+            probe(source, args, Limits::default()),
+            (
+                Outcome::Completed { operations: 1 },
+                vec![Operation::Message(format!("Argument[0]={shown}"))]
+            ),
+            "{shown}"
+        );
+    }
+    assert_eq!(
+        probe(source, Vec::new(), Limits::default()),
+        (Outcome::Completed { operations: 0 }, Vec::new())
     );
 }
 
 #[test]
 fn a_command_without_an_action_discards_the_command_queued_before_it() {
     let source = include_str!("../fixtures/luau/ToggleFullScreenAndMediaPlay.luau");
+    assert_grants(source, [Grant::Command]);
     let (outcome, operations) = probe(source, Vec::new(), Limits::default());
     let message = failure(outcome);
     assert!(
@@ -154,15 +440,24 @@ fn a_denied_grant_fails_the_run_and_discards_what_it_queued() {
 #[test]
 fn startup_is_a_command_and_startup_hooks_stay_disabled_until_reviewed() {
     let source = include_str!("../fixtures/luau/Startup.luau");
+    let grants = [Grant::Command, Grant::Config];
     let command = Script::new("Startup", source).unwrap();
     let hook = Script::new("OnStartup", source).unwrap();
+    assert_eq!(command.header().grants, grants.into());
     assert_eq!(command.event(), None);
     assert_eq!(hook.event(), Some(ScriptEvent::Startup));
 
     let mut host = ScriptHost::default();
     host.insert(command);
     host.insert(hook);
-    let mut reader = Reader::new(snapshot());
+    // A uniform custom size, which the layout turns off.
+    let mut reader = Reader::new(snapshot_with(&[(
+        "ImageCustomSize.AspectRatio",
+        Setting::Enum {
+            value: "Origin",
+            members: CUSTOM_SIZE_ASPECT_RATIOS,
+        },
+    )]));
     let cancel = CancelToken::new();
     let start = || Call::new(Trigger::Event(ScriptEvent::Startup));
     let run_command = || Call::new(Trigger::Command("Startup".to_owned()));
@@ -179,21 +474,22 @@ fn startup_is_a_command_and_startup_hooks_stay_disabled_until_reviewed() {
         outcome(host.dispatch(run_command(), &mut reader, &cancel)),
         Outcome::Refused(Refusal::Unreviewed)
     );
-    host.approve("Startup", [Grant::Command, Grant::Config].into())
-        .unwrap();
+    host.approve("Startup", grants.into()).unwrap();
     assert_eq!(
         outcome(host.dispatch(run_command(), &mut reader, &cancel)),
-        Outcome::Completed { operations: 3 }
+        Outcome::Completed { operations: 4 }
     );
     // Approving the command approves nothing else.
     assert_eq!(
         outcome(host.dispatch(start(), &mut reader, &cancel)),
         Outcome::Refused(Refusal::Unreviewed)
     );
-    let focus = resolve_neeview("FocusMainView")
-        .unwrap()
-        .invocation(None)
-        .unwrap()
+    let focus = CommandId::FocusReader
+        .spec()
+        .invocation(Some(Argument::Focus {
+            close_panels: true,
+            toggle: true,
+        }))
         .unwrap();
     assert_eq!(reader.batches.len(), 1);
     assert_eq!(
@@ -205,6 +501,10 @@ fn startup_is_a_command_and_startup_hooks_stay_disabled_until_reviewed() {
         [
             Operation::Execute(focus),
             set("ImageCustomSize.Size", Scalar::Text("512,512".to_owned())),
+            set(
+                "ImageCustomSize.AspectRatio",
+                Scalar::Text("None".to_owned())
+            ),
             set("ImageCustomSize.IsEnabled", Scalar::Bool(true)),
         ]
     );

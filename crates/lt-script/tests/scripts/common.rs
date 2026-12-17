@@ -1,18 +1,31 @@
 //! A recording coordinator and the reading state the script tests share.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use lt_command::{CommandId, ScriptEvent};
 use lt_script::{
-    Batch, Book, Call, CancelToken, Config, Coordinator, Limits, Operation, Outcome, Page, Scalar,
-    Script, ScriptHost, Setting, Snapshot, Trigger, ViewPage,
+    Batch, Book, Call, CancelToken, Config, Coordinator, Grant, Limits, Operation, Outcome, Page,
+    Scalar, Script, ScriptHost, Setting, Snapshot, Trigger, ViewPage,
 };
 
 pub const BACKGROUND_TYPES: &[&str] = &["Black", "White", "Auto", "Check", "CheckDark", "Custom"];
 pub const PAGE_END_ACTIONS: &[&str] = &["None", "NextBook", "Loop", "SeamlessLoop", "Dialog"];
+pub const CUSTOM_SIZE_ASPECT_RATIOS: &[&str] = &[
+    "None",
+    "Origin",
+    "Ratio_1_1",
+    "Ratio_2_3",
+    "Ratio_4_3",
+    "Ratio_8_9",
+    "Ratio_16_9",
+    "HalfView",
+    "View",
+];
 
 /// Settings with their NeeView 46.3 types and defaults, as the settings
-/// schema describes them, with `changes` applied.
+/// schema describes them, with `changes` applied. Every change names one
+/// of these settings, so a misspelled path cannot leave the default in place.
 pub fn config_with(changes: &[(&str, Setting)]) -> Config {
     let defaults = [
         ("Archive.Media.Volume", Setting::Number(0.5)),
@@ -30,12 +43,37 @@ pub fn config_with(changes: &[(&str, Setting)]) -> Config {
                 members: PAGE_END_ACTIONS,
             },
         ),
+        ("BookSetting.BaseScale", Setting::Number(1.0)),
+        (
+            "ImageCustomSize.AspectRatio",
+            Setting::Enum {
+                value: "None",
+                members: CUSTOM_SIZE_ASPECT_RATIOS,
+            },
+        ),
         ("ImageCustomSize.IsEnabled", Setting::Bool(false)),
-        ("ImageCustomSize.Size", Setting::Text("512,512".to_owned())),
+        ("ImageCustomSize.Size", Setting::Text("256,256".to_owned())),
+        ("ImageResizeFilter.IsEnabled", Setting::Bool(false)),
+        (
+            "ImageResizeFilter.IsUnsharpMaskEnabled",
+            Setting::Bool(false),
+        ),
         ("SlideShow.SlideShowInterval", Setting::Number(5.0)),
         ("System.SearchHistorySize", Setting::Integer(8)),
         ("View.IsBaseScaleEnabled", Setting::Bool(true)),
     ];
+    for (position, (path, _)) in changes.iter().enumerate() {
+        assert!(
+            defaults.iter().any(|(known, _)| known == path),
+            "`{path}` is not a test setting"
+        );
+        assert!(
+            changes[..position]
+                .iter()
+                .all(|(earlier, _)| earlier != path),
+            "`{path}` is changed twice"
+        );
+    }
     defaults
         .into_iter()
         .map(|(path, default)| {
@@ -154,8 +192,23 @@ pub fn probe_in(
     args: Vec<Scalar>,
     limits: Limits,
 ) -> (Outcome, Vec<Operation>) {
+    let grants = Script::new("Probe", source)
+        .unwrap()
+        .header()
+        .grants
+        .clone();
+    probe_approved(snapshot, source, args, limits, grants)
+}
+
+/// [`probe_in`] with a review that allows only `grants`.
+pub fn probe_approved(
+    snapshot: Snapshot,
+    source: &str,
+    args: Vec<Scalar>,
+    limits: Limits,
+    grants: BTreeSet<Grant>,
+) -> (Outcome, Vec<Operation>) {
     let script = Script::new("Probe", source).unwrap();
-    let grants = script.header().grants.clone();
     let mut host = ScriptHost::new(limits);
     host.insert(script);
     host.approve("Probe", grants).unwrap();
