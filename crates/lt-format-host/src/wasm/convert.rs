@@ -374,6 +374,14 @@ mod tests {
             read_error(api::ReadError::Cancelled),
             wit::ReadError::Cancelled
         ));
+        for error in [
+            api::ReadError::TooLarge,
+            api::ReadError::BudgetExhausted,
+            api::ReadError::Io("x".into()),
+            api::ReadError::Cancelled,
+        ] {
+            assert_eq!(read_error_from(read_error(error.clone())), error);
+        }
     }
 
     #[test]

@@ -33,19 +33,16 @@ pub(crate) struct Launch {
 impl MemoryLimits {
     pub(crate) fn verify(self, pid: u32) -> io::Result<()> {
         let membership = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-        let path = membership
-            .lines()
-            .find_map(|line| line.strip_prefix("0::/"))
-            .filter(|path| {
-                !path.is_empty()
-                    && Path::new(path)
-                        .components()
-                        .all(|component| matches!(component, std::path::Component::Normal(_)))
-            })
-            .ok_or_else(|| io::Error::other("worker must be in a cgroup v2 child scope"))?;
-        let directory = Path::new("/sys/fs/cgroup").join(path);
-        let max = fs::read_to_string(directory.join("memory.max"))?;
-        let swap = fs::read_to_string(directory.join("memory.swap.max"))?;
+        let directory = Path::new("/sys/fs/cgroup").join(scope_path(&membership)?);
+        self.check(
+            &fs::read_to_string(directory.join("memory.max"))?,
+            &fs::read_to_string(directory.join("memory.swap.max"))?,
+        )
+    }
+
+    /// Whether a cgroup's `memory.max` and `memory.swap.max` are this
+    /// launch's worker cap with swap off.
+    fn check(self, max: &str, swap: &str) -> io::Result<()> {
         if max.trim().parse().ok() != Some(self.worker.get()) || swap.trim() != "0" {
             return Err(io::Error::other(
                 "worker cgroup memory limits do not match the launch",
@@ -53,6 +50,73 @@ impl MemoryLimits {
         }
         Ok(())
     }
+}
+
+/// The cgroup v2 path in a `/proc/<pid>/cgroup` listing, relative to the
+/// hierarchy's root. The root itself and paths that could leave it are refused.
+fn scope_path(membership: &str) -> io::Result<&Path> {
+    membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .map(Path::new)
+        .filter(|path| {
+            path.components().next().is_some()
+                && path
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)))
+        })
+        .ok_or_else(|| io::Error::other("worker must be in a cgroup v2 child scope"))
+}
+
+/// The helper's arguments after its path: the two memory caps, then the
+/// five call deadlines in nanoseconds. [`parse_args`] reads them back.
+fn helper_args(memory: MemoryLimits, deadlines: CallDeadlines) -> io::Result<Vec<String>> {
+    let mut args = vec![memory.guest.to_string(), memory.worker.to_string()];
+    for duration in [
+        deadlines.start,
+        deadlines.probe,
+        deadlines.open,
+        deadlines.decode,
+        deadlines.list,
+    ] {
+        let nanos = u64::try_from(duration.as_nanos())
+            .map_err(|_| io::Error::other("worker call deadline exceeds its transport range"))?;
+        args.push(nanos.to_string());
+    }
+    Ok(args)
+}
+
+fn parse_args(
+    args: &[String],
+) -> Result<(MemoryLimits, CallDeadlines), Box<dyn std::error::Error>> {
+    let [guest, worker, start, probe, open, decode, list] = args else {
+        return Err(io::Error::other("expected guest and worker limits and five deadlines").into());
+    };
+    let memory = MemoryLimits {
+        guest: guest.parse()?,
+        worker: worker.parse()?,
+    };
+    let duration = |value: &str| value.parse().map(Duration::from_nanos);
+    let deadlines = CallDeadlines {
+        start: duration(start)?,
+        probe: duration(probe)?,
+        open: duration(open)?,
+        decode: duration(decode)?,
+        list: duration(list)?,
+    };
+    Ok((memory, deadlines))
+}
+
+/// Reads the whole component from offset zero: descriptor transfers share
+/// the file position across restarts.
+fn read_payload(payload: &File) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let length = payload.metadata()?.len();
+    if length > MAX_PAYLOAD_BYTES {
+        return Err(io::Error::other("component exceeds the payload cap").into());
+    }
+    let mut bytes = vec![0; usize::try_from(length)?];
+    payload.read_exact_at(&mut bytes, 0)?;
+    Ok(bytes)
 }
 
 /// Starts the trusted Leafturn helper through the systemd user manager. It
@@ -83,50 +147,18 @@ pub fn start(
         "--property=MemorySwapMax=0".into(),
         "--".into(),
         helper.into_os_string(),
-        memory.guest.to_string().into(),
-        memory.worker.to_string().into(),
     ];
-    for duration in [
-        deadlines.start,
-        deadlines.probe,
-        deadlines.open,
-        deadlines.decode,
-        deadlines.list,
-    ] {
-        let nanos = u64::try_from(duration.as_nanos())
-            .map_err(|_| io::Error::other("worker call deadline exceeds its transport range"))?;
-        spec.args.push(nanos.to_string().into());
-    }
+    spec.args
+        .extend(helper_args(memory, deadlines)?.into_iter().map(Into::into));
     WorkerProvider::start_wasm(spec, Launch { payload, memory })
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [guest, worker, start, probe, open, decode, list] = args.as_slice() else {
-        return Err(io::Error::other("expected guest and worker limits and five deadlines").into());
-    };
-    let memory = MemoryLimits {
-        guest: guest.parse()?,
-        worker: worker.parse()?,
-    };
-    let duration = |value: &str| value.parse().map(Duration::from_nanos);
-    let deadlines = CallDeadlines {
-        start: duration(start)?,
-        probe: duration(probe)?,
-        open: duration(open)?,
-        decode: duration(decode)?,
-        list: duration(list)?,
-    };
+    let (memory, deadlines) = parse_args(&args)?;
     memory.verify(std::process::id())?;
     lt_codec_worker::run_confined_payload(|payload| {
-        let payload = File::from(payload);
-        let length = payload.metadata()?.len();
-        if length > MAX_PAYLOAD_BYTES {
-            return Err(io::Error::other("component exceeds the payload cap").into());
-        }
-        let mut bytes = vec![0; usize::try_from(length)?];
-        // Descriptor transfers share the file position across restarts.
-        payload.read_exact_at(&mut bytes, 0)?;
+        let bytes = read_payload(&File::from(payload))?;
         // Initialize guest memory by copying so Wasmtime does not need to
         // create a memfd under the worker's seccomp filter.
         let runtime = WasmRuntime::configured(None, false)?;
@@ -149,5 +181,118 @@ pub fn main() -> ExitCode {
             eprintln!("Wasm worker: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Seek, SeekFrom, Write};
+
+    use super::*;
+
+    const MEMORY: MemoryLimits = MemoryLimits {
+        guest: NonZeroUsize::new(64 << 20).unwrap(),
+        worker: NonZeroU64::new(192 << 20).unwrap(),
+    };
+
+    #[test]
+    fn the_scope_is_the_unified_hierarchy_path_below_its_root() {
+        let membership = "1:name=systemd:/ignored\n0::/user.slice/run-p1.scope\n";
+        assert_eq!(
+            scope_path(membership).unwrap(),
+            Path::new("user.slice/run-p1.scope")
+        );
+        for refused in [
+            "",
+            "0::/\n",
+            "1:memory:/legacy.scope\n",
+            "0::/user.slice/../escape\n",
+            "0::/../../etc\n",
+            "0::/user.slice//./run.scope/..\n",
+        ] {
+            assert_eq!(
+                scope_path(refused).unwrap_err().to_string(),
+                "worker must be in a cgroup v2 child scope",
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_launch_cap_without_swap_is_accepted() {
+        MEMORY.check("201326592\n", "0\n").unwrap();
+        for (max, swap) in [
+            ("max\n", "0\n"),
+            ("201326591\n", "0\n"),
+            ("201326592\n", "max\n"),
+            ("201326592\n", "1\n"),
+        ] {
+            assert_eq!(
+                MEMORY.check(max, swap).unwrap_err().to_string(),
+                "worker cgroup memory limits do not match the launch",
+                "{max:?} {swap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_helper_reads_back_the_limits_and_deadlines_it_was_launched_with() {
+        let deadlines = CallDeadlines {
+            start: Duration::from_nanos(1),
+            probe: Duration::from_millis(2),
+            open: Duration::from_secs(3),
+            decode: Duration::new(4, 5),
+            list: Duration::from_nanos(u64::MAX),
+        };
+        let args = helper_args(MEMORY, deadlines).unwrap();
+        assert_eq!(args.len(), 7);
+        let (memory, parsed) = parse_args(&args).unwrap();
+        assert_eq!((memory.guest, memory.worker), (MEMORY.guest, MEMORY.worker));
+        assert_eq!(parsed, deadlines);
+    }
+
+    #[test]
+    fn deadlines_past_the_transport_range_are_refused_at_launch() {
+        let deadlines = CallDeadlines {
+            decode: Duration::from_nanos(u64::MAX) + Duration::from_nanos(1),
+            ..CallDeadlines::default()
+        };
+        assert_eq!(
+            helper_args(MEMORY, deadlines).unwrap_err().to_string(),
+            "worker call deadline exceeds its transport range"
+        );
+    }
+
+    #[test]
+    fn malformed_helper_arguments_are_refused() {
+        let valid = helper_args(MEMORY, CallDeadlines::default()).unwrap();
+        assert_eq!(
+            parse_args(&valid[..6]).unwrap_err().to_string(),
+            "expected guest and worker limits and five deadlines"
+        );
+        for (index, value) in [(0, "0"), (1, "-1"), (2, "1.5"), (6, "")] {
+            let mut args = valid.clone();
+            args[index] = value.into();
+            assert!(parse_args(&args).is_err(), "{index}: {value:?}");
+        }
+    }
+
+    #[test]
+    fn the_payload_is_read_whole_from_its_start_whatever_the_file_position() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"\0asm component").unwrap();
+        file.seek(SeekFrom::Start(5)).unwrap();
+        assert_eq!(read_payload(&file).unwrap(), b"\0asm component");
+        assert_eq!(read_payload(&file).unwrap(), b"\0asm component");
+    }
+
+    #[test]
+    fn a_payload_over_the_cap_is_refused_before_it_is_read() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(MAX_PAYLOAD_BYTES + 1).unwrap();
+        assert_eq!(
+            read_payload(&file).unwrap_err().to_string(),
+            "component exceeds the payload cap"
+        );
     }
 }
