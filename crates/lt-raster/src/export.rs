@@ -561,10 +561,7 @@ pub fn write_file_atomic(
     match overwrite {
         OverwritePolicy::FailIfExists => {
             let dest = directory.join(&leaf);
-            reject_unsafe_target(&dest)?;
-            place_without_clobber(temp, &dest, bytes)?;
-            sync_parent_dir(directory);
-            Ok(dest)
+            place_new_destination(temp, dest, directory, bytes)
         }
         OverwritePolicy::AutoNumber => {
             let (stem, ext) = split_leaf_extension(&leaf);
@@ -598,6 +595,36 @@ pub fn write_file_atomic(
             Ok(dest)
         }
     }
+}
+
+/// Writes an image to the exact new destination selected in a save dialog.
+///
+/// # Errors
+///
+/// Refuses an existing destination and reports staging or placement failures.
+pub fn write_selected_file_atomic(
+    destination: PathBuf,
+    bytes: &[u8],
+) -> Result<PathBuf, ExportError> {
+    let directory = destination
+        .parent()
+        .filter(|path| destination.file_name().is_some() && !path.as_os_str().is_empty())
+        .ok_or_else(|| ExportError::UnsafeDestination(destination.clone()))?
+        .to_path_buf();
+    let temp = SiblingTempFile::create_and_sync(&directory, "image", bytes)?;
+    place_new_destination(temp, destination, &directory, bytes)
+}
+
+fn place_new_destination(
+    temp: SiblingTempFile,
+    destination: PathBuf,
+    directory: &Path,
+    bytes: &[u8],
+) -> Result<PathBuf, ExportError> {
+    reject_unsafe_target(&destination)?;
+    place_without_clobber(temp, &destination, bytes)?;
+    sync_parent_dir(directory);
+    Ok(destination)
 }
 
 struct SiblingTempFile {
@@ -753,7 +780,12 @@ fn write_exclusive_direct(dest: &Path, bytes: &[u8]) -> Result<bool, ExportError
     }
 }
 
-fn check_export_buffer_budget(width: u32, height: u32) -> Result<(), ExportError> {
+/// Checks the shared composited export pixel budget before allocating.
+///
+/// # Errors
+///
+/// Returns an error when the BGRA buffer exceeds the limit.
+pub fn check_export_buffer_budget(width: u32, height: u32) -> Result<(), ExportError> {
     let bytes = u64::from(width)
         .checked_mul(u64::from(height))
         .and_then(|pixels| pixels.checked_mul(4))

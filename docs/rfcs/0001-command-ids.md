@@ -375,6 +375,8 @@ between Entry and ascending Filename and switches from descending to Entry.
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
+| `file.export-image-as` | `ExportImageAs` |
+| `file.export-view-as` | Leafturn |
 | `book.reload` | `ReLoad` |
 | `book.close` | `Unload` |
 | `book.previous` | `PrevBook` |

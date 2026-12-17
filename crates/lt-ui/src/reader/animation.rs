@@ -971,6 +971,16 @@ mod tests {
         app.run_until_parked();
         window.draw();
         assert_eq!(window.read(|v, _| drawn_first_pixel(v)), Some(colors[1]));
+        window.update(|reader, window, cx| {
+            for id in [
+                lt_command::CommandId::ExportImageAs,
+                lt_command::CommandId::ExportViewAs,
+            ] {
+                let invocation = id.spec().invocation(None).unwrap();
+                assert!(!reader.dispatch_registered(invocation, window, cx));
+            }
+        });
+        assert!(!app.did_prompt_for_new_path());
 
         // Advance another 55ms -> frame 2 (final frame of 1 play).
         app.background_executor()
@@ -1043,6 +1053,11 @@ mod tests {
             0
         );
         assert!(cancelled_flags.lock().unwrap()[0].load(Ordering::Relaxed));
+        window.read(|reader, _| {
+            assert!(reader.visible_page(0).unwrap().animation_source.is_some());
+            assert!(reader.can_save_image(lt_command::CommandId::ExportImageAs));
+            assert!(reader.can_save_image(lt_command::CommandId::ExportViewAs));
+        });
 
         // Re-enable -> playback starts again.
         app.update(|cx| {
@@ -1068,6 +1083,19 @@ mod tests {
             window.read(|v, _| v.visible_page(0).unwrap().atlas.borrow().resident_frames()),
             0
         );
+
+        app.update(|cx| cx.set_reduce_motion(false));
+        window.draw();
+        app.run_until_parked();
+        window.draw();
+        window.update(|reader, window, cx| {
+            assert!(drawn_first_pixel(reader).is_some());
+            reader.image_standard.is_animated_webp_enabled = false;
+            reader.stop_disallowed_animations(window, cx);
+            assert!(drawn_first_pixel(reader).is_none());
+            assert!(!reader.can_save_image(lt_command::CommandId::ExportImageAs));
+            assert!(!reader.can_save_image(lt_command::CommandId::ExportViewAs));
+        });
     }
 
     #[test]

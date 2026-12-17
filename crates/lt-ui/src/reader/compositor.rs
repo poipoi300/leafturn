@@ -6,10 +6,15 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use gpui_kit::{
     AppContext as _, ContentMask, Context, Corners, RenderImage, Styled as _, Task, Window, canvas,
 };
-use lt_core::{effect::EffectChain, geom::Rect};
+use lt_core::{
+    effect::EffectChain,
+    geom::{Rect, ceil_clamped},
+};
 use lt_raster::{
     compose::Filter,
     effect::{self, RenderScale},
+    export::{ExportError, check_export_buffer_budget},
+    image::Bgra8Image,
     viewport::{self, Layer, Resolution},
 };
 
@@ -92,6 +97,36 @@ impl Scene {
                     && old.crop == new.crop
                     && old.source_to_device == new.source_to_device
             })
+    }
+
+    fn render(&self, resolution: Resolution) -> Bgra8Image {
+        let image = viewport::render(&self.layers, self.extent, self.filter, resolution, THREADS);
+        let Some(effects) = &self.effects else {
+            return image;
+        };
+        let scale = RenderScale {
+            device: effects.device,
+            resolution: match resolution {
+                Resolution::Preview => 1.0 / 3.0,
+                Resolution::Full => 1.0,
+            },
+        };
+        effect::apply_chain(&effects.chain, &image, scale, THREADS)
+    }
+
+    pub fn output_pixels(&self) -> Result<Bgra8Image, ExportError> {
+        check_export_buffer_budget(
+            ceil_clamped(self.extent.width(), u32::MAX),
+            ceil_clamped(self.extent.height(), u32::MAX),
+        )?;
+        Ok(self.render(Resolution::Full))
+    }
+
+    pub fn can_export_view(&self) -> bool {
+        !self
+            .layers
+            .iter()
+            .any(|layer| layer.source.uses_bitmap_preview())
     }
 }
 
@@ -208,21 +243,7 @@ impl Compositor {
         cx.spawn(async move |reader, cx| {
             let extent = scene.extent;
             let image = cx
-                .background_spawn(async move {
-                    let mut image =
-                        viewport::render(&scene.layers, extent, scene.filter, resolution, THREADS);
-                    if let Some(effects) = &scene.effects {
-                        let scale = RenderScale {
-                            device: effects.device,
-                            resolution: match resolution {
-                                Resolution::Preview => 1.0 / 3.0,
-                                Resolution::Full => 1.0,
-                            },
-                        };
-                        image = effect::apply_chain(&effects.chain, &image, scale, THREADS);
-                    }
-                    Arc::new(render_image(image))
-                })
+                .background_spawn(async move { Arc::new(render_image(scene.render(resolution))) })
                 .await;
             let _ = reader.update(cx, |reader, cx| {
                 reader

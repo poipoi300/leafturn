@@ -851,7 +851,6 @@ impl AtlasState {
     }
 
     /// The animation frame the last paint drew, if any.
-    #[cfg(test)]
     pub(crate) fn drawn_frame(&self) -> Option<&Arc<RenderImage>> {
         self.frames.drawn.as_ref()
     }

@@ -649,6 +649,16 @@ impl SpriteSource for PinnedSprites {
         self.lease.as_ref().unwrap().output.page.sprites.sprite(key)
     }
 
+    fn uses_bitmap_preview(&self) -> bool {
+        self.lease
+            .as_ref()
+            .unwrap()
+            .output
+            .page
+            .sprites
+            .uses_bitmap_preview()
+    }
+
     fn read_guard(&self) -> Option<Arc<dyn ReadGuard>> {
         self.lease
             .as_ref()

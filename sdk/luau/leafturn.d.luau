@@ -144,6 +144,7 @@ end
 declare extern type LeafturnCommandMap with
     read CancelFullScreen: LeafturnCommandToggleOptional
     read CloseApplication: LeafturnCommandDefault
+    read ExportImageAs: LeafturnCommandDefault
     read FirstPage: LeafturnCommandBooleanOptional
     read FocusMainView: LeafturnCommandFocusOptional
     read JumpPage: LeafturnCommandPageNumber
@@ -253,6 +254,8 @@ declare extern type LeafturnCommandMap with
     ["effect.profile.previous"]: LeafturnCommandDefault
     ["effect.profile.set"]: LeafturnCommandDefault
     ["effect.toggle"]: LeafturnCommandToggleOptional
+    ["file.export-image-as"]: LeafturnCommandDefault
+    ["file.export-view-as"]: LeafturnCommandDefault
     ["page.divide.toggle"]: LeafturnCommandToggleOptional
     ["page.first"]: LeafturnCommandBooleanOptional
     ["page.jump"]: LeafturnCommandPageNumber
