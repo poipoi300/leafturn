@@ -11,4 +11,49 @@ heif-enc -q 90 -o gradient-512.heic gradient-512.png
 The encode is lossy (YCbCr 4:2:0), so tests compare decodes to the source
 pixels by PSNR and to each other exactly.
 
-Licence: CC0-1.0 (generated test data).
+`precision-rotated-10bit.heic` checks colour metadata. Its source is a
+64x32 16-bit RGBA PNG whose red and alpha channels step one 10-bit level per
+pixel (`(16 * x + y % 16) * 64`) over constant green `682 * 64` and blue
+`137 * 64`, carrying `precision-srgb.icc` in `iCCP` and an EXIF orientation
+of 6 in `eXIf`:
+
+```python
+import struct, zlib
+from pathlib import Path
+from PIL import ImageCms
+
+def chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+icc = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+icc[24:36] = struct.pack(">6H", 2020, 1, 1, 0, 0, 0)
+exif = bytes.fromhex("49492a0008000000010012010300010000000600000000000000")
+rows = b"".join(
+    b"\0" + b"".join(struct.pack(">4H", (16 * x + y % 16) * 64, 682 * 64, 137 * 64,
+                                  (16 * x + y % 16) * 64) for x in range(64))
+    for y in range(32))
+Path("precision-srgb.icc").write_bytes(icc)
+Path("precision.png").write_bytes(
+    b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", 64, 32, 16, 6, 0, 0, 0))
+    + chunk(b"iCCP", b"sRGB\0\0" + zlib.compress(icc)) + chunk(b"eXIf", exif)
+    + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+```
+
+`precision-srgb.icc` is the built-in sRGB profile of Little
+CMS (Pillow 13.0 `ImageCms.createProfile("sRGB")`, "No copyright, use
+freely") with its creation date set to 2020-01-01 so that it is
+reproducible. libheif 1.23.7 with x265 4.4 encodes it losslessly at 10 bits,
+4:4:4, rotated into an `irot` box:
+
+```sh
+heif-enc -L -b 10 --rotate-cw 90 -p chroma=444 -p x265:pools=none \
+    -p x265:frame-threads=1 -o precision-rotated-10bit.heic precision.png
+```
+
+`heif-enc` resets the EXIF orientation to 1 when it writes `irot`, so the
+orientation byte of the Exif item, the value of the only TIFF entry
+`12 01 03 00 01 00 00 00 01 00`, is then set back to 6. The file thus
+carries two orientations, and a reader must apply `irot` alone.
+
+Licence: the HEIF files are CC0-1.0 (generated test data).
+`precision-srgb.icc` keeps Little CMS's terms: "No copyright, use freely".

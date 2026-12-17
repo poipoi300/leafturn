@@ -8,8 +8,8 @@ use std::sync::{
 
 use conformance::fixtures;
 use lt_format_api::{
-    ByteSource, Cicp, DecodeRequest, DecodeTarget, FormatProvider, Frame, Limit,
-    MAX_ICC_PROFILE_BYTES, ProviderError, ReadError, Region,
+    AlphaMode, ByteSource, Cicp, DecodeRequest, DecodeTarget, FormatProvider, Frame, Limit,
+    MAX_ICC_PROFILE_BYTES, PixelFormat, ProviderError, ReadError, Region,
 };
 use lt_format_host::conformance::{decode, probe_is_pure};
 use lt_format_host::source::{FileSource, MemorySource};
@@ -94,6 +94,76 @@ fn the_confined_worker_decodes_exactly_what_the_library_does_in_process() {
         1,
         "the confined worker never crashed"
     );
+}
+
+#[test]
+fn ten_bit_depth_and_icc_survive_rotation_in_process() {
+    check_precision(&mut HeifProvider::default());
+}
+
+#[test]
+fn the_confined_worker_reports_ten_bit_depth_and_icc_after_rotation() {
+    let mut worker = worker();
+    check_precision(&mut worker);
+}
+
+/// The fixture is a 64x32 image stored rotated by `irot`, with an EXIF
+/// orientation of 6 that a reader must not apply on top. Its 10-bit samples
+/// decode to 8 bits, as every built-in provider's deeper sources do, while
+/// the description keeps the native depth and the exact ICC profile.
+fn check_precision(provider: &mut dyn FormatProvider) {
+    let bytes = include_bytes!("fixtures/precision-rotated-10bit.heic");
+    let source = || Box::new(MemorySource(Arc::from(bytes.as_slice())));
+    let description = provider.open(source()).unwrap().describe().unwrap();
+    assert_eq!((description.width, description.height), (32, 64));
+    assert_eq!(description.orientation, 0, "irot is applied, EXIF is not");
+    assert_eq!(description.color.bit_depth, 10);
+    assert_eq!(
+        description.icc_profile.as_deref(),
+        Some(include_bytes!("fixtures/precision-srgb.icc").as_slice())
+    );
+    assert_eq!(description.format, PixelFormat::Rgba8);
+    assert_eq!(description.alpha, AlphaMode::Straight);
+
+    let frame = decode(provider, source(), FULL, u64::MAX).unwrap();
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let offset = (y * 32 + x) * 4;
+        frame.pixels[offset..offset + 4].try_into().unwrap()
+    };
+    // Source column 0 of the top row lands at the top right after rotation.
+    let [red, green, blue, alpha] = pixel(31, 0);
+    assert_eq!((red, alpha), (0, 0));
+    assert!(
+        green.abs_diff(170) <= 1 && blue.abs_diff(34) <= 1,
+        "{green} {blue}"
+    );
+    // The brightest source column, opaque.
+    let [red, green, blue, alpha] = pixel(16, 63);
+    assert_eq!((red, alpha), (255, 255));
+    assert!(
+        green.abs_diff(170) <= 1 && blue.abs_diff(34) <= 1,
+        "{green} {blue}"
+    );
+
+    let region = Region {
+        x: 12,
+        y: 8,
+        width: 3,
+        height: 2,
+    };
+    let crop = decode(
+        provider,
+        source(),
+        DecodeRequest {
+            index: 0,
+            target: DecodeTarget::Region(region),
+        },
+        u64::MAX,
+    )
+    .unwrap();
+    assert_eq!((crop.shape.width, crop.shape.height), (3, 2));
+    assert_eq!(&crop.pixels[..12], &frame.pixels[(8 * 32 + 12) * 4..][..12]);
+    assert_eq!(&crop.pixels[12..], &frame.pixels[(9 * 32 + 12) * 4..][..12]);
 }
 
 #[test]

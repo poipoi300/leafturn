@@ -2,9 +2,9 @@ use std::io;
 use std::sync::Arc;
 
 use libheif_rs::{
-    ColorPrimaries, ColorProfileNCLX, ColorSpace, FileTypeResult, HeifContext, HeifError,
-    HeifErrorCode, LibHeif, Reader, ReaderGrowStatus, RgbChroma, TransferCharacteristics,
-    check_file_type,
+    ColorPrimaries, ColorProfileNCLX, ColorSpace, CompressionFormat, FileTypeResult, HeifContext,
+    HeifError, HeifErrorCode, LibHeif, Reader, ReaderGrowStatus, RgbChroma,
+    TransferCharacteristics, check_file_type,
 };
 use lt_format_api::{
     AccessClass, AlphaMode, ByteSource, Cicp, ColorInfo, ColorModel, DecodeModes, DecodeRequest,
@@ -21,6 +21,8 @@ const WRITE_BATCH: usize = 256 << 10;
 pub struct HeifProvider {
     info: ProviderInfo,
     heif: Arc<LibHeif>,
+    /// Whether the loaded libheif has an AV1 decoder.
+    av1: bool,
 }
 
 impl std::fmt::Debug for HeifProvider {
@@ -36,6 +38,9 @@ impl Default for HeifProvider {
     fn default() -> Self {
         let heif = LibHeif::new();
         let [major, minor, patch] = heif.version();
+        let av1 = !heif
+            .decoder_descriptors(1, Some(CompressionFormat::Av1))
+            .is_empty();
         Self {
             info: ProviderInfo {
                 id: "org.leafturn.heif".into(),
@@ -44,11 +49,28 @@ impl Default for HeifProvider {
                     env!("CARGO_PKG_VERSION")
                 ),
                 media: vec![MediaClass::Still],
-                extensions: ["heic", "heif", "hif", "avif"].map(String::from).to_vec(),
+                extensions: extensions(av1),
             },
             heif: Arc::new(heif),
+            av1,
         }
     }
+}
+
+/// The file extensions this build opens: AVIF only when libheif can decode
+/// AV1, so a build without one leaves `.avif` pages to another provider.
+fn extensions(av1: bool) -> Vec<String> {
+    let mut extensions = vec!["heic", "heif", "hif"];
+    if av1 {
+        extensions.push("avif");
+    }
+    extensions.into_iter().map(String::from).collect()
+}
+
+/// Whether the `ftyp` major brand is `avif`, the one AVIF brand libheif
+/// reports as supported; its images need an AV1 decoder.
+fn is_avif_brand(head: &[u8]) -> bool {
+    head.get(4..8) == Some(b"ftyp") && head.get(8..12) == Some(b"avif")
 }
 
 /// libheif's reader callbacks over bounded `read_at` calls.
@@ -418,6 +440,10 @@ impl FormatProvider for HeifProvider {
         head: &[u8],
         _name_hint: Option<&str>,
     ) -> Result<ProbeResult, ProviderError> {
+        // libheif says AVIF is supported whether or not it has an AV1 decoder.
+        if !self.av1 && is_avif_brand(head) {
+            return Ok(ProbeResult::NOT_MINE);
+        }
         Ok(match check_file_type(head) {
             FileTypeResult::Supported => ProbeResult {
                 score: 90,
@@ -694,6 +720,26 @@ mod tests {
         );
         assert!(format!("{provider:?}").contains("org.leafturn.heif"));
         assert!(provider.info().version.contains("libheif 1."));
+    }
+
+    #[test]
+    fn avif_is_claimed_only_with_an_av1_decoder() {
+        assert_eq!(extensions(false), ["heic", "heif", "hif"]);
+        assert_eq!(extensions(true), ["heic", "heif", "hif", "avif"]);
+        let avif = b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf";
+        let heic = b"\0\0\0\x1cftypheic\0\0\0\0heicmif1miaf";
+        assert!(is_avif_brand(avif));
+        assert!(!is_avif_brand(heic) && !is_avif_brand(b"\0\0\0\x1cftyp"));
+        assert!(!is_avif_brand(b"\0\0\0\x1cmoovavif"));
+
+        let mut provider = HeifProvider {
+            av1: false,
+            ..HeifProvider::default()
+        };
+        assert_eq!(provider.probe(avif, None).unwrap(), ProbeResult::NOT_MINE);
+        assert_eq!(provider.probe(heic, None).unwrap().score, 90);
+        provider.av1 = true;
+        assert_eq!(provider.probe(avif, None).unwrap().score, 90);
     }
 
     #[test]
