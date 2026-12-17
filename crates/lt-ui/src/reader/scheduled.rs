@@ -21,7 +21,8 @@ use lt_core::{
 use lt_sched::still::{Demand, Group, Horizon, Limits};
 
 use super::{
-    Command, FAILED_PAGE_SIZE, LoadedFrame, LoaderUpdate, Navigation, PageSeed, ReaderOptions,
+    Command, FAILED_PAGE_SIZE, LoadedFrame, LoaderUpdate, Navigation, OpeningPreview, PageSeed,
+    ReaderOptions,
     decode::{
         Client, DecodeCredit, DecodeFailure, DecodeKey, DecodeUrgency, DetailHint, Fetch,
         PagePixels, Quality, Ready, ScheduledBook, Shown, StartPage,
@@ -1076,16 +1077,53 @@ async fn settle_on_thread<B: ScheduledBook>(
     }
 }
 
+/// Waits for the selected opening page using the normal preview jobs,
+/// credit retries and mount watchdog. Leave listing settlement to the
+/// reader, including when it shows a provisional ZIP page.
+pub(super) async fn check_opening_preview(
+    count: NonZeroUsize,
+    options: ReaderOptions,
+    book: &mut impl ScheduledBook,
+    client: &Client,
+) -> Result<OpeningPreview, String> {
+    let mut state = ReadState::new(options, count, book);
+    state.begin(client, book);
+    let index = state.anchor.index();
+    loop {
+        let page = state
+            .current
+            .iter_mut()
+            .find(|page| page.index == index)
+            .ok_or("The opening page is outside the current frame")?;
+        if let Some(result) = page.result.take() {
+            return result.map(|pixels| OpeningPreview { index, pixels });
+        }
+        let ready = client
+            .ready
+            .recv()
+            .await
+            .map_err(|error| error.to_string())?;
+        state.accept(ready, client, book);
+    }
+}
+
 pub(super) async fn run(
     count: NonZeroUsize,
     options: ReaderOptions,
     mut book: impl ScheduledBook,
+    preview: Option<OpeningPreview>,
     client: Client,
     commands: Receiver<Navigation>,
     completed: Sender<LoaderUpdate>,
 ) {
     let mut state = ReadState::new(options, count, &mut book);
-    state.begin(&client, &book);
+    let preview = preview.map(|preview| {
+        state
+            .dimensions
+            .insert(preview.index, preview.pixels.dimensions());
+        (preview.index, Ok(preview.pixels))
+    });
+    state.begin_with_preview(&client, &book, preview);
     let mut listing = true;
     let mut pending = VecDeque::<Navigation>::new();
     loop {

@@ -397,6 +397,18 @@ impl Catalog {
         bookmark_children(&self.connection, parent)
     }
 
+    /// The book at a bookmark placement, if the leaf still exists.
+    pub fn bookmarked_book(&self, node: BookmarkNodeId) -> Result<Option<BookId>, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT book_id FROM bookmark_node WHERE id = ?1 AND book_id IS NOT NULL",
+                [node.0],
+                |row| row.get(0).map(BookId::new),
+            )
+            .optional()?)
+    }
+
     /// Every place a book has in the bookmark tree, in node ID order.
     pub fn bookmark_places(&self, book: BookId) -> Result<Vec<BookmarkNodeId>, StoreError> {
         let mut statement = self

@@ -9,7 +9,7 @@ use std::{
 use lt_catalog::{
     journal::{BookmarkChange, Journal, JournalConfig, JournalHandle, Reading},
     resume::{self, NameMatches, OpenedPages, Resume},
-    store::{Catalog, ReadingMemory, RecentBook, SavedOccurrence},
+    store::{Catalog, ReadingMemory, RecentBook, SavedOccurrence, StoreError},
 };
 use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, PageSortMode},
@@ -26,6 +26,7 @@ use crate::OpenedBook;
 #[derive(Clone)]
 pub(super) struct Library {
     journal: Arc<Journal>,
+    path: PathBuf,
 }
 
 impl Library {
@@ -46,6 +47,7 @@ impl Library {
         match Catalog::open(path) {
             Ok(catalog) => Some(Self {
                 journal: Arc::new(Journal::start(catalog, config)),
+                path: path.to_owned(),
             }),
             Err(error) => {
                 eprintln!(
@@ -115,6 +117,12 @@ impl Library {
     /// Reports readings to the library.
     pub fn handle(&self) -> JournalHandle {
         self.journal.handle()
+    }
+
+    /// A separate connection for reading the library without queuing a scan
+    /// ahead of the journal's interactive requests.
+    pub fn read_only(&self) -> Result<Catalog, StoreError> {
+        Catalog::open_read_only(&self.path)
     }
 
     /// Follows `History.IsSaveHistory` as the settings change.

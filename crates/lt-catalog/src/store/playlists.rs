@@ -58,7 +58,9 @@ impl EntryId {
         self.0
     }
 
-    pub(crate) const fn new(id: i64) -> Self {
+    /// Reconstructs the identity carried by a view. The row may be gone.
+    #[must_use]
+    pub const fn new(id: i64) -> Self {
         Self(id)
     }
 }

@@ -91,11 +91,24 @@ pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
 pub use quick_open::{
-    Category as QuickOpenCategory, Collection, QuickOpenHost, QuickOpenItem, QuickOpenRow,
-    install_quick_open_host,
+    Category as QuickOpenCategory, Collection, QuickOpenCommit, QuickOpenHost, QuickOpenItem,
+    QuickOpenLibrary, QuickOpenRow, QuickOpenSelection, install_quick_open_host,
 };
 pub use theme::{ThemeSource, ThemeTypeChanged};
 pub use which_key::WhichKeyRow;
+
+/// A decoded opening page and its lease on the shared scheduler's budget.
+pub struct OpeningPreview {
+    index: usize,
+    pixels: decode::PagePixels,
+}
+
+impl OpeningPreview {
+    /// The requested page's ordinal in the prepared book.
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+}
 
 /// A page prepared by the background loader.
 #[derive(Clone)]
@@ -1356,6 +1369,27 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_scheduled_preview_loader(
+            title,
+            options,
+            limits,
+            move || open().map(|(count, book)| (count, book, None)),
+            window,
+            cx,
+        )
+    }
+
+    /// Opens a scheduled book, reusing its checked preview when supplied.
+    pub fn with_scheduled_preview_loader<F: ScheduledBook>(
+        title: String,
+        options: ReaderOptions,
+        limits: lt_sched::still::Limits,
+        open: impl FnOnce() -> Result<(NonZeroUsize, F, Option<OpeningPreview>), String>
+        + Send
+        + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let client = decode::DecodeService::shared(cx, limits).client();
         let retry = client.retry();
         let mut view = Self::with_runner(
@@ -1365,13 +1399,14 @@ impl ReaderView {
             cx,
             move |commands, completed| async move {
                 match open() {
-                    Ok((count, book)) => {
+                    Ok((count, book, preview)) => {
                         if let Some(title) = book.title()
                             && completed.send(LoaderUpdate::Title(title)).await.is_err()
                         {
                             return;
                         }
-                        scheduled::run(count, options, book, client, commands, completed).await
+                        scheduled::run(count, options, book, preview, client, commands, completed)
+                            .await
                     }
                     Err(error) => {
                         let _ = completed.send(LoaderUpdate::Error(error)).await;
@@ -1383,6 +1418,24 @@ impl ReaderView {
         view.mount_retry = Some(retry);
         view.animation_allowance = limits.scratch;
         view
+    }
+
+    /// Checks the opening page with the usual preview scheduler before a
+    /// window gives up its current book. The caller supplies the book's
+    /// initial settings again when mounting the checked book.
+    pub fn check_opening_preview<F: ScheduledBook>(
+        count: NonZeroUsize,
+        options: ReaderOptions,
+        mut book: F,
+        limits: lt_sched::still::Limits,
+        cx: &mut gpui_kit::App,
+    ) -> Task<Result<(F, OpeningPreview), String>> {
+        let client = decode::DecodeService::shared(cx, limits).client();
+        cx.background_spawn(async move {
+            let preview =
+                scheduled::check_opening_preview(count, options, &mut book, &client).await?;
+            Ok((book, preview))
+        })
     }
 
     /// Starts the shared still-image decode service under `limits` and
