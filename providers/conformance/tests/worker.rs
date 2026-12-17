@@ -263,18 +263,26 @@ fn a_crash_restarts_the_worker_and_open_sessions_reopen_without_host_state_loss(
     assert_eq!(worker.stats().spawns, 2);
 }
 
+/// A fault worker whose replacements wait on, or fail through, files in `gate`.
+fn gated_fault_worker(
+    gate: &std::path::Path,
+    adjust: impl FnOnce(&mut WorkerSpec),
+) -> WorkerProvider {
+    fault_worker(|spec| {
+        spec.confine = false;
+        spec.env.push((
+            "LT_FAULT_WORKER_RESTART_GATE".into(),
+            gate.as_os_str().to_owned(),
+        ));
+        adjust(spec);
+    })
+}
+
 #[test]
 fn a_probe_fails_fast_while_the_replacement_is_waiting_to_send_hello() {
     let gate = tempfile::tempdir().unwrap();
     std::fs::write(gate.path().join("fail-next"), []).unwrap();
-    let mut worker = fault_worker(|spec| {
-        spec.confine = false;
-        spec.spool_bytes = 256;
-        spec.env.push((
-            "LT_FAULT_WORKER_RESTART_GATE".into(),
-            gate.path().as_os_str().to_owned(),
-        ));
-    });
+    let mut worker = gated_fault_worker(gate.path(), |spec| spec.spool_bytes = 256);
     let mut survivor = worker.open(memory(Mode::Tile.source())).unwrap();
     let before = survivor.describe().unwrap();
     assert_eq!(
@@ -304,6 +312,46 @@ fn a_probe_fails_fast_while_the_replacement_is_waiting_to_send_hello() {
     wait_for_replacement(&worker);
     assert_eq!(survivor.describe().unwrap(), before);
     assert_eq!(worker.stats().spawns, 3);
+}
+
+#[test]
+fn a_replacement_that_fails_after_the_last_backoff_disables_the_worker() {
+    let gate = tempfile::tempdir().unwrap();
+    std::fs::write(gate.path().join("fail-next"), []).unwrap();
+    let mut worker = gated_fault_worker(gate.path(), |spec| spec.backoff = vec![Duration::ZERO]);
+    assert_eq!(
+        decode(&mut worker, memory(Mode::Crash.source()), FULL, u64::MAX).err(),
+        Some(ProviderError::WorkerGone)
+    );
+    wait_until(|| worker.stats().disabled);
+    assert!(
+        !gate.path().join("fail-next").exists(),
+        "the replacement ran"
+    );
+    assert_eq!(worker.stats().failures, 2);
+    assert_eq!(worker.restart_pending(), Err(ProviderError::WorkerGone));
+    assert_eq!(
+        worker.probe(&Mode::Tile.source(), None),
+        Err(ProviderError::WorkerGone)
+    );
+}
+
+#[test]
+fn dropping_the_provider_cancels_its_pending_restart() {
+    let gate = tempfile::tempdir().unwrap();
+    let mut worker = gated_fault_worker(gate.path(), |spec| spec.backoff = vec![BACKOFF]);
+    assert_eq!(
+        decode(&mut worker, memory(Mode::Crash.source()), FULL, u64::MAX).err(),
+        Some(ProviderError::WorkerGone)
+    );
+    assert!(worker.restart_pending().unwrap());
+    drop(worker);
+    // Well past the backoff plus a spawn on a loaded machine.
+    std::thread::sleep(BACKOFF * 8);
+    // A replacement would have announced itself before its hello.
+    let started = gate.path().join("starting").exists();
+    std::fs::write(gate.path().join("release"), []).unwrap();
+    assert!(!started, "a replacement started for a dropped provider");
 }
 
 #[test]
