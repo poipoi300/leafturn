@@ -54,7 +54,7 @@ pub struct Target {
 }
 
 /// Every fuzz target.
-pub const TARGETS: [Target; 15] = [
+pub const TARGETS: [Target; 17] = [
     Target {
         name: "probe_image",
         run: probe_image,
@@ -66,6 +66,14 @@ pub const TARGETS: [Target; 15] = [
     Target {
         name: "probe_heif",
         run: probe_heif,
+    },
+    Target {
+        name: "probe_svg",
+        run: probe_svg,
+    },
+    Target {
+        name: "probe_animated",
+        run: probe_animated,
     },
     Target {
         name: "zip_archive",
@@ -141,6 +149,24 @@ pub fn probe_heif(data: &[u8]) -> Verdict {
         let _ = data;
         Verdict::Rejected
     }
+}
+
+/// The SVG renderer, without system fonts, from probe through its full and
+/// scaled renders.
+#[must_use]
+pub fn probe_svg(data: &[u8]) -> Verdict {
+    stills::run(&mut lt_image::SvgProvider::default(), data)
+}
+
+/// The animated GIF, APNG and WebP provider: probe, open and describe, the
+/// first frame, then the frames after it in play order.
+#[must_use]
+pub fn probe_animated(data: &[u8]) -> Verdict {
+    stills::run_frames(
+        &mut lt_image::AnimatedProvider::default(),
+        data,
+        stills::FRAMES,
+    )
 }
 
 /// A ZIP or CBZ: end records, the central directory, the index, names and

@@ -26,8 +26,9 @@ pub const WORKER_FD: i32 = 3;
 pub const WORKER_FD_ENV: &str = "LT_WORKER_FD";
 
 /// Native framing and format-message revision. Revision 4 adds scene grants
-/// and bounds. Peers must match this version even when using legacy messages.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// and bounds; revision 5 adds frame timing, play counts and vector stills.
+/// Peers must match this version even when using legacy messages.
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Bytes before the payload.
 pub const HEADER_BYTES: usize = 6;
@@ -368,12 +369,12 @@ mod tests {
     }
 
     #[test]
-    fn revision_three_cannot_enter_the_revision_four_exchange() {
+    fn revision_four_cannot_enter_the_revision_five_exchange() {
         let mut frame = encode(&HostMessage::Close { session: 1 }).unwrap();
-        assert_eq!(&frame[4..HEADER_BYTES], &[4, 0]);
-        frame[4..HEADER_BYTES].copy_from_slice(&3_u16.to_le_bytes());
+        assert_eq!(&frame[4..HEADER_BYTES], &[5, 0]);
+        frame[4..HEADER_BYTES].copy_from_slice(&4_u16.to_le_bytes());
         let header = frame[..HEADER_BYTES].try_into().unwrap();
-        assert!(matches!(payload_len(header), Err(WireError::Version(3))));
+        assert!(matches!(payload_len(header), Err(WireError::Version(4))));
     }
 
     #[test]

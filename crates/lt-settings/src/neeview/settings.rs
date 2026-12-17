@@ -16,7 +16,8 @@ use lt_core::strip::StripOrientation;
 use serde_json::{Map, Value};
 
 use crate::native::{
-    LoupeSettings, MouseSettings, SlideShowSettings, SliderSettings, StripSettings,
+    ImageStandardSettings, LoupeSettings, MouseSettings, SlideShowSettings, SliderSettings,
+    StripSettings,
 };
 
 use super::props;
@@ -454,6 +455,23 @@ impl StagedSettings {
             page_end_action,
             direction: default.direction,
             pause_on_interaction,
+        }
+    }
+
+    /// The `Image.Standard` animation switches as native settings. A missing
+    /// key holds NeeView's default, on. The section's other keys have no
+    /// native setting and stay staged under their NeeView paths.
+    #[must_use]
+    pub fn image_standard(&self) -> ImageStandardSettings {
+        let default = ImageStandardSettings::default();
+        let flag = |name: &str, default| self.flag(&format!("Image.Standard.{name}"), default);
+        ImageStandardSettings {
+            is_animated_gif_enabled: flag("IsAnimatedGifEnabled", default.is_animated_gif_enabled),
+            is_animated_png_enabled: flag("IsAnimatedPngEnabled", default.is_animated_png_enabled),
+            is_animated_webp_enabled: flag(
+                "IsAnimatedWebpEnabled",
+                default.is_animated_webp_enabled,
+            ),
         }
     }
 

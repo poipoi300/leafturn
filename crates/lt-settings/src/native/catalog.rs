@@ -94,7 +94,8 @@ impl Page {
 /// One setting: where it lives, what it is called and how it is edited.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Setting {
-    /// `Table.Key` in `settings.toml`.
+    /// `Table.Key` in `settings.toml`. The table may be dotted, as
+    /// `Image.Standard` is, and so may the key.
     pub path: &'static str,
     /// The page that shows it.
     pub page: Page,
@@ -241,13 +242,25 @@ impl Setting {
     /// The `settings.toml` table.
     #[must_use]
     pub fn table(&self) -> &'static str {
-        self.path.split_once('.').expect("paths are Table.Key").0
+        self.split().0
     }
 
     /// The key within its table.
     #[must_use]
     pub fn key(&self) -> &'static str {
-        self.path.split_once('.').expect("paths are Table.Key").1
+        self.split().1
+    }
+
+    /// A table may be dotted, as `Image.Standard` is, and so may a key, as
+    /// `CustomBackground.Color` is, so the table is the longest native table
+    /// the path starts with.
+    fn split(&self) -> (&'static str, &'static str) {
+        let path = self.path;
+        schema::TABLES
+            .into_iter()
+            .filter_map(|table| Some((table, path.strip_prefix(table)?.strip_prefix('.')?)))
+            .max_by_key(|(table, _)| table.len())
+            .expect("paths are Table.Key")
     }
 
     /// The current value.
@@ -467,6 +480,10 @@ pub const HIDDEN: &[(&str, &str)] = &[
     (
         "NestedArchive.*",
         "Nested-archive safety limits are opt-in overrides in settings.toml.",
+    ),
+    (
+        "Image.Standard.*",
+        "The reader shows the first frame of every animation until it plays them.",
     ),
 ];
 
@@ -1606,9 +1623,48 @@ mod tests {
     }
 
     #[test]
+    fn dotted_tables_and_dotted_keys_split_at_the_native_table() {
+        let setting = |path| Setting {
+            path,
+            page: Page::Book,
+            label: "",
+            description: "",
+            control: Control::Toggle,
+            neeview: None,
+            refines: None,
+        };
+        for (path, table, key) in [
+            (
+                "Image.Standard.IsAnimatedGifEnabled",
+                "Image.Standard",
+                "IsAnimatedGifEnabled",
+            ),
+            (
+                "Background.CustomBackground.Color",
+                "Background",
+                "CustomBackground.Color",
+            ),
+            ("Slider.IsEnabled", "Slider", "IsEnabled"),
+        ] {
+            assert_eq!((setting(path).table(), setting(path).key()), (table, key));
+        }
+        let unwritten = setting("Image.Standard.IsAnimatedGifEnabled");
+        assert_eq!(
+            unwritten.default_value(),
+            SettingValue::Bool(true),
+            "{unwritten:?}"
+        );
+    }
+
+    #[test]
     fn assigning_outside_the_schema_is_an_unknown_key() {
         let mut settings = NativeSettings::default();
-        for (table, key) in [("Window", "State"), ("View", "Stretch")] {
+        for (table, key) in [
+            ("Window", "State"),
+            ("View", "Stretch"),
+            ("Image", "Standard"),
+            ("Image.Standard", "IsAllFileSupported"),
+        ] {
             let issue = schema::assign(&mut settings, table, key, Value::Boolean(true));
             assert!(
                 matches!(&issue, Err(SettingIssue::UnknownKey(path)) if *path == format!("{table}.{key}")),

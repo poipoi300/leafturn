@@ -7267,7 +7267,7 @@ source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P1"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAnimatedGifEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Playback arrives with animation in Phase 2 (PLAN §13). Until then the Phase 1 reader shows the first frame (`mode.PageContent.AnimatedStill`) and the native settings has no animation key."
+expected = "`Config.Image.Standard.IsAnimatedGifEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. The native settings hold the three switches under `[Image.Standard]`, and the importer reads them (RFC 0163). The reader does not play animations yet in Phase 2: it shows the first frame (`mode.PageContent.AnimatedStill`) whatever a switch says, so the rows stay pending until playback reaches the canvas."
 tests = []
 
 [rows.defaults]
@@ -7286,7 +7286,7 @@ source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P1"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAnimatedPngEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Playback arrives with animation in Phase 2 (PLAN §13). Until then the Phase 1 reader shows the first frame (`mode.PageContent.AnimatedStill`) and the native settings has no animation key."
+expected = "`Config.Image.Standard.IsAnimatedPngEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. The native settings hold the three switches under `[Image.Standard]`, and the importer reads them (RFC 0163). The reader does not play animations yet in Phase 2: it shows the first frame (`mode.PageContent.AnimatedStill`) whatever a switch says, so the rows stay pending until playback reaches the canvas."
 tests = []
 
 [rows.defaults]
@@ -7305,7 +7305,7 @@ source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P1"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAnimatedWebpEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Playback arrives with animation in Phase 2 (PLAN §13). Until then the Phase 1 reader shows the first frame (`mode.PageContent.AnimatedStill`) and the native settings has no animation key."
+expected = "`Config.Image.Standard.IsAnimatedWebpEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. The native settings hold the three switches under `[Image.Standard]`, and the importer reads them (RFC 0163). The reader does not play animations yet in Phase 2: it shows the first frame (`mode.PageContent.AnimatedStill`) whatever a switch says, so the rows stay pending until playback reaches the canvas."
 tests = []
 
 [rows.defaults]

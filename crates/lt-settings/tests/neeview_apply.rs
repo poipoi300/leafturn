@@ -1267,6 +1267,59 @@ fn a_whole_settings_import_defaults_omitted_effect_profiles() {
 }
 
 #[test]
+fn a_whole_settings_import_saves_its_animation_switches() {
+    use lt_settings::native::ImageStandardSettings;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = ProfileTarget::single(dir.path());
+    let file = SettingsFile::new(target.settings_path());
+    // The profile had GIF and WebP playback switched off before the import.
+    let existing = NativeSettings {
+        image_standard: ImageStandardSettings {
+            is_animated_gif_enabled: false,
+            is_animated_png_enabled: true,
+            is_animated_webp_enabled: false,
+        },
+        ..NativeSettings::default()
+    };
+    file.save(&existing).unwrap();
+
+    let profile = Profile::from_files([(
+        "UserSetting.json".into(),
+        br#"{
+        "Format":"NeeView/46.3.0",
+        "Config":{"Image":{"Standard":{"IsAnimatedPngEnabled":false}}}
+    }"#
+        .to_vec(),
+    )]);
+    let plan = dry_run(
+        &profile,
+        Schema::neeview_46_3(),
+        &PathMap::new(PathStyle::native()),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !plan
+            .report
+            .declined
+            .iter()
+            .any(|item| item.at.starts_with("Config.Image.Standard.IsAnimated")),
+        "{:?}",
+        plan.report.declined
+    );
+    assert!(apply_to_profile(&plan, &target).unwrap().settings_written);
+    // NeeView's switches replace the profile's: the missing two default on.
+    assert_eq!(
+        file.load().unwrap().settings().image_standard,
+        ImageStandardSettings {
+            is_animated_png_enabled: false,
+            ..ImageStandardSettings::default()
+        }
+    );
+}
+
+#[test]
 fn apply_does_not_repeat_preview_conversion_declines() {
     let profile = Profile::from_files([(
         "UserSetting.json".into(),

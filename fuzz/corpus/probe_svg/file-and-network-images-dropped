@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="8" height="8">
+<image width="8" height="8" href="file:///etc/hostname"/>
+<image width="8" height="8" xlink:href="https://example.invalid/a.png"/>
+<image width="8" height="8" href="other.svg"/>
+<rect width="4" height="4"/>
+</svg>

@@ -32,6 +32,8 @@ lt-heif = { path = "../../providers/lt-heif", version = "0.1.0", optional = true
 # Seed bytes must match workspace tests, where hayro selects zlib-rs.
 flate2 = { version = "1.1", features = ["zlib-rs"] }
 image = { workspace = true, features = ["bmp", "gif", "ico", "jpeg", "qoi", "tiff", "webp"] }
+# Animated seeds come from the provider's own fixture encoders.
+lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 png = "0.18.1"
 toml = "1.1.2"

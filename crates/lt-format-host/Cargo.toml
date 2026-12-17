@@ -56,7 +56,7 @@ lt-codec-worker = { path = "../../workers/lt-codec-worker", version = "0.1.0" }
 blake2 = "0.11.0"
 ed25519-compact = { version = "2.6.1", default-features = false }
 image = { workspace = true, features = ["jpeg"] }
-lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
+lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
 tempfile = "3.27.0"

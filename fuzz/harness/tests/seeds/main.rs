@@ -16,6 +16,7 @@ mod archives;
 mod media;
 mod protocol;
 mod text;
+mod vector;
 
 use std::io::Cursor;
 use std::path::Path;
@@ -72,6 +73,8 @@ fn seeds() -> Vec<Seed> {
     add("probe_image", media::images);
     add("probe_png", media::pngs);
     add("probe_heif", media::heifs);
+    add("probe_svg", vector::svgs);
+    add("probe_animated", media::animations);
     add("raster_thumbnail", media::thumbnails);
     add("zip_archive", archives::zips);
     add("neeview_backup", archives::backups);

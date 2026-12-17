@@ -267,6 +267,7 @@ mod tests {
                 format: PixelFormat::Gray8,
                 alpha: AlphaMode::Opaque,
                 frames: Vec::new(),
+                plays: lt_format_api::PlayCount::ONCE,
                 page_count: 0,
                 orientation: 0,
                 icc_profile: None,
@@ -276,6 +277,7 @@ mod tests {
                     scaled: false,
                     region: false,
                 },
+                vector: false,
                 peak_working_set: 0,
             })
         }

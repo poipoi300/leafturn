@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
 use super::{
-    FilmStripSettings, HistorySettings, LookSettings, LoupeSettings, MouseSettings, NativeSettings,
-    NestedArchiveSettings, SlideShowSettings, SliderSettings, StripSettings, effects,
+    FilmStripSettings, HistorySettings, ImageStandardSettings, LookSettings, LoupeSettings,
+    MouseSettings, NativeSettings, NestedArchiveSettings, SlideShowSettings, SliderSettings,
+    StripSettings, effects,
 };
 use crate::neeview::schema::Schema;
 
@@ -58,8 +59,13 @@ const LOOK: &str = "Look";
 const LOOK_SOURCE: &str = "leafturn-1-look-config";
 const SLIDE_SHOW: &str = "SlideShow";
 const SLIDE_SHOW_SOURCE: &str = "neeview-46.3-slide-show-config";
+/// `[Image.Standard]`, the one table nested in another.
+const IMAGE_STANDARD: &str = "Image.Standard";
+const IMAGE: &str = "Image";
+const STANDARD: &str = "Standard";
+const IMAGE_STANDARD_SOURCE: &str = "neeview-46.3-image-standard-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 18] = [
+pub(super) const TABLES: [&str; 19] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -78,6 +84,7 @@ pub(super) const TABLES: [&str; 18] = [
     effects::TABLE,
     LOOK,
     SLIDE_SHOW,
+    IMAGE_STANDARD,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
@@ -196,6 +203,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         SLIDE_SHOW_SOURCE,
         &mut issues,
     );
+    let image_standard: ImageStandardValues = read_table(
+        take_image_standard(&mut document),
+        IMAGE_STANDARD,
+        IMAGE_STANDARD_SOURCE,
+        &mut issues,
+    );
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -260,6 +273,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         strip: book.strip(),
         scroll_overlap_cue: view.show_scroll_overlap_cue,
         slide_show: slide_show.settings(),
+        image_standard: image_standard.0,
     })
 }
 
@@ -389,6 +403,16 @@ pub(crate) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             SLIDE_SHOW.into(),
             Value::Table(write_table(slide_show, SLIDE_SHOW_SOURCE)?),
         ),
+        (
+            IMAGE.into(),
+            Value::Table(Table::from_iter([(
+                STANDARD.into(),
+                Value::Table(write_table(
+                    ImageStandardValues(settings.image_standard),
+                    IMAGE_STANDARD_SOURCE,
+                )?),
+            )])),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -425,6 +449,7 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         effects::TABLE => Ok(effects::full(&settings.effect_profiles)),
         LOOK => Table::try_from(LookValues::of(settings)),
         SLIDE_SHOW => Table::try_from(SlideShowValues::of(settings)),
+        IMAGE_STANDARD => Table::try_from(ImageStandardValues(settings.image_standard)),
         _ => return None,
     };
     Some(full.expect("native settings serialize to a TOML table"))
@@ -538,6 +563,10 @@ pub(super) fn assign(
             let slide_show: SlideShowValues = full.try_into().map_err(invalid)?;
             validate_slide_show(&slide_show)?;
             settings.slide_show = slide_show.settings();
+        }
+        IMAGE_STANDARD => {
+            let ImageStandardValues(image_standard) = full.try_into().map_err(invalid)?;
+            settings.image_standard = image_standard;
         }
         HISTORY => {
             let history: HistoryValues = full.try_into().map_err(invalid)?;
@@ -711,6 +740,22 @@ fn image_width_alias(table: Option<Value>) -> Option<Value> {
         table.insert(IMAGE_WIDTH.into(), width);
     }
     Some(Value::Table(table))
+}
+
+/// Takes `[Image.Standard]` out of the document. Other `Image` keys stay for
+/// the unknown-key report. An `Image` that is not a table is read in its
+/// place, so the issue names the table it should hold.
+fn take_image_standard(document: &mut Table) -> Option<Value> {
+    match document.remove(IMAGE)? {
+        Value::Table(mut image) => {
+            let standard = image.remove(STANDARD);
+            if !image.is_empty() {
+                document.insert(IMAGE.into(), Value::Table(image));
+            }
+            standard
+        }
+        other => Some(other),
+    }
 }
 
 pub(super) fn report_unknown(path: String, value: Value, issues: &mut Vec<SettingIssue>) {
@@ -1484,6 +1529,22 @@ enum SliderDirectionDef {
 enum SliderMouseWheelActionDef {
     MovePage,
     CommandDependent,
+}
+
+/// The `ImageStandardConfig` values the reader acts on.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct ImageStandardValues(#[serde(with = "ImageStandardDef")] ImageStandardSettings);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ImageStandardSettings")]
+struct ImageStandardDef {
+    #[serde(rename = "IsAnimatedGifEnabled")]
+    is_animated_gif_enabled: bool,
+    #[serde(rename = "IsAnimatedPngEnabled")]
+    is_animated_png_enabled: bool,
+    #[serde(rename = "IsAnimatedWebpEnabled")]
+    is_animated_webp_enabled: bool,
 }
 
 /// The `PerformanceConfig` values the reader acts on.

@@ -26,6 +26,8 @@ sanitizers, the debug assertions and the overflow checks of the fuzz build.
 | `probe_image` | lt-image: probe, open, describe, then full, scaled, region and sampled decodes | Probing is pure. Descriptions pass `checked()`. A decode that succeeds has committed a frame holding exactly its shape's bytes. |
 | `probe_png` | lt-png, the same pipeline | The same. |
 | `probe_heif` | lt-heif and libheif (Linux, `heif` feature) | The same. |
+| `probe_svg` | lt-image's SVG renderer without system fonts, the same pipeline | The same. |
+| `probe_animated` | lt-image's GIF, APNG and WebP animations: the same pipeline, then up to 16 frames whole and in order, as the player decodes them | The same, for every frame. An input is accepted only when every frame the host would start decodes. |
 | `zip_archive` | lt-provider-zip: the central directory, members and `ZipProvider` | The index stays within its budget. A member never yields more than it declares, and one read to its end matches the declared size. Local and sequential (remote) reads index the same entries. Listings pass `checked()`. |
 | `wire_format` | `lt:format` worker frames in both directions | Decoded messages survive a round trip. Replies meet the host's checks. On Linux, the socket transport delivers exactly what the pure decoder found. |
 | `wire_stream` | `lt:stream@1` frames | The same, and frames are checked against the arena layout their `Bind` set up. |

@@ -129,7 +129,11 @@ pub fn shape(value: wit::FrameShape) -> api::FrameShape {
 }
 
 fn timing(value: wit::FrameTiming) -> api::FrameTiming {
-    let wit::FrameTiming { delay_ms, disposal } = value;
+    let wit::FrameTiming {
+        delay_ms,
+        disposal,
+        blend,
+    } = value;
     api::FrameTiming {
         delay_ms,
         disposal: match disposal {
@@ -137,6 +141,17 @@ fn timing(value: wit::FrameTiming) -> api::FrameTiming {
             wit::Disposal::Background => api::Disposal::Background,
             wit::Disposal::Previous => api::Disposal::Previous,
         },
+        blend: match blend {
+            wit::Blend::Source => api::Blend::Source,
+            wit::Blend::Over => api::Blend::Over,
+        },
+    }
+}
+
+fn plays(value: wit::PlayCount) -> api::PlayCount {
+    match value {
+        wit::PlayCount::Forever => api::PlayCount::Forever,
+        wit::PlayCount::Times(times) => api::PlayCount::Times(times),
     }
 }
 
@@ -147,11 +162,13 @@ pub fn description(value: wit::Description) -> api::Description {
         format: layout,
         alpha: mode,
         frames,
+        plays: count,
         page_count,
         orientation,
         icc_profile,
         color,
         modes,
+        vector,
         peak_working_set,
     } = value;
     api::Description {
@@ -160,6 +177,7 @@ pub fn description(value: wit::Description) -> api::Description {
         format: format(layout),
         alpha: alpha(mode),
         frames: frames.into_iter().map(timing).collect(),
+        plays: plays(count),
         page_count,
         orientation,
         icc_profile,
@@ -169,6 +187,7 @@ pub fn description(value: wit::Description) -> api::Description {
             scaled: modes.contains(wit::DecodeModes::SCALED),
             region: modes.contains(wit::DecodeModes::REGION),
         },
+        vector,
         peak_working_set,
     }
 }
@@ -409,16 +428,20 @@ mod tests {
                 wit::FrameTiming {
                     delay_ms: 5,
                     disposal: wit::Disposal::None,
+                    blend: wit::Blend::Over,
                 },
                 wit::FrameTiming {
                     delay_ms: 6,
                     disposal: wit::Disposal::Background,
+                    blend: wit::Blend::Source,
                 },
                 wit::FrameTiming {
                     delay_ms: 7,
                     disposal: wit::Disposal::Previous,
+                    blend: wit::Blend::Over,
                 },
             ],
+            plays: wit::PlayCount::Times(2),
             page_count: 3,
             orientation: 4,
             icc_profile: Some(vec![9]),
@@ -435,24 +458,30 @@ mod tests {
                 icc_cap_bytes: Some(1 << 20),
             },
             modes: wit::DecodeModes::SCALED,
+            vector: true,
             peak_working_set: 8,
         });
         assert_eq!(
             description.frames[2],
             api::FrameTiming {
                 delay_ms: 7,
-                disposal: api::Disposal::Previous
+                disposal: api::Disposal::Previous,
+                blend: api::Blend::Over,
             }
         );
         assert_eq!(description.frames[1].disposal, api::Disposal::Background);
+        assert_eq!(description.frames[1].blend, api::Blend::Source);
+        assert_eq!(description.plays, api::PlayCount::Times(2));
+        assert_eq!(plays(wit::PlayCount::Forever), api::PlayCount::Forever);
         assert_eq!(
             description.modes,
             api::DecodeModes {
                 full: false,
                 scaled: true,
-                region: false
+                region: false,
             }
         );
+        assert!(description.vector);
         assert_eq!(
             (
                 description.page_count,

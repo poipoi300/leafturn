@@ -1348,7 +1348,7 @@ ids = [
     "cfg.Image.Standard.IsAnimatedWebpEnabled",
 ]
 tier = "P1"
-note = "Playback arrives with animation in Phase 2 (PLAN §13). Until then the Phase 1 reader shows the first frame (`mode.PageContent.AnimatedStill`) and the native settings has no animation key."
+note = "The native settings hold the three switches under `[Image.Standard]`, and the importer reads them (RFC 0163). The reader does not play animations yet in Phase 2: it shows the first frame (`mode.PageContent.AnimatedStill`) whatever a switch says, so the rows stay pending until playback reaches the canvas."
 
 [[rules]]
 ids = ["cfg.Image.Standard.SupportFileTypes"]

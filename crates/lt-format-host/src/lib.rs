@@ -3,6 +3,7 @@
 //! May use lt-format-api, lt-core, lt-source, lt-sched and the Linux sandbox helpers.
 
 pub mod adjacent;
+pub mod animation;
 pub mod book;
 pub mod conformance;
 mod deadline;

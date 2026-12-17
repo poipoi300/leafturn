@@ -10,14 +10,14 @@ use lt_raster::thumbnail::{ThumbnailPolicy, render};
 
 use crate::{Bytes, Seeds, find, patch};
 
-fn gradient(width: u32, height: u32) -> RgbaImage {
+pub(crate) fn gradient(width: u32, height: u32) -> RgbaImage {
     RgbaImage::from_fn(width, height, |x, y| {
         let [r, g] = [x, y].map(|v| u8::try_from(v * 255 / width.max(height)).unwrap());
         image::Rgba([r, g, r ^ g, 255 - r / 2])
     })
 }
 
-fn encode(image: DynamicImage, format: ImageFormat) -> Vec<u8> {
+pub(crate) fn encode(image: DynamicImage, format: ImageFormat) -> Vec<u8> {
     let mut out = Cursor::new(Vec::new());
     image
         .write_to(&mut out, format)
@@ -403,6 +403,95 @@ pub(crate) fn pngs(seeds: &mut Seeds<'_>) {
     // The signature, IHDR's length, type and 13 bytes, then its CRC.
     header[8 + 4 + 4 + 13] ^= 0xFF;
     seeds.rejected("ihdr-crc-mismatch", header);
+}
+
+/// Animations in each container, with every disposal and blend, then
+/// counts and canvases that lie and a stream cut short.
+pub(crate) fn animations(seeds: &mut Seeds<'_>) {
+    use lt_format_api::{Blend, Disposal};
+    use lt_image::fixtures::{self, BLUE, CLEAR, Frame as Still, GREEN, LOSSY, RED};
+
+    // WebP stores offsets halved, so every frame starts on an even pixel.
+    let frames = [
+        Still::solid(0, 0, 4, 4, RED, 40),
+        Still::solid(2, 2, 2, 2, GREEN, 0).disposing(Disposal::Background),
+        Still::solid(0, 2, 4, 2, BLUE, 100).disposing(Disposal::Previous),
+    ];
+    seeds.accepted(
+        "gif-disposals-looping",
+        fixtures::gif(4, 4, &frames, Some(0)),
+    );
+    let sourced = [
+        frames[0].clone(),
+        frames[1].clone().blending(Blend::Source),
+        frames[2].clone(),
+    ];
+    seeds.accepted(
+        "apng-source-blend-after-a-default-image",
+        fixtures::apng(4, 4, &sourced, 2, Some(CLEAR)),
+    );
+    seeds.accepted("webp-lossless-disposals", fixtures::webp(4, 4, &sourced, 0));
+    let lossy = Still::solid(0, 0, 3, 2, CLEAR, 50);
+    seeds.accepted(
+        "webp-lossy-then-lossless",
+        fixtures::webp_container(
+            4,
+            4,
+            1,
+            &[
+                (fixtures::anmf_header(&lossy), LOSSY.to_vec()),
+                (
+                    fixtures::anmf_header(&frames[1]),
+                    fixtures::lossless(&frames[1]),
+                ),
+            ],
+        ),
+    );
+    // One image is a still, which this provider leaves to the still provider.
+    seeds.rejected("gif-one-frame", fixtures::gif(4, 4, &frames[..1], None));
+
+    // A count within the specification's cap plays the frames the stream
+    // holds; one past it makes the decoder ignore `acTL`, leaving a still.
+    let declaring = |count: u32| {
+        let mut file = fixtures::apng(4, 4, &frames[..2], 0, None);
+        let at = find(&file, b"acTL", 0);
+        patch(&mut file, at + 4, &count.to_be_bytes());
+        let crc = crc32fast::hash(&file[at..at + 12]);
+        patch(&mut file, at + 12, &crc.to_be_bytes());
+        file
+    };
+    seeds.accepted(
+        "apng-actl-claims-2-31-minus-1-frames",
+        declaring(0x7FFF_FFFF),
+    );
+    seeds.rejected("apng-actl-claims-u32-max-frames", declaring(u32::MAX));
+    // Canvases past the working set are left to the still provider. The
+    // logical screen, after `GIF89a`.
+    let mut screen = fixtures::gif(4, 4, &frames[..2], Some(0));
+    patch(&mut screen, 6, &[0xFF; 4]);
+    seeds.rejected("gif-screen-65535-square", screen);
+    // The canvas, after `RIFF`, its size, `WEBP`, `VP8X`, its size and flags.
+    let mut canvas = fixtures::webp(4, 4, &frames[..2], 0);
+    patch(&mut canvas, 24, &[0xFF; 6]);
+    seeds.rejected("webp-canvas-16m-square", canvas);
+    // Cut after the last frame's code-size byte: the two frames before it play.
+    let mut cut = fixtures::gif(4, 4, &frames, Some(0));
+    cut.truncate(cut.len() - 6);
+    seeds.accepted("gif-cut-in-its-last-frame", cut);
+    // Frame 0 decodes, but frame 1's `fdAT` payload is damaged: the harness
+    // must reject because it walks later frames as well as frame 0.
+    let mut bad_apng = fixtures::apng(4, 4, &frames[..2], 0, None);
+    let fdat = find(&bad_apng, b"fdAT", 0);
+    let len = u32::from_be_bytes(bad_apng[fdat - 4..fdat].try_into().unwrap()) as usize;
+    bad_apng[fdat + 8] ^= 0xFF;
+    let crc = crc32fast::hash(&bad_apng[fdat..fdat + 4 + len]);
+    patch(&mut bad_apng, fdat + 4 + len, &crc.to_be_bytes());
+    seeds.rejected("apng-second-frame-damaged", bad_apng);
+    // Same check on WebP: frame 0 decodes, frame 1's VP8L payload is damaged.
+    let mut bad_webp = fixtures::webp(4, 4, &sourced[..2], 0);
+    let vp8l = find(&bad_webp, b"VP8L", 1);
+    bad_webp[vp8l + 8] ^= 0xFF;
+    seeds.rejected("webp-second-frame-damaged", bad_webp);
 }
 
 pub(crate) fn thumbnails(seeds: &mut Seeds<'_>) {
