@@ -15,7 +15,8 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 
 use lt_format_api::{
-    ByteSource, FormatProvider, FrameShape, FrameSink, ProviderError, ReadError, Session,
+    ByteSource, FormatProvider, FrameShape, FrameSink, MAX_READ_BYTES, ProviderError, ReadError,
+    Session,
 };
 
 #[doc(hidden)]
@@ -58,6 +59,7 @@ fn with_provider<P: FormatProvider + Default + 'static, R>(
 
 impl<P: FormatProvider + Default + 'static> exports::Guest for Bridge<P> {
     type Session = GuestSession;
+    type MemberByteSource = GuestMember;
 
     fn info() -> wit::ProviderInfo {
         with_provider::<P, _>(|provider| convert::info_into(provider.info().clone()))
@@ -116,6 +118,43 @@ impl exports::GuestSession for GuestSession {
             .list(cursor, limit)
             .map(convert::page_into)
             .map_err(convert::error_into)
+    }
+
+    fn open_member(
+        &self,
+        token: u64,
+        max_bytes: u32,
+    ) -> Result<exports::MemberByteSource, wit::ProviderError> {
+        let bytes = self
+            .0
+            .borrow_mut()
+            .read_member(token, max_bytes)
+            .map_err(convert::error_into)?;
+        if bytes.len() > max_bytes as usize {
+            return Err(wit::ProviderError::LimitExceeded(wit::Limit::OutputBytes));
+        }
+        Ok(exports::MemberByteSource::new(GuestMember(bytes)))
+    }
+}
+
+/// The member returned by the Rust provider, held by the guest resource.
+#[doc(hidden)]
+pub struct GuestMember(Vec<u8>);
+
+impl exports::GuestMemberByteSource for GuestMember {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>, wit::ReadError> {
+        if len > MAX_READ_BYTES {
+            return Err(wit::ReadError::TooLarge);
+        }
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(self.0.len());
+        let available = &self.0[start..];
+        Ok(available[..available.len().min(len as usize)].to_vec())
     }
 }
 

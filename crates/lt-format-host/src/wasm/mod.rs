@@ -881,6 +881,60 @@ impl Session for WasmSession {
             .map_err(convert::error_from)?
             .checked(cursor, limit)
     }
+
+    fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        let handle = self.handle;
+        let mut instance = lock(&self.inner);
+        instance.session(self.generation)?;
+        let deadline = instance.config.deadlines.open;
+        instance.call(deadline, |live| {
+            let provider = live.bindings.lt_format_provider();
+            let child =
+                provider
+                    .session()
+                    .call_open_member(&mut live.store, handle, token, max_bytes)?;
+            let child = match child {
+                Ok(child) => child,
+                Err(error) => return Ok(Err(convert::error_from(error))),
+            };
+            let source = provider.member_byte_source();
+            let len = source.call_len(&mut live.store, child)?;
+            let bytes = collect_member(len, max_bytes, |offset, len| {
+                source.call_read_at(&mut live.store, child, offset, len)
+            })?;
+            child.resource_drop(&mut live.store)?;
+            Ok(bytes)
+        })?
+    }
+}
+
+fn collect_member(
+    len: u64,
+    max_bytes: u32,
+    mut read: impl FnMut(u64, u32) -> wasmtime::Result<Result<Vec<u8>, wit::ReadError>>,
+) -> wasmtime::Result<Result<Vec<u8>, ProviderError>> {
+    let Some(len) = u32::try_from(len).ok().filter(|&len| len <= max_bytes) else {
+        return Ok(Err(ProviderError::LimitExceeded(
+            lt_format_api::Limit::OutputBytes,
+        )));
+    };
+    let mut bytes = Vec::new();
+    let mut offset = 0;
+    while offset < len {
+        let requested = (len - offset).min(MAX_READ_BYTES);
+        let chunk = match read(u64::from(offset), requested)? {
+            Ok(chunk) => chunk,
+            Err(error) => return Ok(Err(convert::read_error_from(error).into())),
+        };
+        if chunk.len() != requested as usize {
+            return Ok(Err(ProviderError::OutputRejected(
+                "member read disagrees with its length".into(),
+            )));
+        }
+        bytes.extend(chunk);
+        offset += requested;
+    }
+    Ok(Ok(bytes))
 }
 
 impl Drop for WasmSession {

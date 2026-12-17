@@ -313,6 +313,15 @@ pub fn read_error(value: api::ReadError) -> wit::ReadError {
     }
 }
 
+pub fn read_error_from(value: wit::ReadError) -> api::ReadError {
+    match value {
+        wit::ReadError::TooLarge => api::ReadError::TooLarge,
+        wit::ReadError::BudgetExhausted => api::ReadError::BudgetExhausted,
+        wit::ReadError::Io(message) => api::ReadError::Io(message),
+        wit::ReadError::Cancelled => api::ReadError::Cancelled,
+    }
+}
+
 pub fn level(value: log::Level) -> api::Level {
     match value {
         log::Level::Error => api::Level::Error,
