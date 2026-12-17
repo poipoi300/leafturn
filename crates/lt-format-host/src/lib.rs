@@ -1,6 +1,6 @@
 //! Provider registration, probing and dispatch, Wasmtime hosting, worker supervision
 //! and plugin distribution.
-//! May use lt-format-api, lt-core, lt-source, lt-sched and the Linux sandbox helpers.
+//! May use lt-format-api, lt-core, lt-i18n, lt-source, lt-sched and the Linux sandbox helpers.
 
 pub mod adjacent;
 pub mod animation;

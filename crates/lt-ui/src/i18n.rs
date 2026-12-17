@@ -2,12 +2,9 @@
 //!
 //! Views read the active language from `lt_i18n` every time they render, so
 //! [`set_ui_language`] relabels the toolbar, panels, palette and the
-//! settings button of every window on the next frame. Settings search
-//! already matches names in both languages, but the settings window itself
-//! keeps its English labels until it reads them through
-//! `Setting::localized_label` and its siblings, which waits on the open
-//! settings-window changes. [`mirror_row`] lays a row out from the right for
-//! a right-to-left interface; a book's reading order never enters into it.
+//! settings of every window on the next frame. Settings search matches names
+//! in both languages. [`mirror_row`] lays a row out from the right for a
+//! right-to-left interface; a book's reading order never enters into it.
 
 use std::borrow::Cow;
 use std::sync::OnceLock;

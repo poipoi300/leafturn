@@ -232,10 +232,9 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
     window.simulate_keystroke("escape");
     window.read(|view, _| {
         assert_eq!(view.found(), None);
-        // The theme, canvas selector (its Black/White/Custom shades refine
-        // choices), page colour strength, custom brush, density, and look pack
-        // opt-ins.
-        assert_eq!(view.visible(Page::Appearance).len(), 7);
+        // Every Appearance row, including the language chooser. The
+        // Black/White/Custom shades refine their choices instead.
+        assert_eq!(view.visible(Page::Appearance).len(), 8);
         assert_eq!(view.page(), Section::Settings(Page::Appearance));
     });
 
@@ -2722,6 +2721,45 @@ fn slider_edits_apply_live_to_every_reader_and_save_sparsely() {
 // own process.
 
 #[test]
+fn language_choice_updates_the_open_settings_and_is_used_on_startup() {
+    use lt_i18n::Language;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let mut app = TestApp::new();
+    let (mut reader, mut window) = open(&mut app, NativeSettings::default(), Some(&path));
+    search(&mut window, "System.Language");
+    assert_eq!(found(&window), Some("System.Language"));
+    window.simulate_keystroke("enter");
+    assert!(editing(&mut window, "System.Language"));
+    for _ in 0..3 {
+        window.simulate_keystroke("right");
+        window.draw();
+    }
+    assert_eq!(crate::i18n::ui_language(), Language::Japanese);
+    assert_eq!(found(&window), Some("System.Language"));
+    search(&mut window, "Center of rotation");
+    assert_eq!(found(&window), Some("View.RotateCenter"));
+    window.update(|view, window, cx| {
+        let rotate = setting("View.RotateCenter");
+        assert_eq!(
+            node(view.row(rotate, Palette::new(&view.theme), window, cx)).name,
+            "回転の中心"
+        );
+    });
+    reader.update(|view, _, cx| assert_eq!(node(view.settings_button(cx)).name, "設定"));
+
+    app.run_until_parked();
+    let saved = SettingsFile::new(path).load().unwrap();
+    assert_eq!(saved.settings().language, Language::Japanese);
+    app.update(|cx| {
+        assert!(crate::i18n::set_ui_language(Language::English, cx));
+        SettingsModel::install(saved.settings().clone(), None, cx);
+        assert_eq!(crate::i18n::ui_language(), Language::Japanese);
+    });
+}
+
+#[test]
 fn colour_edit_after_language_switch() {
     let mut app = TestApp::new();
     let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
@@ -2963,6 +3001,19 @@ fn shortcut_sub_tabs_switch_by_pointer_and_keyboard_and_drop_recordings() {
         assert_eq!(view.shortcuts.taps.recording(), None);
     });
     let _ = TapZone::L1;
+}
+
+#[test]
+fn the_shortcuts_tab_opens_towards_the_mirrored_settings_pane() {
+    let mut app = TestApp::new();
+    let (_directory, _keymap, _reader, mut window) = shortcuts_window(&mut app);
+    window.update(|view, window, cx| {
+        crate::i18n::set_ui_direction(Some(lt_i18n::UiDirection::RightToLeft), cx);
+        view.tabs[Section::Shortcuts.index()].focus(window, cx);
+    });
+    window.draw();
+    window.simulate_keystroke("left");
+    window.update(|view, window, _| assert!(view.shortcuts.sub_tabs[0].is_focused(window)));
 }
 
 #[test]

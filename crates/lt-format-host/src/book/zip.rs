@@ -251,7 +251,7 @@ impl ZipBook {
         root: &RootLocator,
         stills: &Registry,
         generation: PageGeneration,
-        sorting: PageOrdering,
+        sorting: PageSort,
         prefix_order_bytes: usize,
     ) -> Result<FinishOutcome, BookError> {
         let result = self.finish_listing(root, stills, generation, sorting, prefix_order_bytes);
@@ -265,7 +265,7 @@ impl ZipBook {
         root: &RootLocator,
         stills: &Registry,
         generation: PageGeneration,
-        sorting: PageOrdering,
+        sorting: PageSort,
         prefix_order_bytes: usize,
     ) -> Result<FinishOutcome, BookError> {
         if self.complete {
@@ -324,7 +324,7 @@ impl ZipBook {
         &self,
         stills: &Registry,
         generation: PageGeneration,
-        sorting: PageOrdering,
+        sorting: PageSort,
     ) -> Result<PageOrder, BookError> {
         zip_order(
             &self.index,
@@ -345,12 +345,12 @@ impl ZipBook {
     pub(super) fn sort(
         &self,
         order: &mut PageOrder,
-        sorting: PageOrdering,
+        sorting: PageSort,
         stills: &Registry,
         generation: PageGeneration,
     ) {
         if self.index.is_spilled()
-            && sorting != PageOrdering::Entry
+            && !sorting.is_entry()
             && let Some(budget) = self.budget.checked_sub(order.resident_bytes())
             && let Ok(sorted) = zip_order(
                 &self.index,
@@ -662,12 +662,12 @@ fn zip_order(
     encoding: NameEncoding,
     stills: &Registry,
     generation: PageGeneration,
-    sorting: PageOrdering,
+    sorting: PageSort,
     budget: usize,
     spill_dir: &Path,
 ) -> Result<PageOrder, BookError> {
     let exclusions = &FolderOptions::default().exclusions;
-    if index.is_spilled() && sorting != PageOrdering::Entry {
+    if index.is_spilled() && !sorting.is_entry() {
         // Comparing slots would read two random rows per comparison; sort
         // the pages' names from the file in sequence instead, in half of
         // what the index leaves, so the slots fit in the other half.
@@ -713,7 +713,7 @@ fn zip_order(
     slots.extend(
         candidates().map(|entry| u32::try_from(entry.ordinal).expect("ZIP index is bounded")),
     );
-    if sorting != PageOrdering::Entry {
+    if !sorting.is_entry() {
         slots.sort_unstable_by(|&a, &b| compare_slots(index, encoding, sorting, a, b));
     }
     Ok(PageOrder::new(generation, slots))
@@ -722,11 +722,11 @@ fn zip_order(
 fn compare_slots(
     index: &ZipIndex,
     encoding: NameEncoding,
-    sorting: PageOrdering,
+    sorting: PageSort,
     a: u32,
     b: u32,
 ) -> std::cmp::Ordering {
-    if sorting == PageOrdering::Entry {
+    if sorting.is_entry() {
         return a.cmp(&b);
     }
     let key = |slot: u32| {
@@ -744,19 +744,15 @@ fn compare_slots(
 /// a descending sort, with ties broken by ordinal and raw name.
 fn compare_keys(
     encoding: NameEncoding,
-    sorting: PageOrdering,
+    sorting: PageSort,
     left: NameKey<'_>,
     right: NameKey<'_>,
 ) -> std::cmp::Ordering {
-    let order = compare_entry_paths(
+    let order = sorting.compare_entries(
         &label_of(left.name, left.name_is_utf8(), encoding),
         &label_of(right.name, right.name_is_utf8(), encoding),
     );
-    let order = if sorting == PageOrdering::FileNameDescending {
-        order.reverse()
-    } else {
-        order
-    };
+    let order = sorting.direction(order);
     let ordinal = |key: &NameKey<'_>| u32::try_from(key.ordinal).expect("ZIP index is bounded");
     compare_page_entries(
         order,

@@ -7,8 +7,8 @@
 //! `ViewConfig.RotateCenter`), and a choice that is a member of the
 //! property's enum shows NeeView's name for the member (`PageMode.SinglePage`),
 //! wherever the language translates them. English keeps Leafturn's wording,
-//! and descriptions and page titles stay Leafturn's own: NeeView's remarks
-//! describe NeeView's behaviour, not Leafturn's.
+//! and descriptions stay Leafturn's own because NeeView's remarks describe
+//! its own behaviour. Page titles use translations where the title matches.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -68,11 +68,15 @@ fn reusable(key: &str) -> bool {
 }
 
 impl Page {
-    /// The page's navigation title in the interface language. Leafturn has
-    /// not translated its page titles yet, so this is [`Self::title`].
+    /// The page's navigation title in the interface language.
     #[must_use]
-    pub fn localized_title(self) -> &'static str {
-        self.title()
+    pub fn localized_title(self) -> Cow<'static, str> {
+        let key = match self {
+            Self::Slider => Some("SettingPage.Slider"),
+            Self::Loupe => Some("Word.Loupe"),
+            _ => None,
+        };
+        lt_i18n::ui().translate(self.title(), key)
     }
 
     /// The sentence under the page title in the interface language. Leafturn

@@ -941,10 +941,13 @@ impl ScheduledBook for ReaderBook {
         *self
             .position
             .lock()
-            .expect("position lock is never held across a panic") = Some(StartPage {
-            index: shown.index,
-            half: shown.half,
-        });
+            .expect("position lock is never held across a panic") = Some((
+            StartPage {
+                index: shown.index,
+                half: shown.half,
+            },
+            shown.setting.sort_mode,
+        ));
         if let Some(journal) = &self.journal
             && let Some(reading) = remember::reading(&self.book, &shown)
         {

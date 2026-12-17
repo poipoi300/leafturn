@@ -22,6 +22,7 @@ use lt_settings::native::catalog::{self, Choice, Control, Page, Range, Setting, 
 use lt_theme::{BackgroundMode, ColorToken, ReaderTheme, ThemeType};
 
 use super::{KeymapEdited, SettingEdited, SettingsModel};
+use crate::i18n::{self, mirror_row};
 use crate::reader::{
     ReaderView, composition,
     page_list::RowColors,
@@ -193,7 +194,7 @@ impl SettingsWindow {
             ))),
             window_min_size: Some(size(px(480.0), px(360.0))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Leafturn settings".into()),
+                title: Some(settings_title().into()),
                 ..TitlebarOptions::default()
             }),
             app_id: Some(lt_platform::APP_ID.to_owned()),
@@ -261,6 +262,10 @@ impl SettingsWindow {
                 &model,
                 window,
                 |view, model, SettingEdited(setting), window, cx| {
+                    if setting.path == "System.Language" {
+                        window.set_window_title(&settings_title());
+                        view.set_query(&view.query.clone(), window, cx);
+                    }
                     if setting.table() == "Theme" {
                         let theme = model.read(cx).settings().theme;
                         view.restyle(built_in_theme(theme, is_dark(window.appearance())), cx);
@@ -576,7 +581,7 @@ impl SettingsWindow {
         self.error = result
             .as_ref()
             .err()
-            .map(|issue| format!("{}: {issue}", setting.label));
+            .map(|issue| format!("{}: {issue}", setting.localized_label()));
         self.refused = result.err().map(|issue| (setting, issue.to_string()));
         cx.notify();
         self.error.is_none()
@@ -618,7 +623,8 @@ impl SettingsWindow {
         else {
             return;
         };
-        if self.error.as_deref() == Some(format!("{}: {issue}", refused.label).as_str()) {
+        if self.error.as_deref() == Some(format!("{}: {issue}", refused.localized_label()).as_str())
+        {
             self.error = None;
         }
     }
@@ -867,11 +873,16 @@ impl SettingsWindow {
         }
         let current = self.section.index();
         let last = Section::ALL.len() - 1;
-        let next = match event.keystroke.key.as_str() {
-            // Right on the Shortcuts tab enters the kinds of shortcut.
+        let inward = if i18n::ui_direction().is_rtl() {
+            "left"
+        } else {
             "right"
-                if self.section == Section::Shortcuts
-                    && self.tabs[Section::Shortcuts.index()].is_focused(window) =>
+        };
+        let next = match event.keystroke.key.as_str() {
+            // Enter the kinds of shortcut by moving towards the pane.
+            key if key == inward
+                && self.section == Section::Shortcuts
+                && self.tabs[Section::Shortcuts.index()].is_focused(window) =>
             {
                 self.focus_sub_tab(window, cx);
                 cx.stop_propagation();
@@ -906,7 +917,13 @@ impl SettingsWindow {
             .iter()
             .position(|choice| value == text(choice.value));
         let last = choices.len() - 1;
-        let next = match (event.keystroke.key.as_str(), current) {
+        let key = event.keystroke.key.as_str();
+        let key = match (key, i18n::ui_direction().is_rtl()) {
+            ("left", true) => "right",
+            ("right", true) => "left",
+            _ => key,
+        };
+        let next = match (key, current) {
             ("left" | "up", Some(0)) => last,
             ("left" | "up", Some(index)) => index - 1,
             ("right" | "down", Some(index)) if index < last => index + 1,
@@ -1008,7 +1025,7 @@ impl Render for SettingsWindow {
         div()
             .id("settings")
             .role(Role::Group)
-            .aria_label("Settings")
+            .aria_label(i18n::SETTINGS.shared())
             .size_full()
             .flex()
             .flex_col()
@@ -1018,10 +1035,7 @@ impl Render for SettingsWindow {
             .capture_key_down(cx.listener(Self::capture_key))
             .child(self.search_bar(palette, window, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
+                mirror_row(div().flex().flex_1().min_h_0())
                     .child(self.navigation(palette, window, cx))
                     .child(match self.section {
                         Section::Settings(page) => {
@@ -1104,8 +1118,12 @@ impl SettingsWindow {
             .flex_col()
             .gap_0p5()
             .p_2()
-            .border_r_1()
             .border_color(palette.rule());
+        list = if i18n::ui_direction().is_rtl() {
+            list.border_l_1()
+        } else {
+            list.border_r_1()
+        };
         for (position, section) in Section::ALL.into_iter().enumerate() {
             list = list.child(self.tab(section, position, palette, window, cx));
         }
@@ -1127,11 +1145,15 @@ impl SettingsWindow {
         });
         let focus = &self.tabs[position];
         let rows = palette.rows;
-        let tab = div()
+        let title = match section {
+            Section::Settings(page) => SharedString::from(page.localized_title().into_owned()),
+            Section::Shortcuts => section.title().into(),
+        };
+        let tab = mirror_row(div().flex())
             .id(("settings-page", position))
             .track_focus(focus)
             .role(Role::Tab)
-            .aria_label(section.title())
+            .aria_label(title.clone())
             .aria_selected(selected)
             .aria_position_in_set(position + 1)
             .aria_size_of_set(Section::ALL.len())
@@ -1168,7 +1190,7 @@ impl SettingsWindow {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .child(section.title()),
+                    .child(title),
             )
             .children(count.map(|count| {
                 div()
@@ -1191,10 +1213,11 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let visible = self.visible(page);
+        let title = SharedString::from(page.localized_title().into_owned());
         let mut panel = div()
             .id("settings-panel")
             .role(Role::TabPanel)
-            .aria_label(page.title())
+            .aria_label(title.clone())
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
@@ -1215,9 +1238,13 @@ impl SettingsWindow {
                         div()
                             .text_size(px(18.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(page.title()),
+                            .child(title),
                     )
-                    .child(div().text_color(palette.muted()).child(page.summary())),
+                    .child(
+                        div()
+                            .text_color(palette.muted())
+                            .child(page.localized_summary()),
+                    ),
             );
         if visible.is_empty() {
             panel = panel.child(
@@ -1246,7 +1273,8 @@ impl SettingsWindow {
         let highlighted = self
             .highlighted()
             .is_some_and(|row| std::ptr::eq(row, setting));
-        let mut description = setting.description.to_owned();
+        let summary = setting.localized_description();
+        let mut description = summary.to_owned();
         if let Some(name) = setting.neeview {
             if !description.is_empty() {
                 description.push(' ');
@@ -1264,10 +1292,10 @@ impl SettingsWindow {
                 div()
                     .text_size(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(setting.label),
+                    .child(setting.localized_label()),
             );
-        if !setting.description.is_empty() {
-            text = text.child(div().text_color(palette.muted()).child(setting.description));
+        if !summary.is_empty() {
+            text = text.child(div().text_color(palette.muted()).child(summary));
         }
         text = text.child(
             div()
@@ -1275,7 +1303,7 @@ impl SettingsWindow {
                 .text_color(palette.muted())
                 .child(setting.path),
         );
-        let mut heading = div().flex().items_start().gap_3().child(text);
+        let mut heading = mirror_row(div().flex().items_start().gap_3()).child(text);
         if value != default {
             heading = heading.child(self.reset(setting, &default, palette, cx));
         }
@@ -1300,7 +1328,7 @@ impl SettingsWindow {
         let mut row = div()
             .id(("setting", position))
             .role(Role::Group)
-            .aria_label(setting.label)
+            .aria_label(setting.localized_label())
             .aria_description(description)
             .relative()
             .flex()
@@ -1334,7 +1362,7 @@ impl SettingsWindow {
             .role(Role::Button)
             .aria_label(format!(
                 "Reset {} to {}",
-                setting.label,
+                setting.localized_label(),
                 describe(setting, default)
             ))
             .cursor(CursorStyle::PointingHand)
@@ -1368,11 +1396,11 @@ impl SettingsWindow {
         let position = index(setting);
         let focus = &self.controls[position];
         let focused = focus.is_focused(window);
-        let mut group = div()
+        let mut group = mirror_row(div().flex())
             .id(("choices", position))
             .track_focus(focus)
             .role(Role::RadioGroup)
-            .aria_label(setting.label)
+            .aria_label(setting.localized_label())
             .flex()
             .flex_wrap()
             .gap_1()
@@ -1393,7 +1421,7 @@ impl SettingsWindow {
             let checked = *value == text(choice.value);
             let chip = chip(
                 (position, offset),
-                choice.label,
+                setting.localized_choice_label(choice),
                 checked,
                 focused && checked,
                 palette,
@@ -1437,7 +1465,7 @@ impl SettingsWindow {
             .id(("toggle", position))
             .track_focus(focus)
             .role(Role::Switch)
-            .aria_label(setting.label)
+            .aria_label(setting.localized_label())
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
             .cursor(CursorStyle::PointingHand)
             .self_start()
@@ -1521,7 +1549,7 @@ impl SettingsWindow {
             .id(("number", position))
             .track_focus(focus)
             .role(Role::SpinButton)
-            .aria_label(setting.label)
+            .aria_label(setting.localized_label())
             .aria_value(range.format(number))
             .aria_numeric_value(number)
             .aria_min_numeric_value(range.min)
@@ -1542,7 +1570,11 @@ impl SettingsWindow {
             } else {
                 transparent_black()
             })
-            .child(step("−", format!("Decrease {}", setting.label), -1))
+            .child(step(
+                "−",
+                format!("Decrease {}", setting.localized_label()),
+                -1,
+            ))
             .child(
                 div()
                     .min_w(px(72.0))
@@ -1551,7 +1583,11 @@ impl SettingsWindow {
                     .font_weight(FontWeight::MEDIUM)
                     .child(range.format(number)),
             )
-            .child(step("+", format!("Increase {}", setting.label), 1))
+            .child(step(
+                "+",
+                format!("Increase {}", setting.localized_label()),
+                1,
+            ))
     }
 
     /// A choice that a colour refines, in one tile: the choice as a radio
@@ -1586,7 +1622,7 @@ impl SettingsWindow {
         let radio = div()
             .id(("choice", group * 64 + offset))
             .role(Role::RadioButton)
-            .aria_label(choice.label)
+            .aria_label(setting.localized_choice_label(choice))
             .aria_toggled(toggled(checked))
             .aria_position_in_set(offset + 1)
             .aria_size_of_set(count)
@@ -1600,7 +1636,7 @@ impl SettingsWindow {
                 view.controls[group].focus(window, cx);
                 view.edit(setting, text(choice.value), cx);
             }))
-            .child(choice.label);
+            .child(setting.localized_choice_label(choice));
         let radio = if ring {
             radio.aria_active_descendant()
         } else {
@@ -1687,7 +1723,7 @@ impl SettingsWindow {
             .id(("shade", position))
             .track_focus(button)
             .role(Role::Button)
-            .aria_label(shade.label)
+            .aria_label(shade.localized_label())
             .aria_description(describe(shade, &value))
             .aria_expanded(open)
             .cursor(CursorStyle::PointingHand)
@@ -1758,7 +1794,7 @@ impl SettingsWindow {
             .id("shade-presets")
             .track_focus(&self.presets)
             .role(Role::RadioGroup)
-            .aria_label(format!("{} presets", shade.label))
+            .aria_label(format!("{} presets", shade.localized_label()))
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -1807,7 +1843,7 @@ impl SettingsWindow {
             .id(("shade-menu", position))
             .track_focus(&self.menu)
             .role(Role::Dialog)
-            .aria_label(shade.label)
+            .aria_label(shade.localized_label())
             .occlude()
             .w(px(SHADE_MENU_WIDTH))
             .flex()
@@ -1828,7 +1864,7 @@ impl SettingsWindow {
                     .pt_1()
                     .text_size(px(12.0))
                     .text_color(palette.muted())
-                    .child(shade.label),
+                    .child(shade.localized_label()),
             )
             .child(list)
             .child(rule())
@@ -1865,7 +1901,7 @@ impl SettingsWindow {
                             .child(
                                 Input::new(field)
                                     .appearance(false)
-                                    .aria_label(format!("{} as #RRGGBB", shade.label)),
+                                    .aria_label(format!("{} as #RRGGBB", shade.localized_label())),
                             ),
                     ),
             );
@@ -1901,7 +1937,7 @@ impl SettingsWindow {
             .id(("reset", index(shade)))
             .track_focus(&self.resets[index(shade)])
             .role(Role::Button)
-            .aria_label(format!("Reset {} to {name}", shade.label))
+            .aria_label(format!("Reset {} to {name}", shade.localized_label()))
             .cursor(CursorStyle::PointingHand)
             .h(px(32.0))
             .px_2()
@@ -2148,10 +2184,18 @@ fn toggled(checked: bool) -> Toggled {
 
 /// The bar beside the current page tab or the found setting, inside its
 /// reserved focus ring.
+fn settings_title() -> String {
+    format!("Leafturn — {}", i18n::SETTINGS.get())
+}
+
 fn indicator(color: Hsla) -> Div {
-    div()
-        .absolute()
-        .left(px(4.0 - RING))
+    let marker = div().absolute();
+    let marker = if i18n::ui_direction().is_rtl() {
+        marker.right(px(4.0 - RING))
+    } else {
+        marker.left(px(4.0 - RING))
+    };
+    marker
         .top(px(8.0 - RING))
         .bottom(px(8.0 - RING))
         .w(px(3.0))
@@ -2165,7 +2209,10 @@ fn describe(setting: &Setting, value: &SettingValue) -> String {
         (Control::Choice(choices), SettingValue::Text(spelling)) => choices
             .iter()
             .find(|choice| choice.value == spelling)
-            .map_or_else(|| spelling.clone(), |choice| choice.label.to_owned()),
+            .map_or_else(
+                || spelling.clone(),
+                |choice| setting.localized_choice_label(choice).to_owned(),
+            ),
         (Control::Number(range), SettingValue::Number(number)) => range.format(*number),
         (Control::Color(presets), SettingValue::Text(spelling)) => presets
             .iter()

@@ -13,6 +13,7 @@ use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction
 use lt_core::slideshow::{MAX_INTERVAL_SECS, MIN_INTERVAL_SECS, SlideshowDirection};
 use lt_core::strip::StripOrientation;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
+use lt_i18n::Language;
 use lt_theme::{BackgroundMode, BrushType, CanvasColors, CustomBackground, Density, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
@@ -27,6 +28,8 @@ use crate::neeview::schema::Schema;
 const VERSION: i64 = 1;
 const VERSION_KEY: &str = "schema_version";
 pub(super) const SOURCE_KEY: &str = "default_source";
+const SYSTEM: &str = "System";
+const SYSTEM_SOURCE: &str = "leafturn-1-system-config";
 const CURRENT: &str = "BookSetting";
 const DEFAULT: &str = "BookSettingDefault";
 const POLICY: &str = "BookSettingPolicy";
@@ -72,7 +75,8 @@ const IMAGE_SVG_SOURCE: &str = "neeview-46.3-image-svg-config";
 const ARCHIVE: &str = "Archive";
 const ARCHIVE_SOURCE: &str = "neeview-46.3-archive-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 21] = [
+pub(super) const TABLES: [&str; 22] = [
+    SYSTEM,
     CURRENT,
     DEFAULT,
     POLICY,
@@ -158,6 +162,8 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     }
 
     let mut issues = Vec::new();
+    let system: SystemValues =
+        read_table(document.remove(SYSTEM), SYSTEM, SYSTEM_SOURCE, &mut issues);
     let current: BookValues =
         read_table(document.remove(CURRENT), CURRENT, BOOK_SOURCE, &mut issues);
     let default: BookValues =
@@ -272,6 +278,8 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         return Err(DecodeError::Validation(issues));
     }
     Ok(NativeSettings {
+        language: system.language,
+        localized_filename_sort: system.use_localized_filename_sort,
         current_book: current.0,
         default_book: default.0,
         book_policy: policy.0,
@@ -330,6 +338,10 @@ pub(crate) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_archive(&archive)?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
+        (
+            SYSTEM.into(),
+            Value::Table(write_table(SystemValues::of(settings), SYSTEM_SOURCE)?),
+        ),
         (
             CURRENT.into(),
             Value::Table(write_table(
@@ -462,6 +474,7 @@ pub(crate) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
 /// outside the schema.
 pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table> {
     let full = match table {
+        SYSTEM => Table::try_from(SystemValues::of(settings)),
         CURRENT => Table::try_from(BookValues(settings.current_book.clone())),
         DEFAULT => Table::try_from(BookValues(settings.default_book.clone())),
         POLICY => Table::try_from(PolicyValues(settings.book_policy.clone())),
@@ -529,6 +542,11 @@ pub(super) fn assign(
         reason: error.to_string(),
     };
     match name {
+        SYSTEM => {
+            let system: SystemValues = full.try_into().map_err(invalid)?;
+            settings.language = system.language;
+            settings.localized_filename_sort = system.use_localized_filename_sort;
+        }
         CURRENT | DEFAULT => {
             let BookValues(book) = full.try_into().map_err(invalid)?;
             validate_book(name, &book)?;
@@ -953,6 +971,52 @@ fn write_table<T: Default + Serialize>(
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
 struct BookValues(#[serde(with = "BookSettingDef")] BookSetting);
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SystemValues {
+    #[serde(with = "language_code")]
+    language: Language,
+    use_localized_filename_sort: bool,
+}
+
+impl SystemValues {
+    fn of(settings: &NativeSettings) -> Self {
+        Self {
+            language: settings.language,
+            use_localized_filename_sort: settings.localized_filename_sort,
+        }
+    }
+}
+
+impl Default for SystemValues {
+    fn default() -> Self {
+        Self {
+            language: Language::English,
+            use_localized_filename_sort: false,
+        }
+    }
+}
+
+mod language_code {
+    use lt_i18n::Language;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    pub(super) fn serialize<S: Serializer>(
+        language: &Language,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(language.code())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Language, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        Language::from_code(&code)
+            .ok_or_else(|| D::Error::custom(format!("unsupported interface language {code:?}")))
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]

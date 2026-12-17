@@ -22,11 +22,11 @@ use lt_platform::{
     grant::{Begin, BoxFuture, FileSystem, Grants, PortalError, Sandbox, Siblings},
     profile::Profile,
 };
-use lt_ui::reader::{ReaderView, StartPage};
+use lt_ui::reader::ReaderView;
 
 use super::ReaderLaunch;
 use crate::{
-    adjacent::{ActiveBooks, Status},
+    adjacent::{ActiveBooks, ReloadPage, Status},
     routing::{Step, Target, plan},
     stills_with_svg,
 };
@@ -50,7 +50,7 @@ pub(crate) struct Opening {
     /// The book. Empty for a window with none.
     pub path: PathBuf,
     /// The page to open on, from a reload. Reading memory is the default.
-    pub start: Option<StartPage>,
+    pub start: Option<ReloadPage>,
     /// The picture of a folder to open on, from a folder grant.
     pub focus: Option<OsString>,
     /// A reason to show an error in place of the book.
@@ -1104,6 +1104,41 @@ mod tests {
         app.simulate_keystrokes(window.into(), keys);
         settle(app, window);
         title(app, window)
+    }
+
+    #[test]
+    fn reload_keeps_the_page_after_switching_to_localized_filename_order() {
+        use lt_core::book_setting::{PageSortMode, SelectMode};
+        use lt_i18n::Language;
+
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("book");
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["中.png", "阿 2.png", "阿 10.png"] {
+            picture(&folder.join(name));
+        }
+        let mut launch = ReaderLaunch::default();
+        launch.settings.language = Language::SimplifiedChinese;
+        launch.settings.localized_filename_sort = true;
+        launch.settings.default_book.sort_mode = PageSortMode::Entry;
+        launch.settings.book_policy.sort_mode = SelectMode::Default;
+        let mut app = TestAppContext::single();
+        app.update(|cx| launch.bind_open(cx));
+        open(
+            &mut app,
+            &launch,
+            &request(OpenSource::CommandLine, &[&folder], true),
+            Target::Selected,
+        );
+        let window = windows(&app).pop().unwrap();
+        settle(&mut app, window);
+        assert!(title(&app, window).ends_with(" — 1/3 — 中.png"));
+        let filename = press(&mut app, window, "2");
+        assert!(filename.ends_with(" — 3/3 — 中.png"), "{filename}");
+        let before = root(&app, window);
+        assert_eq!(press(&mut app, window, "f5"), filename);
+        assert_ne!(root(&app, window), before);
+        app.update(|cx| cx.shutdown());
     }
 
     /// `window` shows the picture `path` as a book of its own.

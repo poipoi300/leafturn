@@ -15,6 +15,7 @@ use lt_format_host::book::{
     Book, BookError, FolderOptions, FolderRecursion, MEMBER_BYTES, PageOrdering,
 };
 use lt_format_host::registry::{Executor, Registration, Registry};
+use lt_i18n::Language;
 use lt_png::PngProvider;
 use lt_provider_zip::{NamePolicy, ZipProvider};
 
@@ -95,6 +96,35 @@ fn a_book_without_matching_still_formats_is_a_clear_error() {
 }
 
 const PNG: &[u8] = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
+
+#[test]
+fn folder_filename_collation_uses_the_chosen_language_and_keeps_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["阿 10.png", "阿 2.png", "中.png"] {
+        fs::write(dir.path().join(name), PNG).unwrap();
+    }
+    let mut book = Book::open_folder(dir.path(), stills(), &FolderOptions::default()).unwrap();
+    let names = |book: &Book| {
+        (0..book.count())
+            .map(|index| book.name(index).unwrap().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let entry = names(&book);
+    book.sort(PageOrdering::FileName);
+    assert_eq!(names(&book), ["中.png", "阿 2.png", "阿 10.png"]);
+    assert!(book.select(0));
+    let previous = book.order().request(0).unwrap();
+    let mut book = book.with_filename_language(Language::SimplifiedChinese);
+    assert_eq!(names(&book), ["阿 2.png", "阿 10.png", "中.png"]);
+    assert_eq!(book.active(), Some(previous.handle()));
+    assert_eq!(book.order().ordinal(previous.handle()), Some(2));
+    assert!(!book.order().owns(previous));
+    book.sort(PageOrdering::Entry);
+    assert_eq!(names(&book), entry);
+    let mut book = book.with_filename_language(Language::TraditionalChinese);
+    book.sort(PageOrdering::FileName);
+    assert_eq!(names(&book), ["中.png", "阿 2.png", "阿 10.png"]);
+}
 
 #[test]
 fn folder_book_excludes_junk_and_keeps_occurrence_identity() {

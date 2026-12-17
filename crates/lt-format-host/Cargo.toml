@@ -25,6 +25,7 @@ cap-std = "4.0.3"
 lt-core.workspace = true
 regex = "1.13.2"
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
+lt-i18n = { path = "../lt-i18n", version = "0.1.0" }
 lt-source.workspace = true
 lt-provider-zip.workspace = true
 encoding_rs = "0.8"

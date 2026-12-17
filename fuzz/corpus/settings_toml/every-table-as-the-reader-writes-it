@@ -79,6 +79,9 @@ IsEnabled = false
 Thickness = 40.0
 default_source = "neeview-46.3-slider-config"
 
+[System]
+default_source = "leafturn-1-system-config"
+
 [Theme]
 ThemeType = "System"
 default_source = "neeview-46.3-theme-config"
