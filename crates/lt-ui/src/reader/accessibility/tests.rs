@@ -202,6 +202,7 @@ fn the_viewport_names_single_pages_spreads_halves_and_failed_pages() {
 struct Listed {
     generation: PageGeneration,
     order: PageOrder,
+    damaged: Option<usize>,
 }
 
 impl Listed {
@@ -210,6 +211,7 @@ impl Listed {
         Self {
             generation,
             order: PageOrder::new(generation, (0..count).collect()),
+            damaged: None,
         }
     }
 
@@ -230,6 +232,9 @@ impl PageListing for Listed {
 
 impl PageLoader for Listed {
     fn decode(&mut self, index: usize) -> Result<LoadedPage, String> {
+        if self.damaged == Some(index) {
+            return Err("damaged page".into());
+        }
         let mut loaded = page(index);
         loaded.name = Self::name(index);
         Ok(loaded)
@@ -594,6 +599,82 @@ fn reader_announces_each_completed_page_change_once() {
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].live, Live::Polite);
     assert_eq!(live[0].name.as_deref(), Some("Page 1 of 5, page 0"));
+}
+
+#[test]
+fn strip_announces_an_uncached_page_when_it_finishes_loading() {
+    let mut app = AccessKitApp::new();
+    let window = app.open(|window, cx| {
+        ReaderView::with_loader(
+            "Long strip".into(),
+            ReaderOptions::default(),
+            || {
+                let mut book = Listed::new(200);
+                book.damaged = Some(24);
+                Ok((200.try_into().unwrap(), book))
+            },
+            window,
+            cx,
+        )
+    });
+    app.update_window(window, |view, window, cx| {
+        let strip = CommandId::ToggleStripMode.spec().invocation(None).unwrap();
+        assert!(view.dispatch_registered(strip, window, cx));
+    });
+    assert!(app.announcements(window).is_empty());
+
+    let pending = app.update_window(window, |view, window, cx| {
+        view.strip_jump_to(199, window, cx);
+        assert!(
+            view.strip_file_info(cx).is_empty(),
+            "the new page is pending"
+        );
+        (
+            view.viewport_name.clone(),
+            view.announcer.spoken().map(str::to_owned),
+        )
+    });
+    assert_eq!(pending, (Some("Page 1 of 200, 001.png".into()), None));
+    assert_eq!(
+        app.tree(window).names(Role::Image),
+        ["Page 200 of 200, 200.png"]
+    );
+    assert_eq!(app.announcements(window), ["Page 200 of 200, 200.png"]);
+
+    let track = app
+        .update(|cx| window.read(cx).unwrap().page_slider.track.get())
+        .expect("the slider is laid out");
+    let x = f32::from(track.right()) - 1.0;
+    let y = f32::from(track.center().y);
+    app.input(window, pressed(x, y));
+    assert_eq!(
+        app.tree(window).names(Role::Image),
+        ["Page 1 of 200, 001.png"]
+    );
+    assert_eq!(app.announcements(window), ["Page 200 of 200, 200.png"]);
+
+    let announced_at_release = app.update_window(window, |view, window, cx| {
+        view.strip_jump_to(24, window, cx);
+        assert!(view.strip_file_info(cx).is_empty());
+        // The scheduled loader can answer for the strip window as soon
+        // as a neighboring page resolves, before the destination loads.
+        view.completed_intent = view.intent;
+        assert!(view.settled());
+        view.end_drag(window, cx);
+        view.announcer.spoken().map(str::to_owned)
+    });
+    assert_eq!(
+        announced_at_release.as_deref(),
+        Some("Page 200 of 200, 200.png")
+    );
+    assert_eq!(
+        app.tree(window).names(Role::Image),
+        ["Page 25 of 200, not loaded"]
+    );
+    assert_eq!(
+        app.announcements(window),
+        ["Page 200 of 200, 200.png", "Page 25 of 200, not loaded"]
+    );
 }
 
 #[test]
