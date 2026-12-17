@@ -1,5 +1,5 @@
-# Wall-clock latency budget tests run alone so parallel workspace tests
-# (archive fixtures, media workers) cannot inflate their measurements.
+# Wall-clock latency budget and playback-pacing tests run alone so parallel
+# workspace tests (archive fixtures, media workers) cannot skew their timing.
 
 [test-groups.wall-clock-budget]
 max-threads = 1
@@ -18,6 +18,12 @@ threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 filter = 'package(lt-ui) & test(=reader::quick_open::search::tests::a_query_over_a_large_library_answers_inside_the_budget)'
+priority = 100
+test-group = "wall-clock-budget"
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = 'package(lt-media-worker) & binary(=stream) & test(=frames_arrive_in_order_and_the_audio_clock_paces_them)'
 priority = 100
 test-group = "wall-clock-budget"
 threads-required = "num-test-threads"

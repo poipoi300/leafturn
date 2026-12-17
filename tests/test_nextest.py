@@ -1,4 +1,4 @@
-"""Wall-clock latency budget tests run exclusively in nextest."""
+"""Wall-clock latency budget and playback-pacing tests run exclusively in nextest."""
 
 import re
 import tomllib
@@ -53,3 +53,27 @@ def test_quick_open_latency_tests_run_alone_in_nextest():
         name = path.rsplit("::", 1)[1]
         source = (ROOT / source_file).read_text()
         assert re.search(rf"\bfn\s+{re.escape(name)}\s*\(", source)
+
+
+SYNTHETIC_CLOCK_TEST_NAME = "frames_arrive_in_order_and_the_audio_clock_paces_them"
+SYNTHETIC_CLOCK_FILTER = (
+    f"package(lt-media-worker) & binary(=stream) & test(={SYNTHETIC_CLOCK_TEST_NAME})"
+)
+
+
+def test_synthetic_playback_clock_test_runs_alone_in_nextest():
+    config = tomllib.loads((ROOT / ".config/nextest.toml").read_text())
+    assert config["test-groups"]["wall-clock-budget"] == {"max-threads": 1}
+
+    overrides = config["profile"]["default"]["overrides"]
+    (entry,) = (
+        entry for entry in overrides if entry.get("filter") == SYNTHETIC_CLOCK_FILTER
+    )
+    assert entry["test-group"] == "wall-clock-budget"
+    assert entry["threads-required"] == "num-test-threads"
+    assert entry["priority"] == 100
+
+    # Keep the exact-name filter pinned to the test definition so a rename
+    # cannot silently drop isolation.
+    source = (ROOT / "workers/lt-media-worker/tests/stream.rs").read_text()
+    assert re.search(rf"\bfn\s+{re.escape(SYNTHETIC_CLOCK_TEST_NAME)}\s*\(", source)
