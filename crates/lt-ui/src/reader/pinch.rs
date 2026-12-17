@@ -154,6 +154,8 @@ impl ReaderView {
                 if self.input.end_drag(DragCancel::Command) {
                     self.flush_drag_events(window, cx);
                 }
+                self.cancel_touch_input();
+                self.sync_gesture_hud(window, cx);
                 self.pause_slideshow_on_interaction(window, cx);
                 self.clear_overlap_cue();
                 let scale = f64::from(window.scale_factor());

@@ -6,14 +6,14 @@
 //! the same dispatchers a palette or script would use.
 
 use gpui_kit::{
-    App, Context, DispatchPhase, IntoElement, KeyDownEvent, LongPressEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, ScrollDelta,
-    ScrollEvent, TouchDragEvent, TouchPhase, Window, canvas,
+    App, Context, DispatchPhase, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, ScrollDelta, ScrollEvent,
+    Window, canvas,
 };
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
 use lt_core::{geom::Point as DevicePoint, reading::Turn, spread::TurnUnit, stretch::StretchCycle};
 use lt_input::{
-    Button, Chord, InputRouter, MouseAction, MouseTrigger, Outcome, Scene, TapArea, Trigger, Wheel,
+    Button, Chord, InputRouter, MouseAction, MouseTrigger, Outcome, Scene, Trigger, Wheel,
     mouse::Point,
 };
 
@@ -495,19 +495,16 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
-        // A mouse press sets the window's input modality to the mouse before
-        // it is dispatched, so a left press under touch modality is the one
-        // GPUI synthesizes for a recognised tap, and only that. It is spent
-        // on its release without touching the mouse's state.
-        self.touch_press = button == Button::Left && window.last_input_was_touch();
+        // An unclaimed touch on chrome can synthesize a left click. It shares
+        // none of the reader's physical mouse state.
         if self.touch_press {
-            let scene = self.scene(window, cx);
-            if scene.context.in_viewer() {
+            if self.strip.enabled && self.input.touch_hold_position().is_some() {
                 self.focus.focus(window, cx);
                 self.pause_slideshow_on_interaction(window, cx);
             }
             return;
         }
+        self.touch_hold_timer = None;
         self.drag_pan_remainder = DevicePoint::default();
         let scene = self.scene(window, cx);
         if scene.context.in_viewer() {
@@ -544,8 +541,10 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
-        if button == Button::Left && std::mem::take(&mut self.touch_press) {
-            self.touch_tapped(event, window, cx);
+        if event.button == MouseButton::Left && std::mem::take(&mut self.touch_press) {
+            if self.strip.enabled {
+                self.finish_page_touch(point(event.position), true, window, cx);
+            }
             return;
         }
         if self.input.held().contains(button) {
@@ -572,54 +571,6 @@ impl ReaderView {
         }
     }
 
-    /// The release of the press GPUI synthesizes for a recognised touch tap:
-    /// the tap runs its zone's binding. Mouse state is never touched, so a
-    /// physical button held across the tap still clicks when it comes up, and
-    /// the tap's `click_count`, which GPUI raises for quick taps, never makes
-    /// a mouse double click.
-    ///
-    /// GPUI's synthesized press and release both carry the lift position, and
-    /// it checks its touch slop only on `Moved`, so a finger that lands and
-    /// lifts far away with no move between still reads as a tap. The unclaimed
-    /// `TouchDragEvent::Started` carries the real start, kept in
-    /// `touch_origin`; a lift without an observed start (such as across window
-    /// deactivation) or beyond NeeView's `Touch.GestureMinimumDistance` from it
-    /// is no tap.
-    ///
-    /// Only backends that emit `TouchEvent` reach this. Verified emitters in the
-    /// GPUI this builds on are iOS and the web; macOS reports trackpad pinch and
-    /// scroll phases, not touches. Where the platform supplies a touch screen
-    /// as an emulated mouse click (Wayland, X11 and Windows do not emit
-    /// `TouchEvent`), that click keeps its `LeftClick` binding and no zone
-    /// runs. A native Windows touch tap needs upstream `gpui-fast-windows`
-    /// support, tracked as a follow-up.
-    fn touch_tapped(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(origin) = self.touch_origin.take() else {
-            return;
-        };
-        let scene = self.scene(window, cx);
-        // The page area leaves out the toolbar, the slider, the filmstrip and
-        // docked panels, so a tap on those is never a zone tap.
-        let scale = f64::from(window.scale_factor());
-        let page = self.viewport_rect(window);
-        let area = TapArea {
-            left: page.min.x / scale,
-            top: page.min.y / scale,
-            width: page.width() / scale,
-            height: page.height() / scale,
-        };
-        let outcome = self.input.touch_tap(
-            scene,
-            modifiers(window.modifiers()),
-            Some(origin),
-            point(event.position),
-            area,
-        );
-        if self.apply_input(outcome, window, cx) {
-            cx.stop_propagation();
-        }
-    }
-
     /// A button came up with the pointer off the page. A gesture that began
     /// on the page still ends at the release.
     pub(super) fn button_released_away(
@@ -630,6 +581,7 @@ impl ReaderView {
     ) {
         // A synthesized touch release away from the page is no tap.
         if event.button == MouseButton::Left && std::mem::take(&mut self.touch_press) {
+            self.cancel_touch_input();
             return;
         }
         self.loupe.cancel_hold();
@@ -651,29 +603,6 @@ impl ReaderView {
         }
     }
 
-    /// Whether a press is the one GPUI synthesizes for a recognised tap, wherever
-    /// it lands: on docked chrome too, where the page never sees it, so the
-    /// release GPUI sends with it is never taken for a physical button's. The
-    /// pair is dispatched in one go, so the mark ends with it.
-    fn classify_press(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.touch_press = event.button == MouseButton::Left && window.last_input_was_touch();
-        if self.touch_press {
-            let reader = cx.entity().downgrade();
-            window.defer(cx, move |_, cx| {
-                let _ = reader.update(cx, |reader, _| {
-                    reader.touch_press = false;
-                    reader.touch_origin = None;
-                    reader.touch_down_on_page = None;
-                });
-            });
-        }
-    }
-
     /// Follow presses that began on the page when the pointer crosses chrome,
     /// and give a captured gesture first chance at presses and wheel turns.
     pub(super) fn reader_pointer_tracker(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -685,58 +614,28 @@ impl ReaderView {
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = pressed.update(cx, |reader, cx| {
-                            reader.classify_press(event, window, cx);
-                            // A second button ends a drag that began on the page
-                            // even over chrome. A synthesized touch tap is no
-                            // second button.
-                            if reader.input.captures_mouse_press()
-                                || (reader.input.drag_in_progress() && !reader.touch_press)
+                            // Physical second presses end a drag or join a
+                            // gesture even when chrome covers the page.
+                            reader.touch_press =
+                                event.button == MouseButton::Left && window.last_input_was_touch();
+                            if reader.touch_press {
+                                // A synthetic pair is dispatched in one go.
+                                // Clear the mark even if chrome takes its up.
+                                let reader = cx.entity().downgrade();
+                                window.defer(cx, move |_, cx| {
+                                    let _ = reader.update(cx, |reader, _| {
+                                        reader.touch_press = false;
+                                        reader.cancel_touch_input();
+                                    });
+                                });
+                            }
+                            if !reader.touch_press
+                                && (reader.input.captures_mouse_press()
+                                    || reader.input.drag_in_progress())
                             {
                                 reader.button_pressed(event, window, cx);
                             }
                         });
-                    }
-                });
-                // A touch's real start, which only this event carries. It is
-                // left unclaimed, so the touch stays a tap candidate.
-                let started = reader.clone();
-                window.on_mouse_event(move |event: &TouchDragEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Capture {
-                        let _ = started.update(cx, |reader, _| match event.phase {
-                            TouchPhase::Started => {
-                                // A fresh touch is no pre-deactivation touch, and
-                                // must hit the unoccluded page hitbox during
-                                // Bubble to become hold-eligible.
-                                reader.touch_stale = false;
-                                reader.touch_origin = Some(point(event.start_position));
-                                reader.touch_down_on_page = Some(false);
-                            }
-                            TouchPhase::Ended | TouchPhase::Cancelled => {
-                                reader.touch_down_on_page = None;
-                            }
-                            TouchPhase::Moved => {}
-                        });
-                    }
-                });
-                // The later phases of a touch hold that started on the page,
-                // wherever the finger goes: the window sees them even off the
-                // page, as the mouse tracker below does for a held button. The
-                // start itself is the page's own, in `touch_hold_target`.
-                let long_pressed = reader.clone();
-                window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture {
-                        if event.phase == TouchPhase::Started {
-                            let finish = long_pressed.clone();
-                            window.defer(cx, move |_, cx| {
-                                let _ = finish.update(cx, |reader, _| {
-                                    reader.touch_down_on_page = None;
-                                });
-                            });
-                        } else {
-                            let _ = long_pressed.update(cx, |reader, cx| {
-                                reader.touch_long_pressed(event, window, cx);
-                            });
-                        }
                     }
                 });
                 let scrolled = reader.clone();
@@ -821,6 +720,10 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.source == gpui_kit::ScrollSource::Touch {
+            // GPUI resolved an unclaimed contact to a pan, so it cannot tap.
+            self.cancel_touch_input();
+        }
         let scene = self.scene(window, cx);
         let setting = lt_platform::wheel_scroll_lines();
         let tilt_setting = lt_platform::wheel_scroll_chars();

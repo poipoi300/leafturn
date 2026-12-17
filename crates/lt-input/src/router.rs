@@ -160,6 +160,14 @@ enum KeyRoute {
     Unbound,
 }
 
+/// One claimed finger, waiting for a tap, hold, or directional stroke.
+#[derive(Clone, Debug)]
+struct TouchStroke {
+    origin: Point,
+    hold_position: Option<Point>,
+    gesture: Option<GestureBuilder>,
+}
+
 /// The keymap and the state of the devices that feed it.
 #[derive(Clone, Debug)]
 pub struct InputRouter {
@@ -167,6 +175,7 @@ pub struct InputRouter {
     keymap: Keymap,
     mouse: MouseRecognizer,
     mouse_gesture: Option<GestureBuilder>,
+    touch: Option<TouchStroke>,
     drags: DragKeymap,
     /// Where the latest press went down, which a drag starts from.
     pressed_at: Point,
@@ -204,6 +213,7 @@ impl InputRouter {
             keymap,
             mouse: MouseRecognizer::default(),
             mouse_gesture: None,
+            touch: None,
             drags,
             pressed_at: Point::default(),
             drag: None,
@@ -308,9 +318,8 @@ impl InputRouter {
             && ((chord.key == Key::Named(NamedKey::Escape) && self.drag_in_progress())
                 || (sequence::is_escape(&chord)
                     && self
-                        .mouse_gesture
-                        .as_ref()
-                        .is_some_and(|drawn| !drawn.is_empty())))
+                        .active_gesture()
+                        .is_some_and(|(drawn, _)| !drawn.is_empty())))
         {
             // The cancelling Escape ends a waiting key sequence too, and its
             // repeats stay spent until another chord is pressed.
@@ -447,6 +456,7 @@ impl InputRouter {
         click_count: usize,
     ) -> Outcome {
         self.pending = None;
+        self.cancel_touch();
         let stalled = self.stalled.take();
         if scene.context.in_text() {
             if stalled.is_some() {
@@ -497,7 +507,7 @@ impl InputRouter {
                 && !armed.buttons.contains(button)
             {
                 drawn.click();
-                return self.finish_mouse_gesture(scene, drawn);
+                return self.finish_gesture(scene, drawn);
             }
             return Outcome::Cancelled;
         }
@@ -557,12 +567,80 @@ impl InputRouter {
         }
         if let Some(drawn) = self.released_gesture(scene.context, button) {
             self.mouse.release_elsewhere(button);
-            return self.finish_mouse_gesture(scene, drawn);
+            return self.finish_gesture(scene, drawn);
         }
         match self.mouse.release(button, modifiers) {
             Some(trigger) => self.mouse_binding(scene, trigger, Source::Discrete),
             None => Outcome::Unbound,
         }
+    }
+
+    /// Starts tracking a contact claimed by the viewer, in logical pixels.
+    pub fn touch_started(&mut self, at: Point) {
+        self.touch = Some(TouchStroke {
+            origin: at,
+            hold_position: Some(at),
+            gesture: None,
+        });
+    }
+
+    /// Advances a claimed contact. The platform's tap slop is independent of
+    /// NeeView's directional gesture entry distance and stroke distance.
+    pub fn touch_moved(&mut self, at: Point, tap_slop: f64) {
+        let Some(touch) = self.touch.as_mut() else {
+            return;
+        };
+        if let Some(drawn) = &mut touch.gesture {
+            drawn.moved(at);
+            return;
+        }
+        let dx = at.x - touch.origin.x;
+        let dy = at.y - touch.origin.y;
+        touch.hold_position = touch
+            .hold_position
+            .and((dx.hypot(dy) <= tap_slop).then_some(at));
+        if dx.abs() > TOUCH_DRAG_DISTANCE || dy.abs() > TOUCH_DRAG_DISTANCE {
+            // As in NeeView, this move switches modes. The next move is the
+            // builder's first sample, measured from touchdown.
+            touch.gesture = Some(GestureBuilder::new(MINIMUM_GESTURE_DISTANCE, touch.origin));
+            touch.hold_position = None;
+        }
+    }
+
+    /// The last finger position while it is still eligible for a hold.
+    #[must_use]
+    pub fn touch_hold_position(&self) -> Option<Point> {
+        self.touch.as_ref()?.hold_position
+    }
+
+    /// Lifts a captured contact. Only a tap needs a page hitbox at release.
+    pub fn touch_finished(
+        &mut self,
+        scene: Scene,
+        modifiers: Modifiers,
+        at: Point,
+        area: Option<TapArea>,
+    ) -> Outcome {
+        let Some(touch) = self.touch.take() else {
+            return Outcome::Unbound;
+        };
+        if scene.context != Context::Viewer {
+            return Outcome::Unbound;
+        }
+        if let Some(drawn) = touch.gesture {
+            return self.finish_gesture(scene, drawn);
+        }
+        match area {
+            Some(area) if touch.hold_position.is_some() => {
+                self.touch_tap(scene, modifiers, Some(touch.origin), at, area)
+            }
+            _ => Outcome::Unbound,
+        }
+    }
+
+    /// Forgets a touch without submitting a tap or a gesture.
+    pub fn cancel_touch(&mut self) {
+        self.touch = None;
     }
 
     /// A finger that landed at `from`, if the platform said where, was lifted at
@@ -640,9 +718,7 @@ impl InputRouter {
         self.finish_drag(scene.context, button, at);
         self.mouse.release_elsewhere(button);
         self.released_gesture(scene.context, button)
-            .map_or(Outcome::Unbound, |drawn| {
-                self.finish_mouse_gesture(scene, drawn)
-            })
+            .map_or(Outcome::Unbound, |drawn| self.finish_gesture(scene, drawn))
     }
 
     fn released_gesture(&mut self, context: Context, button: Button) -> Option<GestureBuilder> {
@@ -657,7 +733,7 @@ impl InputRouter {
         self.mouse_gesture.take().filter(|drawn| !drawn.is_empty())
     }
 
-    fn finish_mouse_gesture(&mut self, scene: Scene, drawn: GestureBuilder) -> Outcome {
+    fn finish_gesture(&mut self, scene: Scene, drawn: GestureBuilder) -> Outcome {
         match drawn.gesture().map(|gesture| self.gesture(scene, gesture)) {
             Some(outcome) if outcome.consumed() => outcome,
             _ => Outcome::Cancelled,
@@ -887,6 +963,7 @@ impl InputRouter {
     pub fn reset(&mut self) {
         self.abandon_drag(DragCancel::Deactivated);
         self.mouse.reset();
+        self.cancel_touch();
         self.mouse_gesture = None;
         self.gesture_key = DragKey::NONE;
         self.pending = None;
@@ -901,11 +978,12 @@ impl InputRouter {
         self.stalled = None;
         self.abandon_drag(DragCancel::Command);
         self.mouse.cancel();
+        self.cancel_touch();
         self.mouse_gesture = None;
         self.gesture_key = DragKey::NONE;
     }
 
-    /// Abandons the mouse gesture or drag in progress when input is no longer
+    /// Abandons the gesture or drag in progress when input is no longer
     /// going to the normal viewer, such as when a text overlay or loupe mode
     /// takes over: the button's later release then runs nothing, even if the
     /// viewer has input again by then. Returns whether one was abandoned.
@@ -922,7 +1000,8 @@ impl InputRouter {
         if abandon {
             self.cancel_click();
         }
-        abandon || dragging
+        let touching = context != Context::Viewer && self.touch.take().is_some();
+        abandon || dragging || touching
     }
 
     /// The platform has taken the pointer, as when it starts to move the
@@ -933,6 +1012,7 @@ impl InputRouter {
         self.abandon_drag(DragCancel::Replaced);
         self.stalled = None;
         self.mouse.reset();
+        self.cancel_touch();
         self.mouse_gesture = None;
         self.gesture_key = DragKey::NONE;
     }
@@ -1046,7 +1126,14 @@ impl InputRouter {
         }
     }
 
-    /// What the mouse gesture in progress would do, if one is: the strokes
+    fn active_gesture(&self) -> Option<(&GestureBuilder, bool)> {
+        if let Some(mouse) = &self.mouse_gesture {
+            return Some((mouse, !self.gesture_key.buttons.contains(Button::Left)));
+        }
+        Some((self.touch.as_ref()?.gesture.as_ref()?, false))
+    }
+
+    /// What the gesture in progress would do, if one is: the strokes
     /// drawn, the command that ending now runs, and the strokes that can
     /// follow, with the reading order applied as it is when the gesture ends.
     /// Nothing changes, so replaying the same events gives the same states.
@@ -1055,13 +1142,13 @@ impl InputRouter {
         if scene.context != Context::Viewer {
             return None;
         }
-        let strokes = self.mouse_gesture.as_ref()?.strokes().to_vec();
+        let (drawn, allow_click) = self.active_gesture()?;
+        let strokes = drawn.strokes().to_vec();
         let command = |binding: Binding| self.resolve(binding, Source::Discrete, scene.book).id();
         let exact = Gesture::new(&strokes)
             .ok()
             .and_then(|gesture| self.keymap.gesture(&gesture).copied())
             .map(command);
-        let allow_click = !self.gesture_key.buttons.contains(Button::Left);
         let next = if strokes.len() < crate::gesture::MAX_STROKES {
             self.keymap
                 .gesture_steps_filtered(&strokes, allow_click)
@@ -1082,7 +1169,7 @@ impl InputRouter {
         })
     }
 
-    /// A recognised mouse gesture. Gestures are discrete, so reversal always
+    /// A recognised directional gesture. Gestures are discrete, so reversal always
     /// applies; a text field takes them as it takes the mouse.
     pub fn gesture(&mut self, scene: Scene, gesture: Gesture) -> Outcome {
         let binding = self.keymap.gesture(&gesture).copied();
@@ -1495,6 +1582,65 @@ mod tests {
             .with_sequence("Ctrl+K G F", CommandId::FirstPage)
             .with_sequence("Ctrl+K G L", CommandId::LastPage);
         router
+    }
+
+    #[test]
+    fn touch_replay_uses_two_thresholds_and_the_directional_bindings() {
+        let mut router = InputRouter::new(InputSettings::default(), &Overrides::default()).unwrap();
+        router.keymap = router
+            .keymap
+            .with_gesture("U", CommandId::FirstPage)
+            .with_gesture("UR", CommandId::LastPage)
+            .with_gesture("URC", CommandId::RotateRight);
+        let start = Point::default();
+        let up = Point { x: 0.0, y: -30.0 };
+        let right = Point { x: 30.0, ..up };
+        let modifiers = Modifiers::default();
+
+        router.touch_started(start);
+        router.touch_moved(Point { x: 16.0, y: -16.0 }, 8.0);
+        assert!(router.gesture_hud(scene(0)).is_none());
+        assert!(router.touch_hold_position().is_none());
+        router.touch_moved(up, 8.0);
+        assert!(router.gesture_hud(scene(1)).unwrap().strokes.is_empty());
+        assert_eq!(
+            router.touch_finished(scene(2), modifiers, up, None),
+            Outcome::Cancelled
+        );
+
+        router.touch_started(start);
+        router.touch_moved(Point { y: -17.0, ..start }, 8.0);
+        router.touch_moved(Point { y: -29.0, ..start }, 8.0);
+        assert!(router.gesture_hud(scene(3)).unwrap().strokes.is_empty());
+        router.touch_moved(up, 8.0);
+        let hud = router.gesture_hud(scene(4)).unwrap();
+        assert_eq!(hud.strokes, [crate::Stroke::Up]);
+        assert_eq!(hud.exact, Some(CommandId::FirstPage));
+        let continued = hud
+            .next
+            .iter()
+            .find(|step| step.stroke == crate::Stroke::Right)
+            .unwrap();
+        assert_eq!(continued.command, Some(CommandId::LastPage));
+        assert_eq!(
+            continued.longer, 0,
+            "URC is unreachable with a single finger"
+        );
+        router.touch_moved(right, 8.0);
+        assert_eq!(
+            router.gesture_hud(scene(5)).unwrap().exact,
+            Some(CommandId::LastPage)
+        );
+        let last = CommandId::LastPage.spec().invocation(None).unwrap();
+        assert_eq!(
+            router.touch_finished(scene(6), modifiers, right, None),
+            Outcome::once(last)
+        );
+        assert_eq!(
+            router.touch_finished(scene(7), modifiers, right, None),
+            Outcome::Unbound
+        );
+        assert!(router.gesture_hud(scene(7)).is_none());
     }
 
     #[test]
