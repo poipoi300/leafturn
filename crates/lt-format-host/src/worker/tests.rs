@@ -395,3 +395,19 @@ fn a_worker_inherits_only_stdio_and_its_channel() {
     let stderr = child.retire();
     assert_eq!(held, [0, 1, 2, WORKER_FD], "{stderr}");
 }
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn a_spawner_thread_that_fails_to_start_is_an_error_and_the_next_spawn_retries() {
+    let spawner = Spawner::new();
+    // No address space holds a 4 EiB stack, so the thread cannot start.
+    let failed = spawner.spawn(
+        Command::new("true"),
+        std::thread::Builder::new().stack_size(1 << 62),
+    );
+    assert!(failed.is_err());
+    let mut child = spawner
+        .spawn(Command::new("true"), std::thread::Builder::new())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
