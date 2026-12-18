@@ -6,9 +6,21 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use super::{ManagerError, PluginManager, check_install_support, clear_leftover, remove_package};
+use super::{
+    ManagerError, PluginManager, check_install_support, clear_leftover, install_supported,
+    remove_package,
+};
 use crate::plugins::index::{IndexEntry, PackageSource};
 use crate::plugins::stage::unpack;
+
+impl IndexEntry {
+    /// Whether [`PluginManager::install_indexed`] can install this entry
+    /// here: it is for this host's API, and of a kind this host installs.
+    #[must_use]
+    pub fn installs_here(&self) -> bool {
+        self.loads_here() && install_supported(self.kind)
+    }
+}
 
 impl PluginManager {
     /// The entry the session's index lists for `id`, if this host can load
@@ -163,5 +175,46 @@ impl Write for Capped {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plugins::index::tests::entry_json;
+    use crate::plugins::testing::{TestKey, index_json};
+    use crate::plugins::{Loader, PayloadHash, PluginKind, TrustStore, verify_index};
+
+    #[test]
+    fn an_entry_installs_here_only_for_this_api_and_a_kind_this_host_installs() {
+        let key = TestKey::new(41);
+        let mut trust = TrustStore::default();
+        trust.add_index_key("Test", &key.public(), 1).unwrap();
+        let wasm = entry_json("org.example.wasm", PayloadHash::of(b"wasm"));
+        let future = wasm
+            .replace("org.example.wasm", "org.example.future")
+            .replace(r#""api": "1.0""#, r#""api": "9.0""#);
+        let native = wasm
+            .replace("org.example.wasm", "org.example.native")
+            .replace(r#""kind": "wasm""#, r#""kind": "native""#)
+            .replace(
+                r#""media": ["still"]"#,
+                r#""media": ["still"], "capabilities": ["fd"]"#,
+            );
+        let json = index_json(1, &[wasm, future, native]);
+        let index =
+            verify_index(json.as_bytes(), &key.sign(json.as_bytes()), &trust, None).unwrap();
+        let installs: Vec<_> = index
+            .entries
+            .iter()
+            .map(|entry| (entry.kind, entry.installs_here()))
+            .collect();
+        assert_eq!(
+            installs,
+            [
+                (PluginKind::Wasm, true),
+                (PluginKind::Wasm, false),
+                (PluginKind::Native, Loader::supports_native_plugins()),
+            ]
+        );
     }
 }
