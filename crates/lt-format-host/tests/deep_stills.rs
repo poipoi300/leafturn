@@ -1,0 +1,328 @@
+//! Stills deeper than 8 bits keep `Rgba16` through the book decode path.
+
+use std::sync::{Arc, atomic::AtomicBool};
+
+use lt_format_api::{
+    AccessClass, AlphaMode, ByteSource, ColorInfo, DecodeModes, DecodeRequest, DecodeTarget,
+    Description, FormatProvider, FrameShape, FrameSink, Limit, MediaClass, PixelFormat,
+    ProbeResult, ProviderError, ProviderInfo, SampledRegionLimits, Session,
+};
+use lt_format_host::book::{
+    Book, BookError, DecodeBudget, DecodeQuality, DecodedPage, PREVIEW_FRAME_BYTES, frame_limit,
+};
+use lt_format_host::registry::{Executor, Registration, Registry};
+
+/// The 16-bit sample a stub writes for channel `c` of pixel (x, y), so that
+/// every value carries bits below the top byte.
+fn level(x: u32, y: u32, c: u32) -> u16 {
+    u16::try_from((x * 7 + y * 13 + c * 1031) % 65_536).unwrap() | 1
+}
+
+fn row(xs: impl Iterator<Item = u32>, y: u32) -> Vec<u8> {
+    xs.flat_map(|x| (0..4).flat_map(move |c| level(x, y, c).to_le_bytes()))
+        .collect()
+}
+
+/// A provider whose single still describes and writes `Rgba16`.
+#[derive(Clone, Copy)]
+struct Deep {
+    width: u32,
+    height: u32,
+    modes: DecodeModes,
+    sampled: bool,
+}
+
+impl Deep {
+    const fn photo(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            modes: DecodeModes {
+                full: true,
+                scaled: false,
+                region: true,
+            },
+            sampled: false,
+        }
+    }
+}
+
+struct DeepProvider {
+    info: ProviderInfo,
+    still: Deep,
+}
+
+impl FormatProvider for DeepProvider {
+    fn info(&self) -> &ProviderInfo {
+        &self.info
+    }
+
+    fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+        Ok(ProbeResult {
+            score: 100,
+            media: MediaClass::Still,
+            access: AccessClass::Random,
+        })
+    }
+
+    fn open(&mut self, _: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+        Ok(Box::new(self.still))
+    }
+}
+
+impl Session for Deep {
+    fn describe(&mut self) -> Result<Description, ProviderError> {
+        Ok(Description {
+            width: self.width,
+            height: self.height,
+            format: PixelFormat::Rgba16,
+            alpha: AlphaMode::Straight,
+            frames: Vec::new(),
+            plays: lt_format_api::PlayCount::ONCE,
+            page_count: 0,
+            orientation: 0,
+            icc_profile: None,
+            color: ColorInfo {
+                bit_depth: 16,
+                ..ColorInfo::default()
+            },
+            modes: self.modes,
+            vector: false,
+            peak_working_set: 1 << 20,
+        })
+    }
+
+    fn sampled_region_limits(&self) -> Option<SampledRegionLimits> {
+        self.sampled.then_some(SampledRegionLimits {
+            workspace: 1 << 20,
+            chunks: None,
+        })
+    }
+
+    fn decode_samples(
+        &mut self,
+        xs: &[u32],
+        ys: &[u32],
+        sink: &mut dyn FrameSink,
+    ) -> Result<(), ProviderError> {
+        sink.reserve(FrameShape {
+            width: u32::try_from(xs.len()).unwrap(),
+            height: u32::try_from(ys.len()).unwrap(),
+            format: PixelFormat::Rgba16,
+            alpha: AlphaMode::Straight,
+        })?;
+        for (index, &y) in ys.iter().enumerate() {
+            sink.write_rows(u32::try_from(index).unwrap(), &row(xs.iter().copied(), y))?;
+        }
+        sink.commit()
+    }
+
+    fn decode(
+        &mut self,
+        request: &DecodeRequest,
+        sink: &mut dyn FrameSink,
+    ) -> Result<(), ProviderError> {
+        let (width, height) = match request.target {
+            DecodeTarget::Full => (self.width, self.height),
+            DecodeTarget::Scaled(edge) => {
+                let long = self.width.max(self.height);
+                (self.width * edge / long, self.height * edge / long)
+            }
+            DecodeTarget::Region(_) => return Err(ProviderError::Unsupported),
+        };
+        sink.reserve(FrameShape {
+            width,
+            height,
+            format: PixelFormat::Rgba16,
+            alpha: AlphaMode::Straight,
+        })?;
+        // Every row repeats row 0, so a 12 Mpx frame costs one row to make.
+        let line = row(0..width, 0);
+        for y in 0..height {
+            sink.write_rows(y, &line)?;
+        }
+        sink.commit()
+    }
+}
+
+fn registry(still: Deep) -> Registry {
+    let mut stills = Registry::default();
+    stills
+        .register(Registration {
+            provider: Box::new(DeepProvider {
+                info: ProviderInfo {
+                    id: "leafturn.deep".into(),
+                    version: "1".into(),
+                    media: vec![MediaClass::Still],
+                    extensions: vec!["deep".into()],
+                },
+                still,
+            }),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+    stills
+}
+
+/// A one-page book of `still`, the registry that decodes it, and the file
+/// the book reads.
+struct Fixture {
+    book: Book,
+    stills: Registry,
+    _file: tempfile::NamedTempFile,
+}
+
+impl Fixture {
+    fn new(still: Deep) -> Self {
+        let file = tempfile::Builder::new().suffix(".deep").tempfile().unwrap();
+        std::fs::write(file.path(), b"deep").unwrap();
+        let book = Book::open(file.path(), &mut Registry::default(), registry(still)).unwrap();
+        Self {
+            book,
+            stills: registry(still),
+            _file: file,
+        }
+    }
+
+    fn page(&self) -> lt_format_host::book::PageDecode {
+        self.book
+            .page_decode(self.book.order().request(0).unwrap())
+            .unwrap()
+    }
+
+    fn decode(
+        &mut self,
+        quality: DecodeQuality,
+        budget: DecodeBudget,
+    ) -> Result<DecodedPage, BookError> {
+        self.page().decode(
+            &mut self.stills,
+            quality,
+            budget,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+}
+
+fn assert_samples(frame: &lt_format_api::Frame, xs: &[u32], ys: &[u32]) {
+    assert_eq!(frame.shape.format, PixelFormat::Rgba16);
+    let expected: Vec<u8> = ys
+        .iter()
+        .flat_map(|&y| row(xs.iter().copied(), y))
+        .collect();
+    assert!(frame.pixels == expected, "samples differ from the source");
+}
+
+#[test]
+fn the_frame_limit_counts_pixels_and_keeps_64_mib_for_shallow_formats() {
+    assert_eq!(frame_limit(PixelFormat::Rgba8), 64 << 20);
+    assert_eq!(frame_limit(PixelFormat::Bgra8), 64 << 20);
+    assert_eq!(frame_limit(PixelFormat::Cmyk8), 64 << 20);
+    assert_eq!(frame_limit(PixelFormat::Gray8), 64 << 20);
+    assert_eq!(frame_limit(PixelFormat::Rgba16), 128 << 20);
+    assert_eq!(DecodeBudget::default().frame, 128 << 20);
+}
+
+#[test]
+fn a_12_megapixel_rgba16_photo_decodes_at_full_depth() {
+    let mut fixture = Fixture::new(Deep::photo(4032, 3024));
+    let detail = fixture
+        .decode(DecodeQuality::Detail, DecodeBudget::default())
+        .unwrap();
+    assert_eq!(detail.native_size, (4032, 3024));
+    assert_eq!(detail.native_frame_bytes, 4032 * 3024 * 8);
+    assert_eq!(detail.frame.pixels.len(), 4032 * 3024 * 8);
+    let line = row(0..4032, 0);
+    let stride = line.len();
+    assert!(detail.frame.pixels[..stride] == line[..], "first row");
+    assert!(detail.frame.pixels[stride * 3023..] == line[..], "last row");
+
+    // A frame budget below the native frame still refuses it.
+    assert!(matches!(
+        fixture.decode(
+            DecodeQuality::Detail,
+            DecodeBudget {
+                frame: 4032 * 3024 * 8 - 1,
+                ..DecodeBudget::default()
+            },
+        ),
+        Err(BookError::Provider(ProviderError::LimitExceeded(
+            Limit::OutputBytes
+        )))
+    ));
+}
+
+#[test]
+fn the_preview_of_an_unscaled_rgba16_photo_samples_at_full_depth() {
+    let mut fixture = Fixture::new(Deep::photo(4032, 3024));
+    let budget = DecodeBudget {
+        frame: PREVIEW_FRAME_BYTES,
+        ..DecodeBudget::default()
+    };
+    let preview = fixture.decode(DecodeQuality::Preview, budget).unwrap();
+    assert_eq!(
+        (preview.frame.shape.width, preview.frame.shape.height),
+        (1024, 768)
+    );
+    assert_eq!(preview.frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(preview.frame.pixels.len(), 1024 * 768 * 8);
+    assert!(preview.regions.is_none());
+}
+
+#[test]
+fn rgba16_stills_past_16_mebipixels_are_refused() {
+    let mut fixture = Fixture::new(Deep::photo(4097, 4096));
+    assert!(matches!(
+        fixture.decode(DecodeQuality::Detail, DecodeBudget::default()),
+        Err(BookError::Provider(ProviderError::LimitExceeded(
+            Limit::OutputBytes
+        )))
+    ));
+}
+
+#[test]
+fn sampled_regions_of_an_rgba16_still_keep_their_depth() {
+    let mut fixture = Fixture::new(Deep {
+        width: 8192,
+        height: 8192,
+        modes: DecodeModes {
+            full: false,
+            scaled: true,
+            region: true,
+        },
+        sampled: true,
+    });
+    let preview = fixture
+        .decode(DecodeQuality::Preview, DecodeBudget::default())
+        .unwrap();
+    assert_eq!(preview.frame.shape.format, PixelFormat::Rgba16);
+    let regions = preview
+        .regions
+        .expect("an Rgba16 still offers sampled regions");
+    assert_eq!(regions.format(), PixelFormat::Rgba16);
+    let page = fixture.page();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (xs, ys) = ([0, 5, 8191], [2, 8190]);
+    let mut samples = |frame| {
+        page.decode_samples(
+            &mut fixture.stills,
+            &regions,
+            &xs,
+            &ys,
+            DecodeBudget {
+                frame,
+                ..DecodeBudget::default()
+            },
+            &cancelled,
+        )
+    };
+    let frame = samples(3 * 2 * 8).unwrap();
+    assert_samples(&frame, &xs, &ys);
+    assert!(matches!(
+        samples(3 * 2 * 8 - 1),
+        Err(BookError::Provider(ProviderError::LimitExceeded(
+            Limit::OutputBytes
+        )))
+    ));
+}
