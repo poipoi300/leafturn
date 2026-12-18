@@ -61,24 +61,30 @@ pub(in super::super) const O_NOFOLLOW: c_int = 0o100_000;
 pub(in super::super) const O_NOFOLLOW: c_int = 0o400_000;
 
 /// `ELOOP`, what an open with `O_NOFOLLOW` returns for a symlink.
-#[cfg(any(
-    target_arch = "mips",
-    target_arch = "mips64",
-    target_arch = "mips32r6",
-    target_arch = "mips64r6"
+#[cfg(all(
+    test,
+    any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6"
+    )
 ))]
-pub(in super::super) const ELOOP: c_int = 90;
-#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
-pub(in super::super) const ELOOP: c_int = 62;
-#[cfg(not(any(
-    target_arch = "mips",
-    target_arch = "mips64",
-    target_arch = "mips32r6",
-    target_arch = "mips64r6",
-    target_arch = "sparc",
-    target_arch = "sparc64"
-)))]
-pub(in super::super) const ELOOP: c_int = 40;
+const ELOOP: c_int = 90;
+#[cfg(all(test, any(target_arch = "sparc", target_arch = "sparc64")))]
+const ELOOP: c_int = 62;
+#[cfg(all(
+    test,
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+const ELOOP: c_int = 40;
 
 /// `O_NONBLOCK`.
 #[cfg(any(

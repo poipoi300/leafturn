@@ -253,6 +253,18 @@ pub enum InstanceError {
         #[source]
         source: io::Error,
     },
+    /// A symbolic link stands where the guard goes. The launch refuses to
+    /// follow it, so a link planted in a shared profile directory cannot make
+    /// it create or lock a file elsewhere.
+    #[error(
+        "Could not take the instance guard: {} is a symbolic link, which Leafturn does not \
+         follow. Remove the link (not the file it points to) and retry",
+        path.display()
+    )]
+    GuardLink {
+        /// The link.
+        path: PathBuf,
+    },
     /// The launch lacks permission to open the guard file.
     #[error(
         "cannot open the instance guard at {path}: {source}. Check the profile's permissions. \
@@ -290,9 +302,9 @@ pub enum ProfileLockError {
         #[source]
         source: io::Error,
     },
-    /// A symbolic link stands where the lock file goes. Linux refuses to
-    /// follow it, so a link planted in a shared profile directory cannot
-    /// make a launch create or lock a file elsewhere.
+    /// A symbolic link stands where the lock file goes. The launch refuses
+    /// to follow it, so a link planted in a shared profile directory cannot
+    /// make it create or lock a file elsewhere.
     #[error(
         "Could not take the profile lock: {} is a symbolic link, which Leafturn does not \
          follow. Remove the link (not the file it points to) and retry",
@@ -362,7 +374,7 @@ impl ProfileLock {
             Err(OpenError::Io(source) | OpenError::Lock(source)) => {
                 Err(ProfileLockError::Open { path, source })
             }
-            Err(OpenError::Link(_)) => Err(ProfileLockError::Link { path }),
+            Err(OpenError::Link) => Err(ProfileLockError::Link { path }),
             Err(OpenError::Foreign) => Err(ProfileLockError::Foreign { path }),
         }
     }
@@ -754,9 +766,8 @@ fn guard(directory: &Path, user: User) -> Result<File, InstanceError> {
         OpenError::Io(source) if source.kind() == io::ErrorKind::PermissionDenied => {
             InstanceError::GuardAccess { path, source }
         }
-        OpenError::Io(source) | OpenError::Link(source) => {
-            io_error("cannot open the instance guard")(source)
-        }
+        OpenError::Io(source) => io_error("cannot open the instance guard")(source),
+        OpenError::Link => InstanceError::GuardLink { path },
         OpenError::Lock(source) => io_error("cannot take the instance guard")(source),
         OpenError::Foreign => InstanceError::GuardAccess {
             path,
@@ -1462,13 +1473,14 @@ mod tests {
     /// A link planted where the profile lock goes, in a profile directory
     /// others can write to, must not make a launch create or lock a file
     /// where it points.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_symlink_where_the_profile_lock_goes_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let elsewhere = directory.path().join("elsewhere");
         let lock = directory.path().join(PROFILE_LOCK_NAME);
-        std::os::unix::fs::symlink(&elsewhere, &lock).unwrap();
+        if !lock_file::plant_symlink(&elsewhere, &lock) {
+            return;
+        }
         let says_how_to_recover = |message: String| {
             assert!(message.contains(&lock.display().to_string()), "{message}");
             assert!(message.contains("symbolic link"), "{message}");
@@ -1493,6 +1505,44 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+        assert!(!directory.path().join(LOCK_NAME).exists());
+    }
+
+    /// The same for the guard. A launch that cannot take it still runs
+    /// alone, so the refusal must say what stands in the way and how to
+    /// clear it.
+    #[test]
+    fn a_symlink_where_the_guard_goes_is_refused_with_how_to_recover() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        let guard_path = directory.path().join(GUARD_NAME);
+        if !lock_file::plant_symlink(&elsewhere, &guard_path) {
+            return;
+        }
+        let says_how_to_recover = |message: String| {
+            assert!(
+                message.contains(&guard_path.display().to_string()),
+                "{message}"
+            );
+            assert!(message.contains("symbolic link"), "{message}");
+            assert!(message.contains("Remove the link"), "{message}");
+        };
+        says_how_to_recover(
+            claim_here(directory.path(), &handoff(&[]))
+                .unwrap_err()
+                .to_string(),
+        );
+        let refused = claim_alone_here(directory.path()).unwrap_err();
+        assert!(
+            matches!(refused, InstanceError::GuardLink { .. }),
+            "{refused:?}"
+        );
+        says_how_to_recover(refused.to_string());
+        assert!(!elsewhere.exists());
+        assert!(fs::symlink_metadata(&guard_path).unwrap().is_symlink());
+        // Nothing was decided: the profile was not taken, nor anything
+        // published.
+        assert!(!directory.path().join(PROFILE_LOCK_NAME).exists());
         assert!(!directory.path().join(LOCK_NAME).exists());
     }
 
