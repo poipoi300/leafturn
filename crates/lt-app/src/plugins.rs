@@ -17,7 +17,7 @@ use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command, value_parser};
 use lt_format_api::{FormatProvider as _, MediaClass, ProviderInfo};
 use lt_format_host::plugins::{
     Activation, Grant, Loader, ManagerConfig, PluginKind, PluginManager, PluginStatus, Roots,
-    RunningPlugins, Store, TrustStore, WorkerProbeError, printable, system_root,
+    RunningPlugins, Store, TrustStore, WorkerBound, WorkerProbeError, printable, system_root,
 };
 use lt_format_host::registry::Registry;
 use lt_format_host::wasm::WasmRuntime;
@@ -155,12 +155,16 @@ enum WasmStart {
 /// worker fails to start does not run.
 fn wasm_loader(
     helper: Result<PathBuf, String>,
-    probe: impl FnOnce(&Path) -> Result<(), WorkerProbeError>,
+    probe: impl FnOnce(&Path) -> Result<WorkerBound, WorkerProbeError>,
     runtime: impl FnOnce() -> Result<Arc<WasmRuntime>, String>,
 ) -> Result<WasmStart, String> {
     let reason = match helper {
         Ok(helper) => match probe(&helper) {
-            Ok(()) => return Ok(WasmStart::Now(Loader::new().with_wasm_worker(helper))),
+            Ok(bound) => {
+                return Ok(WasmStart::Now(
+                    Loader::new().with_wasm_worker(helper, bound),
+                ));
+            }
             Err(WorkerProbeError::NoAnswer(reason)) => {
                 return Ok(WasmStart::Held { helper, reason });
             }
@@ -199,9 +203,9 @@ const ASK_AGAIN_WITHIN: Duration = Duration::from_secs(15);
 /// reason when none answered.
 fn ask_again(
     helper: &Path,
-    mut probe: impl FnMut(&Path, Duration) -> Result<(), WorkerProbeError>,
+    mut probe: impl FnMut(&Path, Duration) -> Result<WorkerBound, WorkerProbeError>,
     mut pause: impl FnMut(Duration),
-) -> Result<(), WorkerProbeError> {
+) -> Result<WorkerBound, WorkerProbeError> {
     let mut unanswered = WorkerProbeError::NoAnswer(String::new());
     for delay in ASK_AGAIN_AFTER {
         pause(delay);
@@ -375,7 +379,7 @@ impl AppPlugins {
     fn start_with(
         self,
         loader: impl FnOnce(bool) -> Result<WasmStart, String>,
-        reprobe: impl FnOnce(&Path) -> Result<(), WorkerProbeError> + Send + 'static,
+        reprobe: impl FnOnce(&Path) -> Result<WorkerBound, WorkerProbeError> + Send + 'static,
     ) -> Self {
         let Some(found) = &self.0.found else {
             return self;
@@ -442,7 +446,7 @@ impl AppPlugins {
             .spawn(move || {
                 let held = &settle.plugins.0;
                 let answer = match reprobe(&helper) {
-                    Ok(()) => started_in_worker(&manager, held, helper),
+                    Ok(bound) => started_in_worker(&manager, held, helper, bound),
                     Err(error) => off_for_session(held, &error),
                 };
                 settle.publish(answer);
@@ -515,11 +519,17 @@ fn banner_text(notice: Option<&str>, running: Option<String>) -> Option<String> 
 }
 
 /// The plugins once the confined worker `helper` answered that it can run
-/// Wasm plugins, replacing the `held` set a reader ran while it held them:
-/// those plugins and the Wasm plugins `manager` starts in the worker.
-fn started_in_worker(manager: &PluginManager, held: &Plugins, helper: PathBuf) -> AppPlugins {
+/// Wasm plugins held by `bound`, replacing the `held` set a reader ran
+/// while it held them: those plugins and the Wasm plugins `manager` starts
+/// in the worker.
+fn started_in_worker(
+    manager: &PluginManager,
+    held: &Plugins,
+    helper: PathBuf,
+    bound: WorkerBound,
+) -> AppPlugins {
     eprintln!("The confined worker answered; Wasm plugins start in it");
-    let loader = Loader::new().with_wasm_worker(helper);
+    let loader = Loader::new().with_wasm_worker(helper, bound);
     let (wasm, failures) = manager.start_active(&loader, |kind, grant| {
         kind == PluginKind::Wasm && serves_stills(grant)
     });

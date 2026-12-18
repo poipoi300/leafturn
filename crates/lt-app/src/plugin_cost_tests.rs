@@ -32,7 +32,7 @@ use lt_format_api::{
     AccessClass, ByteSource, FormatProvider, MAX_PROBE_HEAD, MediaClass, ProbeResult,
     ProviderError, ProviderInfo, Session,
 };
-use lt_format_host::plugins::{Isolation, Loader};
+use lt_format_host::plugins::{Isolation, Loader, WorkerBound};
 use lt_format_host::registry::{Executor, Registration, SharedProvider};
 use lt_format_host::still::StillPolicy;
 use lt_sched::still::Limits;
@@ -158,10 +158,11 @@ fn probe_rounds(name: &str, plugin: &StillProviders, head: &[u8], rounds: usize)
     added(without, with);
 }
 
-/// The confined Wasm worker this build made, when the system can run it:
-/// `lt-wasm-worker` in the nearest directory above the test binary that
-/// holds one, as the target directory does once the workspace is built.
-pub(crate) fn confined_worker() -> Option<PathBuf> {
+/// The confined Wasm worker this build made, when the system can run it,
+/// and what holds it: `lt-wasm-worker` in the nearest directory above the
+/// test binary that holds one, as the target directory does once the
+/// workspace is built.
+pub(crate) fn confined_worker() -> Option<(PathBuf, WorkerBound)> {
     let test = std::env::current_exe().ok()?;
     let Some(helper) = test
         .ancestors()
@@ -172,7 +173,7 @@ pub(crate) fn confined_worker() -> Option<PathBuf> {
         return None;
     };
     match Loader::probe_wasm_worker(&helper) {
-        Ok(()) => Some(helper),
+        Ok(bound) => Some((helper, bound)),
         Err(reason) => {
             println!("No confined Wasm worker to measure — {reason}");
             None
@@ -318,7 +319,7 @@ fn measure(pages: u8, rounds: usize, probe_rounds_each: usize) {
         &head,
         probe_rounds_each,
     );
-    if let Some(helper) = confined_worker() {
+    if let Some((helper, _)) = confined_worker() {
         let confined = StillProviders {
             svg: false,
             plugins: home.started_beside(&helper.with_file_name("lt-app")),

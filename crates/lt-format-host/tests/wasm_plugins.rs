@@ -3,10 +3,13 @@
 //! killing that worker leaves the reader working.
 //! Done when (#383): the worker holds no descriptor the reader left open
 //! without close-on-exec.
+//! Done when (#385): without a user manager the same holds for a worker
+//! started directly under an address-space limit.
 //!
-//! The worker needs a systemd user manager that grants a memory-capped
-//! scope. Without one the test says why and passes, unless
-//! `LT_REQUIRE_WASM_SCOPE` is set, which makes that a failure.
+//! The scoped worker needs a systemd user manager that grants a
+//! memory-capped scope. Without one that test says why and passes, unless
+//! `LT_REQUIRE_WASM_SCOPE` is set, which makes that a failure. The worker
+//! under an address-space limit needs no user manager, and always runs.
 
 #![cfg(all(
     target_os = "linux",
@@ -26,7 +29,7 @@ use conformance::{STARTER_DIR, STARTER_GUEST, fixtures};
 use lt_format_api::{DecodeRequest, DecodeTarget, FrameBuf, OutputContract};
 use lt_format_host::plugins::{
     Isolation, LICENSE_FILE, Loader, MANIFEST_FILE, ManagerConfig, PluginManager, Roots, Store,
-    TrustLevel,
+    TrustLevel, WorkerBound,
 };
 use lt_format_host::registry::{Executor, Registration, Registry};
 use lt_format_host::source::MemorySource;
@@ -40,8 +43,12 @@ const STARTER_ID: &str = "org.example.netpbm";
 /// Whether the user manager grants the helper its capped scope here.
 fn scoped() -> bool {
     match Loader::probe_wasm_worker(Path::new(HELPER)) {
-        Ok(()) => true,
-        Err(reason) => {
+        Ok(WorkerBound::Scope) => true,
+        found => {
+            let reason = match found {
+                Ok(bound) => format!("the helper runs under {bound:?} instead"),
+                Err(reason) => reason.to_string(),
+            };
             assert!(
                 std::env::var_os("LT_REQUIRE_WASM_SCOPE").is_none(),
                 "LT_REQUIRE_WASM_SCOPE is set, but the confined Wasm worker cannot run: {reason}"
@@ -98,7 +105,8 @@ fn decode(registry: &mut Registry, name: &str, bytes: &[u8]) -> Result<(String, 
 }
 
 /// The helper processes this test started: `systemd-run --scope` becomes
-/// the helper, so each is a direct child named after the helper. A confined
+/// the helper, or the helper starts directly, so each is a direct child
+/// named after the helper. A confined
 /// worker is not dumpable, so its `/proc/<pid>/exe` cannot be read.
 fn workers() -> Vec<u32> {
     let parent = std::process::id().to_string();
@@ -171,16 +179,85 @@ fn cgroup_value(pid: u32, file: &str) -> String {
         .to_owned()
 }
 
+/// `/proc/<pid>/limits`' soft and hard address-space limits.
+fn address_space(pid: u32) -> (String, String) {
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let values: Vec<_> = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max address space"))
+        .unwrap()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let [soft, hard, unit] = &values[..] else {
+        panic!("{values:?}");
+    };
+    assert_eq!(unit, "bytes");
+    (soft.clone(), hard.clone())
+}
+
+/// The worker cap the SDK starter gets with the default grant, held by `bound`.
+fn starter_cap(bound: WorkerBound) -> u64 {
+    MemoryLimits::for_plugin(
+        bound,
+        std::num::NonZeroUsize::new(256 << 20).unwrap(),
+        STARTER_GUEST.len() as u64,
+    )
+    .worker
+    .get()
+}
+
 #[test]
 fn an_enabled_unsigned_wasm_plugin_decodes_in_a_confined_worker_that_may_die() {
     if !scoped() {
         return;
     }
+    decodes_in_a_worker_that_may_die(WorkerBound::Scope, |worker| {
+        let cap = starter_cap(WorkerBound::Scope);
+        let max: u64 = cgroup_value(worker, "memory.max").parse().unwrap();
+        assert!(
+            max <= cap && cap - max < 64 << 10,
+            "memory.max {max} is the {cap}-byte cap in whole pages"
+        );
+        assert_eq!(cgroup_value(worker, "memory.swap.max"), "0");
+        assert_ne!(cgroup(worker), cgroup(std::process::id()));
+    });
+}
+
+/// #385 done when: without a user manager, the plugin decodes in a separate,
+/// confined process under an address-space limit, and killing it leaves the
+/// reader working.
+#[test]
+fn an_enabled_unsigned_wasm_plugin_decodes_in_an_address_space_limited_worker_that_may_die() {
+    decodes_in_a_worker_that_may_die(WorkerBound::AddressSpace, |worker| {
+        let cap = starter_cap(WorkerBound::AddressSpace).to_string();
+        assert_eq!(address_space(worker), (cap.clone(), cap));
+        // It shares this process's cgroup, so it goes first when that runs
+        // short of memory.
+        assert_eq!(
+            fs::read_to_string(format!("/proc/{worker}/oom_score_adj"))
+                .unwrap()
+                .trim(),
+            "1000"
+        );
+    });
+}
+
+/// Enables the SDK starter, runs it in the confined worker held by `bound`
+/// beside a built-in provider, checks the worker with `held` and its
+/// confinement, then kills it: the built-in still decodes, and the plugin
+/// comes back in a new worker.
+fn decodes_in_a_worker_that_may_die(bound: WorkerBound, held: impl Fn(u32)) {
+    // Tests sharing a process would see each other's workers.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _alone = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Made after the probe, so only the worker's own launch could carry it.
     let (sentinel, leaked) = leaked_pipe();
     let dir = tempfile::tempdir().unwrap();
     let manager = enabled_starter(dir.path());
-    let loader = Loader::new().with_wasm_worker(HELPER.into());
+    let loader = Loader::new().with_wasm_worker(HELPER.into(), bound);
     let (running, failures) = manager.start_active(&loader, |_, _| true);
     assert!(failures.is_empty(), "{failures:?}");
     let [started] = running.plugins() else {
@@ -212,23 +289,11 @@ fn an_enabled_unsigned_wasm_plugin_decodes_in_a_confined_worker_that_may_die() {
         (STARTER_ID.to_owned(), fixtures::ppm_rgba(6, 4))
     );
 
-    // It ran in its own process, in its own capped scope, under seccomp.
+    // It ran in its own process, held as asked, under seccomp.
     let [worker] = workers()[..] else {
         panic!("one helper runs: {:?}", workers());
     };
-    let cap = MemoryLimits::for_plugin(
-        std::num::NonZeroUsize::new(256 << 20).unwrap(),
-        STARTER_GUEST.len() as u64,
-    )
-    .worker
-    .get();
-    let max: u64 = cgroup_value(worker, "memory.max").parse().unwrap();
-    assert!(
-        max <= cap && cap - max < 64 << 10,
-        "memory.max {max} is the {cap}-byte cap in whole pages"
-    );
-    assert_eq!(cgroup_value(worker, "memory.swap.max"), "0");
-    assert_ne!(cgroup(worker), cgroup(std::process::id()));
+    held(worker);
     assert_eq!(status_field(worker, "Seccomp:"), "2");
     assert_eq!(status_field(worker, "NoNewPrivs:"), "1");
 
@@ -269,5 +334,6 @@ fn an_enabled_unsigned_wasm_plugin_decodes_in_a_confined_worker_that_may_die() {
         panic!("one helper runs: {:?}", workers());
     };
     assert_ne!(replacement, worker);
+    held(replacement);
     assert_eq!(status_field(replacement, "Seccomp:"), "2");
 }

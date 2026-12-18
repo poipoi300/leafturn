@@ -263,16 +263,28 @@ impl FormatProvider for Granted {
     }
 }
 
+/// What holds the confined Wasm worker's memory, as its probe found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerBound {
+    /// A transient systemd user scope whose cgroup caps the worker's
+    /// memory, with swap off.
+    Scope,
+    /// An address-space limit (`RLIMIT_AS`) on the worker, started as the
+    /// application's own child: where no user manager grants a scope, as in
+    /// the Flatpak.
+    AddressSpace,
+}
+
 /// Why the confined Wasm worker cannot run Wasm plugins, as its probe found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkerProbeError {
-    /// The system answered that it cannot: the helper is missing, the user
-    /// manager refused a capped scope, or the helper could not confine
-    /// itself there.
+    /// The system answered that it cannot: the helper is missing, or it
+    /// could not confine itself either in a capped scope or under an
+    /// address-space limit.
     Unavailable(String),
-    /// Nothing answered: the probe ran out of time, was killed, or it or
-    /// the helper ran short of processes, descriptors or memory. The same
-    /// system may answer when asked again.
+    /// Neither way passed, and one got no answer: its probe ran out of
+    /// time, was killed, or it or the helper ran short of processes,
+    /// descriptors or memory. The same system may answer when asked again.
     NoAnswer(String),
 }
 
@@ -299,7 +311,7 @@ impl std::error::Error for WorkerProbeError {}
 pub struct Loader {
     #[cfg(feature = "wasm")]
     wasm: Option<Arc<WasmRuntime>>,
-    wasm_worker: Option<PathBuf>,
+    wasm_worker: Option<(PathBuf, WorkerBound)>,
     deadlines: CallDeadlines,
 }
 
@@ -329,30 +341,32 @@ impl Loader {
     }
 
     /// Starts every Wasm plugin in the confined worker `helper`, the
-    /// `lt-wasm-worker` program, instead of any Wasm runtime this loader
-    /// has. A plugin whose worker does not start fails; it never falls back
-    /// to running in process. Check the system with
-    /// [`Self::probe_wasm_worker`] first.
+    /// `lt-wasm-worker` program, with its memory held by `bound`, instead of
+    /// any Wasm runtime this loader has. A plugin whose worker does not
+    /// start fails; it never falls back to running in process. Check the
+    /// system with [`Self::probe_wasm_worker`] first, which finds `bound`.
     #[must_use]
-    pub fn with_wasm_worker(mut self, helper: PathBuf) -> Self {
-        self.wasm_worker = Some(helper);
+    pub fn with_wasm_worker(mut self, helper: PathBuf, bound: WorkerBound) -> Self {
+        self.wasm_worker = Some((helper, bound));
         self
     }
 
     /// Whether this system can run Wasm plugins in the confined worker
-    /// `helper`: this build has one, `helper` is a file, and on Linux a
-    /// systemd user manager grants it a memory-capped scope in which it
-    /// confines itself, in the few seconds a reader's start can wait.
+    /// `helper`, and what holds its memory: this build has one, `helper` is
+    /// a file, and on Linux it confines itself either in a memory-capped
+    /// scope a systemd user manager grants or, failing that, under an
+    /// address-space limit as the application's own child, in the few
+    /// seconds a reader's start can wait.
     ///
     /// # Errors
     ///
     /// Why it cannot, in one line, and whether the system answered.
-    pub fn probe_wasm_worker(helper: &Path) -> Result<(), WorkerProbeError> {
+    pub fn probe_wasm_worker(helper: &Path) -> Result<WorkerBound, WorkerProbeError> {
         Self::probe_wasm_worker_within(helper, WASM_PROBE_TIMEOUT)
     }
 
     /// [`Self::probe_wasm_worker`], giving the user manager and the helper
-    /// `timeout` to answer.
+    /// `timeout` to answer each way of bounding it.
     ///
     /// # Errors
     ///
@@ -360,7 +374,7 @@ impl Loader {
     pub fn probe_wasm_worker_within(
         helper: &Path,
         timeout: std::time::Duration,
-    ) -> Result<(), WorkerProbeError> {
+    ) -> Result<WorkerBound, WorkerProbeError> {
         probe_confined_wasm(helper, timeout)
     }
 
@@ -444,7 +458,9 @@ impl Loader {
         grant: &Grant,
     ) -> Result<Box<dyn FormatProvider>, PluginError> {
         match &self.wasm_worker {
-            Some(helper) => start_confined_wasm(helper, store.read(hash)?, grant, self.deadlines),
+            Some((helper, bound)) => {
+                start_confined_wasm(helper, *bound, store.read(hash)?, grant, self.deadlines)
+            }
             None => self.start_in_process_wasm(store, hash, grant),
         }
     }
@@ -534,7 +550,7 @@ impl Loader {
 fn probe_confined_wasm(
     helper: &Path,
     timeout: std::time::Duration,
-) -> Result<(), WorkerProbeError> {
+) -> Result<WorkerBound, WorkerProbeError> {
     if !helper.is_file() {
         return Err(WorkerProbeError::Unavailable(format!(
             "{} is not installed",
@@ -551,7 +567,7 @@ fn probe_confined_wasm(
     target_endian = "little",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-fn probe_confined_wasm(_: &Path, _: std::time::Duration) -> Result<(), WorkerProbeError> {
+fn probe_confined_wasm(_: &Path, _: std::time::Duration) -> Result<WorkerBound, WorkerProbeError> {
     Err(WorkerProbeError::Unavailable(
         "this build has no confined Wasm worker".into(),
     ))
@@ -562,8 +578,8 @@ fn probe_confined_wasm(_: &Path, _: std::time::Duration) -> Result<(), WorkerPro
 const WASM_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Starts the component `bytes` in the confined worker `helper` within
-/// `grant`: its memory is each instance's cap, and the worker's scope is
-/// capped at what that grant and component need.
+/// `grant`: its memory is each instance's cap, and `bound` holds the
+/// worker to what that grant and component need.
 #[cfg(all(
     target_os = "linux",
     feature = "wasm",
@@ -573,6 +589,7 @@ const WASM_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5
 ))]
 fn start_confined_wasm(
     helper: &Path,
+    bound: WorkerBound,
     bytes: Vec<u8>,
     grant: &Grant,
     deadlines: CallDeadlines,
@@ -582,9 +599,11 @@ fn start_confined_wasm(
         .ok()
         .and_then(std::num::NonZeroUsize::new)
         .ok_or_else(|| PluginError::Wasm("the memory grant exceeds this platform".into()))?;
-    let memory = MemoryLimits::for_plugin(guest, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    let memory =
+        MemoryLimits::for_plugin(bound, guest, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     let worker = start(
         helper,
+        bound,
         crate::source::MemorySource(bytes.into()),
         memory,
         deadlines,
@@ -602,6 +621,7 @@ fn start_confined_wasm(
 )))]
 fn start_confined_wasm(
     _: &Path,
+    _: WorkerBound,
     _: Vec<u8>,
     _: &Grant,
     _: CallDeadlines,
@@ -899,25 +919,32 @@ mod tests {
     fn a_wasm_worker_loader_never_falls_back_to_running_in_process() {
         let dir = tempfile::tempdir().unwrap();
         let (store, hash) = stored(dir.path());
-        let loader = Loader::new().with_wasm_worker(dir.path().join("lt-wasm-worker"));
-        #[cfg(feature = "wasm")]
-        let loader = loader.with_wasm(WasmRuntime::new(None).unwrap());
-        assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::Worker);
-        assert!(format!("{loader:?}").contains("lt-wasm-worker"));
-        let error = loader
-            .start(PluginKind::Wasm, &store, hash, &stills())
-            .err()
-            .unwrap();
-        if Loader::supports_wasm_worker() {
-            // The missing helper fails the start; the runtime it also has
-            // never compiles the component.
-            let PluginError::Worker(message) = &error else {
-                panic!("{error}");
-            };
-            assert!(message.starts_with("spawn failed: "), "{message}");
-        } else {
-            assert_eq!(error, PluginError::NoExecutor(PluginKind::Wasm));
+        for bound in [WorkerBound::Scope, WorkerBound::AddressSpace] {
+            let loader = Loader::new().with_wasm_worker(dir.path().join("lt-wasm-worker"), bound);
+            #[cfg(feature = "wasm")]
+            let loader = loader.with_wasm(WasmRuntime::new(None).unwrap());
+            assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::Worker);
+            assert!(format!("{loader:?}").contains("lt-wasm-worker"));
+            let error = loader
+                .start(PluginKind::Wasm, &store, hash, &stills())
+                .err()
+                .unwrap();
+            if Loader::supports_wasm_worker() {
+                // The missing helper fails the start; the runtime it also has
+                // never compiles the component.
+                let PluginError::Worker(message) = &error else {
+                    panic!("{error}");
+                };
+                assert!(
+                    message.starts_with("spawn failed: "),
+                    "{bound:?}: {message}"
+                );
+            } else {
+                assert_eq!(error, PluginError::NoExecutor(PluginKind::Wasm));
+            }
         }
+        let loader =
+            Loader::new().with_wasm_worker(dir.path().join("lt-wasm-worker"), WorkerBound::Scope);
         // The approved copy is still read and re-hashed first.
         let missing = PayloadHash::of(b"missing");
         assert_eq!(

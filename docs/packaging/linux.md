@@ -144,14 +144,16 @@ SVG rendering requires a kernel that permits the worker's Landlock and
 seccomp setup.
 
 Wasm plugins run in `lt-wasm-worker` beside `lt-app`, a separate process
-in a memory-capped systemd user scope under Landlock and seccomp, when the
-user's systemd manager grants that scope. Elsewhere they run inside the
-reader, which says so in its plugin banner and on standard error. The
-Flatpak ships the helper but always runs Wasm plugins inside the reader:
-the sandbox cannot reach the user manager, and `linux-check` refuses
+under Landlock and seccomp. Its memory is capped by a systemd user scope
+when the user's systemd manager grants one, and otherwise by an
+address-space limit the reader sets as it starts the helper as its own
+child. The Flatpak always takes the second way: the sandbox cannot reach the
+user manager, and `linux-check` refuses
 `--talk-name=org.freedesktop.systemd1`, which would let the app start any
-host command. The release smoke runs the installed helper and checks that
-it refuses a malformed launch.
+host command. Only where the helper cannot confine itself either way, as on
+a kernel without Landlock, do Wasm plugins run inside the reader, which
+says so in its plugin banner and on standard error. The release smoke runs
+the installed helper and checks that it refuses a malformed launch.
 
 ### Signing identity
 

@@ -46,8 +46,9 @@ path = "bin/lt-svg-worker"
 from = "build:lt-svg-worker"
 mode = 0o755
 
-# The confined Wasm worker for plugins. It needs a systemd user manager, so
-# the Flatpak, which cannot reach one, runs Wasm plugins inside the reader.
+# The confined Wasm worker for plugins. Where no systemd user manager grants
+# it a capped scope, as in the Flatpak, the reader starts it directly under
+# an address-space limit.
 [[tarball.files]]
 path = "bin/lt-wasm-worker"
 from = "build:lt-wasm-worker"

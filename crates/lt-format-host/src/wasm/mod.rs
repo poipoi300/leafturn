@@ -239,18 +239,20 @@ impl WasmRuntime {
     ///
     /// [`LoadError::Compile`] when the engine cannot be configured.
     pub fn new(cache_dir: Option<PathBuf>) -> Result<Arc<Self>, LoadError> {
-        Self::configured(cache_dir, true)
+        Self::configured(cache_dir, true, |_| {})
     }
 
     fn configured(
         cache_dir: Option<PathBuf>,
         memory_init_cow: bool,
+        tune: impl FnOnce(&mut Config),
     ) -> Result<Arc<Self>, LoadError> {
         let mut config = Config::new();
         config.epoch_interruption(true);
         config.wasm_component_model(true);
         config.cranelift_opt_level(OptLevel::Speed);
         config.memory_init_cow(memory_init_cow);
+        tune(&mut config);
         let engine = Engine::new(&config).map_err(|error| LoadError::Compile(error.to_string()))?;
         let ticker = Arc::new(Ticker::default());
         let thread = {

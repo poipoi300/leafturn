@@ -9,12 +9,13 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use lt_format_host::CallDeadlines;
-use lt_format_host::plugins::Loader;
+use lt_format_host::plugins::{Loader, WorkerBound};
 use lt_format_host::source::MemorySource;
 use lt_format_host::wasm::worker::{MemoryLimits, probe, start};
 use lt_format_host::worker::StartError;
@@ -102,18 +103,41 @@ fn the_helper_refuses_to_run_outside_a_scope_with_its_memory_cap() {
     );
 }
 
-#[test]
-fn a_component_the_helper_cannot_load_never_becomes_a_provider() {
-    let scoped = user_scope_available();
-    let error = match start(
+/// Starts the helper on a payload that is no component, held by `bound`:
+/// in a scope with [`MEMORY`], or under the address space such a payload
+/// gets.
+fn start_unloadable(bound: WorkerBound) -> StartError {
+    let payload = b"not a component";
+    let memory = match bound {
+        WorkerBound::Scope => MEMORY,
+        WorkerBound::AddressSpace => {
+            MemoryLimits::for_plugin(bound, MEMORY.guest, payload.len() as u64)
+        }
+    };
+    match start(
         Path::new(HELPER),
-        MemorySource(b"not a component".to_vec().into()),
-        MEMORY,
+        bound,
+        MemorySource(payload.to_vec().into()),
+        memory,
         CallDeadlines::default(),
     ) {
         Ok(_) => panic!("an unloadable component started"),
         Err(error) => error,
+    }
+}
+
+#[test]
+fn a_component_the_helper_cannot_load_never_becomes_a_provider() {
+    // Under an address-space limit, with or without a user manager, the
+    // helper confined itself and only then failed to compile the payload.
+    let error = start_unloadable(WorkerBound::AddressSpace);
+    let StartError::Hello(_, stderr) = &error else {
+        panic!("{error}");
     };
+    assert!(stderr.contains("Wasm worker: compile failed"), "{error:?}");
+
+    let scoped = user_scope_available();
+    let error = start_unloadable(WorkerBound::Scope);
     if scoped {
         // The helper ran in its capped scope, confined itself and only then
         // failed to compile the payload.
@@ -132,6 +156,29 @@ fn a_component_the_helper_cannot_load_never_becomes_a_provider() {
     }
 }
 
+/// The largest bundled guest compiles and answers its hello under the
+/// address space its grant gives it, so the base holds a real component's
+/// compiler and runtime.
+#[test]
+fn the_epub_guest_starts_under_the_address_space_its_grant_gives_it() {
+    use lt_format_api::FormatProvider as _;
+
+    let memory = MemoryLimits::for_plugin(
+        WorkerBound::AddressSpace,
+        std::num::NonZeroUsize::new(256 << 20).unwrap(),
+        conformance::EPUB_GUEST.len() as u64,
+    );
+    let worker = start(
+        Path::new(HELPER),
+        WorkerBound::AddressSpace,
+        MemorySource(conformance::EPUB_GUEST.into()),
+        memory,
+        CallDeadlines::default(),
+    )
+    .unwrap();
+    assert_eq!(worker.info().id, "org.leafturn.epub");
+}
+
 #[test]
 fn the_probe_refuses_to_pass_outside_a_scope_with_its_memory_cap() {
     let output = helper(&["--probe", &MEMORY.worker.to_string()]);
@@ -142,13 +189,111 @@ fn the_probe_refuses_to_pass_outside_a_scope_with_its_memory_cap() {
     );
 }
 
+/// Runs the helper with `args` and its address space limited to `limit`
+/// bytes, soft and hard.
+fn helper_within(limit: u64, args: &[&str]) -> Output {
+    let mut command = Command::new(HELPER);
+    command.args(args).stdin(Stdio::null());
+    // SAFETY: the hook makes one async-signal-safe syscall.
+    unsafe {
+        command.pre_exec(move || {
+            let limit = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &raw const limit) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.output().unwrap()
+}
+
 #[test]
-fn the_probe_passes_only_where_the_user_manager_grants_a_capped_scope() {
+fn the_helper_refuses_to_run_without_the_address_space_limit_it_was_given() {
+    let worker = MEMORY.worker.to_string();
+    let guest = MEMORY.guest.to_string();
+    let refusal = "Wasm worker: worker address-space limit does not match the launch\n";
+    for args in [
+        vec!["--address-space", "--probe", &worker],
+        vec!["--address-space", &guest, &worker, "1", "1", "1", "1", "1"],
+    ] {
+        // No limit at all, or one other than the launch's.
+        for output in [
+            helper(&args),
+            helper_within(MEMORY.worker.get() + 4096, &args),
+        ] {
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stderr), refusal, "{args:?}");
+        }
+    }
+    // With exactly its limit, the probe confines itself and passes.
+    let output = helper_within(
+        MEMORY.worker.get(),
+        &["--address-space", "--probe", &worker],
+    );
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// #385: where no user manager answers, as in the Flatpak, the probe finds
+/// that the helper confines itself under an address-space limit instead.
+/// The user manager is put out of this test's reach by running it again in
+/// a process whose bus addresses lead nowhere.
+#[test]
+fn without_a_user_manager_the_probe_finds_an_address_space_limit() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "probe_without_a_user_manager",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+        .env("XDG_RUNTIME_DIR", "/nonexistent")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{output:?}"
+    );
+}
+
+#[test]
+#[ignore = "run by without_a_user_manager_the_probe_finds_an_address_space_limit"]
+fn probe_without_a_user_manager() {
+    if std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some("/nonexistent".as_ref()) {
+        eprintln!("not run: the user manager is within reach");
+        return;
+    }
+    let probed = Loader::probe_wasm_worker(Path::new(HELPER));
+    assert_eq!(probed, Ok(WorkerBound::AddressSpace));
+}
+
+#[test]
+fn the_probe_prefers_a_scope_where_the_user_manager_grants_a_capped_scope() {
     let scoped = user_scope_available();
-    let probed = probe(Path::new(HELPER), Duration::from_secs(5));
-    assert_eq!(Loader::probe_wasm_worker(Path::new(HELPER)), probed);
+    // Long enough that a loaded runner's user manager still answers.
+    let probed = probe(Path::new(HELPER), Duration::from_secs(30));
+    assert_eq!(
+        Loader::probe_wasm_worker_within(Path::new(HELPER), Duration::from_secs(30)),
+        probed
+    );
     match &probed {
-        Ok(()) => assert!(scoped, "the probe passed without a capped scope"),
+        Ok(WorkerBound::Scope) => assert!(scoped, "the probe passed without a capped scope"),
+        Ok(WorkerBound::AddressSpace) => {
+            assert!(
+                !scoped,
+                "the user manager grants a capped scope, but the probe passed only without one"
+            );
+            assert!(
+                std::env::var_os("LT_REQUIRE_WASM_SCOPE").is_none(),
+                "LT_REQUIRE_WASM_SCOPE is set, but the helper runs without a scope"
+            );
+            eprintln!("the confined Wasm worker runs here under an address-space limit");
+        }
         Err(reason) => {
             assert!(
                 std::env::var_os("LT_REQUIRE_WASM_SCOPE").is_none(),
@@ -161,7 +306,7 @@ fn the_probe_passes_only_where_the_user_manager_grants_a_capped_scope() {
                 !scoped
                     || reason
                         .to_string()
-                        .starts_with("Wasm worker: confinement is incomplete")
+                        .starts_with("no capped scope: Wasm worker: confinement is incomplete")
                     || !reason.is_definite(),
                 "{reason}"
             );

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use conformance::{STARTER_DIR, STARTER_GUEST, fixtures};
 use lt_format_host::plugins::{
-    Isolation, LICENSE_FILE, MANIFEST_FILE, PayloadHash, RootKind, WorkerProbeError,
+    Isolation, LICENSE_FILE, MANIFEST_FILE, PayloadHash, RootKind, WorkerBound, WorkerProbeError,
 };
 use lt_format_host::still::StillPolicy;
 use lt_platform::profile::Os;
@@ -135,14 +135,20 @@ pub(crate) fn isolation(plugins: &AppPlugins) -> Vec<Isolation> {
 }
 
 /// An `ask_again` for a start whose probe answered at once.
-fn never_asked(_: &Path) -> Result<(), WorkerProbeError> {
+fn never_asked(_: &Path) -> Result<WorkerBound, WorkerProbeError> {
     unreachable!("the probe answered, so nothing asks again")
 }
 
 /// The plugins started from `home` when the probe gets no answer, with
 /// `helper` as the confined worker. The background probe answers with what
 /// is sent on the returned channel.
-fn held(home: &Home, helper: &Path) -> (AppPlugins, mpsc::Sender<Result<(), WorkerProbeError>>) {
+fn held(
+    home: &Home,
+    helper: &Path,
+) -> (
+    AppPlugins,
+    mpsc::Sender<Result<WorkerBound, WorkerProbeError>>,
+) {
     let (answer, answered) = mpsc::channel();
     let helper = helper.to_owned();
     let plugins = AppPlugins::discover(Some(&home.paths()), &[]).start_with(
@@ -677,7 +683,7 @@ fn wasm_plugins_run_in_the_confined_worker_when_the_system_can_run_it() {
         Ok(helper.clone()),
         |path| {
             probed = Some(path.to_owned());
-            Ok(())
+            Ok(WorkerBound::AddressSpace)
         },
         || panic!("the reader makes no Wasm engine of its own"),
     ));
@@ -689,12 +695,15 @@ fn wasm_plugins_run_in_the_confined_worker_when_the_system_can_run_it() {
 #[test]
 fn without_a_usable_worker_wasm_plugins_run_inside_leafturn() {
     let runtime = || WasmRuntime::new(None).map_err(|error| error.to_string());
-    // The user manager refuses a scope, as in the Flatpak.
+    // Neither a scope nor an address-space limit holds a confined helper,
+    // as on a kernel without Landlock.
     let loader = now(wasm_loader(
-        Ok(PathBuf::from("/app/bin/lt-wasm-worker")),
+        Ok(PathBuf::from("/usr/lib/leafturn/lt-wasm-worker")),
         |_| {
             Err(WorkerProbeError::Unavailable(
-                "Failed to connect to user scope bus".into(),
+                "no capped scope: Failed to connect to user scope bus; no address-space limit: \
+                 Wasm worker: confinement is incomplete"
+                    .into(),
             ))
         },
         runtime,
@@ -711,7 +720,7 @@ fn without_a_usable_worker_wasm_plugins_run_inside_leafturn() {
     assert_eq!(
         wasm_loader(
             Err("no program path".into()),
-            |_| Ok(()),
+            |_| Ok(WorkerBound::Scope),
             || Err("no engine".into())
         )
         .err(),
@@ -754,9 +763,9 @@ fn wasm_plugins_held_for_the_worker_start_in_it_once_it_answers() {
     home.drop_starter(STARTER_GUEST, "");
     home.enable();
     let worker = crate::plugin_cost_tests::confined_worker();
-    let helper = worker
+    let (helper, bound) = worker
         .clone()
-        .unwrap_or_else(|| home.profile().join("lt-wasm-worker"));
+        .unwrap_or_else(|| (home.profile().join("lt-wasm-worker"), WorkerBound::Scope));
     let (plugins, answer) = held(&home, &helper);
     // Nothing runs while the worker has not answered, and the banner says
     // why the plugin is off.
@@ -770,7 +779,7 @@ fn wasm_plugins_held_for_the_worker_start_in_it_once_it_answers() {
     assert_eq!(plugins.current().fingerprint(), "");
     let before = plugins.current();
 
-    answer.send(Ok(())).unwrap();
+    answer.send(Ok(bound)).unwrap();
     wait_until_settled(&plugins);
     let late = plugins.current();
     // What was taken before keeps its plugins: a page decoded under one
@@ -827,7 +836,7 @@ fn wasm_plugins_stay_off_for_the_session_when_the_worker_never_answers() {
 fn the_worker_is_asked_again_until_it_answers_or_the_tries_run_out() {
     let helper = Path::new("/usr/lib/leafturn/lt-wasm-worker");
     let no_answer = || WorkerProbeError::NoAnswer("did not finish within 15s".into());
-    let ask = |answers: Vec<Result<(), WorkerProbeError>>| {
+    let ask = |answers: Vec<Result<WorkerBound, WorkerProbeError>>| {
         let mut answers = answers.into_iter();
         let mut pauses = Vec::new();
         let mut waits = Vec::new();
@@ -844,8 +853,12 @@ fn the_worker_is_asked_again_until_it_answers_or_the_tries_run_out() {
         assert_eq!(waits.len(), pauses.len());
         (answer, pauses)
     };
-    let (answer, pauses) = ask(vec![Err(no_answer()), Err(no_answer()), Ok(())]);
-    assert_eq!(answer, Ok(()));
+    let (answer, pauses) = ask(vec![
+        Err(no_answer()),
+        Err(no_answer()),
+        Ok(WorkerBound::AddressSpace),
+    ]);
+    assert_eq!(answer, Ok(WorkerBound::AddressSpace));
     assert_eq!(pauses, ASK_AGAIN_AFTER[..3]);
     let refused = WorkerProbeError::Unavailable("Failed to connect to bus".into());
     let (answer, pauses) = ask(vec![Err(no_answer()), Err(refused.clone())]);

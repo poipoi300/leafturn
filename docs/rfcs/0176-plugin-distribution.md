@@ -218,29 +218,44 @@ plugin at its unsigned level and says so. A signature by a trusted key that
 does not verify or is legacy (not prehashed), an unreadable signature file,
 or a trusted signature over a manifest without `sha256` blocks the plugin.
 Where the system allows it, Wasm components, user-wasm or signed, run in
-the confined Linux Wasm worker (RFC 174): a separate process in a transient
-systemd user scope, under Landlock and seccomp. Each instance's linear
-memory is still capped at the grant, and the scope's `memory.max` is the
-grant plus the 256 MiB output arena, four times the component's size and
-256 MiB for the helper, Wasmtime and the compiler, with swap off. The
-reader decides at each start, from the system alone, whether the worker
-runs plugins: `lt-wasm-worker` must sit beside the reader, and a probe must
-get a capped scope from the user manager in which the helper confines
-itself. A plugin whose worker then fails to start does not run; it never
-falls back to the reader's process. Where the worker cannot run (the
-Flatpak, which must not reach the systemd user manager, a system without
-one, macOS and Windows), Wasm components run in the reader's process within
-their memory grant, as before; Spike D measured every runaway case survived
-there. The reader then says why on standard error, and the banner says
-which unsigned plugins run inside Leafturn.
+the confined Linux Wasm worker (RFC 174): a separate process under
+Landlock and seccomp. Each instance's linear memory is still capped at the
+grant. Where the systemd user manager grants one, the worker runs in a
+transient scope whose `memory.max` is the grant plus the 256 MiB output
+arena, four times the component's size and 256 MiB for the helper,
+Wasmtime and the compiler, with swap off. Elsewhere, as in the Flatpak,
+which must not reach the user manager, the reader starts the helper as its
+own child under an address-space limit (`RLIMIT_AS`, soft and hard) of the
+grant, the arena, four times the component's size and 512 MiB for the
+helper's code, stacks and allocator, the guard regions around linear memory,
+Wasmtime and the compiler; there each linear memory reserves only its grant,
+and the component compiles on one thread. Such a worker shares the reader's cgroup, so it
+is the kernel's first choice when memory runs out (`oom_score_adj` 1000),
+and, like an installed native worker, its kernel memory (thread stacks
+in the kernel, page tables) is not counted against the limit (#423). The reader
+decides at each start, from the system alone, whether and how the worker
+runs plugins: `lt-wasm-worker` must sit beside the reader, and a probe asks
+at once for a capped scope from the user manager and for the helper under
+the smallest address-space limit any plugin gets; the helper must confine
+itself in either, and the scope wins when both pass. A plugin whose worker
+then fails to start does not run; it never falls back to the reader's
+process. Where the worker cannot run either way (a kernel without Landlock
+or seccomp, a missing helper, macOS and Windows), Wasm components run in the
+reader's process within their memory grant, as before; Spike D measured
+every runaway case survived there. The reader then says why on standard
+error, and the banner says which unsigned plugins run inside Leafturn.
 
-Only a definite answer lets Wasm components run in the reader's process:
-the helper is missing, or `systemd-run` or the helper exits with a
-failure. A probe that runs out of time, is killed by a signal, cannot start
-`systemd-run` for want of processes, descriptors or memory, or whose
-helper runs short of them while it checks its scope (it then exits 75)
-got no answer, and a loaded machine or a user manager too slow to answer must
-not decide confinement. Wasm plugins then stay off, with the reason on
+Only definite answers both ways let Wasm components run in the reader's
+process: the helper is missing, or `systemd-run` or the helper in its scope
+exits with a failure and so does the helper under the address-space limit.
+A probe that runs out of time, is killed by a signal, cannot start
+`systemd-run` or the helper for want of processes, descriptors or memory,
+or whose helper runs short of them while it checks its bound (it then
+exits 75) got no answer, and a loaded machine or a user manager too slow
+to answer must not decide confinement. A user manager that does not answer
+while the helper confines itself under the address-space limit leaves the
+worker there for the session. When neither way passes and one got no
+answer, Wasm plugins stay off, with the reason on
 standard error and the banner saying so, while the reader asks four more
 times in the background, for up to about three minutes. If the worker
 answers, they start in it for books opened from then on, and every open
@@ -595,8 +610,7 @@ classes and changes without a restart are #333.
 - The plugin manager window in the reader, applying "Open with" pins, plugins
   for other media classes and stopping a revoked plugin without a restart
   (#333).
-- Native workers on macOS and Windows (#175), and a confined Wasm worker
-  where no systemd user manager runs, such as the Flatpak.
+- Native workers on macOS and Windows (#175).
 - The official index's URL and key, and who holds the key (#368).
 - An index that stops changing: a source may keep serving the newest index
   it holds that is no older than the floor (#369).

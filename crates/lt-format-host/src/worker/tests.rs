@@ -225,6 +225,23 @@ fn workers_that_never_say_hello_fail_to_start_with_their_stderr() {
     }
 }
 
+/// A worker that hangs up before its hello and then says why on stderr, as
+/// a helper whose payload fails to load does, is given the time to say it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worker_that_hangs_up_before_its_hello_has_its_reason_kept() {
+    let mut spec = WorkerSpec::new("/bin/sh".into());
+    spec.memory_bytes = None;
+    spec.args = vec![
+        "-c".into(),
+        format!("exec {WORKER_FD}>&-; sleep 0.1; echo 'compile failed' >&2").into(),
+    ];
+    match WorkerProvider::start(spec) {
+        Err(StartError::Hello(WireError::Closed, stderr)) => assert_eq!(stderr, "compile failed\n"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A supervisor with no worker, as it is while a replacement starts.
 fn idle_supervisor() -> Arc<Mutex<Supervisor>> {
     Arc::new_cyclic(|owner| {

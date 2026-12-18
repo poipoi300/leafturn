@@ -16,6 +16,7 @@ use lt_fault::Mode;
 use lt_format_api::{DecodeRequest, DecodeTarget, FormatProvider, ProviderError};
 use lt_format_host::CallDeadlines;
 use lt_format_host::conformance::decode;
+use lt_format_host::plugins::WorkerBound;
 use lt_format_host::source::MemorySource;
 use lt_format_host::wasm::worker::{MemoryLimits, start};
 use lt_png::PngProvider;
@@ -66,7 +67,14 @@ fn capped_confined_workers_decode_and_survive_replacement() {
         worker: (192_u64 << 20).try_into().unwrap(),
     };
     let deadlines = CallDeadlines::default();
-    let mut png = start(&helper(), MemorySource(PNG_GUEST.into()), memory, deadlines).unwrap();
+    let mut png = start(
+        &helper(),
+        WorkerBound::Scope,
+        MemorySource(PNG_GUEST.into()),
+        memory,
+        deadlines,
+    )
+    .unwrap();
     let confinement = png.stats().confinement;
     assert!(confinement.seccomp && confinement.no_new_privs && confinement.landlock_abi >= 1);
     let input = MemorySource(fixtures::png(128, 128).into());
@@ -84,6 +92,7 @@ fn capped_confined_workers_decode_and_survive_replacement() {
 
     let mut fault = start(
         &helper(),
+        WorkerBound::Scope,
         MemorySource(FAULT_GUEST.into()),
         memory,
         deadlines,

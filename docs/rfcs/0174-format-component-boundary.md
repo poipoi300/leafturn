@@ -65,31 +65,41 @@ read runs on the caller's thread and depends on the source returning.
 
 ## Linux Wasm worker
 
-The launcher starts the trusted `lt-wasm-worker` helper in a
-transient systemd user scope with a finite cgroup v2 `memory.max` and zero
-`memory.swap.max`. Before running `systemd-run`, the launch marks every
-descriptor above the protocol connection close-on-exec, so the helper holds
-only stdio and that connection, never a descriptor the reader left open. The
-helper checks both caps and installs Landlock and seccomp while
-single-threaded. It then reads raw component bytes from the sealed
-attachment, starts Wasmtime, and compiles with the configured guest memory
-limit. The cgroup cap covers the compiler and the rest of the worker
-process. The worker also limits a component member to the smaller of the
-arena size and the caller's ceiling. The supervisor requires the helper's
-confinement report and checks the kernel's seccomp, no-new-privileges and
-cgroup state before publishing the worker. A failed check fails the launch.
+The launcher starts the trusted `lt-wasm-worker` helper with its memory
+held one of two ways (`WorkerBound`). In a scope, it runs the helper through
+`systemd-run` in a transient systemd user scope with a finite cgroup v2
+`memory.max` and zero `memory.swap.max`. Under an address-space limit, it
+starts the helper as its own child with `RLIMIT_AS` soft and hard at the
+cap and `oom_score_adj` at 1000, and passes `--address-space` first. Before
+either exec, the launch marks every descriptor above the protocol
+connection close-on-exec, so the helper holds only stdio and that
+connection, never a descriptor the reader left open. The helper checks its
+caps and installs Landlock and seccomp while single-threaded. It then reads
+raw component bytes from the sealed attachment, starts Wasmtime, and
+compiles with the configured guest memory limit; under an address-space
+limit, each linear memory reserves exactly its grant, never moves, and the
+component compiles on the helper's own thread. The worker cap covers the
+compiler and the rest of the worker process. The worker also limits a
+component member to the smaller of the arena size and the caller's
+ceiling. The supervisor requires the helper's confinement report and
+checks the kernel's seccomp, no-new-privileges and cgroup or address-space
+state before publishing the worker. A failed check fails the launch.
 
 The plugin loader starts every Wasm plugin through this launcher when
 the application gives it the helper (`Loader::with_wasm_worker`). The
 reader does so when it finds `lt-wasm-worker` beside itself and
-`Loader::probe_wasm_worker` succeeds: the helper, started with `--probe
-<cap>` in the same kind of scope, checks that cap, confines itself and
-exits. When the system answers that it cannot, Wasm plugins run in the
-reader's process and its banner says so; when the probe gets no answer
-in time, they wait for the worker instead (RFC 176). The Linux tarball
-and the Flatpak ship the helper; the Flatpak's probe fails, since its
-manifest may not reach the systemd user manager. `lt:stream` remains a
-separate contract for long-running media.
+`Loader::probe_wasm_worker` finds a bound: the helper, started with
+`--probe <cap>` both in the same kind of scope and under the smallest
+address-space limit a plugin gets, checks that cap, confines itself and
+exits. A scope is preferred when its probe passes in time; one that gets
+no answer while the address-space probe passes yields to the address-space
+limit for the session. When the system answers that it cannot run
+the helper either way, Wasm plugins run in the reader's process and its
+banner says so; when neither probe passes and one gets no answer in time,
+they wait for the worker instead (RFC 176). The Linux tarball and the
+Flatpak ship the helper. The Flatpak's manifest may not reach the systemd
+user manager, so there the helper runs under an address-space limit.
+`lt:stream` remains a separate contract for long-running media.
 
 ## Conformance
 
@@ -101,9 +111,12 @@ can reopen. PNG, the native PDFium worker and the GIF, APNG and WebP
 tests preserve their still, paged and animated conformance paths.
 The Linux scope test runs the same helper entry point, checks confinement
 and the kernel cap, compares PNG pixels and exercises replacement after
-the worker's memory cutoff. The plugin test enables the SDK starter as a
-user would, decodes through the worker, checks its scope's cap and swap,
-its seccomp and no-new-privileges state, kills it and decodes again. The
-probe test checks that the probe passes exactly where the user manager
-grants a capped scope. Without a user manager both report why and pass,
-unless `LT_REQUIRE_WASM_SCOPE` is set.
+the worker's memory cutoff. The plugin tests enable the SDK starter as a
+user would, decode through the worker, check its scope's cap and swap or
+its address-space limit and OOM score, its seccomp and no-new-privileges
+state, kill it and decode again. The EPUB guest starts under the address
+space its grant gives it. The probe tests check that the probe prefers a
+scope exactly where the user manager grants one, and finds the
+address-space limit when the user manager is out of reach. Without a user
+manager the scope tests report why and pass, unless `LT_REQUIRE_WASM_SCOPE`
+is set; the address-space tests always run.
