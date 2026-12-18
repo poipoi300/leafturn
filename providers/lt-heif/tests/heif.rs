@@ -107,10 +107,15 @@ fn the_confined_worker_reports_ten_bit_depth_and_icc_after_rotation() {
     check_precision(&mut worker);
 }
 
+/// A 10-bit sample widened to the 16 bits of `Rgba16`.
+const fn widen(level: u16) -> u16 {
+    (level << 6) | (level >> 4)
+}
+
 /// The fixture is a 64x32 image stored rotated by `irot`, with an EXIF
-/// orientation of 6 that a reader must not apply on top. Its 10-bit samples
-/// decode to 8 bits, as every built-in provider's deeper sources do, while
-/// the description keeps the native depth and the exact ICC profile.
+/// orientation of 6 that a reader must not apply on top. Its lossless 10-bit
+/// samples decode to `Rgba16`, exactly, while the description keeps the
+/// native depth and the exact ICC profile.
 fn check_precision(provider: &mut dyn FormatProvider) {
     let bytes = include_bytes!("fixtures/precision-rotated-10bit.heic");
     let source = || Box::new(MemorySource(Arc::from(bytes.as_slice())));
@@ -122,28 +127,34 @@ fn check_precision(provider: &mut dyn FormatProvider) {
         description.icc_profile.as_deref(),
         Some(include_bytes!("fixtures/precision-srgb.icc").as_slice())
     );
-    assert_eq!(description.format, PixelFormat::Rgba8);
+    assert_eq!(description.format, PixelFormat::Rgba16);
     assert_eq!(description.alpha, AlphaMode::Straight);
 
     let frame = decode(provider, source(), FULL, u64::MAX).unwrap();
-    let pixel = |x: usize, y: usize| -> [u8; 4] {
-        let offset = (y * 32 + x) * 4;
-        frame.pixels[offset..offset + 4].try_into().unwrap()
+    assert_eq!(frame.shape.format, PixelFormat::Rgba16);
+    let pixel = |x: usize, y: usize| -> [u16; 4] {
+        let offset = (y * 32 + x) * 8;
+        std::array::from_fn(|channel| {
+            let at = offset + channel * 2;
+            u16::from_le_bytes([frame.pixels[at], frame.pixels[at + 1]])
+        })
     };
-    // Source column 0 of the top row lands at the top right after rotation.
-    let [red, green, blue, alpha] = pixel(31, 0);
-    assert_eq!((red, alpha), (0, 0));
-    assert!(
-        green.abs_diff(170) <= 1 && blue.abs_diff(34) <= 1,
-        "{green} {blue}"
-    );
-    // The brightest source column, opaque.
-    let [red, green, blue, alpha] = pixel(16, 63);
-    assert_eq!((red, alpha), (255, 255));
-    assert!(
-        green.abs_diff(170) <= 1 && blue.abs_diff(34) <= 1,
-        "{green} {blue}"
-    );
+    // Source pixel (x, y) lands at (31 - y, x) after rotation; its red and
+    // alpha are level 16x + y % 16.
+    for y in 0..64 {
+        for x in 0..32 {
+            let level = u16::try_from(16 * y + (31 - x) % 16).unwrap();
+            assert_eq!(
+                pixel(x, y),
+                [widen(level), widen(682), widen(137), widen(level)],
+                "({x}, {y})"
+            );
+        }
+    }
+    // Levels 512 and 513 of 1023 both round to 128 of 255, yet stay apart.
+    let (low, high) = (pixel(31, 32)[0], pixel(30, 32)[0]);
+    assert_eq!((low, high), (widen(512), widen(513)));
+    assert_eq!((u32::from(low) + 128) / 257, (u32::from(high) + 128) / 257);
 
     let region = Region {
         x: 12,
@@ -162,8 +173,105 @@ fn check_precision(provider: &mut dyn FormatProvider) {
     )
     .unwrap();
     assert_eq!((crop.shape.width, crop.shape.height), (3, 2));
-    assert_eq!(&crop.pixels[..12], &frame.pixels[(8 * 32 + 12) * 4..][..12]);
-    assert_eq!(&crop.pixels[12..], &frame.pixels[(9 * 32 + 12) * 4..][..12]);
+    assert_eq!(crop.shape.format, PixelFormat::Rgba16);
+    assert_eq!(&crop.pixels[..24], &frame.pixels[(8 * 32 + 12) * 8..][..24]);
+    assert_eq!(&crop.pixels[24..], &frame.pixels[(9 * 32 + 12) * 8..][..24]);
+}
+
+/// A 4032x3024 opaque 10-bit 4:2:0 photo of level 512 with a 256x64 strip
+/// of levels 512 to 515, which 8 bits all round to 128.
+const LEVELS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/levels-4032x3024-10bit.heic"
+);
+
+#[test]
+fn a_12_megapixel_10_bit_photo_opens_through_the_book_as_rgba16() {
+    use std::sync::atomic::AtomicBool;
+
+    use lt_format_host::book::{Book, DecodeBudget, DecodeQuality};
+    use lt_format_host::registry::{Executor, Registration, Registry};
+
+    let heif = || {
+        let mut stills = Registry::default();
+        stills
+            .register(Registration {
+                provider: Box::new(HeifProvider::default()),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+        stills
+    };
+    let book = Book::open(LEVELS.as_ref(), &mut Registry::default(), heif()).unwrap();
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let mut stills = heif();
+    let mut decode = |quality, budget| {
+        page.decode(
+            &mut stills,
+            quality,
+            budget,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+    };
+    let preview = decode(
+        DecodeQuality::Preview,
+        DecodeBudget {
+            frame: lt_format_host::book::PREVIEW_FRAME_BYTES,
+            ..DecodeBudget::default()
+        },
+    );
+    assert_eq!(preview.frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(
+        (preview.frame.shape.width, preview.frame.shape.height),
+        (1024, 768)
+    );
+    let detail = decode(DecodeQuality::Detail, DecodeBudget::default());
+    assert_eq!(detail.frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(detail.native_frame_bytes, 4032 * 3024 * 8);
+    assert!(
+        detail.scratch_bytes <= 128 << 20,
+        "{}",
+        detail.scratch_bytes
+    );
+    let red = |x: usize, y: usize| {
+        let at = (y * 4032 + x) * 8;
+        u16::from_le_bytes([detail.frame.pixels[at], detail.frame.pixels[at + 1]])
+    };
+    // The middle of each 64-pixel step, away from chroma and block edges.
+    let strip: Vec<u16> = [96, 160, 224, 288].map(|x| red(x, 96)).into();
+    for (sample, level) in strip.iter().zip(512..) {
+        assert!(sample.abs_diff(widen(level)) <= 32, "{strip:?}");
+        assert_eq!((u32::from(*sample) + 128) / 257, 128, "{strip:?}");
+    }
+    assert!(strip.is_sorted() && strip[0] < strip[3], "{strip:?}");
+    assert_eq!(&detail.frame.pixels[6..8], &[0xff, 0xff], "opaque alpha");
+
+    let region = Region {
+        x: 64,
+        y: 64,
+        width: 256,
+        height: 64,
+    };
+    let crop = lt_format_host::conformance::decode(
+        &mut HeifProvider::default(),
+        Box::new(FileSource::open(LEVELS.as_ref()).unwrap()),
+        DecodeRequest {
+            index: 0,
+            target: DecodeTarget::Region(region),
+        },
+        u64::MAX,
+    )
+    .unwrap();
+    assert_eq!(crop.shape.format, PixelFormat::Rgba16);
+    for row in 0..64 {
+        let start = ((64 + row) * 4032 + 64) * 8;
+        assert_eq!(
+            &crop.pixels[row * 256 * 8..(row + 1) * 256 * 8],
+            &detail.frame.pixels[start..start + 256 * 8]
+        );
+    }
 }
 
 #[test]
