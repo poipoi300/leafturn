@@ -451,6 +451,20 @@ impl X {
             .collect()
     }
 
+    /// Where the X server has the pointer, in root coordinates.
+    fn pointer(&self) -> (u16, u16) {
+        let pointer = self
+            .connection
+            .query_pointer(self.root)
+            .unwrap()
+            .reply()
+            .unwrap();
+        (
+            pointer.root_x.cast_unsigned(),
+            pointer.root_y.cast_unsigned(),
+        )
+    }
+
     fn title(&self, window: Window) -> String {
         String::from_utf8_lossy(&self.property(
             window,
@@ -624,7 +638,7 @@ impl X {
             "the target is not XdndAware v5: {version:?}"
         );
         // A source reports where the pointer is, in root coordinates.
-        let pointer = x.query_pointer(self.root).unwrap().reply().unwrap();
+        let (left, top) = self.pointer();
         let send = |kind: u32, data: [u32; 5]| {
             let message = ClientMessageEvent::new(32, target, kind, data);
             x.send_event(false, target, EventMask::NO_EVENT, message)
@@ -638,16 +652,12 @@ impl X {
             [source, 5 << 24, atoms.TEXT_URI_LIST, 0, 0],
         );
         transcript.push(format!("-> XdndEnter v5 [text/uri-list] to {target:#x}"));
-        let position = (u32::from(pointer.root_x.cast_unsigned()) << 16)
-            | u32::from(pointer.root_y.cast_unsigned());
+        let position = (u32::from(left) << 16) | u32::from(top);
         send(
             atoms.XdndPosition,
             [source, 0, position, CURRENT_TIME, atoms.XdndActionCopy],
         );
-        transcript.push(format!(
-            "-> XdndPosition root ({}, {}) action copy",
-            pointer.root_x, pointer.root_y
-        ));
+        transcript.push(format!("-> XdndPosition root ({left}, {top}) action copy"));
         x.flush().unwrap();
 
         let (mut served, mut accepted, mut dropped) = (false, false, false);
@@ -767,6 +777,7 @@ impl X {
 }
 
 /// The Wayland object ids the pointer uses, in the order it creates them.
+/// Every `wl_display.sync` reuses `WL_CALLBACK`, freed once sway deletes it.
 const WL_DISPLAY: u32 = 1;
 const WL_REGISTRY: u32 = 2;
 const WL_CALLBACK: u32 = 3;
@@ -799,12 +810,19 @@ fn wire_string(text: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// The native-endian word at byte `at` of a Wayland message.
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
 /// A virtual pointer on the lane's sway (`zwlr_virtual_pointer_v1`), spoken
 /// in the raw Wayland wire format. Headless sway has no input devices, so
 /// without one Xwayland's pointer never moves.
 struct Pointer {
     socket: UnixStream,
     started: Instant,
+    /// Bytes read from sway and not yet handled.
+    pending: Vec<u8>,
 }
 
 impl Pointer {
@@ -819,71 +837,125 @@ impl Pointer {
                     .is_some_and(|name| name.starts_with("wayland-") && !name.ends_with(".lock"))
             })
             .expect("the lane's Wayland socket");
-        let mut socket = UnixStream::connect(path).unwrap();
-        socket
+        let socket = UnixStream::connect(path).unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut pointer = Self {
+            socket,
+            started: Instant::now(),
+            pending: Vec::new(),
+        };
+        pointer
+            .socket
             .write_all(&wire(WL_DISPLAY, 1, &[WL_REGISTRY]))
             .unwrap();
-        socket
-            .write_all(&wire(WL_DISPLAY, 0, &[WL_CALLBACK]))
-            .unwrap();
         // The registry lists its globals before the sync callback fires.
-        let (mut manager, mut pending) = (None, Vec::new());
-        'globals: loop {
-            let mut chunk = [0; 4096];
-            let read = socket.read(&mut chunk).unwrap();
-            assert!(read > 0, "sway closed the Wayland connection");
-            pending.extend_from_slice(&chunk[..read]);
-            let word =
-                |bytes: &[u8], at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
-            while pending.len() >= 8 {
-                let size = usize::try_from(word(&pending, 4) >> 16).unwrap();
-                if pending.len() < size {
-                    break;
-                }
-                let message: Vec<u8> = pending.drain(..size).collect();
-                let (object, opcode) = (word(&message, 0), word(&message, 4) & 0xffff);
-                if object == WL_CALLBACK {
-                    break 'globals;
-                }
-                // wl_registry.global: name, then the interface as a string
-                // (its length with the NUL, the bytes), then the version.
-                // Every other event is skipped unread.
-                if object != WL_REGISTRY || opcode != 0 || message.len() < 16 {
-                    continue;
-                }
-                let length = usize::try_from(word(&message, 12)).unwrap();
-                let interface = message.get(16..(16 + length).saturating_sub(1));
-                if length >= 1 && interface == Some(POINTER_MANAGER_INTERFACE) {
-                    manager = Some(word(&message, 8));
-                }
+        let mut manager = None;
+        pointer.roundtrip(|object, opcode, message| {
+            // wl_registry.global: name, then the interface as a string (its
+            // length with the NUL, the bytes), then the version. Every other
+            // event is skipped unread.
+            if object != WL_REGISTRY || opcode != 0 || message.len() < 16 {
+                return;
             }
-        }
+            let length = usize::try_from(word(message, 12)).unwrap();
+            let interface = message.get(16..(16 + length).saturating_sub(1));
+            if length >= 1 && interface == Some(POINTER_MANAGER_INTERFACE) {
+                manager = Some(word(message, 8));
+            }
+        });
         let manager = manager.expect("sway offers zwlr_virtual_pointer_manager_v1");
         let mut bind = vec![manager];
         bind.extend(wire_string(POINTER_MANAGER_INTERFACE));
         bind.extend([1, POINTER_MANAGER]);
-        socket.write_all(&wire(WL_REGISTRY, 0, &bind)).unwrap();
+        pointer
+            .socket
+            .write_all(&wire(WL_REGISTRY, 0, &bind))
+            .unwrap();
         // create_virtual_pointer on the default seat.
-        socket
+        pointer
+            .socket
             .write_all(&wire(POINTER_MANAGER, 0, &[0, POINTER]))
             .unwrap();
-        Self {
-            socket,
-            started: Instant::now(),
+        pointer
+    }
+
+    /// Sends `wl_display.sync` and reads events, each passed to `event` as
+    /// object, opcode and message, until sway deletes the callback after
+    /// firing it. sway has then handled every earlier request.
+    fn roundtrip(&mut self, mut event: impl FnMut(u32, u32, &[u8])) {
+        self.socket
+            .write_all(&wire(WL_DISPLAY, 0, &[WL_CALLBACK]))
+            .unwrap();
+        loop {
+            while self.pending.len() >= 8 {
+                let size = usize::try_from(word(&self.pending, 4) >> 16).unwrap();
+                assert!(size >= 8, "sway sent a {size}-byte Wayland event");
+                if self.pending.len() < size {
+                    break;
+                }
+                let message: Vec<u8> = self.pending.drain(..size).collect();
+                let (object, opcode) = (word(&message, 0), word(&message, 4) & 0xffff);
+                match (object, opcode) {
+                    // wl_display.error: the object, a code, then a message.
+                    (WL_DISPLAY, 0) => panic!(
+                        "sway refused a request to object {} with error {}: {}",
+                        word(&message, 8),
+                        word(&message, 12),
+                        String::from_utf8_lossy(message.get(20..).unwrap_or_default())
+                            .trim_end_matches('\0')
+                    ),
+                    // wl_display.delete_id
+                    (WL_DISPLAY, 1) if word(&message, 8) == WL_CALLBACK => return,
+                    _ => event(object, opcode, &message),
+                }
+            }
+            let mut chunk = [0; 4096];
+            let read = self
+                .socket
+                .read(&mut chunk)
+                .unwrap_or_else(|error| panic!("sway did not answer a Wayland sync: {error}"));
+            assert!(read > 0, "sway closed the Wayland connection");
+            self.pending.extend_from_slice(&chunk[..read]);
         }
     }
 
-    /// Moves the pointer to `(x, y)` on the output and waits until the X
-    /// server has it there too.
-    fn move_to(&mut self, x: &X, (left, top): (u16, u16)) {
+    /// Waits until sway has handled every request sent so far.
+    fn sync(&mut self) {
+        self.roundtrip(|_, _, _| {});
+    }
+
+    /// Asks sway to move the pointer to `(left, top)` on the output, stamped
+    /// with the time now, without waiting for it.
+    fn send_motion(&mut self, (left, top): (u16, u16)) {
         let time = u32::try_from(self.started.elapsed().as_millis()).unwrap();
         let motion = [time, left.into(), top.into(), OUTPUT.0, OUTPUT.1];
         self.socket.write_all(&wire(POINTER, 1, &motion)).unwrap();
         self.socket.write_all(&wire(POINTER, 4, &[])).unwrap();
+    }
+
+    /// Moves the pointer to `at` on the output and waits until the X server
+    /// has it there too.
+    fn move_to(&mut self, x: &X, at: (u16, u16)) {
+        self.send_motion(at);
+        self.wait_for_x(x, at);
+    }
+
+    /// Waits until the X server has the pointer at `at`, moving it there
+    /// again on every poll that finds it elsewhere.
+    ///
+    /// A move sway handles while no X window is under the cursor never reaches
+    /// X, even once a window maps or grows there, and under load the reader's
+    /// window can reach full size after the move. Every repeat names the same
+    /// position and sway handles them in order, so one that arrives after X
+    /// has the pointer there leaves it where it is, and a later move still
+    /// comes after all of them.
+    fn wait_for_x(&mut self, x: &X, at: (u16, u16)) {
         eventually("the X pointer to follow", || {
-            let pointer = x.connection.query_pointer(x.root).unwrap().reply().unwrap();
-            (pointer.root_x.cast_unsigned() == left && pointer.root_y.cast_unsigned() == top)
-                .then_some(())
+            if x.pointer() == at {
+                return Some(());
+            }
+            self.send_motion(at);
+            None
         });
     }
 }
@@ -1038,6 +1110,54 @@ fn first_run_acceptance_waits_for_continue_and_releases_the_profile_lock() {
         IMPORT_WINDOW_TITLE
     );
     x.close(wizard, &mut app);
+}
+
+/// After a pointer move that sway handled before any X window was under the
+/// cursor, waiting for X still brings the X pointer there once a window
+/// covers it. An override-redirect window stands in for the reader's tiled
+/// window, which under load can reach full size after the drop tests' move.
+#[test]
+fn the_x_pointer_follows_a_move_made_before_a_window_is_under_it() {
+    let Some(lane) = Lane::start() else { return };
+    let x = X::connect(&lane);
+    let mut pointer = Pointer::connect(&lane);
+    let at = (
+        u16::try_from(OUTPUT.0 / 3).unwrap(),
+        u16::try_from(OUTPUT.1 / 3).unwrap(),
+    );
+    let before = x.pointer();
+    assert_ne!(before, at, "the X pointer starts where the move goes");
+
+    pointer.send_motion(at);
+    // sway has now handled the move. Xwayland may still lag behind, so this
+    // check could miss a move that did reach X, but never reports a false one.
+    pointer.sync();
+    assert_eq!(x.pointer(), before, "a move over no X window reached X");
+
+    // Drawn with a background, so Xwayland commits a buffer and sway has a
+    // surface under the cursor.
+    let window = x.connection.generate_id().unwrap();
+    x.connection
+        .create_window(
+            0,
+            window,
+            x.root,
+            0,
+            0,
+            u16::try_from(OUTPUT.0).unwrap(),
+            u16::try_from(OUTPUT.1).unwrap(),
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(0xff_ff_ff),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    x.connection.map_window(window).unwrap().check().unwrap();
+    pointer.wait_for_x(&x, at);
 }
 
 /// A real XDND drop of a book onto a blank reader opens that book there.
