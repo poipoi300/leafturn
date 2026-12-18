@@ -1312,6 +1312,7 @@ mod tests {
                             frame_limit: u64::MAX,
                             peak_output: 4 << 20,
                             scratch: 1024,
+                            narrowed: None,
                         });
                 let gate = self.gate.clone();
                 let device = if gate.is_some() {

@@ -1860,3 +1860,71 @@ fn visible_previews_name_only_preview_subscribers_of_a_live_execution() {
         "a quarantined execution is detached from its job"
     );
 }
+
+#[test]
+fn limits_admit_exactly_the_work_the_scheduler_accepts() {
+    let limits = Limits::low_memory();
+    let bytes = |input, scratch, output| Bytes {
+        input,
+        scratch,
+        output,
+    };
+    let (visible, refine) = (Group::VisiblePreview, Group::VisibleRefinement);
+    let cases = [
+        // Foreground work has the decoded cache, and no more.
+        (bytes(MIB, MIB, limits.decoded), 1, refine, true),
+        (bytes(MIB, MIB, limits.decoded + 1), 1, refine, false),
+        (bytes(0, 0, limits.prefetch + 1), 1, refine, true),
+        (bytes(limits.input + 1, 0, 0), 1, visible, false),
+        (bytes(0, limits.scratch + 1, 0), 1, visible, false),
+        (bytes(u64::MAX, 1, 0), 1, visible, false),
+        (bytes(MIB, MIB, MIB), 0, visible, false),
+        (bytes(MIB, MIB, MIB), limits.workers, visible, true),
+        (bytes(MIB, MIB, MIB), limits.workers + 1, visible, false),
+        // Speculation keeps a worker free and fits the prefetch credit.
+        (bytes(MIB, MIB, MIB), limits.workers, Group::Imminent, false),
+        (bytes(0, 0, limits.prefetch), 1, Group::Imminent, true),
+        (bytes(0, 0, limits.prefetch + 1), 1, Group::Imminent, false),
+        // Thumbnails also fit their own pool.
+        (bytes(0, 0, limits.background), 1, Group::Background, true),
+        (
+            bytes(0, 0, limits.background + 1),
+            1,
+            Group::Background,
+            false,
+        ),
+    ];
+    for (key, (bytes, cpu, group, expected)) in (0..).zip(cases) {
+        assert_eq!(
+            limits.admits(bytes, cpu, group),
+            expected,
+            "{bytes:?} on {cpu} workers as {group:?}"
+        );
+        let mut table = Table::new(limits);
+        let reader = subscriber(1, 0);
+        table.advance(reader);
+        let subscription = table.subscribe(
+            reader,
+            key,
+            Demand {
+                group,
+                deadline: Duration::ZERO,
+                earliest: Duration::ZERO,
+                after: vec![],
+                distance: 0,
+            },
+            Work {
+                data: key,
+                device: Device::Local(1),
+                service: 0,
+                cpu,
+                bytes,
+            },
+        );
+        assert_eq!(
+            !matches!(subscription, Subscription::TooLarge),
+            expected,
+            "the scheduler disagrees on {bytes:?} as {group:?}"
+        );
+    }
+}

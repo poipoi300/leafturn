@@ -283,6 +283,7 @@ impl PdfBook {
                     ),
                     peak_output: detail_bytes + TileGrid::DEFAULT.sprite_bytes(),
                     scratch,
+                    narrowed: None,
                 }
             });
             let allow_view_tiles = detail_hint.is_none();
