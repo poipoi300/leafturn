@@ -122,6 +122,31 @@ pub(crate) fn plugin_dir_arg() -> Arg {
         )
 }
 
+/// The confined Wasm worker, installed beside the reader.
+const WASM_WORKER: &str = "lt-wasm-worker";
+
+/// What starts the reader's Wasm plugins: the confined worker `helper` when
+/// `probe` finds the system can run it, and otherwise the reader's own
+/// Wasm engine from `runtime`, saying why on standard error. The banner
+/// names each unsigned plugin that runs inside the reader. The choice is
+/// the system's alone: a plugin whose worker fails to start does not run.
+fn wasm_loader(
+    helper: Result<PathBuf, String>,
+    probe: impl FnOnce(&Path) -> Result<(), String>,
+    runtime: impl FnOnce() -> Result<Arc<WasmRuntime>, String>,
+) -> Result<Loader, String> {
+    match helper.and_then(|helper| probe(&helper).map(|()| helper)) {
+        Ok(helper) => Ok(Loader::new().with_wasm_worker(helper)),
+        Err(reason) => {
+            eprintln!(
+                "Wasm plugins run inside Leafturn, not in a confined worker — {}",
+                printable(&reason)
+            );
+            runtime().map(|runtime| Loader::new().with_wasm(runtime))
+        }
+    }
+}
+
 /// The plugins of one program: what discovery found, then, once the
 /// program holds its profile, the plugins it started. Cloning shares them.
 #[derive(Clone, Default)]
@@ -180,14 +205,22 @@ impl AppPlugins {
     /// nothing and leaves `plugins.toml` as it is.
     #[must_use]
     pub(crate) fn start(self) -> Self {
+        self.start_beside(std::env::current_exe())
+    }
+
+    /// [`Self::start`] for the reader `program`, whose confined Wasm worker
+    /// is installed beside it.
+    fn start_beside(self, program: io::Result<PathBuf>) -> Self {
         self.start_with(|wasm| {
-            let loader = Loader::new();
             if !wasm {
-                return Ok(loader);
+                return Ok(Loader::new());
             }
-            WasmRuntime::new(None)
-                .map(|runtime| loader.with_wasm(runtime))
-                .map_err(|error| error.to_string())
+            let helper = program
+                .map(|program| program.with_file_name(WASM_WORKER))
+                .map_err(|error| error.to_string());
+            wasm_loader(helper, Loader::probe_wasm_worker, || {
+                WasmRuntime::new(None).map_err(|error| error.to_string())
+            })
         })
     }
 

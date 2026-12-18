@@ -5451,6 +5451,7 @@ dependencies = [
  "blake2",
  "cap-fs-ext",
  "cap-std",
+ "conformance",
  "ed25519-compact",
  "encoding_rs",
  "getrandom 0.4.3",

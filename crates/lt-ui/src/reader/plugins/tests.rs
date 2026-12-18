@@ -139,7 +139,7 @@ fn open(
     app: &mut AccessKitApp,
     manager: PluginManager,
 ) -> (Entity<PluginsModel>, WindowHandle<PluginManagerView>) {
-    let model = app.update(|cx| cx.new(|_| PluginsModel::new(manager)));
+    let model = app.update(|cx| cx.new(|_| PluginsModel::new(manager, Loader::new())));
     let shared = model.clone();
     let window = app.open(move |window, cx| PluginManagerView::new(shared, theme(), window, cx));
     (model, window)
@@ -287,10 +287,23 @@ fn a_new_plugin_is_off_and_its_page_shows_the_exact_payload_and_request() {
         Some("Netpbm images, Unsigned Wasm, On"),
         "the keyboard returns to the list, which says what changed"
     );
+    // A loader without the confined Wasm worker runs Wasm plugins inside
+    // Leafturn; with the worker the banner names no place.
     let tree = app.tree(window);
     assert_eq!(
         tree.names(Role::Status),
-        ["Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm)"]
+        [
+            "Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm, \
+             inside Leafturn)"
+        ]
+    );
+    let confined = Loader::new().with_wasm_worker("/usr/lib/leafturn/lt-wasm-worker".into());
+    assert_eq!(
+        app.update(|cx| banner(model.read(cx).manager(), &confined)),
+        Some(
+            "Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm)"
+                .into()
+        )
     );
     assert_eq!(
         tree.names(Role::Button),

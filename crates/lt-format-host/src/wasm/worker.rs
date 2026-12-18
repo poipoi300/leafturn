@@ -1,23 +1,23 @@
 //! An opt-in Linux Wasm worker with a private, transient cgroup v2 scope.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read as _};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::time::Duration;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::CallDeadlines;
 use crate::plugins::MAX_PAYLOAD_BYTES;
 use crate::source::MemorySource;
-use crate::worker::{StartError, WorkerProvider, WorkerSpec, spool};
+use crate::worker::{ARENA_BYTES, StartError, WorkerProvider, WorkerSpec, spool};
 
 use super::{GuestLimits, WasmConfig, WasmProvider, WasmRuntime};
 
 /// Guest linear memory and the entire Wasmtime process have separate caps.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryLimits {
     /// Linear memory per Wasmtime instance.
     pub guest: NonZeroUsize,
@@ -30,29 +30,63 @@ pub(crate) struct Launch {
     pub(crate) memory: MemoryLimits,
 }
 
-impl MemoryLimits {
-    pub(crate) fn verify(self, pid: u32) -> io::Result<()> {
-        let membership = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-        let directory = Path::new("/sys/fs/cgroup").join(scope_path(&membership)?);
-        self.check(
-            &fs::read_to_string(directory.join("memory.max"))?,
-            &fs::read_to_string(directory.join("memory.swap.max"))?,
-            page_size()?,
-        )
-    }
+/// The only `systemd-run` the launcher and the probe use, never one found
+/// on `PATH`.
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 
-    /// Whether a cgroup's `memory.max` and `memory.swap.max` are this
-    /// launch's worker cap with swap off. The kernel keeps `memory.max` in
-    /// whole pages of `page` bytes and rounds the requested cap down.
-    fn check(self, max: &str, swap: &str, page: NonZeroU64) -> io::Result<()> {
-        let granted = self.worker.get() - self.worker.get() % page;
-        if max.trim().parse().ok() != Some(granted) || swap.trim() != "0" {
-            return Err(io::Error::other(
-                "worker cgroup memory limits do not match the launch",
-            ));
+/// What a worker process needs besides its guest memory, its arena and its
+/// component: the helper, Wasmtime and the compiler's working set. A
+/// release helper serving the SDK starter (50 KB) peaked at 18 MiB, and the
+/// EPUB guest (277 KB) at 61 MiB, its guest's memory included.
+const WORKER_BASE_BYTES: u64 = 256 << 20;
+
+impl MemoryLimits {
+    /// The caps for a plugin granted `guest` bytes of linear memory whose
+    /// component is `payload` bytes long. The worker cgroup also holds the
+    /// output arena the worker writes, the component as read and the
+    /// compiler's work on it, and [`WORKER_BASE_BYTES`].
+    #[must_use]
+    pub fn for_plugin(guest: NonZeroUsize, payload: u64) -> Self {
+        let guest_bytes = u64::try_from(guest.get()).unwrap_or(u64::MAX);
+        let worker = guest_bytes
+            .saturating_add(ARENA_BYTES)
+            .saturating_add(payload.saturating_mul(COMPILE_FACTOR))
+            .saturating_add(WORKER_BASE_BYTES);
+        Self {
+            guest,
+            worker: NonZeroU64::new(worker).unwrap_or(NonZeroU64::MAX),
         }
-        Ok(())
     }
+}
+
+/// How many times its own size compiling a component may take, the bytes
+/// read included.
+const COMPILE_FACTOR: u64 = 4;
+
+/// Whether process `pid` runs in a cgroup v2 scope capped at `worker` bytes
+/// with swap off.
+pub(crate) fn verify_scope(worker: NonZeroU64, pid: u32) -> io::Result<()> {
+    let membership = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    let directory = Path::new("/sys/fs/cgroup").join(scope_path(&membership)?);
+    check_scope(
+        worker,
+        &fs::read_to_string(directory.join("memory.max"))?,
+        &fs::read_to_string(directory.join("memory.swap.max"))?,
+        page_size()?,
+    )
+}
+
+/// Whether a cgroup's `memory.max` and `memory.swap.max` are the launch's
+/// `worker` cap with swap off. The kernel keeps `memory.max` in whole pages
+/// of `page` bytes and rounds the requested cap down.
+fn check_scope(worker: NonZeroU64, max: &str, swap: &str, page: NonZeroU64) -> io::Result<()> {
+    let granted = worker.get() - worker.get() % page;
+    if max.trim().parse().ok() != Some(granted) || swap.trim() != "0" {
+        return Err(io::Error::other(
+            "worker cgroup memory limits do not match the launch",
+        ));
+    }
+    Ok(())
 }
 
 /// The running kernel's page size.
@@ -100,9 +134,24 @@ fn helper_args(memory: MemoryLimits, deadlines: CallDeadlines) -> io::Result<Vec
     Ok(args)
 }
 
-fn parse_args(
-    args: &[String],
-) -> Result<(MemoryLimits, CallDeadlines), Box<dyn std::error::Error>> {
+/// What the helper was asked to do.
+#[derive(Debug, PartialEq)]
+enum Mode {
+    /// Check its scope's cap and confine itself, then exit: [`probe`].
+    Probe(NonZeroU64),
+    /// Serve the component it is handed.
+    Serve(MemoryLimits, CallDeadlines),
+}
+
+/// The flag before the worker cap that asks the helper to [`probe`].
+const PROBE_FLAG: &str = "--probe";
+
+fn parse_args(args: &[String]) -> Result<Mode, Box<dyn std::error::Error>> {
+    if let [flag, worker] = args
+        && flag == PROBE_FLAG
+    {
+        return Ok(Mode::Probe(worker.parse()?));
+    }
     let [guest, worker, start, probe, open, decode, list] = args else {
         return Err(io::Error::other("expected guest and worker limits and five deadlines").into());
     };
@@ -118,7 +167,7 @@ fn parse_args(
         decode: duration(decode)?,
         list: duration(list)?,
     };
-    Ok((memory, deadlines))
+    Ok(Mode::Serve(memory, deadlines))
 }
 
 /// Reads the whole component from offset zero: descriptor transfers share
@@ -150,28 +199,126 @@ pub fn start(
     let helper = helper.canonicalize()?;
     let payload = spool(&component, MAX_PAYLOAD_BYTES)
         .map_err(|error| io::Error::other(error.to_string()))?;
-    let mut spec = WorkerSpec::new(PathBuf::from("/usr/bin/systemd-run"));
+    let mut spec = WorkerSpec::new(PathBuf::from(SYSTEMD_RUN));
     spec.memory_bytes = None;
     spec.deadlines = deadlines;
-    spec.args = vec![
-        "--user".into(),
-        "--scope".into(),
-        "--quiet".into(),
-        format!("--property=MemoryMax={}", memory.worker).into(),
-        "--property=MemorySwapMax=0".into(),
-        "--".into(),
-        helper.into_os_string(),
-    ];
+    spec.args = scope_args(memory.worker)
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    spec.args.push(helper.into_os_string());
     spec.args
         .extend(helper_args(memory, deadlines)?.into_iter().map(Into::into));
     WorkerProvider::start_wasm(spec, Launch { payload, memory })
 }
 
+/// `systemd-run`'s arguments for a transient user scope capped at `worker`
+/// bytes with swap off, up to the program it runs. The scope is collected
+/// even when its worker was killed, so no failed unit is left behind.
+fn scope_args(worker: NonZeroU64) -> [String; 7] {
+    [
+        "--user".into(),
+        "--scope".into(),
+        "--quiet".into(),
+        "--collect".into(),
+        format!("--property=MemoryMax={worker}"),
+        "--property=MemorySwapMax=0".into(),
+        "--".into(),
+    ]
+}
+
+/// The worker cap the probe's scope gets.
+const PROBE_MEMORY: NonZeroU64 = NonZeroU64::new(64 << 20).unwrap();
+
+/// How long the probe waits for the user manager and the helper.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether [`start`] can run `helper` here: the user manager grants it a
+/// transient scope with a finite memory cap and swap off, and the helper
+/// confines itself there with no-new-privileges, Landlock and seccomp. The
+/// answer depends on the system alone, never on a plugin.
+///
+/// # Errors
+///
+/// Why the helper cannot run, in one line.
+pub fn probe(helper: &Path) -> Result<(), String> {
+    let mut command = Command::new(SYSTEMD_RUN);
+    command
+        .args(scope_args(PROBE_MEMORY))
+        .arg(helper)
+        .args([PROBE_FLAG, &PROBE_MEMORY.to_string()]);
+    probe_with(command, PROBE_TIMEOUT)
+}
+
+/// Runs `command` and waits up to `timeout` for it to succeed.
+fn probe_with(mut command: Command, timeout: Duration) -> Result<(), String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{program} did not start: {error}"))?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            waited => {
+                // Ending it closes its scope with it.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match waited {
+                    Err(error) => format!("{program} could not be waited for: {error}"),
+                    Ok(_) => format!("{program} did not finish within {timeout:?}"),
+                });
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    Err(stderr
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .map_or_else(|| format!("{program} failed: {status}"), str::to_owned))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (memory, deadlines) = parse_args(&args)?;
-    memory.verify(std::process::id())?;
-    lt_codec_worker::run_confined_payload(|payload| load(&File::from(payload), memory, deadlines))
+    match parse_args(&args)? {
+        Mode::Probe(worker) => {
+            verify_scope(worker, std::process::id())?;
+            confine_alone()
+        }
+        Mode::Serve(memory, deadlines) => {
+            verify_scope(memory.worker, std::process::id())?;
+            lt_codec_worker::run_confined_payload(|payload| {
+                load(&File::from(payload), memory, deadlines)
+            })
+        }
+    }
+}
+
+/// Confines this single-threaded process as a served payload would be.
+fn confine_alone() -> Result<(), Box<dyn std::error::Error>> {
+    if !lt_codec_worker::single_threaded()? {
+        return Err(
+            io::Error::other("the helper must confine itself before starting threads").into(),
+        );
+    }
+    let report = lt_codec_worker::confine();
+    if report.no_new_privs && report.seccomp && report.landlock_abi >= 1 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("confinement is incomplete: {report:?}")).into())
+    }
 }
 
 /// Compiles the payload's component under the launch's guest memory cap
@@ -246,7 +393,7 @@ mod tests {
 
     #[test]
     fn only_the_launch_cap_without_swap_is_accepted() {
-        MEMORY.check("201326592\n", "0\n", PAGE_4K).unwrap();
+        check_scope(MEMORY.worker, "201326592\n", "0\n", PAGE_4K).unwrap();
         for (max, swap) in [
             ("max\n", "0\n"),
             ("201326591\n", "0\n"),
@@ -254,7 +401,9 @@ mod tests {
             ("201326592\n", "1\n"),
         ] {
             assert_eq!(
-                MEMORY.check(max, swap, PAGE_4K).unwrap_err().to_string(),
+                check_scope(MEMORY.worker, max, swap, PAGE_4K)
+                    .unwrap_err()
+                    .to_string(),
                 "worker cgroup memory limits do not match the launch",
                 "{max:?} {swap:?}"
             );
@@ -264,12 +413,9 @@ mod tests {
     #[test]
     fn the_kernel_may_round_the_cap_down_to_whole_pages_but_never_up() {
         // 200,000,000 bytes is no whole number of 4 KiB or 64 KiB pages.
-        let memory = MemoryLimits {
-            worker: NonZeroU64::new(200_000_000).unwrap(),
-            ..MEMORY
-        };
+        let worker = NonZeroU64::new(200_000_000).unwrap();
         for (page, rounded) in [(PAGE_4K, 199_999_488_u64), (PAGE_64K, 199_950_336)] {
-            memory.check(&format!("{rounded}\n"), "0\n", page).unwrap();
+            check_scope(worker, &format!("{rounded}\n"), "0\n", page).unwrap();
             for (max, swap) in [
                 (rounded + page.get(), "0"),
                 (200_000_000, "0"),
@@ -277,8 +423,7 @@ mod tests {
                 (rounded, "max"),
             ] {
                 assert_eq!(
-                    memory
-                        .check(&format!("{max}\n"), swap, page)
+                    check_scope(worker, &format!("{max}\n"), swap, page)
                         .unwrap_err()
                         .to_string(),
                     "worker cgroup memory limits do not match the launch",
@@ -287,7 +432,7 @@ mod tests {
             }
         }
         // A 64 KiB-page kernel stores less than the 4 KiB rounding.
-        assert!(memory.check("199999488\n", "0\n", PAGE_64K).is_err());
+        assert!(check_scope(worker, "199999488\n", "0\n", PAGE_64K).is_err());
     }
 
     #[test]
@@ -306,9 +451,74 @@ mod tests {
         };
         let args = helper_args(MEMORY, deadlines).unwrap();
         assert_eq!(args.len(), 7);
-        let (memory, parsed) = parse_args(&args).unwrap();
-        assert_eq!((memory.guest, memory.worker), (MEMORY.guest, MEMORY.worker));
-        assert_eq!(parsed, deadlines);
+        assert_eq!(parse_args(&args).unwrap(), Mode::Serve(MEMORY, deadlines));
+    }
+
+    #[test]
+    fn the_probe_flag_asks_only_for_the_scope_cap() {
+        let probe = [PROBE_FLAG.to_owned(), PROBE_MEMORY.to_string()];
+        assert_eq!(parse_args(&probe).unwrap(), Mode::Probe(PROBE_MEMORY));
+        for refused in [
+            vec![PROBE_FLAG.to_owned()],
+            vec![PROBE_FLAG.to_owned(), "0".into()],
+            vec![PROBE_FLAG.to_owned(), "1".into(), "2".into()],
+        ] {
+            assert!(parse_args(&refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_worker_holds_its_guest_arena_compiler_and_runtime() {
+        let guest = NonZeroUsize::new(256 << 20).unwrap();
+        let memory = MemoryLimits::for_plugin(guest, 1 << 20);
+        assert_eq!(memory.guest, guest);
+        assert_eq!(
+            memory.worker.get(),
+            (256 << 20) + ARENA_BYTES + COMPILE_FACTOR * (1 << 20) + WORKER_BASE_BYTES
+        );
+        // The largest grant and payload stay finite.
+        let largest =
+            MemoryLimits::for_plugin(NonZeroUsize::new(1 << 30).unwrap(), MAX_PAYLOAD_BYTES);
+        assert!(largest.worker.get() < 4 << 30, "{largest:?}");
+        assert_eq!(
+            MemoryLimits::for_plugin(guest, u64::MAX).worker,
+            NonZeroU64::MAX
+        );
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn the_probe_passes_only_when_its_command_succeeds_in_time() {
+        probe_with(shell("exit 0"), Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            probe_with(
+                shell("echo first >&2; echo 'scope refused' >&2; echo >&2; exit 3"),
+                Duration::from_secs(5)
+            ),
+            Err("scope refused".into())
+        );
+        assert_eq!(
+            probe_with(shell("exit 4"), Duration::from_secs(5)),
+            Err("/bin/sh failed: exit status: 4".into())
+        );
+        assert_eq!(
+            probe_with(shell("exec sleep 10"), Duration::from_millis(50)),
+            Err("/bin/sh did not finish within 50ms".into())
+        );
+        let missing = probe_with(
+            Command::new("/nonexistent/systemd-run"),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            missing.starts_with("/nonexistent/systemd-run did not start: "),
+            "{missing}"
+        );
     }
 
     #[test]

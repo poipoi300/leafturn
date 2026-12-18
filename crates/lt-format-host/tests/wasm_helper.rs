@@ -13,8 +13,9 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use lt_format_host::CallDeadlines;
+use lt_format_host::plugins::Loader;
 use lt_format_host::source::MemorySource;
-use lt_format_host::wasm::worker::{MemoryLimits, start};
+use lt_format_host::wasm::worker::{MemoryLimits, probe, start};
 use lt_format_host::worker::StartError;
 
 const HELPER: &str = env!("CARGO_BIN_EXE_lt-wasm-worker");
@@ -126,6 +127,42 @@ fn a_component_the_helper_cannot_load_never_becomes_a_provider() {
             StartError::Hello(_, stderr) => assert!(!stderr.contains("Wasm worker"), "{stderr}"),
             StartError::Spawn(spawn) => assert_eq!(spawn.kind(), std::io::ErrorKind::NotFound),
             _ => panic!("{error}"),
+        }
+    }
+}
+
+#[test]
+fn the_probe_refuses_to_pass_outside_a_scope_with_its_memory_cap() {
+    let output = helper(&["--probe", &MEMORY.worker.to_string()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        outside_scope_refusal()
+    );
+}
+
+#[test]
+fn the_probe_passes_only_where_the_user_manager_grants_a_capped_scope() {
+    let scoped = user_scope_available();
+    let probed = probe(Path::new(HELPER));
+    assert_eq!(Loader::probe_wasm_worker(Path::new(HELPER)), probed);
+    match &probed {
+        Ok(()) => assert!(scoped, "the probe passed without a capped scope"),
+        Err(reason) => {
+            assert!(
+                std::env::var_os("LT_REQUIRE_WASM_SCOPE").is_none(),
+                "LT_REQUIRE_WASM_SCOPE is set, but the confined Wasm worker cannot run: {reason}"
+            );
+            // Within a granted scope, only a kernel without Landlock or
+            // seccomp keeps the helper from confining itself, or a runner
+            // too loaded to answer in time.
+            assert!(
+                !scoped
+                    || reason.starts_with("Wasm worker: confinement is incomplete")
+                    || reason.contains("did not finish within"),
+                "{reason}"
+            );
+            eprintln!("the confined Wasm worker cannot run here: {reason}");
         }
     }
 }

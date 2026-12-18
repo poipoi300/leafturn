@@ -16,7 +16,8 @@ use super::{Error, Inventory, io, read};
 use crate::sha256;
 
 /// The packages supplying the installed binaries and their third-party
-/// notices. `lt-app` supplies both `lt-app` and `lt-svg-worker`.
+/// notices. `lt-app` supplies `lt-app` and `lt-svg-worker`, and its tree
+/// holds `lt-format-host`, whose `lt-wasm-worker` needs nothing more.
 pub const NOTICE_PACKAGES: [&str; 2] = ["lt-app", "lt-archive-worker"];
 
 /// What the tarball is built from besides the checked-in files.

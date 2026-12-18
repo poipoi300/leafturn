@@ -12,7 +12,7 @@
 #   scripts/check-linux-release.sh target/release <empty output directory>
 set -euo pipefail
 
-bin=$(realpath "${1:?directory holding lt-app, lt-archive-worker and lt-svg-worker}")
+bin=$(realpath "${1:?directory holding lt-app, lt-archive-worker, lt-svg-worker and lt-wasm-worker}")
 out=$(realpath -m "${2:?output directory}")
 mkdir -p "$out"
 if [[ -n $(ls -A "$out") ]]; then
@@ -94,6 +94,7 @@ done <<MODES
 755 bin/lt-app
 755 bin/lt-archive-worker
 755 bin/lt-svg-worker
+755 bin/lt-wasm-worker
 644 share/applications/$id.desktop
 644 share/metainfo/$id.metainfo.xml
 644 share/icons/hicolor/scalable/apps/$id.svg
@@ -107,13 +108,23 @@ for notice in NOTICE LICENSE-MIT LICENSE-APACHE; do
 done
 desktop-file-validate "$prefix/share/applications/$id.desktop"
 appstreamcli validate --no-net "$prefix/share/metainfo/$id.metainfo.xml"
-ldd "$prefix/bin/lt-app" "$prefix/bin/lt-archive-worker" "$prefix/bin/lt-svg-worker" | tee "$out/ldd.txt"
+programs=(lt-app lt-archive-worker lt-svg-worker lt-wasm-worker)
+ldd "${programs[@]/#/$prefix/bin/}" | tee "$out/ldd.txt"
 if grep -q 'not found' "$out/ldd.txt"; then
     echo "a shared library is missing" >&2
     exit 1
 fi
-objdump -T "$prefix/bin/lt-app" "$prefix/bin/lt-archive-worker" "$prefix/bin/lt-svg-worker" |
+objdump -T "${programs[@]/#/$prefix/bin/}" |
     grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | tee "$out/glibc-floor.txt"
+# The installed Wasm worker runs and refuses a launch it was not built for.
+# The reader starts it only in a capped systemd user scope.
+status=0
+refusal=$("$prefix/bin/lt-wasm-worker" 1 2 2>&1 < /dev/null) || status=$?
+if [[ $status != 1 || $refusal != "Wasm worker: expected guest and worker limits and five deadlines" ]]; then
+    echo "the installed lt-wasm-worker answered $status: $refusal" >&2
+    exit 1
+fi
+echo "lt-wasm-worker refuses a malformed launch"
 
 step "Start a private headless sway with Xwayland"
 books=$out/books

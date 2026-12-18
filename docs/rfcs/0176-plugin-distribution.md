@@ -217,10 +217,22 @@ A signature by a key Leafturn does not trust, whatever its form, leaves the
 plugin at its unsigned level and says so. A signature by a trusted key that
 does not verify or is legacy (not prehashed), an unreadable signature file,
 or a trusted signature over a manifest without `sha256` blocks the plugin.
-Wasm components, user-wasm or signed, run in the reader's process within
-their memory grant; Spike D measured every runaway case survived there. The
-confined Linux Wasm worker (#174) is not yet the executor for plugins
-(#332).
+Where the system allows it, Wasm components, user-wasm or signed, run in
+the confined Linux Wasm worker (RFC 174): a separate process in a transient
+systemd user scope, under Landlock and seccomp. Each instance's linear
+memory is still capped at the grant, and the scope's `memory.max` is the
+grant plus the 256 MiB output arena, four times the component's size and
+256 MiB for the helper, Wasmtime and the compiler, with swap off. The
+reader decides once per start, from the system alone, whether the worker
+runs plugins: `lt-wasm-worker` must sit beside the reader, and a probe must
+get a capped scope from the user manager in which the helper confines
+itself. A plugin whose worker then fails to start does not run; it never
+falls back to the reader's process. Where the worker cannot run (the
+Flatpak, which must not reach the systemd user manager, a system without
+one, macOS and Windows), Wasm components run in the reader's process within
+their memory grant, as before; Spike D measured every runaway case survived
+there. The reader then says why on standard error, and the banner says
+which unsigned plugins run inside Leafturn.
 
 ## Review and updates
 
@@ -484,8 +496,9 @@ plugin ends the open session of every page it serves, not only the one that
 failed. Decoded pages are cached under the started plugins' IDs and payload
 hashes, so a page is not reused from another set of plugins. While an
 unsigned plugin runs, each reader window shows a banner under its toolbar
-naming each one's name, ID and level; the ID is always shown because the
-name is the plugin's own text. Wherever a front end shows text from a
+naming each one's name, ID and level, and "inside Leafturn" for one that
+runs in the reader's process rather than the confined worker; the ID is
+always shown because the name is the plugin's own text. Wherever a front end shows text from a
 plugin's files, its folder name or its own answers, such as an error or the
 ID it reports, control, bidirectional and invisible formatting characters
 are written as `\u{…}` escapes. If `plugins.toml` does not load, the reader
@@ -519,8 +532,8 @@ changes without a restart are #333.
 - The plugin manager window in the reader, applying "Open with" pins, plugins
   for other media classes and stopping a revoked plugin without a restart
   (#333).
-- Confined Wasm workers for plugins (#332), and native workers on macOS and
-  Windows (#175).
+- Native workers on macOS and Windows (#175), and a confined Wasm worker
+  where no systemd user manager runs, such as the Flatpak.
 - The official index's URL and key, and fetching and installing from it in
   `lt-app` (#368).
 - Refusing a replayed index on the first fetch, and an index that stops

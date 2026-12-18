@@ -55,7 +55,12 @@ fn problems(root: &Path) -> Vec<String> {
 fn programs(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    for program in ["lt-app", "lt-archive-worker", "lt-svg-worker"] {
+    for program in [
+        "lt-app",
+        "lt-archive-worker",
+        "lt-svg-worker",
+        "lt-wasm-worker",
+    ] {
         fs::write(bin.join(program), format!("#!/bin/sh\necho {program}\n")).unwrap();
     }
     bin
@@ -203,11 +208,14 @@ fn signed_release_smoke(
             .members
             .contains(&(format!("{top}/bin/lt-app"), 0o755))
     );
-    assert!(
-        report
-            .members
-            .contains(&(format!("{top}/bin/lt-svg-worker"), 0o755))
-    );
+    for worker in ["lt-svg-worker", "lt-wasm-worker"] {
+        assert!(
+            report
+                .members
+                .contains(&(format!("{top}/bin/{worker}"), 0o755)),
+            "{worker}"
+        );
+    }
     for file in &inventory.tarball.files {
         let installed = prefix.join(&file.path);
         assert!(installed.is_file(), "{}", file.path);
@@ -523,6 +531,24 @@ fn metadata_drift_is_reported() {
             "\"--device=dri\",",
             "\"--device=dri\", \"--share=network\",",
             "`--share=network` is forbidden",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--talk-name=org.freedesktop.systemd1\",",
+            "`--talk-name=org.freedesktop.systemd1` is forbidden",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            " /app/bin/lt-wasm-worker\"",
+            " /usr/bin/lt-wasm-worker\"",
+            "does not install /app/bin/lt-wasm-worker",
+        ),
+        (
+            INVENTORY_PATH,
+            "path = \"bin/lt-wasm-worker\"",
+            "path = \"bin/lt-wasm\"",
+            "tarball must install bin/lt-wasm-worker",
         ),
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",

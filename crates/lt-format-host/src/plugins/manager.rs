@@ -653,9 +653,9 @@ impl PluginManager {
     }
 
     /// Active plugins below `signed`, which a banner keeps on screen, each
-    /// with the trust level of the payload that runs.
+    /// with the trust level and kind of the payload that runs.
     #[must_use]
-    pub fn banner(&self) -> Vec<(&PluginStatus, TrustLevel)> {
+    pub fn banner(&self) -> Vec<(&PluginStatus, TrustLevel, PluginKind)> {
         self.statuses
             .iter()
             .filter_map(|status| {
@@ -663,7 +663,7 @@ impl PluginManager {
                 active
                     .trust
                     .shows_banner()
-                    .then_some((status, active.trust))
+                    .then_some((status, active.trust, active.kind))
             })
             .collect()
     }

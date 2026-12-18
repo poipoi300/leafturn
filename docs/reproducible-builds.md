@@ -70,7 +70,7 @@ live in `.cargo/config.toml`. A release job builds under them with:
 
 ```sh
 cargo run -q --locked -p xtask -- repro-env >> "$GITHUB_ENV"
-cargo build --locked --release --bin lt-app --bin lt-archive-worker --bin lt-svg-worker
+cargo build --locked --release --bin lt-app --bin lt-archive-worker --bin lt-svg-worker --bin lt-wasm-worker
 ```
 
 `repro-env` refuses a path with whitespace, which `RUSTFLAGS` cannot carry;
@@ -103,7 +103,7 @@ cargo run --locked -p xtask -- repro-check --jobs 4 --work-dir /dev/shm/lt-repro
 
 `repro-check` exports `HEAD` (or `--rev`) with `git archive` into
 `<work-dir>/short` and `<work-dir>/much-longer-checkout-path`, builds
-`lt-app`, `lt-archive-worker`, `lt-media-worker` and `lt-svg-worker` in each with the recipe
+`lt-app`, `lt-archive-worker`, `lt-media-worker`, `lt-svg-worker` and `lt-wasm-worker` in each with the recipe
 above, copies the binaries to `<work-dir>/artifacts/<checkout>/`, and deletes
 each checkout before the next build so peak disk is one build (`--keep`
 retains them). It exits non-zero if any SHA-256 differs or a binary embeds the

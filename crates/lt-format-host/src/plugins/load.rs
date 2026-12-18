@@ -1,13 +1,16 @@
 //! Starting approved payloads, and holding a started plugin to its grant.
 //!
 //! A plugin starts only from the approved-payload store, re-hashed on the
-//! way: a Wasm component with its granted memory as the instance cap, or a
-//! native worker, run from a sealed copy of the checked bytes, with its
-//! granted address-space cap and host-enforced pre-exec confinement. The
+//! way: a Wasm component with its granted memory as the instance cap, in
+//! the confined Wasm worker when the application provides one and in the
+//! reader's own process otherwise, or a native worker, run from a sealed
+//! copy of the checked bytes, with its granted address-space cap and
+//! host-enforced pre-exec confinement. The
 //! started provider must report the manifest's ID and only granted media
 //! classes, and a probe that claims another media class is refused. It
 //! lists the manifest's extensions, not its own.
 
+use std::path::{Path, PathBuf};
 #[cfg(feature = "wasm")]
 use std::sync::Arc;
 
@@ -69,6 +72,15 @@ pub enum PluginError {
     Registry(String),
 }
 
+/// Where a started plugin's code runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    /// In a separate, confined worker process.
+    Worker,
+    /// Inside the application's own process, held only by Wasmtime.
+    InProcess,
+}
+
 /// One plugin started for the whole application. Every registry the
 /// application builds shares this instance, so the payload is read from the
 /// store, re-hashed and started once, not once per page.
@@ -80,6 +92,8 @@ pub struct StartedPlugin {
     pub hash: PayloadHash,
     /// The trust level of the payload that runs.
     pub trust: TrustLevel,
+    /// Where it runs.
+    pub isolation: Isolation,
     /// The started provider, which reports the manifest's ID and extensions.
     pub provider: SharedProvider,
 }
@@ -140,14 +154,18 @@ impl RunningPlugins {
             .join(";")
     }
 
-    /// What the persistent banner says while unsigned plugins run.
+    /// What the persistent banner says while unsigned plugins run, naming
+    /// each one that runs inside Leafturn rather than in a confined worker.
     #[must_use]
     pub fn banner(&self) -> Option<String> {
-        super::present::banner(
-            self.0
-                .iter()
-                .map(|started| (started.name.as_str(), started.id(), started.trust)),
-        )
+        super::present::banner(self.0.iter().map(|started| {
+            (
+                started.name.as_str(),
+                started.id(),
+                started.trust,
+                started.isolation,
+            )
+        }))
     }
 }
 
@@ -237,12 +255,13 @@ impl FormatProvider for Granted {
     }
 }
 
-/// What starts approved payloads: the Wasm runtime, if the application
-/// provides one, and the call deadlines.
+/// What starts approved payloads: the confined Wasm worker or the Wasm
+/// runtime, if the application provides either, and the call deadlines.
 #[derive(Clone, Default)]
 pub struct Loader {
     #[cfg(feature = "wasm")]
     wasm: Option<Arc<WasmRuntime>>,
+    wasm_worker: Option<PathBuf>,
     deadlines: CallDeadlines,
 }
 
@@ -250,6 +269,7 @@ impl std::fmt::Debug for Loader {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Loader")
+            .field("wasm_worker", &self.wasm_worker)
             .field("deadlines", &self.deadlines)
             .finish_non_exhaustive()
     }
@@ -268,6 +288,51 @@ impl Loader {
     pub fn with_wasm(mut self, runtime: Arc<WasmRuntime>) -> Self {
         self.wasm = Some(runtime);
         self
+    }
+
+    /// Starts every Wasm plugin in the confined worker `helper`, the
+    /// `lt-wasm-worker` program, instead of any Wasm runtime this loader
+    /// has. A plugin whose worker does not start fails; it never falls back
+    /// to running in process. Check the system with
+    /// [`Self::probe_wasm_worker`] first.
+    #[must_use]
+    pub fn with_wasm_worker(mut self, helper: PathBuf) -> Self {
+        self.wasm_worker = Some(helper);
+        self
+    }
+
+    /// Whether this system can run Wasm plugins in the confined worker
+    /// `helper`: this build has one, `helper` is a file, and on Linux a
+    /// systemd user manager grants it a memory-capped scope in which it
+    /// confines itself.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot, in one line.
+    pub fn probe_wasm_worker(helper: &Path) -> Result<(), String> {
+        probe_confined_wasm(helper)
+    }
+
+    /// Whether this build can run Wasm plugins in the confined worker: one
+    /// with the `wasm` feature for 64-bit little-endian x86 or Arm Linux.
+    #[must_use]
+    pub const fn supports_wasm_worker() -> bool {
+        cfg!(all(
+            target_os = "linux",
+            feature = "wasm",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
+    }
+
+    /// Where a plugin of `kind` that this loader starts runs.
+    #[must_use]
+    pub const fn isolation(&self, kind: PluginKind) -> Isolation {
+        match kind {
+            PluginKind::Wasm if self.wasm_worker.is_none() => Isolation::InProcess,
+            PluginKind::Wasm | PluginKind::Native => Isolation::Worker,
+        }
     }
 
     /// Uses `deadlines` for every call.
@@ -321,8 +386,20 @@ impl Loader {
         }
     }
 
-    #[cfg(feature = "wasm")]
     fn start_wasm(
+        &self,
+        store: &Store,
+        hash: PayloadHash,
+        grant: &Grant,
+    ) -> Result<Box<dyn FormatProvider>, PluginError> {
+        match &self.wasm_worker {
+            Some(helper) => start_confined_wasm(helper, store.read(hash)?, grant, self.deadlines),
+            None => self.start_in_process_wasm(store, hash, grant),
+        }
+    }
+
+    #[cfg(feature = "wasm")]
+    fn start_in_process_wasm(
         &self,
         store: &Store,
         hash: PayloadHash,
@@ -349,7 +426,7 @@ impl Loader {
     }
 
     #[cfg(not(feature = "wasm"))]
-    fn start_wasm(
+    fn start_in_process_wasm(
         &self,
         _: &Store,
         _: PayloadHash,
@@ -394,6 +471,79 @@ impl Loader {
     ) -> Result<Box<dyn FormatProvider>, PluginError> {
         Err(PluginError::NoExecutor(PluginKind::Native))
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "wasm",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn probe_confined_wasm(helper: &Path) -> Result<(), String> {
+    if !helper.is_file() {
+        return Err(format!("{} is not installed", helper.display()));
+    }
+    crate::wasm::worker::probe(helper)
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    feature = "wasm",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn probe_confined_wasm(_: &Path) -> Result<(), String> {
+    Err("this build has no confined Wasm worker".into())
+}
+
+/// Starts the component `bytes` in the confined worker `helper` within
+/// `grant`: its memory is each instance's cap, and the worker's scope is
+/// capped at what that grant and component need.
+#[cfg(all(
+    target_os = "linux",
+    feature = "wasm",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn start_confined_wasm(
+    helper: &Path,
+    bytes: Vec<u8>,
+    grant: &Grant,
+    deadlines: CallDeadlines,
+) -> Result<Box<dyn FormatProvider>, PluginError> {
+    use crate::wasm::worker::{MemoryLimits, start};
+    let guest = usize::try_from(grant.memory_bytes())
+        .ok()
+        .and_then(std::num::NonZeroUsize::new)
+        .ok_or_else(|| PluginError::Wasm("the memory grant exceeds this platform".into()))?;
+    let memory = MemoryLimits::for_plugin(guest, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    let worker = start(
+        helper,
+        crate::source::MemorySource(bytes.into()),
+        memory,
+        deadlines,
+    )
+    .map_err(|error| PluginError::Worker(error.to_string()))?;
+    Ok(Box::new(worker))
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    feature = "wasm",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn start_confined_wasm(
+    _: &Path,
+    _: Vec<u8>,
+    _: &Grant,
+    _: CallDeadlines,
+) -> Result<Box<dyn FormatProvider>, PluginError> {
+    Err(PluginError::NoExecutor(PluginKind::Wasm))
 }
 
 const fn executor(kind: PluginKind) -> Executor {
@@ -468,6 +618,7 @@ impl PluginManager {
                     name: status.name.clone(),
                     hash: active.hash,
                     trust: active.trust,
+                    isolation: loader.isolation(active.kind),
                     provider: SharedProvider::new(registration),
                 }),
                 Err(error) => failures.push((status.id.clone(), error)),
@@ -626,12 +777,75 @@ mod tests {
         let store = Store::new(dir.path());
         let loader = Loader::new().with_deadlines(CallDeadlines::default());
         assert!(format!("{loader:?}").starts_with("Loader"));
+        assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::InProcess);
+        assert_eq!(loader.isolation(PluginKind::Native), Isolation::Worker);
         assert_eq!(
             loader
                 .start(PluginKind::Wasm, &store, PayloadHash::of(b"x"), &stills())
                 .err(),
             Some(PluginError::NoExecutor(PluginKind::Wasm)),
             "no runtime given"
+        );
+    }
+
+    /// A store holding one payload, and its hash.
+    fn stored(dir: &std::path::Path) -> (Store, PayloadHash) {
+        let source = dir.join("plugin.wasm");
+        std::fs::write(&source, b"\0asm not a component").unwrap();
+        let store = Store::new(dir.join("store"));
+        let hash = PayloadHash::of(b"\0asm not a component");
+        store.admit(&source, hash, false).unwrap();
+        (store, hash)
+    }
+
+    #[test]
+    fn a_wasm_worker_loader_never_falls_back_to_running_in_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, hash) = stored(dir.path());
+        let loader = Loader::new().with_wasm_worker(dir.path().join("lt-wasm-worker"));
+        #[cfg(feature = "wasm")]
+        let loader = loader.with_wasm(WasmRuntime::new(None).unwrap());
+        assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::Worker);
+        assert!(format!("{loader:?}").contains("lt-wasm-worker"));
+        let error = loader
+            .start(PluginKind::Wasm, &store, hash, &stills())
+            .err()
+            .unwrap();
+        if Loader::supports_wasm_worker() {
+            // The missing helper fails the start; the runtime it also has
+            // never compiles the component.
+            let PluginError::Worker(message) = &error else {
+                panic!("{error}");
+            };
+            assert!(message.starts_with("spawn failed: "), "{message}");
+        } else {
+            assert_eq!(error, PluginError::NoExecutor(PluginKind::Wasm));
+        }
+        // The approved copy is still read and re-hashed first.
+        let missing = PayloadHash::of(b"missing");
+        assert_eq!(
+            loader
+                .start(PluginKind::Wasm, &store, missing, &stills())
+                .err(),
+            Some(PluginError::Store(StoreError::Missing(missing)))
+        );
+    }
+
+    #[test]
+    fn a_missing_wasm_worker_is_reported_before_the_system_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("lt-wasm-worker");
+        let expected = if Loader::supports_wasm_worker() {
+            format!("{} is not installed", helper.display())
+        } else {
+            "this build has no confined Wasm worker".to_owned()
+        };
+        assert_eq!(Loader::probe_wasm_worker(&helper), Err(expected.clone()));
+        std::fs::create_dir(&helper).unwrap();
+        assert_eq!(
+            Loader::probe_wasm_worker(&helper),
+            Err(expected),
+            "a directory is no helper"
         );
     }
 }

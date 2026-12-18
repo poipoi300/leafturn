@@ -2,6 +2,7 @@
 //! plugins` and the reader's banner word a review and a running plugin the
 //! same way, and none of them prints a plugin's own text as it is.
 
+use super::load::Isolation;
 use super::manager::{Activation, PluginStatus, Problem};
 use super::manifest::PluginKind;
 use super::trust::TrustLevel;
@@ -35,16 +36,24 @@ pub fn printable(text: &str) -> String {
 }
 
 /// The persistent banner while unsigned plugins run, from each one's name,
-/// ID and the trust level of the payload that runs. The ID is always shown,
-/// since the name is the plugin's own text. `None` while none runs.
+/// ID, the trust level of the payload that runs and where it runs. The ID
+/// is always shown, since the name is the plugin's own text, and so is each
+/// plugin that runs inside Leafturn rather than in a confined worker. `None`
+/// while none runs.
 #[must_use]
 pub fn banner<'a>(
-    running: impl IntoIterator<Item = (&'a str, &'a str, TrustLevel)>,
+    running: impl IntoIterator<Item = (&'a str, &'a str, TrustLevel, Isolation)>,
 ) -> Option<String> {
     let unsigned: Vec<String> = running
         .into_iter()
-        .filter(|(_, _, trust)| trust.shows_banner())
-        .map(|(name, id, trust)| format!("{} ({}, {})", printable(name), id, trust.label()))
+        .filter(|(_, _, trust, _)| trust.shows_banner())
+        .map(|(name, id, trust, isolation)| {
+            let place = match isolation {
+                Isolation::Worker => "",
+                Isolation::InProcess => ", inside Leafturn",
+            };
+            format!("{} ({id}, {}{place})", printable(name), trust.label())
+        })
         .collect();
     (!unsigned.is_empty()).then(|| format!("Unsigned plugins are running: {}", unsigned.join(", ")))
 }
@@ -178,19 +187,74 @@ mod tests {
     #[test]
     fn the_banner_names_unsigned_plugins_by_id_and_level() {
         assert_eq!(
-            banner([("Signed", "org.example.s", TrustLevel::Signed)]),
+            banner([(
+                "Signed",
+                "org.example.s",
+                TrustLevel::Signed,
+                Isolation::Worker
+            )]),
             None
         );
         assert_eq!(
             banner([
-                ("PNG\u{202e}", "org.example.a", TrustLevel::UserWasm),
-                ("Signed", "org.example.s", TrustLevel::Signed),
-                ("Fast", "org.example.n", TrustLevel::UserNative),
+                (
+                    "PNG\u{202e}",
+                    "org.example.a",
+                    TrustLevel::UserWasm,
+                    Isolation::Worker
+                ),
+                (
+                    "Signed",
+                    "org.example.s",
+                    TrustLevel::Signed,
+                    Isolation::Worker
+                ),
+                (
+                    "Fast",
+                    "org.example.n",
+                    TrustLevel::UserNative,
+                    Isolation::Worker
+                ),
             ])
             .as_deref(),
             Some(
                 "Unsigned plugins are running: PNG\\u{202e} (org.example.a, Unsigned Wasm), \
                  Fast (org.example.n, Unsigned native)"
+            )
+        );
+    }
+
+    #[test]
+    fn the_banner_says_when_a_plugin_runs_inside_leafturn() {
+        assert_eq!(
+            banner([(
+                "Signed",
+                "org.example.s",
+                TrustLevel::Signed,
+                Isolation::InProcess
+            )]),
+            None,
+            "signed plugins show no banner wherever they run"
+        );
+        assert_eq!(
+            banner([
+                (
+                    "Netpbm",
+                    "org.example.a",
+                    TrustLevel::UserWasm,
+                    Isolation::InProcess
+                ),
+                (
+                    "Other",
+                    "org.example.b",
+                    TrustLevel::UserWasm,
+                    Isolation::Worker
+                ),
+            ])
+            .as_deref(),
+            Some(
+                "Unsigned plugins are running: Netpbm (org.example.a, Unsigned Wasm, inside \
+                 Leafturn), Other (org.example.b, Unsigned Wasm)"
             )
         );
     }

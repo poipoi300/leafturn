@@ -27,7 +27,8 @@ tarball.
   `<release>` equal to the workspace version.
 - **Flatpak manifest.** The `id`, `command` and `runtime` must match. `finish-args` must be exactly the
   inventory's permissions, each with a reason. No `--filesystem=`, `--share=network`, `--socket=x11`,
-  session or system bus, `--device=all`, `--talk-name=org.freedesktop.Flatpak`, `--allow=devel` or
+  session or system bus, `--device=all`, `--talk-name=org.freedesktop.Flatpak`,
+  `--talk-name=org.freedesktop.systemd1`, `--allow=devel` or
   `--persist=` is allowed. Every tarball file must be installed to `/app/<same path>`, every cargo
   command must use `--locked`, and the module must list the generated `cargo-sources.json`.
 - **Formats.** The `still` extensions must equal the PNG and image providers' own lists, the `zip`
@@ -89,6 +90,7 @@ The tarball's top directory `leafturn-<version>-x86_64-linux/` is an install pre
 bin/lt-app                                           0755
 bin/lt-archive-worker                                0755  (beside lt-app for RAR/CBR, 7z/CB7, TAR/CBT, and LHA/LZH)
 bin/lt-svg-worker                                    0755  (beside lt-app for SVG)
+bin/lt-wasm-worker                                   0755  (beside lt-app for Wasm plugins)
 share/applications/io.github.poipoi300.Leafturn.desktop
 share/metainfo/io.github.poipoi300.Leafturn.metainfo.xml
 share/icons/hicolor/scalable/apps/io.github.poipoi300.Leafturn.svg
@@ -96,7 +98,8 @@ share/licenses/io.github.poipoi300.Leafturn/{NOTICE,LICENSE-MIT,LICENSE-APACHE,T
 ```
 
 `THIRD-PARTY-NOTICES.txt` is generated from `cargo metadata` for the Linux target. It lists every
-crate from the `lt-app` package (which also builds `lt-svg-worker`) and `lt-archive-worker`
+crate from the `lt-app` package (which also builds `lt-svg-worker`, and holds every crate
+`lt-wasm-worker` uses) and `lt-archive-worker`
 (normal dependencies, excluding workspace crates and
 procedural macros) with its licence expression, followed by each licence text the crates ship,
 printed once. The measured build lists 645 crates and the file is about 1 MB. It covers Rust crates
@@ -137,6 +140,16 @@ distribution it promises to support. That build host is not chosen yet (see belo
 The tarball and Flatpak render SVG through `lt-svg-worker` beside `lt-app`.
 SVG rendering requires a kernel that permits the worker's Landlock and
 seccomp setup.
+
+Wasm plugins run in `lt-wasm-worker` beside `lt-app`, a separate process
+in a memory-capped systemd user scope under Landlock and seccomp, when the
+user's systemd manager grants that scope. Elsewhere they run inside the
+reader, which says so in its plugin banner and on standard error. The
+Flatpak ships the helper but always runs Wasm plugins inside the reader:
+the sandbox cannot reach the user manager, and `linux-check` refuses
+`--talk-name=org.freedesktop.systemd1`, which would let the app start any
+host command. The release smoke runs the installed helper and checks that
+it refuses a malformed launch.
 
 ### Signing identity
 

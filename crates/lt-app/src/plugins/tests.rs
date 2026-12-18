@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use conformance::{STARTER_DIR, STARTER_GUEST, fixtures};
-use lt_format_host::plugins::{LICENSE_FILE, MANIFEST_FILE, PayloadHash, RootKind};
+use lt_format_host::plugins::{Isolation, LICENSE_FILE, MANIFEST_FILE, PayloadHash, RootKind};
 use lt_format_host::still::StillPolicy;
 use lt_platform::profile::Os;
 
@@ -90,8 +90,11 @@ impl Home {
         self.cli(&["enable", STARTER, "--review", &code]).unwrap()
     }
 
+    /// The plugins a reader installed in this home starts. No confined
+    /// Wasm worker is installed beside it.
     fn started(&self) -> AppPlugins {
-        AppPlugins::discover(Some(&self.paths()), &[]).start()
+        AppPlugins::discover(Some(&self.paths()), &[])
+            .start_beside(Ok(self.profile().join("lt-app")))
     }
 }
 
@@ -262,11 +265,16 @@ fn the_sdk_starter_decodes_pages_in_the_reader_once_enabled_as_shown() {
     let shown = home.cli(&["show", STARTER]).unwrap();
     assert!(!shown.contains("Review code"), "{shown}");
 
+    // No confined Wasm worker sits beside this reader, so the plugin runs
+    // inside it and the banner says so (#332).
     let plugins = home.started();
     assert!(plugins.lists(Path::new("scan.PPM")));
     assert_eq!(
         plugins.banner().as_deref(),
-        Some("Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm)")
+        Some(
+            "Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm, \
+             inside Leafturn)"
+        )
     );
     assert_eq!(plugins.fingerprint(), format!("{STARTER}@{hash}"));
     assert_eq!(
@@ -579,4 +587,53 @@ fn changes_wait_for_the_profile_and_off_keeps_the_approval() {
     );
     assert!(home.cli(&["disable", "org.example.absent"]).is_err());
     assert!(home.cli(&["forget", "org.example.absent"]).is_err());
+}
+
+#[test]
+fn wasm_plugins_run_in_the_confined_worker_when_the_system_can_run_it() {
+    let helper = PathBuf::from("/opt/leafturn/lt-wasm-worker");
+    let mut probed = None;
+    let loader = wasm_loader(
+        Ok(helper.clone()),
+        |path| {
+            probed = Some(path.to_owned());
+            Ok(())
+        },
+        || panic!("the reader makes no Wasm engine of its own"),
+    )
+    .unwrap();
+    assert_eq!(probed, Some(helper));
+    assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::Worker);
+    assert!(format!("{loader:?}").contains("/opt/leafturn/lt-wasm-worker"));
+}
+
+#[test]
+fn without_a_usable_worker_wasm_plugins_run_inside_leafturn() {
+    let runtime = || WasmRuntime::new(None).map_err(|error| error.to_string());
+    // The user manager refuses a scope, as in the Flatpak.
+    let loader = wasm_loader(
+        Ok(PathBuf::from("/app/bin/lt-wasm-worker")),
+        |_| Err("Failed to connect to user scope bus".into()),
+        runtime,
+    )
+    .unwrap();
+    assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::InProcess);
+    // The program's own path is unknown, so no helper is asked.
+    let loader = wasm_loader(
+        Err("no program path".into()),
+        |_| panic!("no helper to probe"),
+        runtime,
+    )
+    .unwrap();
+    assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::InProcess);
+    // Without an engine either, no Wasm plugin runs.
+    assert_eq!(
+        wasm_loader(
+            Err("no program path".into()),
+            |_| Ok(()),
+            || Err("no engine".into())
+        )
+        .unwrap_err(),
+        "no engine"
+    );
 }
