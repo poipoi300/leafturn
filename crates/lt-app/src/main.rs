@@ -3150,6 +3150,61 @@ mod tests {
     }
 
     #[test]
+    fn a_16_bit_tiled_tiff_too_deep_for_its_reserve_details_as_rgba8() {
+        use std::io::Write as _;
+
+        // 14.7 Mpx of raw 16-bit RGB tiles: 112 MiB as Rgba16, past the
+        // low-memory 96 MiB decoded cache. Its directory and first rows
+        // are resident; the rest reads as zeros.
+        let fixture = tiled_fixture::GeneratedTiff::with_depth(4096, 3584, 512, 1, false, true);
+        let file = tempfile::Builder::new().suffix(".tiff").tempfile().unwrap();
+        let mut prefix = vec![0; 64 << 10];
+        fixture.read(0, &mut prefix);
+        file.as_file().write_all(&prefix).unwrap();
+        file.as_file().set_len(fixture.len()).unwrap();
+        let book = scheduled_book(file.path());
+        let job = |quality, hint, urgency, limits| book.job(0, quality, hint, urgency, limits);
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
+        let low = Limits::low_memory();
+        // The TIFF directory is funded on a retry.
+        let preview = job(Quality::Preview, None, DecodeUrgency::Visible, low).unwrap();
+        let output = match run(preview) {
+            Err(DecodeFailure::Credit { bytes, .. }) => {
+                run(job(Quality::Preview, None, DecodeUrgency::Retry(bytes), low).unwrap())
+            }
+            output => output,
+        };
+        let hint = output.unwrap().detail.unwrap();
+        assert_eq!(hint.frame_bytes, 4096 * 3584 * 8);
+        assert!(hint.peak_output > low.decoded);
+        // Tiles reach the sink a band at a time, so the scratch fits.
+        assert!(hint.scratch < 17 * MIB);
+        let narrowed = hint.narrowed.expect("an Rgba16 page can narrow");
+
+        let detail = job(Quality::Detail, Some(hint), DecodeUrgency::Visible, low).unwrap();
+        assert_eq!(detail.work.bytes.output, narrowed.peak_output);
+        assert!(admitted(&detail, low));
+        let frame = run(detail).unwrap();
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (4096, 3584));
+        let sprite = frame.page.sprites.sprite(lt_core::pyramid::TileKey {
+            level: 0,
+            col: 0,
+            row: 0,
+        });
+        // Pixel (3, 0), behind the sprite's 1-pixel gutter, is 777, 10 and
+        // 779 of 65535, which round to 3, 0 and 3.
+        assert_eq!(tiled_fixture::level_at(3, 0), [777, 10, 779]);
+        assert_eq!(&sprite.as_bytes()[16..20], &[3, 0, 3, 255]);
+
+        // By default the visible detail keeps its depth.
+        let limits = Limits::default();
+        let visible = job(Quality::Detail, Some(hint), DecodeUrgency::Visible, limits).unwrap();
+        assert_eq!(visible.work.bytes.output, hint.peak_output);
+    }
+
+    #[test]
     fn a_16_bit_png_that_fits_the_low_memory_cache_details_at_full_depth() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("page.png");
