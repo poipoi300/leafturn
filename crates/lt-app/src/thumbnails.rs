@@ -21,7 +21,7 @@ use lt_format_host::{
     still::StillPolicy,
 };
 use lt_raster::{
-    color::{ColorMetadata, ColorPipeline},
+    color::{CONVERSION_CHUNK_BYTES, ColorMetadata, ColorPipeline},
     thumbnail::{Thumbnail, ThumbnailPolicy, render_color_managed},
 };
 use lt_sched::{
@@ -99,9 +99,10 @@ impl ThumbnailSource for BookThumbnails {
             scratch: policy.max_scratch_bytes(),
             output: policy.max_output_bytes(),
         };
-        // The scheduler charges the decoded preview and the scaler to scratch
-        // beside the decoder's workspace, and a credit names that total.
-        let beyond = PREVIEW_OUTPUT + scale.scratch;
+        // The scheduler charges the decoded preview, the scaler and the colour
+        // conversion's chunk to scratch beside the decoder's workspace, and a
+        // credit names that total.
+        let beyond = PREVIEW_OUTPUT + scale.scratch + CONVERSION_CHUNK_BYTES;
         let learned = DecodeCredit {
             input,
             scratch: credit.and_then(|credit| credit.scratch),
@@ -154,7 +155,7 @@ impl ThumbnailSource for BookThumbnails {
         // job's first step, so the job reserves what a decode needs.
         let source = Source::<()>::Decode(DecodeCost {
             input,
-            scratch,
+            scratch: scratch + CONVERSION_CHUNK_BYTES,
             output: PREVIEW_OUTPUT,
         });
         let stored = self

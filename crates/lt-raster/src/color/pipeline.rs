@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, LazyLock};
 
-use lt_core::pyramid::{Pyramid, TileGrid};
 use lt_format_api::{
     AlphaMode, Cicp, ColorInfo, ColorModel, Description, MAX_ICC_PROFILE_BYTES, PixelFormat,
 };
@@ -11,6 +10,11 @@ use moxcms::{
     ParsingOptions, ProfileText, RenderingIntent, TransferCharacteristics, TransformF32Executor,
     TransformOptions, curve_from_gamma,
 };
+
+mod banded;
+
+pub use banded::CONVERSION_CHUNK_BYTES;
+pub(crate) use banded::Turn;
 
 use super::diagnostics::{
     ColorDiagnostics, ColorWarning, ConflictResolution, PresentationSurface, SourceTagKind,
@@ -133,6 +137,10 @@ impl LinearRgbaImage {
 
     /// Applies an EXIF orientation (1..=8; 0 or 1 is identity) directly in
     /// premultiplied linear light without an sRGB roundtrip.
+    ///
+    /// The converters turn frames in their own format instead, without a
+    /// linear plane; this whole-image form is the reference they are tested
+    /// against.
     #[must_use]
     pub fn orient(self, orientation: u8) -> Self {
         let (w, h) = (self.width, self.height);
@@ -170,6 +178,10 @@ impl LinearRgbaImage {
     }
 
     /// Halves the image with a 2×2 box filter directly in premultiplied linear light.
+    ///
+    /// [`ColorPipeline::build_level_sprites`] applies the same filter to rows
+    /// as they arrive; this whole-image form is the reference it is tested
+    /// against.
     #[must_use]
     pub fn downsample_2x(&self) -> Self {
         let width = self.width.div_ceil(2);
@@ -205,36 +217,62 @@ impl LinearRgbaImage {
     #[must_use]
     pub fn encode_to_presentation(&self, surface: PresentationSurface) -> Bgra8Image {
         let mut bytes = Vec::with_capacity(byte_len(self.width, self.height));
-        for &[r, g, b, a] in &self.pixels {
-            if a <= 0.0 {
-                bytes.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            let inv = 1.0 / a;
-            let sr = (r * inv).clamp(0.0, 1.0);
-            let sg = (g * inv).clamp(0.0, 1.0);
-            let sb = (b * inv).clamp(0.0, 1.0);
-            let alpha_u8 = quantize_unit(a);
-            match surface {
-                PresentationSurface::CompositorManagedSrgb => {
-                    bytes.extend_from_slice(&[
-                        srgb::encode(sb),
-                        srgb::encode(sg),
-                        srgb::encode(sr),
-                        alpha_u8,
-                    ]);
-                }
-                PresentationSurface::LinearSrgb => {
-                    bytes.extend_from_slice(&[
-                        quantize_unit(sb),
-                        quantize_unit(sg),
-                        quantize_unit(sr),
-                        alpha_u8,
-                    ]);
-                }
-            }
+        for &pixel in &self.pixels {
+            bytes.extend_from_slice(&encode_pixel(pixel, surface));
         }
         Bgra8Image::from_raw(self.width, self.height, bytes)
+    }
+}
+
+/// The frame's pixel count, once its length matches its size.
+///
+/// # Errors
+///
+/// The size overflows, or the length does not match it.
+pub(crate) fn checked_count(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    pixels: &[u8],
+) -> Result<usize, String> {
+    let count = usize::try_from(u64::from(width) * u64::from(height))
+        .map_err(|_| "image dimensions overflow usize".to_owned())?;
+    let bpp = usize::try_from(format.bytes_per_pixel()).expect("bpp fits usize");
+    let expected = count
+        .checked_mul(bpp)
+        .ok_or_else(|| "pixel byte count overflow".to_owned())?;
+    if pixels.len() != expected {
+        return Err(format!(
+            "pixel buffer length {} does not match {width}x{height} {format:?} ({expected} bytes)",
+            pixels.len(),
+        ));
+    }
+    Ok(count)
+}
+
+/// One premultiplied linear-light pixel encoded to `surface` as BGRA8.
+fn encode_pixel([r, g, b, a]: [f32; 4], surface: PresentationSurface) -> [u8; 4] {
+    if a <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    let inv = 1.0 / a;
+    let sr = (r * inv).clamp(0.0, 1.0);
+    let sg = (g * inv).clamp(0.0, 1.0);
+    let sb = (b * inv).clamp(0.0, 1.0);
+    let alpha_u8 = quantize_unit(a);
+    match surface {
+        PresentationSurface::CompositorManagedSrgb => [
+            srgb::encode(sb),
+            srgb::encode(sg),
+            srgb::encode(sr),
+            alpha_u8,
+        ],
+        PresentationSurface::LinearSrgb => [
+            quantize_unit(sb),
+            quantize_unit(sg),
+            quantize_unit(sr),
+            alpha_u8,
+        ],
     }
 }
 
@@ -536,21 +574,7 @@ impl ColorPipeline {
         format: PixelFormat,
         pixels: &[u8],
     ) -> Result<LinearRgbaImage, String> {
-        let count = usize::try_from(u64::from(width) * u64::from(height))
-            .map_err(|_| "image dimensions overflow usize".to_owned())?;
-        let bpp = usize::try_from(format.bytes_per_pixel()).expect("bpp fits usize");
-        let expected = count
-            .checked_mul(bpp)
-            .ok_or_else(|| "pixel byte count overflow".to_owned())?;
-        if pixels.len() != expected {
-            return Err(format!(
-                "pixel buffer length {} does not match {}x{} {format:?} ({expected} bytes)",
-                pixels.len(),
-                width,
-                height
-            ));
-        }
-
+        let count = checked_count(width, height, format, pixels)?;
         let mut out = Vec::with_capacity(count);
         if count == 0 {
             return Ok(LinearRgbaImage {
@@ -702,14 +726,7 @@ impl ColorPipeline {
         if self.is_srgb_passthrough(format) {
             return Ok(passthrough_rgba8(format, pixels));
         }
-        let bgra = self
-            .to_linear(width, height, format, &pixels)?
-            .encode_to_presentation(self.surface);
-        let mut rgba = bgra.into_raw();
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
-        Ok(rgba)
+        self.banded_rgba8(width, height, format, pixels)
     }
 
     /// Converts decoded pixels through premultiplied linear light, applies EXIF
@@ -730,9 +747,7 @@ impl ColorPipeline {
             let pixels = passthrough_rgba8(format, pixels);
             return Ok(oriented_bgra(width, height, pixels, orientation));
         }
-        let linear = self.to_linear(width, height, format, &pixels)?;
-        let oriented = linear.orient(orientation);
-        Ok(oriented.encode_to_presentation(self.surface))
+        self.banded_oriented_bgra(width, height, format, pixels, orientation)
     }
 
     /// Converts decoded pixels and builds a full mipmap pyramid in premultiplied
@@ -754,19 +769,8 @@ impl ColorPipeline {
             return Ok(LevelSprites::from_rgba(width, height, pixels, orientation)
                 .with_color_diagnostics(self.diagnostics.clone()));
         }
-        let linear0 = self
-            .to_linear(width, height, format, &pixels)?
-            .orient(orientation);
-        let pyramid = Pyramid::new(linear0.width(), linear0.height(), TileGrid::DEFAULT);
-        let mut levels = Vec::with_capacity(usize::from(pyramid.top_level()) + 1);
-        let mut current = linear0;
-        for level in 0..=pyramid.top_level() {
-            levels.push(current.encode_to_presentation(self.surface));
-            if level < pyramid.top_level() {
-                current = current.downsample_2x();
-            }
-        }
-        Ok(LevelSprites::from_levels(pyramid, levels)
+        Ok(self
+            .banded_level_sprites(width, height, format, pixels, orientation)?
             .with_color_diagnostics(self.diagnostics.clone()))
     }
 }
