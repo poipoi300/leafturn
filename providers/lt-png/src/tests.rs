@@ -388,6 +388,32 @@ fn the_reader_skips_large_profiles_while_preserving_pixel_metadata() {
 }
 
 #[test]
+fn a_profile_at_the_cap_survives_the_widest_line() {
+    use std::borrow::Cow;
+
+    let mut bytes = Vec::new();
+    let mut info = png::Info::with_size(16_384, 1);
+    info.color_type = ColorType::Rgba;
+    info.icc_profile = Some(Cow::Owned(vec![42; MAX_ICC_PROFILE_BYTES]));
+    let mut writer = png::Encoder::with_info(&mut bytes, info)
+        .unwrap()
+        .write_header()
+        .unwrap();
+    writer.write_image_data(&vec![0; 16_384 * 4]).unwrap();
+    writer.finish().unwrap();
+    let description = PngProvider::default()
+        .open(Memory::boxed(bytes))
+        .unwrap()
+        .describe()
+        .unwrap();
+    assert_eq!(
+        description.icc_profile.map(|profile| profile.len()),
+        Some(MAX_ICC_PROFILE_BYTES)
+    );
+    assert!(!description.color.icc_oversized);
+}
+
+#[test]
 fn reader_preserves_bounded_icc_cicp_bit_depth_and_color_model() {
     use std::borrow::Cow;
 

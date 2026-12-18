@@ -243,9 +243,10 @@ fn bounded_reader(
 ) -> Result<png::Reader<SourceReader<'_>>, ProviderError> {
     let mut decoder = decoder(source);
     // Bound parser metadata inflation before reading chunks on BOTH reader and
-    // default paths; headroom covers palette/chunk scratch so profiles right at
-    // the exact byte cap still fit.
-    const PARSER_HEADROOM: usize = 64 << 10;
+    // default paths. The headroom covers palette and chunk scratch, and the
+    // output line `read_info` reserves last, at most 16,384 pixels of RGBA,
+    // so profiles right at the exact byte cap still fit.
+    const PARSER_HEADROOM: usize = (64 << 10) + 16_384 * 4;
     let icc_cap = if reader {
         READER_MAX_ICC_PROFILE_BYTES
     } else {
