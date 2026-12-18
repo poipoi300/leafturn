@@ -745,3 +745,75 @@ fn alpha_premultiplication_and_linear_downsampling_preserve_edge_fidelity() {
         "colour-managed thumbnail",
     );
 }
+
+/// Straight `Rgba16` samples and the `Rgba8` an identity transform rounds them to.
+fn rgba16_and_rounded() -> (Vec<u8>, Vec<u8>) {
+    // 128.498 and 128.502 of 255 straddle the rounding point; a translucent
+    // pixel keeps straight alpha.
+    let samples: [[u16; 4]; 3] = [
+        [0, 65_535, 33_024, 65_535],
+        [33_025, 257, 128, 65_535],
+        [40_000, 20_000, 10_000, 32_768],
+    ];
+    let rounded = [[0, 255, 128, 255], [129, 1, 0, 255], [156, 78, 39, 128]];
+    let deep = samples
+        .iter()
+        .flatten()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    (deep, rounded.concat())
+}
+
+fn untagged(alpha: AlphaMode) -> ColorPipeline {
+    ColorPipeline::sdr_srgb(ColorMetadata {
+        info: ColorInfo {
+            bit_depth: 16,
+            ..ColorInfo::default()
+        },
+        alpha,
+        icc_profile: None,
+    })
+}
+
+#[test]
+fn untagged_rgba16_rounds_once_to_rgba8_without_a_linear_plane() {
+    let pipeline = untagged(AlphaMode::Straight);
+    assert!(pipeline.is_srgb_passthrough(PixelFormat::Rgba16));
+    assert!(!untagged(AlphaMode::Premultiplied).is_srgb_passthrough(PixelFormat::Rgba16));
+    let (deep, rounded) = rgba16_and_rounded();
+    assert_eq!(
+        pipeline
+            .convert_to_rgba8(3, 1, PixelFormat::Rgba16, deep.clone())
+            .unwrap(),
+        rounded
+    );
+    for orientation in [1, 6] {
+        assert_eq!(
+            pipeline
+                .convert_to_oriented_bgra(3, 1, PixelFormat::Rgba16, deep.clone(), orientation)
+                .unwrap()
+                .as_bytes(),
+            pipeline
+                .convert_to_oriented_bgra(3, 1, PixelFormat::Rgba8, rounded.clone(), orientation)
+                .unwrap()
+                .as_bytes(),
+        );
+    }
+    let deep_levels = pipeline
+        .build_level_sprites(3, 1, PixelFormat::Rgba16, deep.clone(), 6)
+        .unwrap();
+    let levels = pipeline
+        .build_level_sprites(3, 1, PixelFormat::Rgba8, rounded.clone(), 6)
+        .unwrap();
+    assert_eq!(deep_levels.level(0).as_bytes(), levels.level(0).as_bytes());
+    let policy = ThumbnailPolicy::default();
+    let render = |format, pixels| {
+        render_color_managed(3, 1, format, pixels, 1, &pipeline, policy)
+            .unwrap()
+            .image
+    };
+    assert_eq!(
+        render(PixelFormat::Rgba16, deep).as_bytes(),
+        render(PixelFormat::Rgba8, rounded).as_bytes()
+    );
+}

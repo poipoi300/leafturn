@@ -286,6 +286,7 @@ pub fn render_color_managed(
         return Err(ThumbnailError::Empty);
     }
     if pipeline.is_srgb_passthrough(format) {
+        let pixels = crate::color::passthrough_rgba8(format, pixels);
         return render_rgba(width, height, pixels, orientation, policy);
     }
     let linear = pipeline
