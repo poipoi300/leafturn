@@ -831,15 +831,23 @@ fn a_supervised_live_handler_discards_worker_failure() {
                 .map(|directory| directory.join("lt-script-worker"))
                 .find(|path| path.is_file())
         });
-    let time = Duration::from_secs(1);
+    // Every load and run starts a worker process, which takes as long as the
+    // machine lets it, so the time budget only bounds a hung worker. The
+    // failing handler instead overruns its batch, which no load can change.
+    let time = Duration::from_secs(60);
+    let limits = Limits {
+        time,
+        operations: 2,
+        ..Limits::default()
+    };
     let scratch = tempfile::tempdir().unwrap();
     let (worker, first, healthy) = if let Some(program) = program {
         let worker = ScriptWorker::new(program).unwrap();
         let cancel = CancelToken::new();
-        let looping = worker
+        let overrun = worker
             .load(
                 "OnPageChanged",
-                "-- @grant message\nnv.ShowMessage('pending')\nwhile true do end",
+                "-- @grant message\nfor _ = 1, 3 do nv.ShowMessage('pending') end",
                 time,
                 &cancel,
             )
@@ -852,20 +860,14 @@ fn a_supervised_live_handler_discards_worker_failure() {
                 &cancel,
             )
             .unwrap();
-        (worker, looping, Some(healthy))
+        (worker, overrun, Some(healthy))
     } else {
         // A crate-only build may have no worker. Exercise launch refusal
         // in that case. The workspace build supplies the real executable.
         let worker = ScriptWorker::new(scratch.path().join("missing-worker")).unwrap();
         (worker, script("OnPageChanged", SAY), None)
     };
-    let mut scripts = ScriptsModel::supervised(
-        worker,
-        Limits {
-            time,
-            ..Limits::default()
-        },
-    );
+    let mut scripts = ScriptsModel::supervised(worker, limits);
     scripts.insert(first);
     scripts
         .approve("OnPageChanged", BTreeSet::from([Grant::Message]))
@@ -877,7 +879,10 @@ fn a_supervised_live_handler_discards_worker_failure() {
     window.simulate_keystroke("pagedown");
     let recorded = runs(&mut window);
     assert_eq!(recorded.len(), 1, "{recorded:?}");
-    window.read(|view, _| assert!(view.notice.is_none()));
+    window.read(|view, _| {
+        assert_eq!(reader_tests::indices(view), [1]);
+        assert!(view.notice.is_none());
+    });
     let Some(healthy) = healthy else {
         assert!(matches!(
             recorded[0].outcome,
@@ -885,7 +890,10 @@ fn a_supervised_live_handler_discards_worker_failure() {
         ));
         return;
     };
-    assert_eq!(recorded[0].outcome, Outcome::Failed(ScriptError::TimedOut));
+    assert_eq!(
+        recorded[0].outcome,
+        Outcome::Failed(ScriptError::BatchLimit)
+    );
 
     window.update(|_, _, cx| {
         scripts.update(cx, |scripts, _| {

@@ -15,7 +15,10 @@ use lt_script::{
     Snapshot, Trigger, ViewPage, WorkerLoadError,
 };
 
-const TIME: Duration = Duration::from_secs(3);
+/// Upper bound for a worker that should answer. Each load and run starts a
+/// process, which a busy machine can delay by seconds, so no test passes or
+/// fails by how close it comes to this.
+const TIME: Duration = Duration::from_secs(60);
 const CHECK_REQUEST: &[u8] =
     br#"{"version":1,"body":{"Check":{"stem":"Sample","source":"return"}}}"#;
 
@@ -261,6 +264,29 @@ fn cancellation_of_a_looping_worker_discards_pending_effects() {
     });
     assert_eq!(reader.snapshots.get(), 1);
     assert!(reader.batches.is_empty());
+}
+
+#[test]
+fn a_looping_worker_times_out() {
+    let worker = worker();
+    let cancel = CancelToken::new();
+    // Load decides how far the script gets before the deadline, never
+    // whether the run ends in a timeout, so a short budget is safe here.
+    let mut host = ScriptHost::new(Limits {
+        time: Duration::from_millis(200),
+        ..Limits::default()
+    });
+    let mut reader = Reader::default();
+    host.insert(
+        worker
+            .load("Loop", "while true do end", TIME, &cancel)
+            .unwrap(),
+    );
+    host.approve("Loop", BTreeSet::new()).unwrap();
+    assert_eq!(
+        host.dispatch_supervised(call("Loop"), &mut reader, &cancel, &worker)[0].outcome,
+        Outcome::Failed(ScriptError::TimedOut)
+    );
 }
 
 #[test]
