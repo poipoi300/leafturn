@@ -367,6 +367,53 @@ fn flatpak_sources_are_written_where_the_inventory_says() {
     assert!(text.contains("https://static.crates.io/crates/"));
 }
 
+/// `finish-args` a Leafturn Flatpak may not hold, each refused by the
+/// allow-list rather than by a rule written for it.
+const REFUSED_PERMISSIONS: &[&str] = &[
+    "--filesystem=host",
+    "--share=network",
+    "--socket=x11",
+    "--socket=session-bus",
+    "--socket=system-bus",
+    "--socket=ssh-auth",
+    "--socket=gpg-agent",
+    "--socket=pcsc",
+    "--socket=cups",
+    "--socket=inherit-wayland-socket",
+    "--device=all",
+    "--device=input",
+    "--device=usb",
+    "--device=kvm",
+    "--device=shm",
+    "--usb=all",
+    "--allow=devel",
+    "--allow=bluetooth",
+    "--allow=canbus",
+    "--allow=multiarch",
+    "--allow=per-app-dev-shm",
+    "--persist=.",
+    "--env=LD_PRELOAD=/app/lib/x.so",
+    "--add-policy=subsystem.key=value",
+    "--extension=org.example.Ext=directory=ext",
+    "--metadata=Context=filesystems=host;",
+    "--talk-name=org.gnome.Shell",
+    "--talk-name=org.kde.KLauncher",
+    "--talk-name=org.freedesktop.secrets",
+    "--talk-name=ca.desrt.dconf",
+    "--talk-name=org.freedesktop.systemd1",
+    "--talk-name=org.freedesktop.*",
+    "--talk-name=*",
+    "--own-name=org.freedesktop.Flatpak",
+    "--system-talk-name=org.freedesktop.systemd1",
+    "--system-own-name=org.freedesktop.*",
+    "--nosocket=x11",
+    "--share=network ",
+    "--share=ipc,network",
+    "--socket=wayland\u{0}",
+    "share=network",
+    "--=network",
+];
+
 #[test]
 fn metadata_drift_is_reported() {
     let cases: &[(&str, &str, &str, &str)] = &[
@@ -523,74 +570,122 @@ fn metadata_drift_is_reported() {
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",
             "\"--device=dri\",",
-            "\"--device=dri\", \"--filesystem=host\",",
-            "`--filesystem=host` is forbidden",
-        ),
-        (
-            "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
-            "\"--device=dri\", \"--share=network\",",
-            "`--share=network` is forbidden",
-        ),
-        (
-            "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
-            "\"--device=dri\", \"--talk-name=org.freedesktop.systemd1\",",
-            "`--talk-name=org.freedesktop.systemd1` is forbidden",
-        ),
-        (
-            "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
-            "\"--device=dri\", \"--own-name=org.freedesktop.Flatpak\",",
-            "`--own-name=org.freedesktop.Flatpak` is forbidden (a host bus name)",
-        ),
-        (
-            "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
-            "\"--device=dri\", \"--talk-name=org.freedesktop.*\",",
-            "`--talk-name=org.freedesktop.*` is forbidden (a wildcard bus name)",
-        ),
-        (
-            "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
-            "\"--device=dri\", \"--talk-name=*\",",
-            "`--talk-name=*` is forbidden (a wildcard bus name)",
-        ),
-        (
-            "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
-            "\"--device=dri\", \"--system-own-name=org.freedesktop.*\",",
-            "`--system-own-name=org.freedesktop.*` is forbidden (a wildcard bus name)",
-        ),
-        (
-            "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
             "\"--device=dri\", \"--share\", \"network\",",
-            "`--share` is forbidden (not written `--option=value`)",
-        ),
-        (
-            "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
-            "\"--device=dri\", \"share=network\",",
-            "`share=network` is forbidden (not written `--option=value`)",
-        ),
-        (
-            "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
-            "\"--device=dri\", \"--=network\",",
-            "`--=network` is forbidden (not written `--option=value`)",
+            "`--share` is not allowed",
         ),
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",
             "\"--device=dri\",",
             "\"--device=dri\", \"--filesystem\\u0000=host\",",
-            "is forbidden (not written `--option=value`)",
+            "=host` is not allowed",
         ),
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",
-            "\"--device=dri\",",
-            "\"--device=dri\", \"--metadata=Context=filesystems=host;\",",
-            "`--metadata=Context=filesystems=host;` is forbidden (--metadata=)",
+            "\"command\": \"lt-app\",",
+            "\"command\": \"lt-app\",\n  \"metadata\": \"[Context]\\nfilesystems=host;\\n\",",
+            "unknown field `metadata`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"command\": \"lt-app\",",
+            "\"command\": \"lt-app\",\n  \"metadata-platform\": \"x\",",
+            "unknown field `metadata-platform`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"command\": \"lt-app\",",
+            "\"command\": \"lt-app\",\n  \"metad\\u0061ta\": \"x\",",
+            "unknown field `metadata`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"command\": \"lt-app\",",
+            "\"command\": \"lt-app\",\n  \"finish_args\": [\"--filesystem=host\"],",
+            "unknown field `finish_args`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"command\": \"lt-app\",",
+            "\"command\": \"lt-app\",\n  \"add-extensions\": {\"org.example.Ext\": {\"directory\": \"ext\"}},",
+            "unknown field `add-extensions`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"command\": \"lt-app\",",
+            "\"command\": \"lt-app\",\n  \"base\": \"org.example.Base\",",
+            "unknown field `base`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"id\": ",
+            "\"app-id\": \"org.example.Other\",\n  \"id\": ",
+            "unknown field `app-id`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--socket=pulseaudio\"",
+            "\"--socket=pulseaudio\", 1",
+            "invalid type: integer `1`, expected a string",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--socket=pulseaudio\"",
+            "\"--socket=pulseaudio\", [\"--filesystem=host\"]",
+            "invalid type: sequence, expected a string",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"command\": \"lt-app\",",
+            "\"command\": \"lt-app\",\n  \"finish-args\": [\"--filesystem=host\"],",
+            "duplicate field `finish-args`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"finish-args\": [\n    \"--share=ipc\",\n    \"--socket=wayland\",\n    \"--socket=fallback-x11\",\n    \"--device=dri\",\n    \"--socket=pulseaudio\"\n  ],\n",
+            "",
+            "missing field `finish-args`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"append-path\":",
+            "\"build-args\": [\"--filesystem=host\"],\n    \"append-path\":",
+            "unknown field `build-args`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"append-path\":",
+            "\"arch\": {\"x86_64\": {\"build-args\": [\"--filesystem=host\"]}},\n    \"append-path\":",
+            "unknown field `arch`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"buildsystem\": \"simple\",",
+            "\"buildsystem\": \"simple\",\n      \"build-options\": {\"build-args\": [\"--share=network\"]},",
+            "unknown field `build-options`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"buildsystem\": \"simple\",",
+            "\"buildsystem\": \"simple\",\n      \"post-install\": [\"true\"],",
+            "unknown field `post-install`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"buildsystem\": \"simple\",",
+            "\"buildsystem\": \"simple\",\n      \"modules\": [\"other.json\"],",
+            "unknown field `modules`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"buildsystem\": \"simple\",",
+            "\"buildsystem\": \"simple\",\n      \"name\": \"leafturn\",",
+            "duplicate field `name`",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"modules\": [",
+            "\"modules\": [\n    \"other.json\",",
+            "expected struct Module",
         ),
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",
@@ -632,7 +727,7 @@ fn metadata_drift_is_reported() {
             "packaging/linux/io.github.poipoi300.Leafturn.json",
             "{",
             "[",
-            "Flatpak manifest is not JSON",
+            "Flatpak manifest is refused",
         ),
     ];
     for (path, from, to, expected) in cases {
@@ -642,6 +737,43 @@ fn metadata_drift_is_reported() {
         assert!(
             found.iter().any(|p| p.contains(expected)),
             "{expected}: {found:#?}"
+        );
+    }
+    for arg in REFUSED_PERMISSIONS {
+        let refused = format!("`{}` is not allowed", arg.escape_debug());
+        let dir = scratch();
+        let manifest = "packaging/linux/io.github.poipoi300.Leafturn.json";
+        edit(
+            dir.path(),
+            manifest,
+            "\"--device=dri\",",
+            &format!("\"--device=dri\", {},", serde_json::to_string(arg).unwrap()),
+        );
+        let found = problems(dir.path());
+        assert!(
+            found.iter().any(|p| p.contains(&refused)),
+            "{arg}: {found:#?}"
+        );
+        // Granted in the inventory too, so only the allow-list can refuse it.
+        edit(
+            dir.path(),
+            INVENTORY_PATH,
+            "reason = \"GPU rendering through Vulkan\"",
+            &format!(
+                "reason = \"GPU rendering through Vulkan\"\n\n[[flatpak.permissions]]\narg = {}\nreason = \"Reviewed\"",
+                serde_json::to_string(arg).unwrap()
+            ),
+        );
+        let found = problems(dir.path());
+        assert!(
+            found.iter().any(|p| p.contains(&refused)),
+            "{arg}: {found:#?}"
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|p| p.contains("differ from the inventory")),
+            "{arg}: {found:#?}"
         );
     }
     let dir = scratch();
@@ -656,15 +788,6 @@ fn metadata_drift_is_reported() {
     assert!(
         broken.starts_with("1 Linux release problem(s):"),
         "{broken}"
-    );
-}
-
-#[test]
-fn bus_names_without_a_wildcard_are_not_refused_as_one() {
-    assert_eq!(forbidden_reason("--talk-name=org.example.Notes"), None);
-    assert_eq!(
-        forbidden_reason("--own-name=org.example.Notes.*"),
-        Some("a wildcard bus name")
     );
 }
 

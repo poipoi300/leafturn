@@ -27,10 +27,13 @@ tarball.
   the workspace `Cargo.toml`) must match. So must the `lt-app` binary, the media types, and a newest
   `<release>` equal to the workspace version.
 - **Flatpak manifest.** The `id`, `command` and `runtime` must match. `finish-args` must be exactly the
-  inventory's permissions, each with a reason and written `--option=value`. No `--filesystem=`,
-  `--share=network`, `--socket=x11`, session or system bus, `--device=all`, `--allow=devel`,
-  `--persist=` or `--metadata=` is allowed. No bus name may hold a wildcard, and neither
-  `--talk-name` nor `--own-name` may reach `org.freedesktop.Flatpak` or `org.freedesktop.systemd1`.
+  inventory's permissions, each with a reason. Every permission must also be on the allow-list in
+  `xtask/src/linux/mod.rs` (`ALLOWED_PERMISSIONS`), written there exactly as the manifest writes it.
+  Everything else is refused, however it is spelled, so a new permission needs its own reviewed
+  reason in the code as well as the inventory. Each manifest object `linux-check` reads is typed:
+  the top level, `build-options` and the module may hold only the keys this manifest uses. So
+  `metadata`, `metadata-platform`, `add-extensions`, `build-args`, per-architecture options, nested
+  or file-name modules, a repeated key, and a `finish-args` entry that isn't a string are refused.
   Every tarball file must be installed to `/app/<same path>`, every cargo
   command must use `--locked`, and the module must list the generated `cargo-sources.json`.
 - **Formats.** The `still` extensions must equal the PNG and image providers' own lists, the `zip`
