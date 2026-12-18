@@ -42,24 +42,6 @@ const SOCK_CLOEXEC: c_int = 0x40_0000;
 #[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
 const SOCK_CLOEXEC: c_int = 0o2_000_000;
 
-/// `O_NOFOLLOW`.
-#[cfg(any(
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-    target_arch = "m68k"
-))]
-pub(in super::super) const O_NOFOLLOW: c_int = 0o100_000;
-#[cfg(not(any(
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-    target_arch = "m68k"
-)))]
-pub(in super::super) const O_NOFOLLOW: c_int = 0o400_000;
-
 /// `ELOOP`, what an open with `O_NOFOLLOW` returns for a symlink.
 #[cfg(all(
     test,
@@ -284,7 +266,7 @@ mod tests {
         assert!(fs::File::open(&link).is_ok());
         let nofollow = OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(crate::lock_file::O_NOFOLLOW)
             .open(&link);
         assert_eq!(
             nofollow.map(drop).map_err(|error| error.raw_os_error()),

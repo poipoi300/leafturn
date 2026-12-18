@@ -1,16 +1,17 @@
-//! The files launches lock in the instance directory: the guard that lets
-//! them decide one at a time, and the profile lock a session holds.
+//! Lock files kept in a profile, which may be a directory other users can
+//! write to, so that one process of this user at a time changes what they
+//! guard.
 //!
-//! A user who can open one of them can hold it, and block every launch and
-//! every library write, so only this user may. A new file is created `0600`,
-//! and one that belongs to another user is refused, as that user can open it
+//! A user who can open one of them can hold it, and stall every process that
+//! takes it, so only this user may. A new file is created `0600`, and one
+//! that belongs to another user is refused, as that user can open it
 //! whenever they like.
 //!
-//! The profile directory can be shared, so another user may plant a link
-//! at either name. The open refuses a symlink there, and on Windows any
-//! other link to a name elsewhere, such as a junction, so a launch never
-//! makes or locks a file where one points. Only the last part of the path
-//! is not followed: the profile directory is where its user put it.
+//! Another user may plant a link at any of these names. The open refuses a
+//! symlink there, and on Windows any other link to a name elsewhere, such as
+//! a junction, so nothing is made or locked where one points. Only the last
+//! part of the path is not followed: the profile directory is where its user
+//! put it.
 //!
 //! A file an earlier build or a loose umask left open to others is never
 //! changed. Its name may be a hard link planted there to a file of this
@@ -19,17 +20,21 @@
 //! Instead, once that file is locked, so no other session holds it, a new
 //! private file, locked already, takes its name. Whatever the name led to
 //! keeps its mode, and a descriptor someone else holds is left on a file no
-//! launch locks again.
+//! one locks again.
 //!
-//! So a launch that waited on the old file does not hold it beside the new
-//! one, every launch checks that the name still leads to the file whose lock
-//! it took, and opens the name again when it does not.
+//! So a process that waited on the old file does not hold it beside the new
+//! one, every lock checks that the name still leads to the file it locked,
+//! and opens the name again when it does not.
+//!
+//! Windows has no owner check and no mode to read (#413): its access lists
+//! decide who may open a file. A lock there refuses a link and never
+//! replaces the file.
 
 use std::{
     fs::{self, File, OpenOptions},
     io,
     ops::ControlFlow,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[cfg(windows)]
@@ -41,10 +46,34 @@ use std::{
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
 };
 
-#[cfg(target_os = "linux")]
-use super::unix::O_NOFOLLOW;
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+/// `O_NOFOLLOW`: the kernel's `asm-generic` value, with each architecture
+/// that differs named beside it (`uapi/asm/fcntl.h`). A test checks it
+/// against the running kernel.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+pub(crate) const O_NOFOLLOW: std::ffi::c_int = 0o100_000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))
+))]
+pub(crate) const O_NOFOLLOW: std::ffi::c_int = 0o400_000;
 
 /// `O_NOFOLLOW` in `sys/fcntl.h` on macOS and the BSDs.
 #[cfg(any(
@@ -67,24 +96,23 @@ const O_NOFOLLOW: std::ffi::c_int = 0x100;
 )))]
 compile_error!("lock files need a way to open a file without following a symlink here");
 
-/// How many times a launch takes a lock again because the name moved to
-/// another file meanwhile. Each file is replaced at most once, as its
-/// replacement is private, so only someone replacing it over and over runs
-/// out.
+/// How many times a lock is taken again because the name moved to another
+/// file meanwhile. Each file is replaced at most once, as its replacement is
+/// private, so only someone replacing it over and over runs out.
 const ATTEMPTS: usize = 16;
 
 /// The user a lock file must belong to: on Unix the effective user, who owns
 /// every file this process makes. Elsewhere the system's access lists decide
 /// who may open a file, and nothing checks the owner.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct User {
+pub(crate) struct User {
     #[cfg(unix)]
     id: u32,
 }
 
 impl User {
     /// The user this process runs as.
-    pub(super) fn current() -> Self {
+    pub(crate) fn current() -> Self {
         Self {
             #[cfg(unix)]
             id: euid(),
@@ -102,7 +130,7 @@ impl User {
 impl User {
     /// Another user, as far as the ownership checks can tell: making a file
     /// another user owns takes root.
-    pub(super) fn someone_else() -> Self {
+    pub(crate) fn someone_else() -> Self {
         Self {
             id: euid().wrapping_add(1),
         }
@@ -118,65 +146,145 @@ unsafe extern "C" {
 /// The effective user ID: the owner of every file this process makes, and
 /// the only user whose lock and socket it trusts.
 #[cfg(unix)]
-pub(super) fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     geteuid()
 }
 
-/// Why a lock file could not be locked for this user alone.
-#[derive(Debug)]
-pub(super) enum OpenError {
+/// Why a lock file could not be locked for this user alone. Each names the
+/// file, and the ones its user can clear say how.
+#[derive(Debug, thiserror::Error)]
+pub enum LockFileError {
     /// The file could not be opened or replaced.
-    Io(io::Error),
+    #[error("cannot open the lock file {}: {source}", path.display())]
+    Io {
+        /// The lock file.
+        path: PathBuf,
+        /// The system's answer.
+        #[source]
+        source: io::Error,
+    },
     /// The file is open, and the system would not lock it.
-    Lock(io::Error),
+    #[error("cannot lock {}: {source}", path.display())]
+    Lock {
+        /// The lock file.
+        path: PathBuf,
+        /// The system's answer.
+        #[source]
+        source: io::Error,
+    },
     /// A symlink, or on Windows another link such as a junction, stands at
     /// the path, and the open refused to follow it.
-    Link,
-    /// Another user owns the file.
-    #[cfg_attr(not(unix), expect(dead_code, reason = "only Unix checks the owner"))]
-    Foreign,
+    #[error(
+        "{} is a symbolic link, which Leafturn does not follow. Remove the link (not the file \
+         it points to) and retry",
+        path.display()
+    )]
+    Link {
+        /// The link.
+        path: PathBuf,
+    },
+    /// Another user owns the file, so they could hold it whenever they
+    /// liked. Only Unix checks the owner.
+    #[error(
+        "{} belongs to another user, who could hold it and stall Leafturn. If an elevated \
+         Leafturn launch left it, close all Leafturn instances using this profile. Remove the \
+         file, or ask an administrator to, and retry",
+        path.display()
+    )]
+    Foreign {
+        /// The lock file.
+        path: PathBuf,
+    },
 }
 
-/// Opens the lock file at `path`, or creates it, so only `user` may open
+impl From<LockFileError> for io::Error {
+    /// Keeps the whole message, path and all, under the kind that fits it.
+    fn from(error: LockFileError) -> Self {
+        let kind = match &error {
+            LockFileError::Io { source, .. } | LockFileError::Lock { source, .. } => source.kind(),
+            LockFileError::Link { .. } | LockFileError::Foreign { .. } => {
+                io::ErrorKind::PermissionDenied
+            }
+        };
+        Self::new(kind, error)
+    }
+}
+
+/// Opens the lock file at `path`, or creates it so only this user may open
 /// it, and waits for its lock. The open refuses a symlink at `path`.
-pub(super) fn lock_private(path: &Path, user: User) -> Result<File, OpenError> {
-    retry(|| {
-        let file = open(path, user)?;
-        file.lock().map_err(OpenError::Lock)?;
-        settle(path, file)
-    })
+///
+/// # Errors
+///
+/// The file is a link or another user's, or cannot be opened, locked or
+/// replaced.
+pub fn lock_private(path: &Path) -> Result<File, LockFileError> {
+    lock_private_as(path, User::current())
 }
 
 /// [`lock_private`] without waiting: `None` when someone else holds the
 /// lock. A file they hold is left as it is, open to others or not.
-pub(super) fn try_lock_private(path: &Path, user: User) -> Result<Option<File>, OpenError> {
-    retry(|| {
+///
+/// # Errors
+///
+/// The file is a link or another user's, or cannot be opened, locked or
+/// replaced.
+pub fn try_lock_private(path: &Path) -> Result<Option<File>, LockFileError> {
+    try_lock_private_as(path, User::current())
+}
+
+/// [`lock_private`] for `user`.
+pub(crate) fn lock_private_as(path: &Path, user: User) -> Result<File, LockFileError> {
+    retry(path, || {
+        let file = open(path, user)?;
+        file.lock().map_err(lock_error(path))?;
+        settle(path, file)
+    })
+}
+
+/// [`try_lock_private`] for `user`.
+pub(crate) fn try_lock_private_as(path: &Path, user: User) -> Result<Option<File>, LockFileError> {
+    retry(path, || {
         let file = open(path, user)?;
         match file.try_lock() {
             Ok(()) => Ok(settle(path, file)?.map_break(Some)),
             Err(fs::TryLockError::WouldBlock) => Ok(ControlFlow::Break(None)),
-            Err(fs::TryLockError::Error(error)) => Err(OpenError::Lock(error)),
+            Err(fs::TryLockError::Error(source)) => Err(lock_error(path)(source)),
         }
     })
 }
 
-/// Makes `attempt` until one breaks with a result.
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> LockFileError {
+    move |source| LockFileError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn lock_error(path: &Path) -> impl FnOnce(io::Error) -> LockFileError {
+    move |source| LockFileError::Lock {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// Makes `attempt` on the file at `path` until one breaks with a result.
 fn retry<T>(
-    mut attempt: impl FnMut() -> Result<ControlFlow<T>, OpenError>,
-) -> Result<T, OpenError> {
+    path: &Path,
+    mut attempt: impl FnMut() -> Result<ControlFlow<T>, LockFileError>,
+) -> Result<T, LockFileError> {
     for _ in 0..ATTEMPTS {
         if let ControlFlow::Break(done) = attempt()? {
             return Ok(done);
         }
     }
-    Err(OpenError::Io(io::Error::other(
+    Err(io_error(path)(io::Error::other(
         "the file was replaced each time it was locked",
     )))
 }
 
 /// Opens the lock file at `path`, or creates it private, refusing a symlink
 /// at `path` and a file that another user owns.
-fn open(path: &Path, user: User) -> Result<File, OpenError> {
+fn open(path: &Path, user: User) -> Result<File, LockFileError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -187,17 +295,21 @@ fn open(path: &Path, user: User) -> Result<File, OpenError> {
     let file = options
         .open(path)
         .map_err(|error| refusal(path, user, error))?;
-    let metadata = file.metadata().map_err(OpenError::Io)?;
+    let metadata = file.metadata().map_err(io_error(path))?;
     // A link to a name elsewhere: a symlink or a junction. A reparse point
     // of another kind, such as a cloud file's placeholder, is the file
     // itself, and only its lock is used.
     #[cfg(windows)]
     if metadata.is_symlink() {
-        return Err(OpenError::Link);
+        return Err(LockFileError::Link {
+            path: path.to_owned(),
+        });
     }
     #[cfg(unix)]
     if !user.owns(&metadata) {
-        return Err(OpenError::Foreign);
+        return Err(LockFileError::Foreign {
+            path: path.to_owned(),
+        });
     }
     Ok(file)
 }
@@ -207,13 +319,15 @@ fn open(path: &Path, user: User) -> Result<File, OpenError> {
     not(unix),
     expect(unused_variables, reason = "only Unix checks the owner")
 )]
-fn refusal(path: &Path, user: User, error: io::Error) -> OpenError {
+fn refusal(path: &Path, user: User, error: io::Error) -> LockFileError {
     // Only a link at `path` decides, not the error, which differs by system:
     // `ELOOP`, `EMLINK` on FreeBSD, `EFTYPE` on NetBSD, or on Windows the
     // denial a directory link gives a file's open. Whatever else went wrong,
     // the link must go first.
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
-        return OpenError::Link;
+        return LockFileError::Link {
+            path: path.to_owned(),
+        };
     }
     // A file another user made, under their umask, rarely lets this one
     // write it.
@@ -221,25 +335,27 @@ fn refusal(path: &Path, user: User, error: io::Error) -> OpenError {
     if error.kind() == io::ErrorKind::PermissionDenied
         && fs::symlink_metadata(path).is_ok_and(|metadata| !user.owns(&metadata))
     {
-        return OpenError::Foreign;
+        return LockFileError::Foreign {
+            path: path.to_owned(),
+        };
     }
-    OpenError::Io(error)
+    io_error(path)(error)
 }
 
 /// The file to hold, now that `file`, opened at `path`, is locked: `file`
 /// itself, or a private file put in its place when others can open it. It
-/// continues when `path` no longer leads to `file`, as another launch put a
+/// continues when `path` no longer leads to `file`, as another process put a
 /// file in its place, and the lock must be taken again.
 #[cfg(unix)]
-fn settle(path: &Path, file: File) -> Result<ControlFlow<File>, OpenError> {
-    let held = file.metadata().map_err(OpenError::Io)?;
+fn settle(path: &Path, file: File) -> Result<ControlFlow<File>, LockFileError> {
+    let held = file.metadata().map_err(io_error(path))?;
     match fs::symlink_metadata(path) {
         Ok(named) if (named.dev(), named.ino()) == (held.dev(), held.ino()) => {}
         Ok(_) => return Ok(ControlFlow::Continue(())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(ControlFlow::Continue(()));
         }
-        Err(error) => return Err(OpenError::Io(error)),
+        Err(error) => return Err(io_error(path)(error)),
     }
     if held.mode() & 0o077 == 0 {
         return Ok(ControlFlow::Break(file));
@@ -251,7 +367,7 @@ fn settle(path: &Path, file: File) -> Result<ControlFlow<File>, OpenError> {
 /// replaced.
 #[cfg(not(unix))]
 #[expect(clippy::unnecessary_wraps, reason = "matches the Unix settle")]
-fn settle(_path: &Path, file: File) -> Result<ControlFlow<File>, OpenError> {
+fn settle(_path: &Path, file: File) -> Result<ControlFlow<File>, LockFileError> {
     Ok(ControlFlow::Break(file))
 }
 
@@ -261,13 +377,13 @@ fn settle(_path: &Path, file: File) -> Result<ControlFlow<File>, OpenError> {
 /// names are left alone. Returns `file` when the new file would be no more
 /// private.
 #[cfg(unix)]
-fn replace(path: &Path, file: File) -> Result<File, OpenError> {
+fn replace(path: &Path, file: File) -> Result<File, LockFileError> {
     let mut random = [0; 8];
     getrandom::fill(&mut random)
-        .map_err(|error| OpenError::Io(io::Error::other(error.to_string())))?;
+        .map_err(|error| io_error(path)(io::Error::other(error.to_string())))?;
     let mut name = OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
-    name.push(format!(".{}.new", super::hex(&random)));
+    name.push(format!(".{:016x}.new", u64::from_ne_bytes(random)));
     let fresh_path = path.with_file_name(name);
     let fresh = OpenOptions::new()
         .read(true)
@@ -275,12 +391,12 @@ fn replace(path: &Path, file: File) -> Result<File, OpenError> {
         .create_new(true)
         .mode(0o600)
         .open(&fresh_path)
-        .map_err(OpenError::Io)?;
+        .map_err(io_error(path))?;
     match place(&fresh, &fresh_path, path) {
         Ok(true) => Ok(fresh),
         placed => {
             let _ = fs::remove_file(&fresh_path);
-            placed.map(|_| file).map_err(OpenError::Io)
+            placed.map(|_| file).map_err(io_error(path))
         }
     }
 }
@@ -288,8 +404,8 @@ fn replace(path: &Path, file: File) -> Result<File, OpenError> {
 /// Locks `fresh`, just made at `fresh_path`, and renames it to `path`.
 /// `false`, leaving it where it is, on a filesystem that keeps no Unix
 /// modes, such as FAT or NTFS: every file there has the mount's mode, so
-/// the new file would be no more private, and every launch would replace
-/// it again.
+/// the new file would be no more private, and every lock would replace it
+/// again.
 #[cfg(unix)]
 fn place(fresh: &File, fresh_path: &Path, path: &Path) -> io::Result<bool> {
     if fresh.metadata()?.mode() & 0o077 != 0 {
@@ -305,7 +421,7 @@ fn place(fresh: &File, fresh_path: &Path, path: &Path) -> io::Result<bool> {
 /// profile directory could. `false`, after saying so, on a Windows machine
 /// that does not let this user make one; CI must.
 #[cfg(test)]
-pub(super) fn plant_symlink(target: &Path, link: &Path) -> bool {
+pub(crate) fn plant_symlink(target: &Path, link: &Path) -> bool {
     #[cfg(unix)]
     let planted = std::os::unix::fs::symlink(target, link);
     #[cfg(windows)]
@@ -345,10 +461,16 @@ mod links {
         if !plant_symlink(&elsewhere, &path) {
             return;
         }
-        let refused = lock_private(&path, User::current());
-        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
-        let refused = try_lock_private(&path, User::current());
-        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
+        let refused = lock_private(&path);
+        assert!(
+            matches!(refused, Err(LockFileError::Link { .. })),
+            "{refused:?}"
+        );
+        let refused = try_lock_private(&path);
+        assert!(
+            matches!(refused, Err(LockFileError::Link { .. })),
+            "{refused:?}"
+        );
         assert!(!elsewhere.exists());
         assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
     }
@@ -369,10 +491,16 @@ mod links {
         if !plant_symlink(&elsewhere, &path) {
             return;
         }
-        let refused = lock_private(&path, User::current());
-        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
-        let refused = try_lock_private(&path, User::current());
-        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
+        let refused = lock_private(&path);
+        assert!(
+            matches!(refused, Err(LockFileError::Link { .. })),
+            "{refused:?}"
+        );
+        let refused = try_lock_private(&path);
+        assert!(
+            matches!(refused, Err(LockFileError::Link { .. })),
+            "{refused:?}"
+        );
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
         #[cfg(unix)]
         assert_eq!(fs::metadata(&elsewhere).unwrap().mode() & 0o7777, 0o644);
@@ -397,12 +525,59 @@ mod links {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        let refused = lock_private(&path, User::current());
-        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
-        let refused = try_lock_private(&path, User::current());
-        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
+        let refused = lock_private(&path);
+        assert!(
+            matches!(refused, Err(LockFileError::Link { .. })),
+            "{refused:?}"
+        );
+        let refused = try_lock_private(&path);
+        assert!(
+            matches!(refused, Err(LockFileError::Link { .. })),
+            "{refused:?}"
+        );
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
         assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+}
+
+#[cfg(test)]
+mod errors {
+    use super::*;
+
+    /// A caller that passes the error on as an `io::Error` keeps the whole
+    /// message, which names the file.
+    #[test]
+    fn every_error_names_the_file_as_an_io_error_too() {
+        let path = Path::new("profile").join("settings.toml.lock");
+        for (error, kind) in [
+            (
+                LockFileError::Io {
+                    path: path.clone(),
+                    source: io::ErrorKind::NotFound.into(),
+                },
+                io::ErrorKind::NotFound,
+            ),
+            (
+                LockFileError::Lock {
+                    path: path.clone(),
+                    source: io::ErrorKind::Unsupported.into(),
+                },
+                io::ErrorKind::Unsupported,
+            ),
+            (
+                LockFileError::Link { path: path.clone() },
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                LockFileError::Foreign { path: path.clone() },
+                io::ErrorKind::PermissionDenied,
+            ),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            let error = io::Error::from(error);
+            assert_eq!((error.kind(), error.to_string()), (kind, message));
+        }
     }
 }
 
@@ -456,10 +631,10 @@ mod tests {
     fn a_new_file_is_private_and_held() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("lock");
-        let held = lock_private(&path, User::current()).unwrap();
+        let held = lock_private(&path).unwrap();
         assert_eq!(mode(&path), 0o600);
         assert!(is_named(&held, &path));
-        assert!(try_lock_private(&path, User::current()).unwrap().is_none());
+        assert!(try_lock_private(&path).unwrap().is_none());
     }
 
     #[test]
@@ -470,13 +645,13 @@ mod tests {
             fs::write(&path, "").unwrap();
             with_mode(&path, loose);
             let old = File::open(&path).unwrap();
-            let held = try_lock_private(&path, User::current()).unwrap().unwrap();
+            let held = try_lock_private(&path).unwrap().unwrap();
             assert_eq!(mode(&path), 0o600, "from {loose:o}");
             assert!(is_named(&held, &path));
             assert!(!is_named(&old, &path));
             assert_eq!(old.metadata().unwrap().mode() & 0o7777, loose);
             // The name leads to the lock this launch holds.
-            assert!(try_lock_private(&path, User::current()).unwrap().is_none());
+            assert!(try_lock_private(&path).unwrap().is_none());
             assert_eq!(names(directory.path()), ["lock"]);
         }
     }
@@ -488,7 +663,7 @@ mod tests {
         fs::write(&path, "").unwrap();
         with_mode(&path, 0o700);
         let before = inode(&path);
-        drop(lock_private(&path, User::current()).unwrap());
+        drop(lock_private(&path).unwrap());
         assert_eq!((mode(&path), inode(&path)), (0o700, before));
     }
 
@@ -502,10 +677,10 @@ mod tests {
         let before = inode(&path);
         let holder = File::open(&path).unwrap();
         holder.lock().unwrap();
-        assert!(try_lock_private(&path, User::current()).unwrap().is_none());
+        assert!(try_lock_private(&path).unwrap().is_none());
         assert_eq!((mode(&path), inode(&path)), (0o644, before));
         drop(holder);
-        let held = try_lock_private(&path, User::current()).unwrap().unwrap();
+        let held = try_lock_private(&path).unwrap().unwrap();
         assert_eq!(mode(&path), 0o600);
         assert!(is_named(&held, &path));
     }
@@ -521,7 +696,7 @@ mod tests {
         let holder = File::open(&path).unwrap();
         holder.lock().unwrap();
         thread::scope(|scope| {
-            let waiter = scope.spawn(|| lock_private(&path, User::current()).unwrap());
+            let waiter = scope.spawn(|| lock_private(&path).unwrap());
             thread::sleep(Duration::from_millis(50));
             // The holder puts a private file in the old one's place.
             let fresh = directory.path().join("fresh");
@@ -541,10 +716,19 @@ mod tests {
         fs::write(&path, "").unwrap();
         with_mode(&path, 0o666);
         let before = inode(&path);
-        let refused = lock_private(&path, User::someone_else()).unwrap_err();
-        assert!(matches!(refused, OpenError::Foreign), "{refused:?}");
-        let refused = try_lock_private(&path, User::someone_else()).unwrap_err();
-        assert!(matches!(refused, OpenError::Foreign), "{refused:?}");
+        let refused = lock_private_as(&path, User::someone_else()).unwrap_err();
+        assert!(
+            matches!(refused, LockFileError::Foreign { .. }),
+            "{refused:?}"
+        );
+        let refused = try_lock_private_as(&path, User::someone_else()).unwrap_err();
+        assert!(
+            matches!(refused, LockFileError::Foreign { .. }),
+            "{refused:?}"
+        );
+        let message = io::Error::from(refused).to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("another user"), "{message}");
         assert_eq!((mode(&path), inode(&path)), (0o666, before));
     }
 
@@ -560,12 +744,15 @@ mod tests {
             // A process that can bypass file permissions cannot exercise this case.
             return;
         }
-        let refused = lock_private(&path, User::someone_else()).unwrap_err();
-        assert!(matches!(refused, OpenError::Foreign), "{refused:?}");
-        // This user's own file that it may not write is only an error.
-        let refused = lock_private(&path, User::current()).unwrap_err();
+        let refused = lock_private_as(&path, User::someone_else()).unwrap_err();
         assert!(
-            matches!(&refused, OpenError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied),
+            matches!(refused, LockFileError::Foreign { .. }),
+            "{refused:?}"
+        );
+        // This user's own file that it may not write is only an error.
+        let refused = lock_private(&path).unwrap_err();
+        assert!(
+            matches!(&refused, LockFileError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
             "{refused:?}"
         );
     }
@@ -578,7 +765,7 @@ mod tests {
         fs::write(&elsewhere, "kept").unwrap();
         with_mode(&elsewhere, 0o644);
         fs::hard_link(&elsewhere, &path).unwrap();
-        let held = lock_private(&path, User::current()).unwrap();
+        let held = lock_private(&path).unwrap();
         assert!(is_named(&held, &path));
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&elsewhere), 0o644);
@@ -606,7 +793,7 @@ mod tests {
             });
             let deadline = Instant::now() + Duration::from_millis(500);
             while Instant::now() < deadline && mode(&elsewhere) == 0o644 {
-                drop(try_lock_private(&path, User::current()));
+                drop(try_lock_private(&path));
             }
             done.store(true, Ordering::Relaxed);
         });
@@ -669,12 +856,12 @@ mod tests {
     #[test]
     fn a_name_that_keeps_moving_is_given_up_on() {
         let mut attempts = 0;
-        let error = retry(|| {
+        let error = retry(Path::new("lock"), || {
             attempts += 1;
             Ok(ControlFlow::<()>::Continue(()))
         })
         .unwrap_err();
-        assert!(matches!(error, OpenError::Io(_)), "{error:?}");
+        assert!(matches!(error, LockFileError::Io { .. }), "{error:?}");
         assert_eq!(attempts, ATTEMPTS);
     }
 
@@ -682,14 +869,14 @@ mod tests {
     fn a_file_that_cannot_be_opened_or_put_in_place_is_an_error() {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("missing/lock");
-        let refused = lock_private(&missing, User::current());
+        let refused = lock_private(&missing);
         assert!(
-            matches!(&refused, Err(OpenError::Io(error)) if error.kind() == io::ErrorKind::NotFound),
+            matches!(&refused, Err(LockFileError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound),
             "{refused:?}"
         );
         let refused = replace(&missing, File::open(directory.path()).unwrap());
         assert!(
-            matches!(&refused, Err(OpenError::Io(error)) if error.kind() == io::ErrorKind::NotFound),
+            matches!(&refused, Err(LockFileError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound),
             "{refused:?}"
         );
         // The new file is made, but a directory holds the name.
@@ -697,7 +884,10 @@ mod tests {
         fs::create_dir(&taken).unwrap();
         fs::write(taken.join("inside"), "").unwrap();
         let refused = replace(&taken, File::open(directory.path()).unwrap());
-        assert!(matches!(refused, Err(OpenError::Io(_))), "{refused:?}");
+        assert!(
+            matches!(refused, Err(LockFileError::Io { .. })),
+            "{refused:?}"
+        );
         assert_eq!(names(directory.path()), ["taken"]);
     }
 }

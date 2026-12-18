@@ -47,9 +47,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) use sys::O_NOFOLLOW;
-
-use super::{TIMEOUT, is_gone, lock_file::euid, remove_if_present};
+use super::{TIMEOUT, is_gone, remove_if_present};
+use crate::lock_file::{O_NOFOLLOW, euid};
 
 /// The bytes in `sockaddr_un.sun_path`, which must also hold the closing NUL.
 const SUN_PATH: usize = 108;
@@ -422,7 +421,7 @@ pub(super) fn bind(instance: &Path, runtime: &Runtime) -> Option<(UnixListener, 
 pub(super) fn open_lock(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
+        .custom_flags(O_NOFOLLOW | sys::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.file_type().is_file() || metadata.uid() != euid() {

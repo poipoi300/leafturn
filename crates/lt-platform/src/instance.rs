@@ -40,11 +40,10 @@ use std::{
 
 use crate::activation::{ActivationQueue, OpenRequest, OpenSource};
 
-mod lock_file;
 #[cfg(target_os = "linux")]
 mod unix;
 
-use lock_file::{OpenError, User, lock_private, try_lock_private};
+use crate::lock_file::{LockFileError, User, lock_private_as, try_lock_private_as};
 
 #[cfg(target_os = "linux")]
 use unix::{Runtime, open_lock};
@@ -369,13 +368,13 @@ impl ProfileLock {
             source,
         })?;
         let path = Self::path(directory);
-        match try_lock_private(&path, user) {
+        match try_lock_private_as(&path, user) {
             Ok(file) => Ok(file.map(|file| Self { _file: file })),
-            Err(OpenError::Io(source) | OpenError::Lock(source)) => {
+            Err(LockFileError::Io { source, .. } | LockFileError::Lock { source, .. }) => {
                 Err(ProfileLockError::Open { path, source })
             }
-            Err(OpenError::Link) => Err(ProfileLockError::Link { path }),
-            Err(OpenError::Foreign) => Err(ProfileLockError::Foreign { path }),
+            Err(LockFileError::Link { .. }) => Err(ProfileLockError::Link { path }),
+            Err(LockFileError::Foreign { .. }) => Err(ProfileLockError::Foreign { path }),
         }
     }
 }
@@ -762,14 +761,14 @@ fn read_chunk_by(
 /// releases it if the holder dies.
 fn guard(directory: &Path, user: User) -> Result<File, InstanceError> {
     let path = directory.join(GUARD_NAME);
-    lock_private(&path, user).map_err(|error| match error {
-        OpenError::Io(source) if source.kind() == io::ErrorKind::PermissionDenied => {
+    lock_private_as(&path, user).map_err(|error| match error {
+        LockFileError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied => {
             InstanceError::GuardAccess { path, source }
         }
-        OpenError::Io(source) => io_error("cannot open the instance guard")(source),
-        OpenError::Link => InstanceError::GuardLink { path },
-        OpenError::Lock(source) => io_error("cannot take the instance guard")(source),
-        OpenError::Foreign => InstanceError::GuardAccess {
+        LockFileError::Io { source, .. } => io_error("cannot open the instance guard")(source),
+        LockFileError::Link { .. } => InstanceError::GuardLink { path },
+        LockFileError::Lock { source, .. } => io_error("cannot take the instance guard")(source),
+        LockFileError::Foreign { .. } => InstanceError::GuardAccess {
             path,
             source: io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1478,7 +1477,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let elsewhere = directory.path().join("elsewhere");
         let lock = directory.path().join(PROFILE_LOCK_NAME);
-        if !lock_file::plant_symlink(&elsewhere, &lock) {
+        if !crate::lock_file::plant_symlink(&elsewhere, &lock) {
             return;
         }
         let says_how_to_recover = |message: String| {
@@ -1516,7 +1515,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let elsewhere = directory.path().join("elsewhere");
         let guard_path = directory.path().join(GUARD_NAME);
-        if !lock_file::plant_symlink(&elsewhere, &guard_path) {
+        if !crate::lock_file::plant_symlink(&elsewhere, &guard_path) {
             return;
         }
         let says_how_to_recover = |message: String| {
