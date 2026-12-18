@@ -40,6 +40,27 @@ const FORBIDDEN: [&str; 10] = [
     "--persist=",
 ];
 
+/// The options that grant D-Bus names. Flatpak reads a trailing `.*` as the
+/// name and every name under it, so `--talk-name=org.freedesktop.*` reaches
+/// everything `FORBIDDEN` refuses by name: a wildcard is refused outright.
+const BUS_NAME_OPTIONS: [&str; 4] = [
+    "--talk-name",
+    "--own-name",
+    "--system-talk-name",
+    "--system-own-name",
+];
+
+/// Why `arg` may not be a Leafturn Flatpak permission, if it may not.
+fn forbidden_reason(arg: &str) -> Option<&'static str> {
+    if let Some((option, value)) = arg.split_once('=')
+        && BUS_NAME_OPTIONS.contains(&option)
+        && value.contains('*')
+    {
+        return Some("a wildcard bus name");
+    }
+    FORBIDDEN.iter().copied().find(|f| arg.starts_with(f))
+}
+
 /// The Linux release inventory.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -694,9 +715,9 @@ fn check_flatpak(text: &str, inventory: &Inventory, problems: &mut Vec<String>) 
         ));
     }
     for arg in args.iter().chain(&allowed) {
-        if let Some(forbidden) = FORBIDDEN.iter().find(|f| arg.starts_with(*f)) {
+        if let Some(reason) = forbidden_reason(arg) {
             problems.push(format!(
-                "Flatpak permission `{arg}` is forbidden ({forbidden})"
+                "Flatpak permission `{arg}` is forbidden ({reason})"
             ));
         }
     }
