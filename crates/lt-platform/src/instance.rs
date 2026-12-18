@@ -1458,11 +1458,8 @@ mod tests {
         let Bound {
             listener, endpoint, ..
         } = bind_tcp().unwrap();
-        let port = match endpoint {
-            Endpoint::Tcp(port) => port,
-            #[cfg(target_os = "linux")]
-            Endpoint::Unix(_) => unreachable!(),
-        };
+        // A loopback endpoint's line is its port.
+        let port: u16 = endpoint.line().parse().unwrap();
         let token = [1; TOKEN_BYTES];
         let running = Server { listener, token };
         let current = handoff(&["current.cbz"]);
