@@ -541,6 +541,12 @@ fn metadata_drift_is_reported() {
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",
             "\"--device=dri\",",
+            "\"--device=dri\", \"--own-name=org.freedesktop.Flatpak\",",
+            "`--own-name=org.freedesktop.Flatpak` is forbidden (a host bus name)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
             "\"--device=dri\", \"--talk-name=org.freedesktop.*\",",
             "`--talk-name=org.freedesktop.*` is forbidden (a wildcard bus name)",
         ),
