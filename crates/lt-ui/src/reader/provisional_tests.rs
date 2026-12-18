@@ -40,6 +40,7 @@ const HINT: DetailHint = DetailHint {
     frame_limit: u64::MAX,
     peak_output: 12 * MIB,
     scratch: 8 * MIB,
+    narrowed: None,
 };
 
 #[derive(Default)]

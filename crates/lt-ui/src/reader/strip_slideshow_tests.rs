@@ -328,6 +328,7 @@ impl ScheduledBook for StubStripBook {
                                 frame_limit: u64::MAX,
                                 peak_output: TileGrid::DEFAULT.sprite_bytes(),
                                 scratch: 1,
+                                narrowed: None,
                             },
                         ),
                     })

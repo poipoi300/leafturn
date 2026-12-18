@@ -127,6 +127,7 @@ pub fn decode_as_the_reader(
             }),
             scratch: workspace,
             frame: 4 * MIB,
+            narrow: false,
         };
         match page.decode(
             &mut stills(),

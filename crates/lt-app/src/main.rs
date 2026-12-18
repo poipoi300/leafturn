@@ -21,7 +21,7 @@ use lt_core::{
     book_setting::{BookSetting, PageSortMode},
     page_order::PageListing,
 };
-use lt_format_api::FormatProvider;
+use lt_format_api::{FormatProvider, PixelFormat};
 use lt_format_host::{
     book::{
         Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, FolderOptions,
@@ -41,13 +41,13 @@ use lt_raster::{
     color::{ColorMetadata, ColorPipeline},
     source::{RegionSprites, TileRead},
 };
-use lt_sched::still::{Bytes, Device, Limits, Work};
+use lt_sched::still::{Bytes, Device, Group, Limits, Work};
 use lt_ui::import_wizard::{ImportWizardEvent, ImportWizardView};
 use lt_ui::pacing::{WindowRole, inactive_frame_interval};
 use lt_ui::reader::{
     ArchiveProgress, DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput,
-    DecodeUrgency, DetailHint, LoadedPage, MOUNT_BLOCKED_NOTICE, Quality, ReaderOptions,
-    ReaderView, ScheduledBook, SettledListing, Shown, StartPage, ThemeSource,
+    DecodeUrgency, DetailHint, LoadedPage, MOUNT_BLOCKED_NOTICE, NarrowedDetail, Quality,
+    ReaderOptions, ReaderView, ScheduledBook, SettledListing, Shown, StartPage, ThemeSource,
     probe::{ReaderProbe, ReaderProbeConfig},
 };
 
@@ -57,6 +57,8 @@ const MIB: u64 = 1 << 20;
 /// Its completed pyramid and coarse tile are smaller.
 const PREVIEW_OUTPUT: u64 = PREVIEW_FRAME_BYTES;
 const STAGING_BYTES: u64 = 2 * MIB;
+/// Decode slots a still page's job takes.
+const DECODE_CPU: usize = 1;
 
 mod adjacent;
 mod archive;
@@ -1208,11 +1210,13 @@ impl ScheduledBook for ReaderBook {
             return Err("Full-resolution decode exceeds the provider limits. The preview remains available.".into());
         }
 
-        let (frame, scratch, output) = if let Some(detail) = detail {
+        let (frame, scratch, output, narrow) = if let Some(detail) = detail {
+            let reserve = detail_reserve(&detail, input, urgency, limits);
             (
-                detail.frame_bytes,
-                detail.scratch.saturating_add(STAGING_BYTES),
-                detail.peak_output,
+                reserve.frame,
+                reserve.scratch,
+                reserve.output,
+                reserve.narrow,
             )
         } else {
             let visible = (24 * MIB).min(limits.scratch);
@@ -1226,7 +1230,7 @@ impl ScheduledBook for ReaderBook {
                 DecodeUrgency::Visible => visible,
                 DecodeUrgency::Retry(bytes) => bytes.scratch.unwrap_or(visible),
             };
-            (PREVIEW_FRAME_BYTES, scratch, PREVIEW_OUTPUT)
+            (PREVIEW_FRAME_BYTES, scratch, PREVIEW_OUTPUT, false)
         };
         // Probing and container decompression have bounded buffers of their own.
         let scratch = scratch.max(STAGING_BYTES);
@@ -1246,6 +1250,7 @@ impl ScheduledBook for ReaderBook {
             }),
             scratch: workspace,
             frame,
+            narrow,
         };
         let policy = self.policy.clone();
         let providers = self.providers.clone();
@@ -1293,7 +1298,7 @@ impl ScheduledBook for ReaderBook {
                 data: data as _,
                 device,
                 service,
-                cpu: 1,
+                cpu: DECODE_CPU,
                 bytes: Bytes {
                     input,
                     scratch,
@@ -1461,6 +1466,61 @@ fn still_version_with(policy: &StillPolicy, providers: &StillProviders) -> Arc<s
     .into()
 }
 
+/// What a detail job reserves, and whether it decodes narrowed to `Rgba8`.
+#[derive(Clone, Copy, Debug)]
+struct DetailReserve {
+    frame: u64,
+    scratch: u64,
+    output: u64,
+    narrow: bool,
+}
+
+/// The detail reserve of a page at its own depth, or narrowed to `Rgba8`
+/// when the scheduler would refuse that but take the narrowed one. Narrowing
+/// shrinks only the output, so a page refused for its input or scratch keeps
+/// its depth for when it is asked for again.
+///
+/// The groups mirror the reader's: it asks for speculative detail as
+/// `Imminent` work, held to the prefetch credit, and for visible detail as
+/// foreground work. It carries a prefetched detail onto the screen with the
+/// prefetch's urgency, so that detail keeps the prefetch's work and depth.
+fn detail_reserve(
+    detail: &DetailHint,
+    input: u64,
+    urgency: DecodeUrgency,
+    limits: Limits,
+) -> DetailReserve {
+    let scratch = detail.scratch.saturating_add(STAGING_BYTES);
+    let group = match urgency {
+        DecodeUrgency::Prefetch | DecodeUrgency::PrefetchRetry(_) => Group::Imminent,
+        DecodeUrgency::Visible | DecodeUrgency::Retry(_) => Group::VisibleRefinement,
+    };
+    let admits = |output| {
+        let bytes = Bytes {
+            input,
+            scratch,
+            output,
+        };
+        limits.admits(bytes, DECODE_CPU, group)
+    };
+    match detail.narrowed {
+        Some(narrowed) if !admits(detail.peak_output) && admits(narrowed.peak_output) => {
+            DetailReserve {
+                frame: narrowed.frame_bytes,
+                scratch,
+                output: narrowed.peak_output,
+                narrow: true,
+            }
+        }
+        _ => DetailReserve {
+            frame: detail.frame_bytes,
+            scratch,
+            output: detail.peak_output,
+            narrow: false,
+        },
+    }
+}
+
 fn pyramid_bytes(pyramid: &Pyramid) -> u64 {
     (0..=pyramid.top_level())
         .map(|level| {
@@ -1557,6 +1617,7 @@ impl AppPageAnimation {
             }),
             scratch: workspace,
             frame: 64 * MIB,
+            narrow: false,
         };
         self.page
             .open_animation(
@@ -1708,6 +1769,7 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
             }),
             scratch: scratch - STAGING_BYTES,
             frame: u64::from(width) * u64::from(height) * 4,
+            narrow: false,
         };
         let root = self.page.root();
         let volume = root.stamp.id.map_or(0, |id| id.volume);
@@ -1971,26 +2033,40 @@ fn display_page(
         // The presented BGRA plane, and room for the frame fitted in its own
         // format, should shrinking it to a much smaller size move it.
         let fitted_plane = u64::from(w) * u64::from(h) * 4;
-        let resizing = if (w, h) == page.native_size {
-            0
-        } else {
-            u64::from(w) * u64::from(h) * u64::from(frame.shape.format.bytes_per_pixel())
-        };
         let pyramid = Pyramid::new(w, h, TileGrid::DEFAULT);
-        let peak_output = (page.native_frame_bytes + resizing)
-            .max(if rotated {
-                2 * fitted_plane
+        let assembly = (if rotated {
+            2 * fitted_plane
+        } else {
+            fitted_plane
+        })
+        .max(pyramid_bytes(&pyramid) + TileGrid::DEFAULT.sprite_bytes());
+        let peak_output = |frame_bytes: u64, format: PixelFormat| {
+            let resizing = if (w, h) == page.native_size {
+                0
             } else {
-                fitted_plane
-            })
-            .max(pyramid_bytes(&pyramid) + TileGrid::DEFAULT.sprite_bytes());
+                u64::from(w) * u64::from(h) * u64::from(format.bytes_per_pixel())
+            };
+            (frame_bytes + resizing).max(assembly)
+        };
+        let format = frame.shape.format;
+        let narrowed = (format == PixelFormat::Rgba16).then(|| {
+            let (native_w, native_h) = page.native_size;
+            let frame_bytes = u64::from(native_w)
+                * u64::from(native_h)
+                * u64::from(PixelFormat::Rgba8.bytes_per_pixel());
+            NarrowedDetail {
+                frame_bytes,
+                peak_output: peak_output(frame_bytes, PixelFormat::Rgba8),
+            }
+        });
         DetailHint {
             input,
             oriented_size,
             frame_bytes: page.native_frame_bytes,
-            frame_limit: frame_limit(frame.shape.format),
-            peak_output,
+            frame_limit: frame_limit(format),
+            peak_output: peak_output(page.native_frame_bytes, format),
             scratch: page.scratch_bytes,
+            narrowed,
         }
     });
     let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
@@ -2792,6 +2868,161 @@ mod tests {
         let hint = output.detail.unwrap();
         assert_eq!(hint.oriented_size, (1200, 900));
         assert_eq!(hint.peak_output, hint.frame_bytes + 1200 * 900 * 8);
+    }
+
+    /// Whether the scheduler takes `job` as visible detail under `limits`,
+    /// where it would otherwise fail the page as over the decode budget.
+    fn admitted(job: &DecodeJob, limits: Limits) -> bool {
+        limits.admits(job.work.bytes, job.work.cpu, Group::VisibleRefinement)
+    }
+
+    #[test]
+    fn a_16_bit_png_too_deep_for_its_reserve_details_as_rgba8() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        // 14.7 Mpx: 112 MiB as Rgba16, past the low-memory 96 MiB decoded
+        // cache and, with its scratch, the default 112 MiB prefetch credit.
+        deep_png(&path, 4096, 3584);
+        let book = scheduled_book(&path);
+        let job = |quality, hint, urgency, limits| book.job(0, quality, hint, urgency, limits);
+        let run = |job: DecodeJob| {
+            (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap()
+        };
+        let low = Limits::low_memory();
+        let preview = job(Quality::Preview, None, DecodeUrgency::Visible, low).unwrap();
+        let hint = run(preview).detail.unwrap();
+        assert_eq!(hint.frame_bytes, 4096 * 3584 * 8);
+        assert!(hint.peak_output > low.decoded);
+        let narrowed = hint.narrowed.expect("an Rgba16 page can narrow");
+        assert_eq!(narrowed.frame_bytes, 4096 * 3584 * 4);
+
+        // On the low-memory profile the visible detail narrows.
+        let detail = job(Quality::Detail, Some(hint), DecodeUrgency::Visible, low).unwrap();
+        assert_eq!(detail.work.bytes.output, narrowed.peak_output);
+        assert!(admitted(&detail, low));
+        let frame = run(detail);
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (4096, 3584));
+        assert!(frame.detail.is_none());
+        let sprite = frame.page.sprites.sprite(lt_core::pyramid::TileKey {
+            level: 0,
+            col: 0,
+            row: 0,
+        });
+        // 0x00ff of 0xffff rounds to 1 of 255 in the narrowed frame too.
+        assert_eq!(&sprite.as_bytes()[..4], &[1, 1, 1, 255]);
+
+        // By default the visible detail keeps its depth, and its prefetch,
+        // held to the prefetch credit, narrows instead of being refused.
+        let limits = Limits::default();
+        let visible = job(Quality::Detail, Some(hint), DecodeUrgency::Visible, limits).unwrap();
+        assert_eq!(visible.work.bytes.output, hint.peak_output);
+        let prefetch = job(Quality::Detail, Some(hint), DecodeUrgency::Prefetch, limits).unwrap();
+        assert_eq!(prefetch.work.bytes.output, narrowed.peak_output);
+        assert!(limits.admits(prefetch.work.bytes, prefetch.work.cpu, Group::Imminent));
+        let deep = Bytes {
+            output: hint.peak_output,
+            ..prefetch.work.bytes
+        };
+        assert!(!limits.admits(deep, prefetch.work.cpu, Group::Imminent));
+    }
+
+    #[test]
+    fn a_16_bit_png_that_fits_the_low_memory_cache_details_at_full_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        deep_png(&path, 2048, 1536);
+        let book = scheduled_book(&path);
+        let limits = Limits::low_memory();
+        let job = |quality, hint| book.job(0, quality, hint, DecodeUrgency::Visible, limits);
+        let preview = job(Quality::Preview, None).unwrap();
+        let hint = (preview.work.data)(Arc::new(AtomicBool::new(false)), Default::default())
+            .unwrap()
+            .detail
+            .unwrap();
+        assert!(hint.narrowed.is_some());
+        let detail = job(Quality::Detail, Some(hint)).unwrap();
+        assert_eq!(detail.work.bytes.output, hint.peak_output);
+        assert!(admitted(&detail, limits));
+    }
+
+    #[test]
+    fn an_8_bit_page_has_no_narrowed_detail() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        image::RgbaImage::from_pixel(2048, 1536, image::Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .unwrap();
+        let book = scheduled_book(&path);
+        let preview = book
+            .job(
+                0,
+                Quality::Preview,
+                None,
+                DecodeUrgency::Visible,
+                Limits::default(),
+            )
+            .unwrap();
+        let hint = (preview.work.data)(Arc::new(AtomicBool::new(false)), Default::default())
+            .unwrap()
+            .detail
+            .unwrap();
+        assert!(hint.narrowed.is_none());
+    }
+
+    #[test]
+    fn a_deep_detail_narrows_only_where_its_own_reserve_is_refused() {
+        let pixels = 4096 * 3584;
+        let hint = DetailHint {
+            input: MIB,
+            oriented_size: (4096, 3584),
+            frame_bytes: pixels * 8,
+            frame_limit: frame_limit(lt_format_api::PixelFormat::Rgba16),
+            peak_output: pixels * 8,
+            scratch: MIB,
+            narrowed: Some(NarrowedDetail {
+                frame_bytes: pixels * 4,
+                peak_output: pixels * 16 / 3,
+            }),
+        };
+        let limits = Limits::default();
+        let reserve = |urgency| detail_reserve(&hint, MIB, urgency, limits);
+        // Visible detail has the decoded cache; 112 MiB of Rgba16 fits it.
+        let visible = reserve(DecodeUrgency::Visible);
+        assert!(!visible.narrow);
+        assert_eq!(
+            (visible.frame, visible.output),
+            (hint.frame_bytes, hint.peak_output)
+        );
+        // Speculation has only the prefetch credit, which the 8-bit frame fits.
+        for urgency in [
+            DecodeUrgency::Prefetch,
+            DecodeUrgency::PrefetchRetry(DecodeCredit {
+                input: MIB,
+                scratch: None,
+            }),
+        ] {
+            let prefetch = reserve(urgency);
+            assert!(prefetch.narrow);
+            assert_eq!(
+                (prefetch.frame, prefetch.output),
+                (pixels * 4, pixels * 16 / 3)
+            );
+        }
+        // An 8-bit page has nothing to narrow to.
+        let shallow = DetailHint {
+            narrowed: None,
+            ..hint
+        };
+        assert!(!detail_reserve(&shallow, MIB, DecodeUrgency::Prefetch, limits).narrow);
+        // Nor does a page whose scratch alone passes the prefetch credit:
+        // narrowing would not admit it, and its carried detail would lose
+        // depth the visible detail has room for.
+        let busy = DetailHint {
+            scratch: limits.prefetch,
+            ..hint
+        };
+        assert!(!detail_reserve(&busy, MIB, DecodeUrgency::Prefetch, limits).narrow);
     }
 
     #[test]

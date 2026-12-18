@@ -783,12 +783,8 @@ pub(crate) fn passthrough_rgba8(format: PixelFormat, mut pixels: Vec<u8>) -> Vec
     }
     let samples = pixels.len() / 2;
     for index in 0..samples {
-        let sample = u32::from(u16::from_le_bytes([
-            pixels[2 * index],
-            pixels[2 * index + 1],
-        ]));
-        // round(sample * 255 / 65535): 65535 is 255 * 257.
-        pixels[index] = u8::try_from((sample + 128) / 257).expect("a u16 over 257 fits u8");
+        let sample = u16::from_le_bytes([pixels[2 * index], pixels[2 * index + 1]]);
+        pixels[index] = lt_format_api::rgba8_sample(sample);
     }
     pixels.truncate(samples);
     pixels.shrink_to_fit();

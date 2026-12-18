@@ -253,6 +253,95 @@ fn a_12_megapixel_rgba16_photo_decodes_at_full_depth() {
     ));
 }
 
+/// `row(xs, y)` as the host narrows it: every sample rounded to 8 bits.
+fn narrowed_row(xs: impl Iterator<Item = u32>, y: u32) -> Vec<u8> {
+    row(xs, y)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|sample| lt_format_api::rgba8_sample(u16::from_le_bytes(*sample)))
+        .collect()
+}
+
+#[test]
+fn an_rgba16_photo_narrows_to_rgba8_within_its_8_bit_frame() {
+    let mut fixture = Fixture::new(Deep::photo(4032, 3024));
+    let narrowed = |frame| DecodeBudget {
+        frame,
+        narrow: true,
+        ..DecodeBudget::default()
+    };
+    let detail = fixture
+        .decode(DecodeQuality::Detail, narrowed(4032 * 3024 * 4))
+        .unwrap();
+    assert_eq!(detail.frame.shape.format, PixelFormat::Rgba8);
+    assert_eq!(
+        (detail.frame.shape.width, detail.frame.shape.height),
+        (4032, 3024)
+    );
+    assert_eq!(detail.frame.pixels.len(), 4032 * 3024 * 4);
+    // The source keeps its depth; only the stored frame narrowed.
+    assert_eq!(detail.native_frame_bytes, 4032 * 3024 * 8);
+    let line = narrowed_row(0..4032, 0);
+    let stride = line.len();
+    assert!(detail.frame.pixels[..stride] == line[..], "first row");
+    assert!(detail.frame.pixels[stride * 3023..] == line[..], "last row");
+
+    assert!(matches!(
+        fixture.decode(DecodeQuality::Detail, narrowed(4032 * 3024 * 4 - 1)),
+        Err(BookError::Provider(ProviderError::LimitExceeded(
+            Limit::OutputBytes
+        )))
+    ));
+    // Narrowing does not lift the host's 16 Mi pixel ceiling.
+    let mut fixture = Fixture::new(Deep::photo(4097, 4096));
+    assert!(matches!(
+        fixture.decode(DecodeQuality::Detail, narrowed(64 << 20)),
+        Err(BookError::Provider(ProviderError::LimitExceeded(
+            Limit::OutputBytes
+        )))
+    ));
+}
+
+#[test]
+fn a_narrowed_photo_fits_the_source_size_policy_at_8_bits() {
+    let mut fixture = Fixture::new(Deep::photo(4032, 3024));
+    fixture.stills.still_policy.maximum_source_size =
+        Some((2016.try_into().unwrap(), 2016.try_into().unwrap()));
+    let detail = fixture
+        .decode(
+            DecodeQuality::Detail,
+            DecodeBudget {
+                frame: 4032 * 3024 * 4,
+                narrow: true,
+                ..DecodeBudget::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(detail.frame.shape.format, PixelFormat::Rgba8);
+    assert_eq!(
+        (detail.frame.shape.width, detail.frame.shape.height),
+        (2016, 1512)
+    );
+    assert_eq!(detail.frame.pixels.len(), 2016 * 1512 * 4);
+}
+
+#[test]
+fn a_narrowed_preview_keeps_its_depth() {
+    let mut fixture = Fixture::new(Deep::photo(4032, 3024));
+    let preview = fixture
+        .decode(
+            DecodeQuality::Preview,
+            DecodeBudget {
+                frame: PREVIEW_FRAME_BYTES,
+                narrow: true,
+                ..DecodeBudget::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(preview.frame.shape.format, PixelFormat::Rgba16);
+}
+
 #[test]
 fn the_preview_of_an_unscaled_rgba16_photo_samples_at_full_depth() {
     let mut fixture = Fixture::new(Deep::photo(4032, 3024));
@@ -414,7 +503,7 @@ fn a_12_megapixel_16_bit_png_opens_as_rgba16_and_keeps_10_bit_levels() {
     assert!(
         patch
             .iter()
-            .all(|&sample| (u32::from(sample) + 128) / 257 == 128)
+            .all(|&sample| lt_format_api::rgba8_sample(sample) == 128)
     );
     assert_eq!(pixel(4031, 3023), [512 << 6, 512 << 6, 512 << 6, 0xffff]);
 }

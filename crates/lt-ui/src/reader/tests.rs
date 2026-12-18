@@ -2704,6 +2704,7 @@ impl ScheduledBook for ScheduledTestBook {
                             frame_limit: u64::MAX,
                             peak_output: 4,
                             scratch: 0,
+                            narrowed: None,
                         }),
                     })
                 }),
@@ -7114,6 +7115,7 @@ mod auto_canvas {
                                 frame_limit: u64::MAX,
                                 peak_output: 4,
                                 scratch: 0,
+                                narrowed: None,
                             }),
                         })
                     }),

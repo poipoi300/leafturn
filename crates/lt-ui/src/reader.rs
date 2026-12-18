@@ -81,8 +81,8 @@ mod window_commands;
 
 pub use decode::{
     ArchiveProgress, DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput,
-    DecodeUrgency, DetailHint, MOUNT_BLOCKED_NOTICE, MountPolicy, Quality, ScheduledBook,
-    SettledListing, Shown, StartPage, ThumbnailJob, ThumbnailKey, ThumbnailWork,
+    DecodeUrgency, DetailHint, MOUNT_BLOCKED_NOTICE, MountPolicy, NarrowedDetail, Quality,
+    ScheduledBook, SettledListing, Shown, StartPage, ThumbnailJob, ThumbnailKey, ThumbnailWork,
 };
 pub use thumbnails::ThumbnailSource;
 

@@ -77,6 +77,10 @@ pub struct DecodeBudget {
     pub scratch: u64,
     /// Maximum decoded frame allocation for the requested output.
     pub frame: u64,
+    /// Store a full-size `Rgba16` frame as `Rgba8`, rounding its rows as
+    /// they arrive, so `frame` need cover only 4 bytes a pixel. A preview,
+    /// a vector render and a page no deeper than 8 bits decode as they are.
+    pub narrow: bool,
 }
 
 impl Default for DecodeBudget {
@@ -86,6 +90,7 @@ impl Default for DecodeBudget {
             codec_input: None,
             scratch: WORKING_BYTES,
             frame: frame_limit(PixelFormat::Rgba16),
+            narrow: false,
         }
     }
 }
@@ -1181,6 +1186,12 @@ fn decode_image(
         let (width, height) = crate::still::fitted_size(detail_size, (edge, edge));
         let contract = OutputContract::for_request(&description, 0, target, frame_cap)?;
         FrameBuf::preview(contract, width, height, budget.frame)
+    } else if target == DecodeTarget::Full
+        && budget.narrow
+        && description.format == PixelFormat::Rgba16
+    {
+        let contract = OutputContract::for_request(&description, 0, target, frame_cap)?;
+        FrameBuf::narrowed(contract, budget.frame.min(frame_limit(PixelFormat::Rgba8)))
     } else {
         let contract =
             OutputContract::for_request(&description, 0, target, budget.frame.min(frame_cap))?;

@@ -177,6 +177,18 @@ pub struct DetailHint {
     pub peak_output: u64,
     /// Provider workspace needed by a full decode.
     pub scratch: u64,
+    /// The cheaper reserve of a page deeper than 8 bits decoded narrowed
+    /// to `Rgba8`, for when its own does not fit; `None` for an 8-bit page.
+    pub narrowed: Option<NarrowedDetail>,
+}
+
+/// The output of a deep page's detail decoded narrowed to `Rgba8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NarrowedDetail {
+    /// Full-resolution frame bytes at 4 bytes a pixel.
+    pub frame_bytes: u64,
+    /// Peak output credit through resizing, orientation and pyramid assembly.
+    pub peak_output: u64,
 }
 
 /// Result supplied by a still worker.

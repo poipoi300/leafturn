@@ -32,6 +32,7 @@ const HINT: DetailHint = DetailHint {
     frame_limit: u64::MAX,
     peak_output: 32 * MIB,
     scratch: 24 * MIB,
+    narrowed: None,
 };
 
 /// A read the test holds until it opens the gate, on a real thread of its
