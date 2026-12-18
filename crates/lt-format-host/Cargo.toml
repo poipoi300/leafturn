@@ -14,12 +14,17 @@ wasm = ["dep:tempfile", "dep:wasmtime"]
 # or the default output for the reader's player. Needs libpulse at build and
 # run time.
 pulse = ["dep:libpulse-binding", "dep:libpulse-simple-binding"]
-# An in-process scripted worker for tests of code built on a media session.
-testing = []
+# An in-process scripted worker for tests of code built on a media session,
+# and minisign test keys for tests of code that verifies plugins.
+testing = ["dep:blake2", "dep:ed25519-compact"]
 
 [dependencies]
 # Reads trusted keys' bytes, so one key is never trusted twice.
 base64 = "0.22.1"
+# Sign test manifests and indexes the way minisign does (prehashed Ed25519),
+# for the `testing` feature. Keep these pins equal to the dev-dependencies.
+blake2 = { version = "0.11.0", optional = true }
+ed25519-compact = { version = "2.6.1", default-features = false, optional = true }
 # Open plugin files relative to one directory handle, never through links.
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"

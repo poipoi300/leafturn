@@ -369,6 +369,9 @@ pub enum ManagerError {
     /// The index does not list the plugin, or lists another one.
     #[error("{0}")]
     NotInIndex(String),
+    /// A plugin package could not be downloaded or unpacked.
+    #[error("the download failed: {0}")]
+    Download(String),
 }
 
 /// Where the manager keeps its files and what the application provides.
@@ -1118,31 +1121,6 @@ impl PluginManager {
         self.install_checked(from, |_| Ok(()))
     }
 
-    /// Installs a staged download of a plugin the index lists, after
-    /// checking the copy about to be installed against the index entry.
-    ///
-    /// # Errors
-    ///
-    /// [`ManagerError::NoIndex`], [`ManagerError::NotInIndex`], or the
-    /// install failure.
-    pub fn install_from_index(&mut self, staged: &Path) -> Result<PathBuf, ManagerError> {
-        let index = self.index.clone().ok_or(ManagerError::NoIndex)?;
-        // The copy is checked, not the staging folder, which could change
-        // between a check and the copy.
-        self.install_checked(staged, move |copy| {
-            let id = &copy.manifest.id;
-            let entry = index
-                .entry(id)
-                .ok_or_else(|| ManagerError::NotInIndex(format!("the index does not list {id}")))?;
-            if !entry.loads_here() {
-                return Err(ManagerError::NotInIndex(format!(
-                    "the index lists {id} for another Leafturn API"
-                )));
-            }
-            entry.matches(copy).map_err(ManagerError::NotInIndex)
-        })
-    }
-
     /// Copies the plugin folder `from` beside its target, checks the copy as
     /// discovery would and with `check`, and swaps it in.
     fn install_checked(
@@ -1468,5 +1446,6 @@ fn copy_plugin(staged: &Discovered, into: &Path) -> Result<(), ManagerError> {
     Ok(())
 }
 
+mod indexed;
 #[cfg(test)]
 mod tests;

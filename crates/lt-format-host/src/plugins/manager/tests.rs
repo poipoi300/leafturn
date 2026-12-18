@@ -7,10 +7,11 @@ use lt_format_api::{
 
 use super::*;
 use crate::plugins::discovery::tests::{plugin, wasm_plugin};
-use crate::plugins::index::FileSource;
 use crate::plugins::index::tests::{entry_json, index_json};
+use crate::plugins::index::{FileSource, IndexEntry, PackageSource};
 use crate::plugins::load::{Loader, PluginError};
 use crate::plugins::manifest::tests::wasm_manifest;
+use crate::plugins::stage::tests::{package, zip};
 use crate::plugins::testing::TestKey;
 use crate::registry::{Executor, Registration};
 
@@ -1345,7 +1346,7 @@ fn the_index_is_verified_with_bundled_keys_and_never_rolls_back() {
     };
     let mut manager = setup.open();
     assert_eq!(
-        manager.install_from_index(&staged),
+        manager.install_from_index("org.example.a", &staged),
         Err(ManagerError::NoIndex)
     );
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -1379,13 +1380,15 @@ fn the_index_is_verified_with_bundled_keys_and_never_rolls_back() {
         Err(ManagerError::Index(IndexError::Fetch(_)))
     ));
 
-    let installed = manager.install_from_index(&staged).unwrap();
+    let installed = manager
+        .install_from_index("org.example.a", &staged)
+        .unwrap();
     assert_eq!(installed, setup.user().join("org.example.a"));
     manager
         .refresh_index(&write(7, PayloadHash::of(b"other"), &index_key), now)
         .unwrap();
     assert_eq!(
-        manager.install_from_index(&staged),
+        manager.install_from_index("org.example.a", &staged),
         Err(ManagerError::NotInIndex(
             "the download's payload SHA-256 differs from the index".into()
         ))
@@ -1393,9 +1396,19 @@ fn the_index_is_verified_with_bundled_keys_and_never_rolls_back() {
     let other = setup.dir.path().join("download/b");
     wasm_plugin(&other, "org.example.b", b"payload");
     assert_eq!(
-        manager.install_from_index(&other),
+        manager.install_from_index("org.example.b", &other),
         Err(ManagerError::NotInIndex(
             "the index does not list org.example.b".into()
+        ))
+    );
+    // A download is installed only as the plugin it was asked for.
+    manager
+        .refresh_index(&write(7, PayloadHash::of(b"payload"), &index_key), now)
+        .unwrap();
+    assert_eq!(
+        manager.install_from_index("org.example.a", &other),
+        Err(ManagerError::NotInIndex(
+            "the download's provider ID differs from the index".into()
         ))
     );
     let later_api = index_json(
@@ -1411,7 +1424,7 @@ fn the_index_is_verified_with_bundled_keys_and_never_rolls_back() {
     fs::write(&source.signature, index_key.sign(later_api.as_bytes())).unwrap();
     manager.refresh_index(&source, now).unwrap();
     assert_eq!(
-        manager.install_from_index(&staged),
+        manager.install_from_index("org.example.a", &staged),
         Err(ManagerError::NotInIndex(
             "the index lists org.example.a for another Leafturn API".into()
         ))
@@ -1659,4 +1672,286 @@ fn a_review_code_names_exactly_one_hash_and_grant() {
     ] {
         assert_ne!(other.code(), code, "{other:?}");
     }
+}
+
+/// A package source that serves fixed bytes and records what it was asked
+/// for.
+struct Served {
+    bytes: Result<Vec<u8>, String>,
+    asked: std::cell::RefCell<Vec<String>>,
+}
+
+impl Served {
+    fn zip(dir: &Path, members: &[(String, Vec<u8>)]) -> Self {
+        let path = dir.join("served.zip");
+        let members: Vec<_> = members
+            .iter()
+            .map(|(name, bytes)| {
+                (
+                    name.as_str(),
+                    bytes.as_slice(),
+                    lt_provider_zip::builder::Storage::Deflated,
+                )
+            })
+            .collect();
+        zip(&path, &members);
+        Self::bytes(fs::read(&path).unwrap())
+    }
+
+    fn bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: Ok(bytes),
+            asked: std::cell::RefCell::default(),
+        }
+    }
+}
+
+impl PackageSource for Served {
+    fn download(&self, entry: &IndexEntry, out: &mut dyn std::io::Write) -> Result<(), String> {
+        self.asked.borrow_mut().push(entry.url.clone());
+        let bytes = self.bytes.clone()?;
+        // A careless source: it ignores the limit and any write error.
+        for chunk in bytes.chunks(4096) {
+            if out.write_all(chunk).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A manager whose session index lists `entries`, signed by a bundled key.
+fn indexed(setup: &mut Setup, entries: &[String]) -> PluginManager {
+    let key = TestKey::new(13);
+    if setup.bundled.keys().is_empty() {
+        setup
+            .bundled
+            .add("Leafturn index", &key.public(), KeyOrigin::Bundled)
+            .unwrap();
+    }
+    let json = index_json(1, entries);
+    let source = FileSource {
+        index: setup.dir.path().join("index.json"),
+        signature: setup.dir.path().join("index.json.minisig"),
+    };
+    fs::write(&source.index, &json).unwrap();
+    fs::write(&source.signature, key.sign(json.as_bytes())).unwrap();
+    let mut manager = setup.open();
+    manager.refresh_index(&source, SystemTime::now()).unwrap();
+    manager
+}
+
+/// What the user directory holds, hidden folders and files included.
+fn user_dir(setup: &Setup) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(setup.user())
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_listed_download_installs_disabled_and_leaves_nothing_behind() {
+    let mut setup = Setup::new();
+    let mut manager = indexed(
+        &mut setup,
+        &[entry_json("org.example.a", PayloadHash::of(b"payload"))],
+    );
+    let source = Served::zip(setup.dir.path(), &package("org.example.a", b"payload"));
+    let installed = manager.install_indexed("org.example.a", &source).unwrap();
+    assert_eq!(installed, setup.user().join("org.example.a"));
+    assert_eq!(
+        *source.asked.borrow(),
+        ["https://plugins.example.org/org.example.a.zip"]
+    );
+    let status = manager.status("org.example.a").unwrap();
+    assert_eq!(status.activation, Activation::Disabled, "nothing runs");
+    assert!(!status.is_active());
+    assert_eq!(manager.approval("org.example.a"), None);
+    assert_eq!(
+        detail(&manager, "org.example.a").hash,
+        PayloadHash::of(b"payload")
+    );
+    assert_eq!(user_dir(&setup), ["org.example.a"]);
+}
+
+#[test]
+fn a_download_that_differs_from_its_entry_is_never_installed() {
+    let mut setup = Setup::new();
+    let mut manager = indexed(
+        &mut setup,
+        &[
+            entry_json("org.example.a", PayloadHash::of(b"payload")),
+            entry_json("org.example.b", PayloadHash::of(b"payload")),
+        ],
+    );
+    let dir = setup.dir.path();
+    let wider = {
+        let mut members = package("org.example.a", b"payload");
+        members[0].1 = (wasm_manifest("org.example.a", "plugin.wasm")
+            + "\n[capabilities]\nmemory-mib = 512\n")
+            .into_bytes();
+        members
+    };
+    let later = {
+        let mut members = package("org.example.a", b"payload");
+        members[0].1 = wasm_manifest("org.example.a", "plugin.wasm")
+            .replace("1.2.0", "1.3.0")
+            .into_bytes();
+        members
+    };
+    let limit = manager.index().unwrap().entries[0].package_limit();
+    let cases = [
+        (
+            Served::zip(dir, &package("org.example.a", b"PAYLOAD")),
+            ManagerError::NotInIndex(
+                "the download's payload SHA-256 differs from the index".into(),
+            ),
+        ),
+        (
+            Served::zip(dir, &package("org.example.a", b"payload!")),
+            ManagerError::Download(
+                "the package's payload is 8 bytes, and the index lists 7".into(),
+            ),
+        ),
+        (
+            Served::zip(dir, &wider),
+            ManagerError::NotInIndex(
+                "the download's requested grant differs from the index".into(),
+            ),
+        ),
+        (
+            Served::zip(dir, &later),
+            ManagerError::NotInIndex("the download's version differs from the index".into()),
+        ),
+        (
+            Served::zip(dir, &package("org.example.b", b"payload")),
+            ManagerError::NotInIndex("the download's provider ID differs from the index".into()),
+        ),
+        (
+            Served::bytes(vec![0; usize::try_from(limit).unwrap() + 1]),
+            ManagerError::Download(format!("the package is larger than {limit} bytes")),
+        ),
+        (
+            Served {
+                bytes: Err("connection reset".into()),
+                asked: std::cell::RefCell::default(),
+            },
+            ManagerError::Download("connection reset".into()),
+        ),
+    ];
+    for (source, error) in cases {
+        assert_eq!(
+            manager.install_indexed("org.example.a", &source),
+            Err(error)
+        );
+        assert_eq!(user_dir(&setup), Vec::<String>::new(), "nothing is left");
+        assert!(manager.status("org.example.a").is_none());
+    }
+}
+
+#[test]
+fn an_indexed_update_waits_for_review_while_the_approved_copy_serves() {
+    let mut setup = Setup::new();
+    let mut manager = indexed(
+        &mut setup,
+        &[entry_json("org.example.a", PayloadHash::of(b"payload"))],
+    );
+    let first = Served::zip(setup.dir.path(), &package("org.example.a", b"payload"));
+    manager.install_indexed("org.example.a", &first).unwrap();
+    manager.enable(&review(&manager, "org.example.a")).unwrap();
+    let mut manager = indexed(
+        &mut setup,
+        &[entry_json("org.example.a", PayloadHash::of(b"payloaD"))],
+    );
+    let update = Served::zip(setup.dir.path(), &package("org.example.a", b"payloaD"));
+    manager.install_indexed("org.example.a", &update).unwrap();
+    let status = manager.status("org.example.a").unwrap();
+    let Activation::Pending(pending) = &status.activation else {
+        panic!("{:?}", status.activation);
+    };
+    assert!(pending.payload_changed && pending.keeps_running);
+    assert_eq!(
+        manager.active(status).unwrap().hash,
+        PayloadHash::of(b"payload"),
+        "the approved copy serves until the update is reviewed"
+    );
+    assert_eq!(user_dir(&setup), ["org.example.a"]);
+}
+
+#[test]
+fn an_indexed_install_needs_a_listed_loadable_entry_and_a_clear_root() {
+    let mut setup = Setup::new();
+    let source = Served::zip(setup.dir.path(), &package("org.example.a", b"payload"));
+    assert_eq!(
+        setup.open().install_indexed("org.example.a", &source),
+        Err(ManagerError::NoIndex)
+    );
+    let later_api = entry_json("org.example.c", PayloadHash::of(b"payload"))
+        .replace("\"api\": \"1.0\"", "\"api\": \"2.0\"");
+    let mut manager = indexed(
+        &mut setup,
+        &[
+            entry_json("org.example.a", PayloadHash::of(b"payload")),
+            later_api,
+        ],
+    );
+    assert_eq!(
+        manager.install_indexed("org.example.b", &source),
+        Err(ManagerError::NotInIndex(
+            "the index does not list org.example.b".into()
+        ))
+    );
+    assert_eq!(
+        manager.install_indexed("org.example.c", &source),
+        Err(ManagerError::NotInIndex(
+            "the index lists org.example.c for another Leafturn API".into()
+        ))
+    );
+    assert!(source.asked.borrow().is_empty(), "nothing was requested");
+
+    // What an earlier process with this ID left is cleared; a folder in the
+    // download's place is not, and stops the install.
+    let pid = std::process::id();
+    let download = setup.user().join(format!(".org.example.a.{pid}.download"));
+    let staged = setup.user().join(format!(".org.example.a.{pid}.staged"));
+    fs::create_dir_all(&staged).unwrap();
+    fs::write(staged.join(MANIFEST_FILE), "old").unwrap();
+    fs::write(&download, "old").unwrap();
+    manager.install_indexed("org.example.a", &source).unwrap();
+    assert_eq!(user_dir(&setup), ["org.example.a"]);
+    fs::create_dir(&download).unwrap();
+    assert!(matches!(
+        manager.install_indexed("org.example.a", &source),
+        Err(ManagerError::Install(error)) if error.ends_with("is in the way; move it first")
+    ));
+    fs::remove_dir(&download).unwrap();
+    fs::create_dir(&staged).unwrap();
+    fs::write(staged.join("notes.txt"), "mine").unwrap();
+    assert!(matches!(
+        manager.install_indexed("org.example.a", &source),
+        Err(ManagerError::Install(error)) if error.ends_with("is in the way; move it first")
+    ));
+    assert_eq!(fs::read(staged.join("notes.txt")).unwrap(), b"mine");
+
+    let mut no_root = setup.config();
+    no_root.roots = Roots::new([], None, None, None);
+    let mut manager = PluginManager::open(no_root).unwrap();
+    manager
+        .refresh_index(
+            &FileSource {
+                index: setup.dir.path().join("index.json"),
+                signature: setup.dir.path().join("index.json.minisig"),
+            },
+            SystemTime::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        manager.install_indexed("org.example.a", &source),
+        Err(ManagerError::NoInstallRoot)
+    );
 }
