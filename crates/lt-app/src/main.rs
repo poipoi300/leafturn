@@ -1257,6 +1257,11 @@ impl ScheduledBook for ReaderBook {
             frame,
             narrow,
         };
+        let lease = Bytes {
+            input,
+            scratch,
+            output,
+        };
         let policy = self.policy.clone();
         let providers = self.providers.clone();
         let guard = page.read_guard();
@@ -1283,18 +1288,16 @@ impl ScheduledBook for ReaderBook {
                     policy.clone(),
                     providers.clone(),
                     budget,
-                    input,
-                )
-                .map_err(DecodeFailure::Page);
+                    lease,
+                );
             }
             display_page(
                 decoded,
                 page.name().to_owned(),
                 quality,
-                input,
+                lease,
                 Some((&page, &policy, &providers)),
             )
-            .map_err(DecodeFailure::Page)
         });
         Ok(DecodeJob {
             guard,
@@ -1304,11 +1307,7 @@ impl ScheduledBook for ReaderBook {
                 device,
                 service,
                 cpu: DECODE_CPU,
-                bytes: Bytes {
-                    input,
-                    scratch,
-                    output,
-                },
+                bytes: lease,
             },
         })
     }
@@ -1663,19 +1662,15 @@ impl lt_ui::reader::animation::AnimationFrames for AppAnimationFrames {
 
     fn conversion_workspace(&self) -> u64 {
         let description = &self.opened.description;
-        let pixels = u64::from(description.width) * u64::from(description.height);
-        if self.pipeline.is_srgb_passthrough(description.format) {
-            // An orientation that swaps axes may allocate another RGBA plane.
-            return if (5..=8).contains(&description.orientation) {
-                pixels * 4
-            } else {
-                0
-            };
-        }
-        // The linear output, straight RGB input, transformed RGB and alpha
-        // can coexist during ICC conversion. Rotation can hold two linear
-        // planes. Allow for the encoded output as well.
-        pixels * 48
+        // The still path's model: the presented plane where the frame
+        // cannot be turned or converted in place, and one chunk of linear
+        // light when colour-managed.
+        self.pipeline.oriented_bgra_workspace(
+            description.width,
+            description.height,
+            description.format,
+            description.orientation,
+        )
     }
 }
 
@@ -1788,6 +1783,11 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
         } else {
             Device::Local(volume)
         };
+        let lease = Bytes {
+            input,
+            scratch,
+            output,
+        };
         let page = Arc::clone(&self.page);
         let policy = self.policy.clone();
         let providers = self.providers.clone();
@@ -1801,8 +1801,7 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
                     cancelled,
                 )
                 .map_err(|error| page_decode_failure(error, input))?;
-            display_page(decoded, page.name().to_owned(), quality, input, None)
-                .map_err(DecodeFailure::Page)
+            display_page(decoded, page.name().to_owned(), quality, lease, None)
         });
         Ok(DecodeJob {
             key: DecodeKey {
@@ -1818,11 +1817,7 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
                 device,
                 service: edge.div_ceil(512),
                 cpu: 1,
-                bytes: Bytes {
-                    input,
-                    scratch,
-                    output,
-                },
+                bytes: lease,
             },
         })
     }
@@ -1941,7 +1936,39 @@ fn load_page(book: &mut Book, request: PageRequest) -> Result<LoadedPage, String
         .label(request.handle())
         .expect("decoded page is in the book")
         .into_owned();
-    Ok(display_page(page, name, DecodeQuality::Detail, 0, None)?.page)
+    // The book's own decode holds its frame without a scheduler lease.
+    let unbounded = Bytes {
+        input: 0,
+        scratch: u64::MAX,
+        output: u64::MAX,
+    };
+    display_page(page, name, DecodeQuality::Detail, unbounded, None)
+        .map(|output| output.page)
+        .map_err(|failure| format!("{failure:?}"))
+}
+
+/// Fails with a credit for more scratch when turning a decoded frame of
+/// `frame` bytes into what the page shows would take more than `lease` holds,
+/// `workspace` being what the conversion takes beside the frame. The
+/// provider has returned and released its workspace by then, so the
+/// conversion may use the job's scratch as well as its output.
+fn within_lease(frame: u64, workspace: u64, lease: Bytes) -> Result<(), DecodeFailure> {
+    let needed = frame.saturating_add(workspace);
+    let held = lease.output.saturating_add(lease.scratch);
+    if needed <= held {
+        return Ok(());
+    }
+    let shortfall = needed - held;
+    Err(DecodeFailure::Credit {
+        bytes: DecodeCredit {
+            input: lease.input,
+            scratch: Some(lease.scratch + shortfall),
+        },
+        error: format!(
+            "Presenting the page needs {} MiB beyond its decode lease",
+            shortfall.div_ceil(MIB)
+        ),
+    })
 }
 
 fn region_page(
@@ -1951,31 +1978,49 @@ fn region_page(
     policy: StillPolicy,
     providers: StillProviders,
     mut budget: DecodeBudget,
-    input: u64,
-) -> Result<DecodeOutput, String> {
+    lease: Bytes,
+) -> Result<DecodeOutput, DecodeFailure> {
+    let input = lease.input;
     let frame = decoded.frame;
     let pipeline = Arc::new(ColorPipeline::sdr_srgb(ColorMetadata {
         info: decoded.color,
         alpha: frame.shape.alpha,
         icc_profile: decoded.icc_profile.as_deref(),
     }));
-    let preview = pipeline.convert_to_oriented_bgra(
-        frame.shape.width,
-        frame.shape.height,
-        frame.shape.format,
-        frame.pixels,
-        decoded.orientation,
+    within_lease(
+        frame.pixels.len() as u64,
+        pipeline.oriented_bgra_workspace(
+            frame.shape.width,
+            frame.shape.height,
+            frame.shape.format,
+            decoded.orientation,
+        ),
+        lease,
     )?;
+    let preview = pipeline
+        .convert_to_oriented_bgra(
+            frame.shape.width,
+            frame.shape.height,
+            frame.shape.format,
+            frame.pixels,
+            decoded.orientation,
+        )
+        .map_err(DecodeFailure::Page)?;
     let bytes = preview.as_bytes().len() as u64;
     let name = page.name().to_owned();
     let size = regions.size;
     budget.scratch = regions.limits.workspace;
     budget.frame =
         TileGrid::DEFAULT.sprite_pixels() * u64::from(regions.format().bytes_per_pixel());
+    let edge = TileGrid::DEFAULT.sprite_edge();
     let read = TileRead {
         input,
-        // The validated frame and orientation can overlap before publication.
-        scratch: STAGING_BYTES + regions.limits.workspace + budget.frame,
+        // The validated frame and orientation can overlap before publication,
+        // and the colour conversion runs beside the decoded region.
+        scratch: STAGING_BYTES
+            + regions.limits.workspace
+            + budget.frame
+            + pipeline.rgba8_workspace(edge, edge, regions.format()),
         volume: page.root().stamp.id.map_or(0, |id| id.volume),
         serial: page.serial(),
     };
@@ -2029,14 +2074,20 @@ fn display_page(
     page: lt_format_host::book::DecodedPage,
     name: String,
     quality: DecodeQuality,
-    input: u64,
+    lease: Bytes,
     source: Option<(&Arc<PageDecode>, &StillPolicy, &StillProviders)>,
-) -> Result<DecodeOutput, String> {
+) -> Result<DecodeOutput, DecodeFailure> {
     use lt_raster::source::SpriteSource as _;
 
+    let input = lease.input;
     let frame = page.frame;
     let (width, height) = (frame.shape.width, frame.shape.height);
     let (w, h) = page.detail_size;
+    let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
+        info: page.color,
+        alpha: frame.shape.alpha,
+        icc_profile: page.icc_profile.as_deref(),
+    });
     let detail = (quality == DecodeQuality::Preview && (w, h) != (width, height)).then(|| {
         let rotated = (5..=8).contains(&page.orientation);
         let oriented_size = if rotated { (h, w) } else { (w, h) };
@@ -2050,13 +2101,18 @@ fn display_page(
             fitted_plane
         })
         .max(pyramid_bytes(&pyramid) + TileGrid::DEFAULT.sprite_bytes());
+        // The detail frame at its fitted size, then what turning it into
+        // sprites holds beside it, colour conversion included.
         let peak_output = |frame_bytes: u64, format: PixelFormat| {
+            let fitted = u64::from(w) * u64::from(h) * u64::from(format.bytes_per_pixel());
             let resizing = if (w, h) == page.native_size {
                 0
             } else {
-                u64::from(w) * u64::from(h) * u64::from(format.bytes_per_pixel())
+                fitted
             };
-            (frame_bytes + resizing).max(assembly)
+            let conversion =
+                fitted + pipeline.level_sprites_workspace(w, h, format, page.orientation);
+            (frame_bytes + resizing).max(assembly).max(conversion)
         };
         let format = frame.shape.format;
         let narrowed = (format == PixelFormat::Rgba16).then(|| {
@@ -2079,18 +2135,20 @@ fn display_page(
             narrowed,
         }
     });
-    let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
-        info: page.color,
-        alpha: frame.shape.alpha,
-        icc_profile: page.icc_profile.as_deref(),
-    });
-    let sprites = pipeline.build_level_sprites(
-        width,
-        height,
-        frame.shape.format,
-        frame.pixels,
-        page.orientation,
+    within_lease(
+        frame.pixels.len() as u64,
+        pipeline.level_sprites_workspace(width, height, frame.shape.format, page.orientation),
+        lease,
     )?;
+    let sprites = pipeline
+        .build_level_sprites(
+            width,
+            height,
+            frame.shape.format,
+            frame.pixels,
+            page.orientation,
+        )
+        .map_err(DecodeFailure::Page)?;
     let bytes = pyramid_bytes(sprites.pyramid());
     let final_pyramid = detail.is_none();
     #[cfg(target_os = "linux")]
@@ -2811,6 +2869,160 @@ mod tests {
                 image::ExtendedColorType::Rgb16,
             )
             .unwrap();
+    }
+
+    /// A solid PNG tagged Display P3 by a cICP chunk, so the reader takes it
+    /// through linear light.
+    fn tagged_png(path: &Path, width: u32, height: u32, pixel: &[u8]) {
+        use image::ImageEncoder as _;
+
+        let color = if pixel.len() == 8 {
+            image::ExtendedColorType::Rgba16
+        } else {
+            image::ExtendedColorType::Rgba8
+        };
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &pixel.repeat(width as usize * height as usize),
+                width,
+                height,
+                color,
+            )
+            .unwrap();
+        // The cICP chunk goes between the IHDR and the image data.
+        bytes.splice(33..33, *b"\0\0\0\x04cICP\x0c\x0d\0\x01\x6e\x03\xe3\xef");
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn display_p3() -> ColorPipeline {
+        ColorPipeline::sdr_srgb(ColorMetadata {
+            info: lt_format_api::ColorInfo {
+                cicp: Some(lt_format_api::Cicp {
+                    primaries: 12,
+                    transfer: 13,
+                    matrix: 0,
+                    full_range: true,
+                }),
+                ..lt_format_api::ColorInfo::default()
+            },
+            alpha: lt_format_api::AlphaMode::Straight,
+            icc_profile: None,
+        })
+    }
+
+    #[test]
+    fn a_tagged_12_megapixel_still_reserves_its_conversion_and_opens_on_default_limits() {
+        use lt_core::pyramid::TileKey;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        let pixel = [200, 120, 60, 255];
+        tagged_png(&path, 4000, 3000, &pixel);
+        let book = scheduled_book(&path);
+        let limits = Limits::default();
+        let job = |quality, hint, urgency| book.job(0, quality, hint, urgency, limits);
+        let run = |job: DecodeJob| {
+            (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap()
+        };
+        let hint = run(job(Quality::Preview, None, DecodeUrgency::Visible).unwrap())
+            .detail
+            .unwrap();
+
+        // The detail reserves the frame and what converting it holds beside
+        // it: the pyramid, one chunk and a few rows of linear light, not the
+        // 48 bytes a pixel a whole-frame conversion took.
+        let frame = 4000 * 3000 * 4;
+        let pipeline = display_p3();
+        assert!(!pipeline.is_srgb_passthrough(lt_format_api::PixelFormat::Rgba8));
+        let workspace =
+            pipeline.level_sprites_workspace(4000, 3000, lt_format_api::PixelFormat::Rgba8, 0);
+        assert!(workspace > lt_core::pyramid::TileGrid::DEFAULT.sprite_bytes());
+        assert!(workspace < frame / 2, "{workspace}");
+        assert_eq!(hint.peak_output, frame + workspace);
+
+        // It opens as visible detail, and its prefetch is admitted too.
+        let prefetch = job(Quality::Detail, Some(hint), DecodeUrgency::Prefetch).unwrap();
+        assert_eq!(prefetch.work.bytes.output, hint.peak_output);
+        assert!(limits.admits(prefetch.work.bytes, prefetch.work.cpu, Group::Imminent));
+        let visible = job(Quality::Detail, Some(hint), DecodeUrgency::Visible).unwrap();
+        assert_eq!(visible.work.bytes.output, hint.peak_output);
+        assert!(admitted(&visible, limits));
+        let detail = run(visible);
+        let pyramid = detail.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (4000, 3000));
+        let sprite = detail.page.sprites.sprite(TileKey {
+            level: 0,
+            col: 0,
+            row: 0,
+        });
+        let expected = pipeline
+            .convert_to_oriented_bgra(1, 1, lt_format_api::PixelFormat::Rgba8, pixel.to_vec(), 0)
+            .unwrap();
+        assert_eq!(&sprite.as_bytes()[..4], expected.as_bytes());
+        assert_ne!(&sprite.as_bytes()[..4], &[60, 120, 200, 255]);
+    }
+
+    #[test]
+    fn a_preview_whose_conversion_outgrows_its_lease_asks_for_more_scratch() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        // 1024x1024 Rgba16 fills the preview frame, and its pyramid and the
+        // conversion's chunk take more than 2 MiB of scratch beside it.
+        tagged_png(&path, 1024, 1024, &[0, 200, 0, 120, 0, 60, 255, 255]);
+        let mut book = open(
+            &path,
+            &OpenOptions::default(),
+            stills(StillPolicy::default()),
+        )
+        .unwrap();
+        let request = book.order().request(0).unwrap();
+        let decode = |book: &mut Book| book.decode_request(request).unwrap();
+        let workspace =
+            display_p3().level_sprites_workspace(1024, 1024, lt_format_api::PixelFormat::Rgba16, 0);
+        let needed = 1024 * 1024 * 8 + workspace;
+        assert!(needed > PREVIEW_OUTPUT + STAGING_BYTES);
+
+        // As a speculative preview leases it when little credit is left.
+        let lease = Bytes {
+            input: MIB,
+            scratch: STAGING_BYTES,
+            output: PREVIEW_OUTPUT,
+        };
+        let failure = display_page(
+            decode(&mut book),
+            "page.png".into(),
+            DecodeQuality::Preview,
+            lease,
+            None,
+        )
+        .err()
+        .unwrap();
+        let DecodeFailure::Credit { bytes, error } = failure else {
+            panic!("expected a credit, got {failure:?}");
+        };
+        let shortfall = needed - PREVIEW_OUTPUT - STAGING_BYTES;
+        let beyond = format!("{} MiB beyond its decode lease", shortfall.div_ceil(MIB));
+        assert!(error.contains(&beyond), "{error}");
+        assert_eq!(bytes.input, MIB);
+        assert_eq!(bytes.scratch, Some(needed - PREVIEW_OUTPUT));
+
+        // The retry's lease is enough.
+        let lease = Bytes {
+            scratch: bytes.scratch.unwrap(),
+            ..lease
+        };
+        let page = display_page(
+            decode(&mut book),
+            "page.png".into(),
+            DecodeQuality::Preview,
+            lease,
+            None,
+        )
+        .unwrap()
+        .page;
+        let pyramid = page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (1024, 1024));
     }
 
     #[test]
@@ -4044,6 +4256,12 @@ mod profile_routing_tests {
             .open(limits.scratch, &cancelled)
             .unwrap();
         let animated = animation.frame(0).unwrap();
+        // A frame converts over its own bytes, as a still's does, with one
+        // chunk of linear light beside it.
+        assert_eq!(
+            animation.conversion_workspace(),
+            lt_raster::color::CONVERSION_CHUNK_BYTES
+        );
         assert_ne!(
             &still.as_bytes()[..4],
             &[pixel[2], pixel[1], pixel[0], pixel[3]]
