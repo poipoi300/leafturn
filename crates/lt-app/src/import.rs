@@ -3,12 +3,12 @@
 //! Runs completely without opening any GUI window, display connection, audio
 //! sink.
 
-use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use lt_platform::instance::ProfileLock;
 use lt_platform::profile::{Environment, Profile as PlatformProfile, ProfileMode};
 use lt_settings::keymap::KeymapFile;
 use lt_settings::neeview::apply::{ImportSummary, ProfileTarget, apply_to_profile};
@@ -210,21 +210,10 @@ pub(super) fn same_profile_file(left: &Path, right: &Path) -> bool {
 }
 
 /// Prevents a headless import from changing the files behind a running
-/// reader's settings model. The interactive wizard holds this same lock.
-pub(super) fn session_lock(target: &ProfileTarget) -> Result<File, String> {
-    let directory = &target.config_dir;
-    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    let path = directory.join("neeview-import-session.lock");
-    let lock = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    lock.try_lock().map_err(|error| {
-        format!("Could not acquire the profile lock. Close other Leafturn sessions using this profile and retry. {}: {error}", path.display())
-    })?;
-    Ok(lock)
+/// reader's settings model. A running reader, the interactive wizard
+/// included, holds this same lock.
+pub(super) fn session_lock(target: &ProfileTarget) -> Result<ProfileLock, String> {
+    ProfileLock::take(&target.config_dir).map_err(|error| error.to_string())
 }
 
 fn run_neeview(

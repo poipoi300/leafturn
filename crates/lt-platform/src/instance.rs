@@ -4,8 +4,7 @@
 //! random token in the profile's instance directory. A later launch of the
 //! same profile reads that file, sends its arguments over the socket and
 //! exits. The token keeps another local user, or a stray program, from
-//! driving the reader. A file left by a program that died is detected when
-//! the socket refuses the connection, and replaced.
+//! driving the reader.
 //!
 //! On Linux the socket is a Unix domain socket in the session's runtime
 //! directory (the `unix` module), which a Flatpak sandbox without network
@@ -13,6 +12,14 @@
 //! owns are trusted; elsewhere, and on Linux when no socket path fits or
 //! works, it is a loopback TCP port. On TCP the listener identifies the
 //! protocol before the sender writes its token or arguments.
+//!
+//! A running program holds its profile's lock for as long as it is
+//! published. A launch tries that lock and publishes under one guard, so no
+//! launch comes between the two. A launch that gets the lock knows that
+//! whatever is published was left by a program that has ended, and replaces
+//! it without asking it anything. One that cannot get it hands off to the
+//! published program, and fails when nothing is published (a command or a
+//! launch that runs alone holds the profile) or when it must not hand off.
 //!
 //! The socket carries the launch's raw arguments and working directory, never
 //! parsed paths, so the running program builds the queue exactly as a cold
@@ -80,6 +87,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 /// The file launches take turns on while one of them decides who the running
 /// program is.
 const GUARD_NAME: &str = "instance.guard";
+/// The file a session holds locked while it uses the profile's settings and
+/// library. Earlier builds took it only around a NeeView import, hence the
+/// name, which they still look for.
+const PROFILE_LOCK_NAME: &str = "neeview-import-session.lock";
 const ACCEPTED: u8 = 1;
 
 /// A second launch's request: its arguments, where it ran, and `--new-window`.
@@ -255,9 +266,80 @@ pub enum InstanceError {
     /// A program holds the lock and does not answer.
     #[error("the running Leafturn did not accept the request: {0}")]
     Unresponsive(io::Error),
-    /// Several launches raced for the lock and none settled it.
-    #[error("could not settle which launch is the running program")]
-    Contended,
+    /// The profile could not be taken, and no running program took the
+    /// request instead.
+    #[error(transparent)]
+    Profile(#[from] ProfileLockError),
+}
+
+/// Why a session could not take its profile.
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileLockError {
+    /// The lock file could not be made, opened or locked.
+    #[error("{}: {source}", path.display())]
+    Open {
+        /// The lock file, or the directory that could not be made for it.
+        path: PathBuf,
+        /// The system's answer.
+        #[source]
+        source: io::Error,
+    },
+    /// Another session holds the profile.
+    #[error(
+        "Could not acquire the profile lock. Close other Leafturn sessions using this profile \
+         and retry. {} is held",
+        path.display()
+    )]
+    Busy {
+        /// The lock file.
+        path: PathBuf,
+    },
+}
+
+/// The profile's settings and library, held by one session at a time: the
+/// running program, or a command that changes them. The system releases it
+/// if the holder dies.
+#[derive(Debug)]
+pub struct ProfileLock {
+    _file: File,
+}
+
+impl ProfileLock {
+    /// Takes the profile whose instance directory is `directory`, without
+    /// waiting for another session to let it go.
+    pub fn take(directory: &Path) -> Result<Self, ProfileLockError> {
+        Self::try_take(directory)?.ok_or_else(|| ProfileLockError::Busy {
+            path: Self::path(directory),
+        })
+    }
+
+    /// The lock file for the profile whose instance directory is
+    /// `directory`.
+    fn path(directory: &Path) -> PathBuf {
+        directory.join(PROFILE_LOCK_NAME)
+    }
+
+    /// [`ProfileLock::take`], with `None` when another session holds the
+    /// profile.
+    fn try_take(directory: &Path) -> Result<Option<Self>, ProfileLockError> {
+        let open = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| ProfileLockError::Open { path, source }
+        };
+        fs::create_dir_all(directory).map_err(open(directory))?;
+        let path = Self::path(directory);
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(open(&path))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(source)) => Err(ProfileLockError::Open { path, source }),
+        }
+    }
 }
 
 fn io_error(what: &'static str) -> impl FnOnce(io::Error) -> InstanceError {
@@ -282,13 +364,15 @@ pub struct Primary {
     pub lock: InstanceLock,
 }
 
-/// Removes the published address when the program ends.
+/// Removes the published address when the program ends, then lets the
+/// profile go.
 #[derive(Debug)]
 pub struct InstanceLock {
     path: PathBuf,
     contents: String,
     #[cfg(target_os = "linux")]
     socket: Option<unix::SocketFile>,
+    profile: Option<ProfileLock>,
 }
 
 impl Drop for InstanceLock {
@@ -305,6 +389,21 @@ impl Drop for InstanceLock {
         // binds afresh even if this program's listener has not closed yet.
         #[cfg(target_os = "linux")]
         drop(self.socket.take());
+        // Last, and still under the guard: a launch that then finds the
+        // profile free finds nothing published either.
+        drop(self.profile.take());
+    }
+}
+
+#[cfg(test)]
+impl Primary {
+    /// Ends as a killed program does: the system lets the profile go, and
+    /// the lock and socket stay behind.
+    fn kill(self) {
+        let Self { server, mut lock } = self;
+        drop(lock.profile.take());
+        std::mem::forget(lock);
+        drop(server);
     }
 }
 
@@ -522,60 +621,104 @@ pub fn claim(directory: &Path, handoff: &Handoff) -> Result<Claim, InstanceError
     claim_with(directory, handoff, &Runtime::from_env())
 }
 
+/// Becomes the running program for the profile whose instance directory is
+/// `directory`, for a launch that must not hand its request to another: it
+/// fails while another session holds the profile.
+pub fn claim_alone(directory: &Path) -> Result<Primary, InstanceError> {
+    claim_alone_with(directory, &Runtime::from_env())
+}
+
 /// [`claim`] in the session `runtime` describes.
 fn claim_with(
     directory: &Path,
     handoff: &Handoff,
     runtime: &Runtime,
 ) -> Result<Claim, InstanceError> {
-    fs::create_dir_all(directory).map_err(io_error("cannot create the instance directory"))?;
-    let _guard = guard(directory)?;
-    let lock_path = directory.join(LOCK_NAME);
-    for _ in 0..4 {
-        if let Some(published) = read_lock(&lock_path) {
-            match deliver(&published, handoff) {
-                Ok(()) => return Ok(Claim::Delivered),
-                Err(error) if is_gone(&error) => {
-                    // Only the lock that was tried is stale.
-                    if lock_text(&lock_path).is_some_and(|now| now == published.text) {
-                        remove_if_present(&lock_path)
-                            .map_err(io_error("cannot remove a stale lock"))?;
-                    }
-                    continue;
-                }
-                Err(error) => return Err(InstanceError::Unresponsive(error)),
-            }
-        } else if fs::symlink_metadata(&lock_path).is_ok() {
-            // Not a lock this program wrote, even a dangling symlink: nothing
-            // is listening for it. Removing a symlink never touches its target.
-            remove_if_present(&lock_path).map_err(io_error("cannot remove an unreadable lock"))?;
-        }
-        let bound = bind(directory, runtime)?;
-        let mut token = [0; TOKEN_BYTES];
-        getrandom::fill(&mut token).map_err(InstanceError::Random)?;
-        let contents = format!("{LOCK_MAGIC}\n{}\n{}\n", bound.endpoint.line(), hex(&token));
-        match create_lock(&lock_path, &contents) {
-            Ok(()) => {
-                return Ok(Claim::Primary(Primary {
-                    server: Server {
-                        listener: bound.listener,
-                        token,
-                    },
-                    lock: InstanceLock {
-                        path: lock_path,
-                        contents,
-                        #[cfg(target_os = "linux")]
-                        socket: bound.socket,
-                    },
-                }));
-            }
-            // Another launch published first: deliver to it on the next turn.
-            // Dropping `bound` removes the socket it made.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(io_error("cannot publish the instance")(error)),
-        }
+    let (_guard, profile) = decide(directory)?;
+    match profile {
+        Some(profile) => publish(directory, profile, runtime).map(Claim::Primary),
+        None => hand_off(directory, handoff),
     }
-    Err(InstanceError::Contended)
+}
+
+/// [`claim_alone`] in the session `runtime` describes.
+fn claim_alone_with(directory: &Path, runtime: &Runtime) -> Result<Primary, InstanceError> {
+    let (_guard, profile) = decide(directory)?;
+    let profile = profile.ok_or_else(|| busy(directory))?;
+    publish(directory, profile, runtime)
+}
+
+/// Another session holds the profile whose instance directory is
+/// `directory`.
+fn busy(directory: &Path) -> InstanceError {
+    ProfileLockError::Busy {
+        path: ProfileLock::path(directory),
+    }
+    .into()
+}
+
+/// Takes the guard, then tries the profile: `None` beside the guard means
+/// another session holds it.
+fn decide(directory: &Path) -> Result<(File, Option<ProfileLock>), InstanceError> {
+    fs::create_dir_all(directory).map_err(io_error("cannot create the instance directory"))?;
+    let guard = guard(directory)?;
+    Ok((guard, ProfileLock::try_take(directory)?))
+}
+
+/// Delivers `handoff` to the program that holds the profile, for a launch
+/// that found the profile taken.
+fn hand_off(directory: &Path, handoff: &Handoff) -> Result<Claim, InstanceError> {
+    let lock_path = directory.join(LOCK_NAME);
+    // A session that publishes nothing holds the profile: a command that
+    // changes it, or a launch that runs alone.
+    let Some(published) = read_lock(&lock_path) else {
+        return Err(busy(directory));
+    };
+    match deliver(&published, handoff) {
+        Ok(()) => Ok(Claim::Delivered),
+        Err(error) if is_gone(&error) => {
+            // Its program died, and the session holding the profile is
+            // another; it will not answer either. Only the lock that was
+            // tried is stale.
+            if lock_text(&lock_path).is_some_and(|now| now == published.text) {
+                remove_if_present(&lock_path).map_err(io_error("cannot remove a stale lock"))?;
+            }
+            Err(busy(directory))
+        }
+        Err(error) => Err(InstanceError::Unresponsive(error)),
+    }
+}
+
+/// Publishes this launch as the running program, which holds `profile`.
+fn publish(
+    directory: &Path,
+    profile: ProfileLock,
+    runtime: &Runtime,
+) -> Result<Primary, InstanceError> {
+    let lock_path = directory.join(LOCK_NAME);
+    // A published program holds the profile until it withdraws, and this
+    // launch holds it now: whatever the lock names has ended, or is a
+    // launch that lost the profile and is about to. Nothing there is asked.
+    // Removing a symlink never touches its target.
+    remove_if_present(&lock_path).map_err(io_error("cannot remove a stale lock"))?;
+    let bound = bind(directory, runtime)?;
+    let mut token = [0; TOKEN_BYTES];
+    getrandom::fill(&mut token).map_err(InstanceError::Random)?;
+    let contents = format!("{LOCK_MAGIC}\n{}\n{}\n", bound.endpoint.line(), hex(&token));
+    create_lock(&lock_path, &contents).map_err(io_error("cannot publish the instance"))?;
+    Ok(Primary {
+        server: Server {
+            listener: bound.listener,
+            token,
+        },
+        lock: InstanceLock {
+            path: lock_path,
+            contents,
+            #[cfg(target_os = "linux")]
+            socket: bound.socket,
+            profile: Some(profile),
+        },
+    })
 }
 
 /// A socket bound but not yet published.
@@ -827,6 +970,245 @@ mod tests {
         }
     }
 
+    /// [`claim_alone`] in a session of its own.
+    fn claim_alone_here(directory: &Path) -> Result<Primary, InstanceError> {
+        claim_alone_with(directory, &isolated(directory))
+    }
+
+    fn is_busy<T: std::fmt::Debug>(result: Result<T, InstanceError>) -> bool {
+        matches!(
+            result,
+            Err(InstanceError::Profile(ProfileLockError::Busy { .. }))
+        )
+    }
+
+    /// Whether another session could take the profile now.
+    fn profile_is_free(directory: &Path) -> bool {
+        match ProfileLock::take(directory) {
+            Ok(_) => true,
+            Err(ProfileLockError::Busy { .. }) => false,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// A lock naming a loopback listener that is never asked anything.
+    fn plant_bystander(directory: &Path) -> TcpListener {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(
+            directory.join(LOCK_NAME),
+            format!("{LOCK_MAGIC}\n{port}\n{}\n", hex(&[1; TOKEN_BYTES])),
+        )
+        .unwrap();
+        listener
+    }
+
+    fn untouched(listener: &TcpListener) -> bool {
+        listener
+            .accept()
+            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+    }
+
+    /// Delivers `sent` from a plain launch to `running`, and returns what it
+    /// received.
+    fn deliver_to(running: &Primary, directory: &Path, sent: &Handoff) -> Handoff {
+        thread::scope(|scope| {
+            let receiver = scope.spawn(|| running.server.wait().unwrap());
+            assert!(matches!(
+                claim_here(directory, sent).unwrap(),
+                Claim::Delivered
+            ));
+            receiver.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_running_program_holds_the_profile_so_a_lock_first_launch_is_refused_and_a_plain_one_delivers()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        // A plain launch claims the role, and with it the profile: there is
+        // no moment when it is published without the profile.
+        let plain = primary(path);
+        assert!(is_busy(claim_alone_here(path)));
+        assert!(
+            !profile_is_free(path),
+            "the running program holds the profile"
+        );
+        let later = handoff(&["later.cbz"]);
+        assert_eq!(deliver_to(&plain, path, &later), later);
+        drop(plain);
+
+        // The other way round: a lock-first launch runs, and a plain launch
+        // hands it its books.
+        let alone = claim_alone_here(path).unwrap();
+        assert!(!profile_is_free(path));
+        let plain = handoff(&["plain.cbz"]);
+        assert_eq!(deliver_to(&alone, path, &plain), plain);
+        drop(alone);
+        assert!(profile_is_free(path));
+    }
+
+    #[test]
+    fn plain_and_lock_first_launches_that_start_together_leave_one_program_holding_the_profile() {
+        const PLAINS: usize = 4;
+        const LOCK_FIRSTS: usize = 4;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // A launch that went wrong would leave the running program waiting
+        // for its hand-off: the test fails instead of hanging.
+        thread::spawn(move || {
+            let outcomes: Vec<(&str, Option<Primary>)> = thread::scope(|scope| {
+                let path = path.as_path();
+                let launches: Vec<_> = (0..PLAINS + LOCK_FIRSTS)
+                    .map(|number| {
+                        scope.spawn(move || {
+                            let (label, running) = if number < PLAINS {
+                                match claim_here(path, &handoff(&[&format!("{number}.cbz")])) {
+                                    Ok(Claim::Delivered) => return ("delivered", None),
+                                    Ok(Claim::Primary(running)) => ("plain primary", running),
+                                    Err(error) => panic!("a plain launch failed: {error}"),
+                                }
+                            } else {
+                                match claim_alone_here(path) {
+                                    Ok(running) => ("lock-first primary", running),
+                                    Err(error) => {
+                                        assert!(is_busy(Err::<(), _>(error)));
+                                        return ("busy", None);
+                                    }
+                                }
+                            };
+                            assert!(!profile_is_free(path));
+                            // Every other plain launch delivers to this one.
+                            for _ in 0..PLAINS - usize::from(number < PLAINS) {
+                                running.server.wait().unwrap();
+                            }
+                            // It stays until every launch is done, as a
+                            // running program does.
+                            (label, Some(running))
+                        })
+                    })
+                    .collect();
+                launches
+                    .into_iter()
+                    .map(|launch| launch.join().unwrap())
+                    .collect()
+            });
+            let labels: Vec<&str> = outcomes.iter().map(|(label, _)| *label).collect();
+            drop(outcomes);
+            let _ = sender.send((labels, profile_is_free(&path)));
+        });
+        let (labels, freed) = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the launches settled");
+        let count = |label| labels.iter().filter(|seen| **seen == label).count();
+        let plain_primaries = count("plain primary");
+        assert_eq!(
+            plain_primaries + count("lock-first primary"),
+            1,
+            "{labels:?}"
+        );
+        // Every plain launch but a running one delivers, and every
+        // lock-first launch but a running one is refused.
+        assert_eq!(count("delivered"), PLAINS - plain_primaries, "{labels:?}");
+        assert_eq!(
+            count("busy"),
+            LOCK_FIRSTS - (1 - plain_primaries),
+            "{labels:?}"
+        );
+        assert!(freed, "the program let the profile go when it ended");
+    }
+
+    #[test]
+    fn a_launch_that_takes_the_profile_never_asks_a_published_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        // The lock names a program that no longer holds the profile, such
+        // as a launch that lost it and is about to exit.
+        let bystander = plant_bystander(path);
+        let alone = claim_alone_here(path).unwrap();
+        assert!(untouched(&bystander));
+        drop(alone);
+        let bystander = plant_bystander(path);
+        drop(primary(path));
+        assert!(untouched(&bystander));
+    }
+
+    #[test]
+    fn a_launch_fails_while_a_session_that_publishes_nothing_holds_the_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let command = ProfileLock::take(path).unwrap();
+        let error = claim_here(path, &handoff(&["a.cbz"])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Could not acquire the profile lock"),
+            "{error}"
+        );
+        assert!(is_busy(claim_alone_here(path)));
+        assert!(!path.join(LOCK_NAME).exists());
+        // A lock its dead program left is cleared, but the profile is still
+        // the command's.
+        let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        fs::write(
+            path.join(LOCK_NAME),
+            format!("{LOCK_MAGIC}\n{port}\n{}\n", hex(&[7; TOKEN_BYTES])),
+        )
+        .unwrap();
+        assert!(is_busy(claim_here(path, &handoff(&["a.cbz"]))));
+        assert!(!path.join(LOCK_NAME).exists());
+        drop(command);
+        drop(primary(path));
+    }
+
+    #[test]
+    fn a_program_withdraws_its_address_before_it_lets_the_profile_go() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let running = primary(path);
+        assert!(!profile_is_free(path));
+        let lock = running.lock.path.clone();
+        drop(running);
+        assert!(!lock.exists());
+        assert!(profile_is_free(path));
+        // A killed program leaves its lock, but the system lets the profile
+        // go, and the next launch replaces the lock.
+        let killed = primary(path);
+        let contents = killed.lock.contents.clone();
+        killed.kill();
+        assert!(profile_is_free(path));
+        let next = primary(path);
+        assert_ne!(next.lock.contents, contents);
+    }
+
+    #[test]
+    fn a_profile_lock_that_cannot_be_made_says_where() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        fs::write(&file, "").unwrap();
+        let error = ProfileLock::take(&file.join("profile")).unwrap_err();
+        assert!(matches!(error, ProfileLockError::Open { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains(&file.display().to_string()),
+            "{error}"
+        );
+        // A claim reports it rather than handing off.
+        let error = claim_here(&file.join("profile"), &handoff(&[])).unwrap_err();
+        assert!(matches!(error, InstanceError::Io { .. }), "{error:?}");
+        fs::create_dir(directory.path().join("lock")).unwrap();
+        fs::create_dir(directory.path().join("lock").join(PROFILE_LOCK_NAME)).unwrap();
+        let error = claim_alone_here(&directory.path().join("lock")).unwrap_err();
+        assert!(
+            matches!(error, InstanceError::Profile(ProfileLockError::Open { .. })),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn a_handoff_round_trips_every_argument_as_typed() {
         let sent = Handoff {
@@ -942,25 +1324,26 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_with_more_than_a_lock_in_it_is_replaced() {
+    fn a_lock_with_more_than_a_lock_in_it_names_no_program() {
         let directory = tempfile::tempdir().unwrap();
         let lock = directory.path().join(LOCK_NAME);
         let live = primary(directory.path());
         let real = live.lock.contents.clone();
         // A live program's lock with a line too many, or padded past any
-        // lock's size, names no program: the launch runs as its own.
+        // lock's size, names no program: nothing is handed to it, and the
+        // profile stays with the program that holds it.
         for planted in [
             format!("{real}extra\n"),
             format!("{real}{}", "#".repeat(MAX_LOCK)),
         ] {
             fs::write(&lock, &planted).unwrap();
             assert!(read_lock(&lock).is_none());
-            assert!(matches!(
-                claim_here(directory.path(), &handoff(&[])).unwrap(),
-                Claim::Primary(_)
-            ));
+            assert!(is_busy(claim_here(directory.path(), &handoff(&[]))));
         }
+        // Once that program ends, the next launch replaces the lock.
         drop(live);
+        assert!(lock.exists());
+        drop(primary(directory.path()));
     }
 
     #[cfg(unix)]
@@ -1010,6 +1393,8 @@ mod tests {
         let lock = directory.path().join(LOCK_NAME);
         let text = format!("{LOCK_MAGIC}\n{port}\n{}\n", hex(&[1; TOKEN_BYTES]));
         fs::write(&lock, &text).unwrap();
+        // The program the lock names holds the profile.
+        let _profile = ProfileLock::take(directory.path()).unwrap();
         let peer = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(TIMEOUT)).unwrap();

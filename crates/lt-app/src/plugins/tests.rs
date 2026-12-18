@@ -180,11 +180,11 @@ fn a_profile_searches_command_line_dirs_then_its_own_then_the_system() {
         ]
     );
     // Such a launch keeps its books: it takes the profile first.
-    assert!(crate::locks_before_hand_off(&args));
+    assert!(crate::never_hands_off(&args));
     let plain = arguments()
         .try_get_matches_from(["lt-app", "a.png"])
         .unwrap();
-    assert!(!crate::locks_before_hand_off(&plain));
+    assert!(!crate::never_hands_off(&plain));
 }
 
 #[test]
