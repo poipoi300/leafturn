@@ -582,7 +582,7 @@ impl MediaProbe {
         let log = Rc::clone(&video_log);
         let opens = Rc::clone(&panel_opens);
         let shell_clock = Arc::clone(&clock);
-        let handle = cx.open_window(options, move |_, cx| {
+        let handle = crate::window::open(options, cx, move |_, cx| {
             let video = cx.new(|_| VideoView::new(feed, log));
             cx.new(|_| Shell {
                 video,

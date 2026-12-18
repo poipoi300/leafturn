@@ -79,6 +79,10 @@ mod viewport;
 mod which_key;
 mod window_commands;
 
+/// A test platform that records each window's accessibility tree and options.
+#[cfg(test)]
+pub(crate) use accessibility::tree::AccessKitApp;
+
 pub use decode::{
     ArchiveProgress, DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput,
     DecodeUrgency, DetailHint, MOUNT_BLOCKED_NOTICE, MountPolicy, NarrowedDetail, Quality,

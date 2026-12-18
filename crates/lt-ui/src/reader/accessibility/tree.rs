@@ -7,6 +7,9 @@
 //! window's frame request, so a view GPUI caches is reused exactly as it is
 //! on a real display.
 //!
+//! Each window also keeps the application id it was opened with, the Wayland
+//! `app_id` and X11 `WM_CLASS` a desktop would see.
+//!
 //! The platform is an embedder's: [`gpui_kit::Application::run_embedded`]
 //! returns at once, the tests drive tasks through a `TestDispatcher`, and
 //! nothing reaches a display server, a sound device or the session bus.
@@ -76,11 +79,12 @@ impl AccessKitApp {
 
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         let handle = self.update(|cx| {
-            cx.open_window(
+            crate::window::open(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..WindowOptions::default()
                 },
+                cx,
                 |window, cx| cx.new(|cx| build(window, cx)),
             )
             .expect("the recording platform opens every window")
@@ -189,6 +193,12 @@ impl AccessKitApp {
         self.recording(window.into()).announcements()
     }
 
+    /// The application id `window` was opened with: its Wayland `app_id`
+    /// and X11 `WM_CLASS` on a desktop.
+    pub fn app_id(&self, window: AnyWindowHandle) -> Option<String> {
+        self.recording(window).app_id.clone()
+    }
+
     /// How many trees `window` has sent.
     pub fn updates<V: 'static>(&self, window: WindowHandle<V>) -> usize {
         self.recording(window.into()).updates.borrow().len()
@@ -257,6 +267,7 @@ type FrameRequest = Box<dyn FnMut(RequestFrameOptions)>;
 /// What one window sent its adapter.
 struct WindowState {
     handle: AnyWindowHandle,
+    app_id: Option<String>,
     bounds: Cell<Bounds<Pixels>>,
     fullscreen: Cell<bool>,
     atlas: Arc<HeadlessAtlas>,
@@ -604,6 +615,7 @@ impl Platform for RecordingPlatform {
     ) -> Result<Box<dyn PlatformWindow>> {
         let state = Rc::new(WindowState {
             handle,
+            app_id: params.app_id,
             bounds: Cell::new(params.bounds),
             fullscreen: Cell::new(false),
             atlas: Arc::new(HeadlessAtlas::default()),

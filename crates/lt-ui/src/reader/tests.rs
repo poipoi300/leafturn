@@ -2334,28 +2334,28 @@ fn stretch_frame_work_on_a_32k_tiled_page() {
         gpui_kit::init(cx);
         assert!(set_trace_enabled(true));
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(2560.0), px(1440.0)));
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Fullscreen(bounds)),
-                    ..WindowOptions::default()
-                },
-                |window, cx| {
-                    cx.new(|cx| {
-                        ReaderView::new(
-                            "Stretch timing".into(),
-                            || {
-                                Ok((NonZeroUsize::MIN, |index| {
-                                    Ok(picture(index, 32_768, 32_768))
-                                }))
-                            },
-                            window,
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("headless Wayland reader opens");
+        let window = crate::window::open(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                ..WindowOptions::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    ReaderView::new(
+                        "Stretch timing".into(),
+                        || {
+                            Ok((NonZeroUsize::MIN, |index| {
+                                Ok(picture(index, 32_768, 32_768))
+                            }))
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            },
+        )
+        .expect("headless Wayland reader opens");
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let mut collector = FrameTimingCollector::new();
