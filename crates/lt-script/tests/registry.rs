@@ -303,3 +303,40 @@ fn review_lines_split_where_luau_does_and_show_hidden_characters() {
     assert_eq!(visible("OnStartup\u{200b}.luau"), "OnStartup<U+200B>.luau");
     assert_eq!(review_lines("a\n"), ["a", ""]);
 }
+
+/// Another user who could open the reviews' lock file could hold it and
+/// stall every review, so a review leaves it this user's alone.
+#[cfg(unix)]
+#[test]
+fn a_review_leaves_its_lock_file_private() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("script-reviews.json");
+    let lock = dir.path().join("script-reviews.json.lock");
+    fs::write(&lock, "").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    Store::new(path.clone()).update(|_| {}).unwrap();
+    assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o7777, 0o600);
+    fs::remove_file(&lock).unwrap();
+    Store::new(path).update(|_| {}).unwrap();
+    assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o7777, 0o600);
+}
+
+/// A link planted at the lock file is refused, the refusal names it, and
+/// nothing is made where it points.
+#[cfg(unix)]
+#[test]
+fn a_link_at_the_reviews_lock_file_is_refused_and_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("script-reviews.json");
+    let lock = dir.path().join("script-reviews.json.lock");
+    let elsewhere = dir.path().join("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, &lock).unwrap();
+    let error = Store::new(path.clone()).update(|_| {}).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains(&lock.display().to_string()), "{message}");
+    assert!(message.contains("symbolic link"), "{message}");
+    assert!(!elsewhere.exists());
+    assert!(!path.exists());
+}

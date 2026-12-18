@@ -1,11 +1,12 @@
 use std::{
     ffi::OsString,
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
     str::Utf8Error,
 };
 
+use lt_platform::lock_file::lock_private;
 use tempfile::NamedTempFile;
 
 use super::{NativeSettings, schema};
@@ -210,14 +211,7 @@ pub(crate) fn save_text<E>(
     let dir = parent(path);
     fs::create_dir_all(dir).map_err(|error| write_failure(dir, error))?;
     let lock_path = sibling(path, ".lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| write_failure(&lock_path, error))?;
-    lock.lock()
-        .map_err(|error| write_failure(&lock_path, error))?;
+    let _lock = lock_private(&lock_path).map_err(|error| write_failure(path, error.into()))?;
     let next = stage_save(path, previous, dir, text, read_back)?;
     replace(next, path).map_err(SaveFailure::Write)
 }

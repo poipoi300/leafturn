@@ -10,6 +10,10 @@
 //! - [`instance`]: one running program per profile, the hand-off of a
 //!   second launch's arguments to it, and the lock that gives one session at
 //!   a time the profile's settings and library.
+//! - [`lock_file`]: the private lock files a profile keeps, which other
+//!   users of a shared profile directory can neither hold nor link
+//!   elsewhere. lt-settings and lt-script take theirs here, and use nothing
+//!   else from this crate.
 //! - [`profile`]: where a native or portable profile keeps its files.
 //! - [`grant`]: the sandbox's folder grants, behind a portal trait.
 //! - [`open`]: the recoverable ways opening a book fails.
@@ -27,6 +31,7 @@ pub mod clipboard;
 pub mod external_app;
 pub mod grant;
 pub mod instance;
+pub mod lock_file;
 pub mod open;
 pub mod print;
 pub mod profile;

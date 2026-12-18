@@ -17,6 +17,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use lt_platform::lock_file::lock_private;
 use serde::{Deserialize, Serialize};
 
 use crate::metadata::script_event;
@@ -463,12 +464,7 @@ impl Store {
         fs::create_dir_all(parent)?;
         let mut lock_name = name.to_owned();
         lock_name.push(".lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(parent.join(lock_name))?;
-        lock.lock()?;
+        let _lock = lock_private(&parent.join(lock_name))?;
         let mut reviews = self.load()?;
         edit(&mut reviews);
         let mut temp_name = OsString::from(".");
