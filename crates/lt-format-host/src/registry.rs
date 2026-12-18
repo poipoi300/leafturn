@@ -301,6 +301,13 @@ impl Registry {
         self.book_pin = id.map(str::to_owned);
     }
 
+    /// The identity of the registered provider with `id`, as it reported it
+    /// when registered. Asking never waits for a call into it.
+    #[must_use]
+    pub fn info(&self, id: &str) -> Option<&ProviderInfo> {
+        self.entries.get(id).map(|entry| &entry.info)
+    }
+
     /// The registered provider with `id`, unless a call into it panicked.
     pub fn provider_mut(&mut self, id: &str) -> Option<MutexGuard<'_, Registration>> {
         self.entries
@@ -573,6 +580,8 @@ mod tests {
         assert!(!third.supports_extension(MediaClass::Still, "png"));
         assert!(third.archive_extensions().is_empty());
         assert_eq!(third.archive_snapshot().entries.len(), 0);
+        assert_eq!(third.info("org.example.a"), Some(shared.info()));
+        assert_eq!(third.info("org.example.absent"), None);
         drop(busy);
 
         let panicked = shared.clone();
@@ -588,8 +597,10 @@ mod tests {
             error.to_string(),
             "provider org.example.a stopped after it panicked"
         );
-        // Registries that already hold it stop calling it.
+        // Registries that already hold it stop calling it, and still know
+        // what it was.
         assert!(first.provider_mut("org.example.a").is_none());
+        assert_eq!(first.info("org.example.a"), Some(shared.info()));
         assert!(first.candidates(&[0; 4], None).is_empty());
         assert_eq!(
             first.take_probe_failures(),

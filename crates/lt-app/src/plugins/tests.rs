@@ -14,12 +14,12 @@ const STARTER: &str = "org.example.netpbm";
 
 /// A profile directory with a plugin folder, driven as `lt-app plugins
 /// --profile` and the reader drive it.
-struct Home {
+pub(crate) struct Home {
     dir: tempfile::TempDir,
 }
 
 impl Home {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
         }
@@ -51,7 +51,7 @@ impl Home {
 
     /// Drops the SDK starter into the plugin folder: its manifest with
     /// `extra` appended, its license and `payload`.
-    fn drop_starter(&self, payload: &[u8], extra: &str) {
+    pub(crate) fn drop_starter(&self, payload: &[u8], extra: &str) {
         let folder = self.folder();
         fs::create_dir_all(&folder).unwrap();
         let starter = Path::new(STARTER_DIR);
@@ -85,17 +85,49 @@ impl Home {
         line.split_whitespace().next().unwrap().to_owned()
     }
 
-    fn enable(&self) -> String {
+    pub(crate) fn enable(&self) -> String {
         let code = self.code();
         self.cli(&["enable", STARTER, "--review", &code]).unwrap()
     }
 
+    /// The reader's launch from this profile, as a portable copy beside the
+    /// program makes it, before its plugins start.
+    pub(crate) fn launch(&self) -> ReaderLaunch {
+        let environment = Environment {
+            os: Os::Linux,
+            home: None,
+            xdg_config_home: None,
+            xdg_data_home: None,
+            app_data: None,
+            executable_directory: Some(self.profile()),
+        };
+        let profile = Profile::resolve(ProfileMode::Portable, &environment).unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap()
+    }
+
     /// The plugins a reader installed in this home starts. No confined
     /// Wasm worker is installed beside it.
-    fn started(&self) -> AppPlugins {
-        AppPlugins::discover(Some(&self.paths()), &[])
-            .start_beside(Ok(self.profile().join("lt-app")))
+    pub(crate) fn started(&self) -> AppPlugins {
+        self.started_beside(&self.profile().join("lt-app"))
     }
+
+    /// The plugins the reader `program` starts from this home, in the
+    /// confined Wasm worker installed beside it when the system can run it.
+    pub(crate) fn started_beside(&self, program: &Path) -> AppPlugins {
+        AppPlugins::discover(Some(&self.paths()), &[]).start_beside(Ok(program.to_owned()))
+    }
+}
+
+/// Where each of `plugins` runs.
+pub(crate) fn isolation(plugins: &AppPlugins) -> Vec<Isolation> {
+    plugins
+        .0
+        .running
+        .plugins()
+        .iter()
+        .map(|started| started.isolation)
+        .collect()
 }
 
 /// `wasm` with a custom section appended: the same component under a new
@@ -305,17 +337,7 @@ fn the_sdk_starter_decodes_pages_in_the_reader_once_enabled_as_shown() {
 
     // The reader launch takes a book of the plugin's type from the
     // command line before it starts, and starts the plugin itself.
-    let environment = Environment {
-        os: Os::Linux,
-        home: None,
-        xdg_config_home: None,
-        xdg_data_home: None,
-        app_data: None,
-        executable_directory: Some(home.profile()),
-    };
-    let profile = Profile::resolve(ProfileMode::Portable, &environment).unwrap();
-    let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
-    let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+    let launch = home.launch();
     let book = home.dir.path().join("scan.ppm");
     fs::write(&book, fixtures::ppm(2, 2)).unwrap();
     assert!(launch.supports(&book));
@@ -636,4 +658,75 @@ fn without_a_usable_worker_wasm_plugins_run_inside_leafturn() {
         .unwrap_err(),
         "no engine"
     );
+}
+
+#[test]
+fn a_plugin_thumbnail_is_made_again_after_the_plugin_payload_changes() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    use lt_raster::thumbnail::ThumbnailPolicy;
+    use lt_sched::still::Limits;
+    use lt_ui::reader::ThumbnailSource as _;
+
+    use crate::thumbnails::{BookThumbnails, open_cache};
+
+    let home = Home::new();
+    home.drop_starter(STARTER_GUEST, "");
+    home.enable();
+    let folder = home.dir.path().join("book");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("gray.pgm"), fixtures::pgm(64, 48, 255)).unwrap();
+    let cache = open_cache(&home.dir.path().join("thumbnails"), Limits::default()).unwrap();
+    // The folder's one page as the reader thumbnails it with `plugins`. A
+    // cancelled job cannot make a thumbnail, so it succeeds only by
+    // recalling a kept one.
+    let thumbnail = |plugins: &AppPlugins, cancelled: bool| {
+        let providers = StillProviders {
+            svg: false,
+            plugins: plugins.clone(),
+        };
+        let policy = StillPolicy::default();
+        let book = open(
+            &folder,
+            &OpenOptions::default(),
+            stills_with(policy.clone(), &providers),
+        )
+        .unwrap();
+        let source = BookThumbnails {
+            reader: book.page_reader(),
+            provider: still_version_with(&policy, &providers),
+            policy,
+            providers,
+            cache: Some(Arc::clone(&cache)),
+        };
+        let page = book.order().request(0).unwrap().handle();
+        let job = source
+            .job(page, ThumbnailPolicy::default(), None, Limits::default())
+            .unwrap();
+        (job.work.data)(Arc::new(AtomicBool::new(cancelled)))
+            .map(|image| image.width())
+            .map_err(|failure| format!("{failure:?}"))
+    };
+
+    let approved = home.started();
+    assert_eq!(thumbnail(&approved, false), Ok(64));
+    assert_eq!(cache.stats().unwrap().entries, 1);
+    assert_eq!(thumbnail(&approved, true), Ok(64));
+
+    let update = rebuilt(STARTER_GUEST);
+    home.drop_starter(&update, "");
+    home.enable();
+    let updated = home.started();
+    assert_eq!(
+        updated.fingerprint(),
+        format!("{STARTER}@{}", PayloadHash::of(&update))
+    );
+    assert!(
+        thumbnail(&updated, true).is_err(),
+        "the previous payload's thumbnail was served"
+    );
+    assert_eq!(thumbnail(&updated, false), Ok(64));
+    assert_eq!(thumbnail(&updated, true), Ok(64));
+    // The new payload's thumbnail replaced the old one.
+    assert_eq!(cache.stats().unwrap().entries, 1);
 }

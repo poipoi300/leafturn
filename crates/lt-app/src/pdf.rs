@@ -95,6 +95,9 @@ pub(crate) struct PdfBook {
     meta: DocumentMetadata,
     options: DocumentOptions,
     provider_key: Arc<str>,
+    /// The provider and version that render the pages, which kept
+    /// thumbnails are keyed by.
+    renderer: Arc<str>,
 }
 
 impl PdfBook {
@@ -126,6 +129,11 @@ impl PdfBook {
             Err(error) => return Err(format!("Could not open PDF — {error}")),
         };
         let (document, meta) = book.split();
+        // A kept thumbnail is another provider's or version's to render again.
+        let info = documents
+            .info(meta.provider())
+            .expect("the provider that opened the book is registered");
+        let renderer: Arc<str> = format!("{}@{}", info.id, info.version).into();
         let open_id = NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed);
         let provider_key: Arc<str> = format!(
             "{}@{:?}:{:?}:#{open_id}",
@@ -142,6 +150,7 @@ impl PdfBook {
             meta,
             options,
             provider_key,
+            renderer,
         })
     }
 
@@ -181,6 +190,7 @@ impl PdfBook {
             document: Arc::downgrade(&self.document),
             meta: self.meta.clone(),
             provider_key: Arc::clone(&self.provider_key),
+            renderer: Arc::clone(&self.renderer),
             cache,
         })
     }
@@ -637,6 +647,7 @@ struct PdfThumbnails {
     document: Weak<PdfSession>,
     meta: DocumentMetadata,
     provider_key: Arc<str>,
+    renderer: Arc<str>,
     cache: Option<Arc<ThumbnailCache>>,
 }
 
@@ -693,7 +704,10 @@ impl ThumbnailSource for PdfThumbnails {
         let document = self.document.clone();
         let stored = self.cache.clone().and_then(|cache| {
             let locator = self.meta.locator(page)?;
-            Some((cache, ThumbnailId::of(&locator, policy.generation())))
+            Some((
+                cache,
+                ThumbnailId::of(&locator, policy.generation(), &self.renderer),
+            ))
         });
         let data: ThumbnailWork = Arc::new(move |cancelled: Arc<AtomicBool>| {
             if let Some((cache, id)) = &stored
@@ -1522,6 +1536,44 @@ mod tests {
             err.contains("test.failing-pdf"),
             "probe failure should name provider instead of NoCandidate: {err}"
         );
+    }
+
+    #[test]
+    fn pdf_thumbnails_are_rendered_again_by_another_provider_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_sample_pdf(dir.path());
+        let cache =
+            crate::thumbnails::open_cache(&dir.path().join("thumbnails"), Limits::default())
+                .unwrap();
+        // The pages the provider at `version` scaled for the first page's
+        // thumbnail.
+        let renders = |version: &str| {
+            let (mut provider, spy) = FakePdfProvider::new(vec![(595, 842)], 32_768, Vec::new());
+            provider.info.version = version.into();
+            let options = document_options(&PdfArchiveSettings::default(), None);
+            let book = PdfBook::open_with(&path, options, |registry| {
+                registry
+                    .register(Registration {
+                        provider: Box::new(provider),
+                        executor: Executor::Builtin,
+                        priority: 0,
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(Box::new(|| Ok(false)))
+            })
+            .unwrap();
+            let page = book.order().request(0).unwrap().handle();
+            let job = book
+                .thumbnails(Some(Arc::clone(&cache)))
+                .job(page, ThumbnailPolicy::default(), None, Limits::default())
+                .unwrap();
+            (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+            spy.scaled.lock().unwrap().len()
+        };
+        assert!(renders("0.1.0") > 0);
+        assert_eq!(renders("0.1.0"), 0, "the kept thumbnail is served");
+        assert!(renders("0.2.0") > 0, "an upgraded provider renders again");
+        assert_eq!(cache.stats().unwrap().entries, 1);
     }
 
     #[test]

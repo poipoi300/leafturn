@@ -17,24 +17,29 @@ use crate::book_open::ReaderLaunch;
 /// size needs its detail.
 const PAGE: (u32, u32) = (1200, 1800);
 
+/// Page `page` of a JPEG book: a portrait page with its own pattern.
+pub(crate) fn jpeg_page(page: u8) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(PAGE.0, PAGE.1, |x, y| {
+        #[allow(clippy::cast_possible_truncation)] // Wrapping patterns.
+        let (x, y) = (x as u8, y as u8);
+        image::Rgb([x.wrapping_add(page.wrapping_mul(40)), y, x ^ y])
+    });
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85)
+        .encode_image(&image)
+        .unwrap();
+    bytes
+}
+
 /// A CBZ of `pages` JPEG pages, each with its own pattern.
-fn jpeg_book(directory: &Path, pages: u8) -> PathBuf {
+pub(crate) fn jpeg_book(directory: &Path, pages: u8) -> PathBuf {
     let path = directory.join("pages.cbz");
     let mut zip = ZipBuilder::new(std::io::BufWriter::new(
         std::fs::File::create(&path).unwrap(),
     ));
     for page in 0..pages {
-        let image = image::RgbImage::from_fn(PAGE.0, PAGE.1, |x, y| {
-            #[allow(clippy::cast_possible_truncation)] // Wrapping patterns.
-            let (x, y) = (x as u8, y as u8);
-            image::Rgb([x.wrapping_add(page.wrapping_mul(40)), y, x ^ y])
-        });
-        let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85)
-            .encode_image(&image)
-            .unwrap();
         let name = format!("{:03}.jpg", page + 1);
-        zip.add(MemberSpec::stored(name.as_bytes()), &bytes)
+        zip.add(MemberSpec::stored(name.as_bytes()), &jpeg_page(page))
             .unwrap();
     }
     zip.finish(b"", Zip64::Auto).unwrap().into_inner().unwrap();
@@ -42,14 +47,36 @@ fn jpeg_book(directory: &Path, pages: u8) -> PathBuf {
 }
 
 /// The probe's view of one window: its sampler and everything it was fed.
-struct Bench {
+pub(crate) struct Bench {
     window: ReaderWindow,
-    sampler: Sampler,
+    pub(crate) sampler: Sampler,
     log: FrameLog,
     frames: Vec<lt_ui::page::FrameReport>,
 }
 
 impl Bench {
+    /// Opens `book` in a reader window with `launch`, sampling from its
+    /// creation.
+    pub(crate) fn open(app: &mut TestAppContext, book: PathBuf, launch: ReaderLaunch) -> Self {
+        let window = app.update(|cx| crate::open_window(book, launch, cx).unwrap());
+        let created = window
+            .update(app, |reader, _, _| {
+                reader.record_atlas();
+                reader.created()
+            })
+            .unwrap();
+        Self {
+            window,
+            sampler: Sampler::starting(Input {
+                generation: 0,
+                at: created,
+                kind: InputKind::Open,
+            }),
+            log: FrameLog::default(),
+            frames: Vec::new(),
+        }
+    }
+
     /// Runs the app, paints the window if `draw`, and feeds the sampler
     /// what the reader recorded.
     fn pump(&mut self, app: &mut TestAppContext, park: bool, draw: bool) {
@@ -76,7 +103,7 @@ impl Bench {
     }
 
     /// Pumps, drawing, until `done` holds.
-    fn until(&mut self, app: &mut TestAppContext, done: impl Fn(&Self) -> bool) {
+    pub(crate) fn until(&mut self, app: &mut TestAppContext, done: impl Fn(&Self) -> bool) {
         for _ in 0..20_000 {
             self.pump(app, true, true);
             if done(self) {
@@ -92,7 +119,7 @@ impl Bench {
 
     /// Dispatches a registered command and returns the generation of the
     /// input it queued, which the sampler has then seen.
-    fn dispatch(&mut self, app: &mut TestAppContext, id: CommandId) -> u64 {
+    pub(crate) fn dispatch(&mut self, app: &mut TestAppContext, id: CommandId) -> u64 {
         let command: Invocation = id.spec().invocation(None).unwrap();
         self.window
             .update(app, |reader, window, cx| {
@@ -112,23 +139,7 @@ fn reader_benchmark_counts_only_the_current_visible_generation() {
     let directory = tempfile::tempdir().unwrap();
     let book = jpeg_book(directory.path(), 6);
     let mut app = TestAppContext::single();
-    let window = app.update(|cx| crate::open_window(book, ReaderLaunch::default(), cx).unwrap());
-    let created = window
-        .update(&mut app, |reader, _, _| {
-            reader.record_atlas();
-            reader.created()
-        })
-        .unwrap();
-    let mut bench = Bench {
-        window,
-        sampler: Sampler::starting(Input {
-            generation: 0,
-            at: created,
-            kind: InputKind::Open,
-        }),
-        log: FrameLog::default(),
-        frames: Vec::new(),
-    };
+    let mut bench = Bench::open(&mut app, book, ReaderLaunch::default());
 
     // The open: one page, readable from its preview, then at full resolution
     // from its detail.
@@ -260,6 +271,10 @@ fn reader_benchmark_counts_only_the_current_visible_generation() {
     // Had the spread's frame been delivered again after the turn, attached
     // and painted, it would still count for nothing: neither as an
     // attachment of the turn on screen nor as a ready sample.
+    let created = bench
+        .window
+        .update(&mut app, |reader, _, _| reader.created())
+        .unwrap();
     let mut replay = Sampler::starting(Input {
         generation: shown,
         at: created,

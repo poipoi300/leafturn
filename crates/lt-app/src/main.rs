@@ -66,6 +66,8 @@ mod import;
 mod library_cli;
 mod pdf;
 mod playlist;
+#[cfg(test)]
+mod plugin_cost_tests;
 mod plugins;
 #[cfg(test)]
 mod reader_benchmark_tests;

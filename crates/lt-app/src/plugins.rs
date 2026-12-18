@@ -568,4 +568,4 @@ fn describe(status: &PluginStatus) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

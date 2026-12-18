@@ -8,6 +8,8 @@ use lt_core::locator::RootLocator;
 use super::*;
 
 const GIB: u64 = 1 << 30;
+/// The providers that decode every page here.
+const PROVIDERS: &str = "lt.png@1;plugins:";
 
 fn locator(path: &str, size: u64, member: &str) -> PageLocator {
     PageLocator {
@@ -42,17 +44,51 @@ fn open(dir: &Path, cap: u64) -> ThumbnailCache {
 }
 
 #[test]
+fn another_provider_set_never_serves_the_old_thumbnail() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path(), GIB);
+    let page = locator("/books/a.cbz", 100, "1.jpg");
+    let before = ThumbnailId::of(&page, 7, "lt.png@1;plugins:org.example.netpbm@aa");
+    assert!(cache.put(&before, b"made by aa").unwrap());
+
+    // An updated plugin is the same occurrence of the same source, under
+    // other evidence: the old row is dropped rather than served.
+    let updated = ThumbnailId::of(&page, 7, "lt.png@1;plugins:org.example.netpbm@bb");
+    assert_eq!(
+        (updated.source, updated.page, updated.source_revision),
+        (before.source, before.page, before.source_revision)
+    );
+    assert_ne!(updated.revision, before.revision);
+    assert_eq!(cache.get(&updated).unwrap(), None);
+    assert_eq!(cache.stats().unwrap().entries, 0);
+
+    // So is a removed plugin, or an upgraded built-in.
+    assert!(cache.put(&before, b"made by aa").unwrap());
+    let removed = ThumbnailId::of(&page, 7, "lt.png@1;plugins:");
+    assert_eq!(cache.get(&removed).unwrap(), None);
+    assert!(cache.put(&before, b"made by aa").unwrap());
+    let upgraded = ThumbnailId::of(&page, 7, "lt.png@2;plugins:org.example.netpbm@aa");
+    assert_eq!(cache.get(&upgraded).unwrap(), None);
+    assert!(cache.put(&upgraded, b"made by lt.png@2").unwrap());
+    assert_eq!(
+        cache.get(&upgraded).unwrap().as_deref(),
+        Some(&b"made by lt.png@2"[..])
+    );
+    assert_eq!(cache.stats().unwrap().entries, 1);
+}
+
+#[test]
 fn thumbnails_round_trip_and_follow_the_revision() {
     let dir = tempfile::tempdir().unwrap();
     let cache = open(dir.path(), GIB);
-    let old = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7);
+    let old = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7, PROVIDERS);
     assert_eq!(cache.get(&old).unwrap(), None);
     assert!(cache.put(&old, b"jpeg-one").unwrap());
     assert_eq!(cache.get(&old).unwrap().as_deref(), Some(&b"jpeg-one"[..]));
 
     // The same page of a changed source never sees the old pixels, and the
     // stale row is dropped rather than left to count against the cap.
-    let new = ThumbnailId::of(&locator("/books/a.cbz", 101, "1.jpg"), 7);
+    let new = ThumbnailId::of(&locator("/books/a.cbz", 101, "1.jpg"), 7, PROVIDERS);
     assert_eq!(new.source, old.source);
     assert_eq!(new.page, old.page);
     assert_ne!(new.revision, old.revision);
@@ -60,20 +96,20 @@ fn thumbnails_round_trip_and_follow_the_revision() {
     assert_eq!(cache.stats().unwrap().entries, 0);
 
     // Another generation (size or quality) is a different thumbnail.
-    let other_scale = ThumbnailId::of(&locator("/books/a.cbz", 101, "1.jpg"), 8);
+    let other_scale = ThumbnailId::of(&locator("/books/a.cbz", 101, "1.jpg"), 8, PROVIDERS);
     cache.put(&new, b"new").unwrap();
     cache.put(&other_scale, b"other").unwrap();
     assert_eq!(cache.stats().unwrap().entries, 2);
 
     // Identity separates pages and sources.
-    let page2 = ThumbnailId::of(&locator("/books/a.cbz", 101, "2.jpg"), 7);
-    let book_b = ThumbnailId::of(&locator("/books/b.cbz", 101, "1.jpg"), 7);
+    let page2 = ThumbnailId::of(&locator("/books/a.cbz", 101, "2.jpg"), 7, PROVIDERS);
+    let book_b = ThumbnailId::of(&locator("/books/b.cbz", 101, "1.jpg"), 7, PROVIDERS);
     assert_ne!(page2.page, new.page);
     assert_ne!(book_b.source, new.source);
 
     // Eager invalidation deletes what other revisions left for a source and
     // keeps the current one and other sources.
-    let stale = ThumbnailId::of(&locator("/books/a.cbz", 100, "3.jpg"), 7);
+    let stale = ThumbnailId::of(&locator("/books/a.cbz", 100, "3.jpg"), 7, PROVIDERS);
     cache.put(&stale, b"stale").unwrap();
     cache.put(&book_b, b"elsewhere").unwrap();
     // A sibling page of the current revision has evidence of its own and stays.
@@ -107,7 +143,13 @@ fn the_disk_cap_evicts_the_least_recently_used_down_to_85_percent() {
     let row = 1000 + ROW_OVERHEAD;
     let cache = open(dir.path(), row * 10);
     let ids: Vec<ThumbnailId> = (0..12)
-        .map(|n| ThumbnailId::of(&locator("/books/a.cbz", 100, &format!("{n}.jpg")), 7))
+        .map(|n| {
+            ThumbnailId::of(
+                &locator("/books/a.cbz", 100, &format!("{n}.jpg")),
+                7,
+                PROVIDERS,
+            )
+        })
         .collect();
     for id in &ids[..10] {
         assert!(cache.put(id, &blob).unwrap());
@@ -145,7 +187,7 @@ fn the_disk_cap_evicts_the_least_recently_used_down_to_85_percent() {
 #[test]
 fn a_reopened_cache_keeps_its_contents_and_its_accounting() {
     let dir = tempfile::tempdir().unwrap();
-    let id = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7);
+    let id = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7, PROVIDERS);
     {
         let cache = open(dir.path(), GIB);
         cache.put(&id, b"kept").unwrap();
@@ -158,7 +200,7 @@ fn a_reopened_cache_keeps_its_contents_and_its_accounting() {
 
 #[test]
 fn a_corrupt_or_outdated_cache_is_recreated_but_another_database_is_not() {
-    let id = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7);
+    let id = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7, PROVIDERS);
 
     // Garbage in the cache's own file is disposable.
     let dir = tempfile::tempdir().unwrap();
@@ -278,7 +320,10 @@ fn a_cache_directory_beside_the_library_never_touches_it() {
 
     let cache = open(dir.path(), GIB);
     cache
-        .put(&ThumbnailId::of(&locator("/books/a.cbz", 1, "a"), 1), b"x")
+        .put(
+            &ThumbnailId::of(&locator("/books/a.cbz", 1, "a"), 1, PROVIDERS),
+            b"x",
+        )
         .unwrap();
     cache.clear().unwrap();
     assert_ne!(dir.path().join(FILE_NAME), library_path);
@@ -292,8 +337,8 @@ fn a_thumbnail_that_fits_only_after_evicting_the_rest_is_kept() {
     let small = 100 + ROW_OVERHEAD;
     let big = 880 + ROW_OVERHEAD;
     let cache = open(dir.path(), 1200);
-    let first = ThumbnailId::of(&locator("/books/a.cbz", 1, "a"), 1);
-    let second = ThumbnailId::of(&locator("/books/a.cbz", 1, "b"), 1);
+    let first = ThumbnailId::of(&locator("/books/a.cbz", 1, "a"), 1, PROVIDERS);
+    let second = ThumbnailId::of(&locator("/books/a.cbz", 1, "b"), 1, PROVIDERS);
     cache.put(&first, &[0; 100]).unwrap();
     // Over the cap, and over 85% of it alone: only the new row can remain.
     assert!(cache.put(&second, &[0; 880]).unwrap());
@@ -309,13 +354,17 @@ fn a_thumbnail_that_fits_only_after_evicting_the_rest_is_kept() {
 #[test]
 fn damage_inside_the_tables_makes_the_cache_disposable() {
     let dir = tempfile::tempdir().unwrap();
-    let id = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7);
+    let id = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7, PROVIDERS);
     {
         let cache = open(dir.path(), GIB);
         for n in 0..40 {
             cache
                 .put(
-                    &ThumbnailId::of(&locator("/books/a.cbz", 100, &format!("{n}.jpg")), 7),
+                    &ThumbnailId::of(
+                        &locator("/books/a.cbz", 100, &format!("{n}.jpg")),
+                        7,
+                        PROVIDERS,
+                    ),
                     &[7; 3000],
                 )
                 .unwrap();
@@ -426,6 +475,7 @@ fn nested_locators_produce_distinct_thumbnail_identities() {
             None,
         ),
         1,
+        PROVIDERS,
     );
     let from_member_0 = ThumbnailId::of(
         &make(
@@ -437,6 +487,7 @@ fn nested_locators_produce_distinct_thumbnail_identities() {
             Some([3; 32]),
         ),
         1,
+        PROVIDERS,
     );
     let from_member_1 = ThumbnailId::of(
         &make(
@@ -448,6 +499,7 @@ fn nested_locators_produce_distinct_thumbnail_identities() {
             Some([3; 32]),
         ),
         1,
+        PROVIDERS,
     );
     assert_ne!(from_file.page, from_member_0.page);
     assert_ne!(from_member_0.page, from_member_1.page);

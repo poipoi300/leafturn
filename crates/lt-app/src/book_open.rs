@@ -215,7 +215,7 @@ impl ReaderLaunch {
     }
 
     /// The still-image providers this launch's registries get.
-    fn still_providers(&self) -> StillProviders {
+    pub(super) fn still_providers(&self) -> StillProviders {
         StillProviders {
             svg: self.settings.image_svg.is_enabled,
             plugins: self.plugins.clone(),
