@@ -5,6 +5,7 @@ use std::io::{self, Read as _};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -250,9 +251,15 @@ pub fn probe(helper: &Path) -> Result<(), String> {
     probe_with(command, PROBE_TIMEOUT)
 }
 
-/// Runs `command` and waits up to `timeout` for it to succeed.
+/// Runs `command` with stdio alone and waits up to `timeout` for it to
+/// succeed.
 fn probe_with(mut command: Command, timeout: Duration) -> Result<(), String> {
     let program = command.get_program().to_string_lossy().into_owned();
+    // SAFETY: the hook runs between fork and exec and makes one
+    // async-signal-safe syscall.
+    unsafe {
+        command.pre_exec(|| crate::worker::close_on_exec_from(libc::STDERR_FILENO + 1));
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -518,6 +525,26 @@ mod tests {
         assert!(
             missing.starts_with("/nonexistent/systemd-run did not start: "),
             "{missing}"
+        );
+    }
+
+    #[test]
+    fn the_probe_drops_descriptors_left_open() {
+        use std::os::fd::AsRawFd as _;
+
+        use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
+
+        let leaked = fcntl_dupfd_cloexec(File::open("/dev/null").unwrap(), 100).unwrap();
+        fcntl_setfd(&leaked, FdFlags::empty()).unwrap();
+        let fd = leaked.as_raw_fd();
+        assert_eq!(
+            probe_with(
+                shell(&format!(
+                    "if [ -e /proc/$$/fd/{fd} ]; then echo 'holds {fd}' >&2; exit 1; fi"
+                )),
+                Duration::from_secs(5)
+            ),
+            Ok(())
         );
     }
 

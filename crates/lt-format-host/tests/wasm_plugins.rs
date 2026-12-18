@@ -1,6 +1,8 @@
 //! Done when (#332): an enabled unsigned Wasm plugin decodes in a separate,
 //! confined worker, capped by its own cgroup and filtered by seccomp, and
 //! killing that worker leaves the reader working.
+//! Done when (#383): the worker holds no descriptor the reader left open
+//! without close-on-exec.
 //!
 //! The worker needs a systemd user manager that grants a memory-capped
 //! scope. Without one the test says why and passes, unless
@@ -15,6 +17,7 @@
 ))]
 
 use std::fs;
+use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +31,8 @@ use lt_format_host::plugins::{
 use lt_format_host::registry::{Executor, Registration, Registry};
 use lt_format_host::source::MemorySource;
 use lt_format_host::wasm::worker::MemoryLimits;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::{FdFlags, fcntl_setfd};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_lt-wasm-worker");
 const STARTER_ID: &str = "org.example.netpbm";
@@ -114,6 +119,30 @@ fn workers() -> Vec<u32> {
     pids
 }
 
+/// A pipe whose write end stays open across exec, as a C library linked into
+/// the reader might leave a descriptor: the read end, then the write end.
+fn leaked_pipe() -> (OwnedFd, OwnedFd) {
+    let mut ends = [0; 2];
+    // SAFETY: `pipe2` writes two descriptors into the two-element array.
+    assert_eq!(
+        unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    // SAFETY: both descriptors are new and owned by nothing else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    fcntl_setfd(&write, FdFlags::empty()).unwrap();
+    (read, write)
+}
+
+/// Whether every write end of the pipe whose read end is `read` closed
+/// within `timeout`. The worker is not dumpable, so its `/proc/<pid>/fd` is
+/// closed to this test; a write end it still held would keep the pipe open.
+fn hung_up(read: &OwnedFd, timeout: Duration) -> bool {
+    let mut fds = [PollFd::new(read, PollFlags::IN)];
+    let timeout = Timespec::try_from(timeout).unwrap();
+    poll(&mut fds, Some(&timeout)).unwrap() == 1 && fds[0].revents().contains(PollFlags::HUP)
+}
+
 /// `/proc/<pid>/status`'s value for `field`.
 fn status_field(pid: u32, field: &str) -> String {
     fs::read_to_string(format!("/proc/{pid}/status"))
@@ -147,6 +176,8 @@ fn an_enabled_unsigned_wasm_plugin_decodes_in_a_confined_worker_that_may_die() {
     if !scoped() {
         return;
     }
+    // Made after the probe, so only the worker's own launch could carry it.
+    let (sentinel, leaked) = leaked_pipe();
     let dir = tempfile::tempdir().unwrap();
     let manager = enabled_starter(dir.path());
     let loader = Loader::new().with_wasm_worker(HELPER.into());
@@ -200,6 +231,18 @@ fn an_enabled_unsigned_wasm_plugin_decodes_in_a_confined_worker_that_may_die() {
     assert_ne!(cgroup(worker), cgroup(std::process::id()));
     assert_eq!(status_field(worker, "Seccomp:"), "2");
     assert_eq!(status_field(worker, "NoNewPrivs:"), "1");
+
+    // The descriptor the reader leaked did not reach the worker, which is
+    // still running.
+    drop(leaked);
+    assert!(
+        hung_up(&sentinel, Duration::from_secs(5)),
+        "the worker holds a descriptor the reader left open"
+    );
+    assert!(
+        !status_field(worker, "State:").starts_with('Z'),
+        "the worker died before the check"
+    );
 
     // Killing the worker leaves this process and the built-in working, and
     // the plugin comes back in a new worker.
