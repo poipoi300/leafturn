@@ -3,8 +3,9 @@
 //! importer for NeeView `.nvjs` scripts. RFC 0009 is the contract.
 //! May use lt-core, lt-command, scripting runtimes and broker interfaces.
 //! The `registry` feature adds file access: it lists and reads a profile's
-//! scripts folder and keeps the saved reviews beside it, under a lock file,
-//! replaced whole. The opt-in Linux worker shares the thread check and
+//! scripts folder and keeps the saved reviews beside it, replaced whole,
+//! under a private lock file from lt-platform, which it uses for nothing
+//! else. The opt-in Linux worker shares the thread check and
 //! coverage profile preparation in lt-codec-worker.
 
 mod command;

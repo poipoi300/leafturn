@@ -9,12 +9,14 @@ publish.workspace = true
 default = ["runtime"]
 runtime = ["dep:mlua", "dep:sha2", "dep:thiserror"]
 # The profile's scripts folder and its saved reviews.
-registry = ["runtime", "dep:rustix", "dep:serde", "dep:serde_json"]
+registry = ["runtime", "dep:lt-platform", "dep:rustix", "dep:serde", "dep:serde_json"]
 worker = ["runtime", "dep:rustix", "dep:serde", "dep:serde_json", "dep:landlock", "dep:libc", "dep:lt-codec-worker", "dep:seccompiler"]
 
 [dependencies]
 lt-command = { version = "0.1.0", path = "../lt-command" }
 lt-core.workspace = true
+# Only its private lock files, for the saved reviews.
+lt-platform = { version = "0.1.0", path = "../lt-platform", optional = true }
 # Interpreted Luau only (RFC 0009): no `luau-jit`, so every loop reaches the
 # interrupt, and no `send`, so a VM stays on the thread that runs its script.
 mlua = { version = "0.12.3", features = ["luau"], optional = true }
