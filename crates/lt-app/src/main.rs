@@ -80,11 +80,13 @@ mod scene;
 #[cfg(target_os = "linux")]
 mod scripts;
 mod session;
+mod shell_launch;
 #[cfg(target_os = "linux")]
 mod svg;
 mod thumbnails;
 use book_open::{Opening, ReaderLaunch};
 use plugins::StillProviders;
+use shell_launch::Start;
 
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
@@ -507,8 +509,10 @@ struct Session {
 /// Becomes the running program for the profile, or hands the request to the
 /// one that is. `Err` carries the exit code of a launch with nothing to
 /// start: success when the running program has the request, failure when
-/// the profile cannot be taken or its program does not answer. A hand-off
-/// that could not be set up is reported, and the launch runs alone.
+/// the profile cannot be taken or its program does not answer, which names
+/// the books that did not open. A hand-off that could not be set up is
+/// reported, and the launch runs alone. `shell` holds the URIs of the books
+/// a shell sent in open events, which go with the command line's.
 fn start_session(
     args: &clap::ArgMatches,
     request: &OpenRequest,
@@ -516,6 +520,7 @@ fn start_session(
     base: &Path,
     probing: bool,
     target: Option<&lt_settings::neeview::apply::ProfileTarget>,
+    shell: &[String],
 ) -> Result<Session, ExitCode> {
     // Without a profile there is nowhere to publish an address, so the launch
     // runs alone.
@@ -546,6 +551,7 @@ fn start_session(
                 .into_iter()
                 .flatten()
                 .cloned()
+                .chain(shell.iter().map(OsString::from))
                 .collect(),
             // `--blank` with no book asks the running program for an empty
             // window.
@@ -562,7 +568,11 @@ fn start_session(
         // The profile belongs to another session, so the launch cannot run
         // alone either.
         Err(error @ (InstanceError::Profile(_) | InstanceError::Unresponsive(_))) => {
-            eprintln!("{error}");
+            if request.is_empty() {
+                eprintln!("{error}");
+            } else {
+                eprintln!("Could not open {} — {error}", shell_launch::books(request));
+            }
             Err(ExitCode::FAILURE)
         }
         Err(error) => {
@@ -636,26 +646,36 @@ fn main() -> ExitCode {
         eprintln!("The import wizard needs a Leafturn profile.");
         return ExitCode::from(2);
     }
-    if let Some(reasons) =
-        launch_refusal(&request, &launch, blank || explicit_import, probe.is_some())
-    {
+    // Finder starts a launch with an empty command line and sends its books
+    // once the program runs.
+    let waits = shell_launch::waits(
+        cfg!(target_os = "macos"),
+        &request,
+        blank,
+        probe.is_some(),
+        never_hands_off(&args),
+    );
+    if let Some(reasons) = launch_refusal(
+        &request,
+        &launch,
+        blank || explicit_import || waits,
+        probe.is_some(),
+    ) {
         eprintln!("{reasons}\n{}", arguments().render_usage());
         return ExitCode::from(2);
     }
     // The running program holds the profile for as long as it listens; a
     // launch that runs alone holds it until it ends.
-    let Session {
-        primary,
-        profile: _profile,
-    } = match start_session(
+    let start = match launch_start(
         &args,
-        &request,
+        request,
         blank,
         &base,
         probe.is_some(),
         target.as_ref(),
+        waits,
     ) {
-        Ok(session) => session,
+        Ok(start) => start,
         Err(code) => return code,
     };
     let reload_profile = target.is_some();
@@ -675,7 +695,43 @@ fn main() -> ExitCode {
             Ok(launch)
         }
     };
-    run(request, load, wizard, probe, primary)
+    run(start, load, wizard, probe)
+}
+
+/// How a launch starts: with `request` and the session `start_session` gives
+/// it, or, when it `waits` for the shell's books, once they arrive.
+fn launch_start(
+    args: &clap::ArgMatches,
+    request: OpenRequest,
+    blank: bool,
+    base: &Path,
+    probing: bool,
+    target: Option<&lt_settings::neeview::apply::ProfileTarget>,
+    waits: bool,
+) -> Result<Start, ExitCode> {
+    if waits {
+        return Ok(Start::AfterShell(after_shell(
+            args.clone(),
+            base.to_path_buf(),
+            target.cloned(),
+        )));
+    }
+    let session = start_session(args, &request, blank, base, probing, target, &[])?;
+    Ok(Start::Ready(request, session))
+}
+
+/// The decision of a launch that waits for the shell's books: it opens them,
+/// or an empty window when none came, as a command line naming them would.
+fn after_shell(
+    args: clap::ArgMatches,
+    base: PathBuf,
+    target: Option<lt_settings::neeview::apply::ProfileTarget>,
+) -> shell_launch::Decide {
+    Box::new(move |urls| {
+        let request = lt_platform::open_request_from_shell_urls(urls, &base, false);
+        start_session(&args, &request, true, &base, false, target.as_ref(), urls)
+            .map(|session| (request, session))
+    })
 }
 
 /// Whether a launch never hands its books to a running program: it fails
@@ -704,11 +760,10 @@ fn extension_is(path: &Path, extension: &str) -> bool {
 }
 
 fn run(
-    request: OpenRequest,
+    start: Start,
     load: impl FnOnce() -> Result<ReaderLaunch, book_open::LaunchError> + 'static,
     wizard: Option<lt_settings::neeview::apply::ProfileTarget>,
     probe: Option<Probing>,
-    primary: Option<Primary>,
 ) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
@@ -716,17 +771,29 @@ fn run(
     // Requests that arrive while the program runs: a second launch's
     // hand-off, and the open events a macOS shell sends.
     let (outgoing, incoming) = async_channel::unbounded::<OpenRequest>();
-    // The program holds the profile until it ends. Its address stays
-    // published while it listens.
-    let _instance = primary.map(|Primary { server, lock }| {
-        if let Err(error) = session::listen(server, outgoing.clone()) {
-            eprintln!("Could not listen for a second launch — {error}");
-        }
-        lock
-    });
+    // The program holds the profile until `run` returns. Its address stays
+    // published while it listens. The app's callbacks only borrow it.
+    let launching = std::rc::Rc::new(shell_launch::Launch::new(start, outgoing));
+    let (events, begun) = (
+        std::rc::Rc::downgrade(&launching),
+        std::rc::Rc::downgrade(&launching),
+    );
     let app = gpui_kit::application().with_quit_mode(QuitMode::LastWindowClosed);
-    app.on_open_urls(move |urls| session::open_urls(&urls, &outgoing));
+    app.on_open_urls(move |urls| {
+        events
+            .upgrade()
+            .expect("the launch outlives the app")
+            .receive(urls);
+    });
     app.run(move |cx| {
+        let begun = begun.upgrade().expect("the launch outlives the app");
+        let request = match begun.begin() {
+            Ok(request) => request,
+            // Nothing to start, and nothing held: end with the decision's
+            // code, success or failure, which quitting the macOS app would
+            // replace with success.
+            Err(code) => std::process::exit(i32::from(code != ExitCode::SUCCESS)),
+        };
         let start = move |cx: &mut gpui_kit::App| {
             let result = load()
                 .map_err(|error| error.to_string())
@@ -4039,7 +4106,10 @@ mod tests {
         probing: bool,
     ) -> Result<Session, ExitCode> {
         let request = command_line_request(args, base);
-        start_session(args, &request, true, base, probing, Some(target))
+        match launch_start(args, request, true, base, probing, Some(target), false)? {
+            Start::Ready(_, session) => Ok(session),
+            Start::AfterShell(_) => panic!("the launch knew its books"),
+        }
     }
 
     #[test]
@@ -4153,7 +4223,7 @@ mod tests {
             .unwrap();
         let request = command_line_request(&args, directory.path());
         assert!(matches!(
-            start_session(&args, &request, true, directory.path(), false, None),
+            start_session(&args, &request, true, directory.path(), false, None, &[]),
             Ok(Session {
                 primary: None,
                 profile: None,

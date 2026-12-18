@@ -20,14 +20,21 @@ requires an empty disk image source directory and publishes the completed
 app into it. Native signature, ticket, install, and Finder behavior require
 a Mac.
 
-## Native launch prerequisite
+## Finder launches
 
-Complete Finder activation in [#52](https://github.com/poipoi300/leafturn/issues/52)
-before signing a release. The current reader rejects an empty command line
-before it starts the open-event callback, and its single-instance handoff
-carries command-line paths. A Finder launch must receive Launch Services
-paths before an empty-argument startup can exit or hand off, including when
-a command-line reader already owns the profile.
+Finder starts the reader with an empty command line and sends the books as
+open events once it runs. On macOS a launch with no books and none of
+`--blank`, `--probe`, `--import-wizard` or `--plugin-dir` waits for those
+events before it decides who runs the profile. It then opens every book
+itself or hands them all to the reader that runs the profile. It fails,
+naming them, when a session that takes no books holds the profile or when
+the reader that runs it does not answer. When no book arrives, it opens an
+empty window, or asks the running reader for one. Running `lt-app` with no
+arguments from a terminal behaves the same way on macOS.
+
+The failure is written to standard error, which a Finder launch does not
+show. [#430](https://github.com/poipoi300/leafturn/issues/430) tracks showing
+startup errors to macOS desktop launches.
 
 ## Distribution signing and disk image
 
