@@ -50,8 +50,8 @@ pub use solid_spool::DEFAULT_SOLID_SPOOL_BYTES;
 #[cfg(target_os = "linux")]
 pub use decode::VideoStartError;
 pub use decode::{
-    AnimationSession, CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES, PageDecode,
-    RegionDecode,
+    AnimationSession, CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES,
+    PREVIEW_FRAME_BYTES, PageDecode, RegionDecode, frame_limit,
 };
 
 use crate::{

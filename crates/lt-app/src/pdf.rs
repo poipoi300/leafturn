@@ -268,6 +268,9 @@ impl PdfBook {
                     input,
                     oriented_size: plan.layout_size,
                     frame_bytes: detail_bytes,
+                    frame_limit: lt_format_host::book::frame_limit(
+                        lt_format_api::PixelFormat::Bgra8,
+                    ),
                     peak_output: detail_bytes + TileGrid::DEFAULT.sprite_bytes(),
                     scratch,
                 }

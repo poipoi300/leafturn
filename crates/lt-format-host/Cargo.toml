@@ -77,6 +77,7 @@ image = { workspace = true, features = ["jpeg"] }
 lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
+png = "0.18.1"
 tempfile = "3.27.0"
 wasmtime = { version = "50.0.4", default-features = false, features = ["wat"] }
 

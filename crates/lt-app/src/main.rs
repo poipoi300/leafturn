@@ -25,7 +25,8 @@ use lt_format_api::FormatProvider;
 use lt_format_host::{
     book::{
         Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, FolderOptions,
-        FolderRecursion, LOCAL_STILL_BYTES, MEMBER_BYTES, PageDecode, PageOrdering, ZipOptions,
+        FolderRecursion, LOCAL_STILL_BYTES, MEMBER_BYTES, PREVIEW_FRAME_BYTES, PageDecode,
+        PageOrdering, ZipOptions, frame_limit,
     },
     registry::{Executor, Registration, Registry},
     still::StillPolicy,
@@ -51,6 +52,10 @@ use lt_ui::reader::{
 };
 
 const MIB: u64 = 1 << 20;
+/// Peak bytes of a 1024-square preview: at most 8 MiB of `Rgba16`, which
+/// narrows in place to a 4 MiB plane, or two 4 MiB planes while rotating.
+/// Its completed pyramid and coarse tile are smaller.
+const PREVIEW_OUTPUT: u64 = PREVIEW_FRAME_BYTES;
 const STAGING_BYTES: u64 = 2 * MIB;
 
 mod adjacent;
@@ -1195,7 +1200,7 @@ impl ScheduledBook for ReaderBook {
         };
 
         if let Some(detail) = detail
-            && (detail.frame_bytes > 64 * MIB || detail.scratch > 128 * MIB)
+            && (detail.frame_bytes > detail.frame_limit || detail.scratch > 128 * MIB)
         {
             return Err("Full-resolution decode exceeds the provider limits. The preview remains available.".into());
         }
@@ -1207,18 +1212,18 @@ impl ScheduledBook for ReaderBook {
                 detail.peak_output,
             )
         } else {
-            // A 1024-square preview can briefly hold two 4 MiB planes while
-            // rotating. Its completed pyramid and coarse tile are smaller.
-            const OUT: u64 = 8 * MIB;
             let visible = (24 * MIB).min(limits.scratch);
-            let speculative = limits.prefetch.saturating_sub(input + OUT).min(visible);
+            let speculative = limits
+                .prefetch
+                .saturating_sub(input + PREVIEW_OUTPUT)
+                .min(visible);
             let scratch = match urgency {
                 DecodeUrgency::Prefetch => speculative,
                 DecodeUrgency::PrefetchRetry(bytes) => bytes.scratch.unwrap_or(speculative),
                 DecodeUrgency::Visible => visible,
                 DecodeUrgency::Retry(bytes) => bytes.scratch.unwrap_or(visible),
             };
-            (4 * MIB, scratch, OUT)
+            (PREVIEW_FRAME_BYTES, scratch, PREVIEW_OUTPUT)
         };
         // Probing and container decompression have bounded buffers of their own.
         let scratch = scratch.max(STAGING_BYTES);
@@ -1890,7 +1895,8 @@ fn region_page(
     let name = page.name().to_owned();
     let size = regions.size;
     budget.scratch = regions.limits.workspace;
-    budget.frame = TileGrid::DEFAULT.sprite_bytes();
+    budget.frame =
+        TileGrid::DEFAULT.sprite_pixels() * u64::from(regions.format().bytes_per_pixel());
     let read = TileRead {
         input,
         // The validated frame and orientation can overlap before publication.
@@ -1959,11 +1965,13 @@ fn display_page(
     let detail = (quality == DecodeQuality::Preview && (w, h) != (width, height)).then(|| {
         let rotated = (5..=8).contains(&page.orientation);
         let oriented_size = if rotated { (h, w) } else { (w, h) };
+        // The presented BGRA plane, and room for the frame fitted in its own
+        // format, should shrinking it to a much smaller size move it.
         let fitted_plane = u64::from(w) * u64::from(h) * 4;
-        let resizing = if fitted_plane < page.native_frame_bytes {
-            fitted_plane
-        } else {
+        let resizing = if (w, h) == page.native_size {
             0
+        } else {
+            u64::from(w) * u64::from(h) * u64::from(frame.shape.format.bytes_per_pixel())
         };
         let pyramid = Pyramid::new(w, h, TileGrid::DEFAULT);
         let peak_output = (page.native_frame_bytes + resizing)
@@ -1977,6 +1985,7 @@ fn display_page(
             input,
             oriented_size,
             frame_bytes: page.native_frame_bytes,
+            frame_limit: frame_limit(frame.shape.format),
             peak_output,
             scratch: page.scratch_bytes,
         }
@@ -2696,6 +2705,90 @@ mod tests {
         let pyramid = frame.page.sprites.pyramid();
         assert_eq!((pyramid.width(), pyramid.height()), (1200, 600));
         assert!(frame.detail.is_none());
+    }
+
+    /// A 16-bit RGB PNG of one sample, 0x00ff: rounding gives 1 of 255 where
+    /// keeping the high byte gives 0 and the wrong byte order 254.
+    pub(super) fn deep_png(path: &Path, width: u32, height: u32) {
+        use image::ImageEncoder as _;
+
+        let samples = width as usize * height as usize * 3;
+        // The encoder takes 16-bit samples in native byte order.
+        image::codecs::png::PngEncoder::new(std::fs::File::create(path).unwrap())
+            .write_image(
+                &0x00ff_u16.to_ne_bytes().repeat(samples),
+                width,
+                height,
+                image::ExtendedColorType::Rgb16,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_16_bit_png_previews_and_details_within_its_rgba16_frame_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        deep_png(&path, 2048, 1536);
+        let book = scheduled_book(&path);
+        let limits = Limits::default();
+        let job = |quality, hint| book.job(0, quality, hint, DecodeUrgency::Visible, limits);
+        let run = |job: &DecodeJob| {
+            (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap()
+        };
+        let preview = job(Quality::Preview, None).unwrap();
+        assert!(preview.work.bytes.output >= 1024 * 768 * 8);
+        let frame = run(&preview);
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (1024, 768));
+        let hint = frame.detail.unwrap();
+        assert_eq!(hint.frame_bytes, 2048 * 1536 * 8);
+        assert_eq!(
+            hint.frame_limit,
+            frame_limit(lt_format_api::PixelFormat::Rgba16)
+        );
+        // Unfitted, the frame narrows in place: nothing else outweighs it.
+        assert_eq!(hint.peak_output, hint.frame_bytes);
+        let refused = job(
+            Quality::Detail,
+            Some(DetailHint {
+                frame_limit: hint.frame_bytes - 1,
+                ..hint
+            }),
+        );
+        assert!(
+            matches!(&refused, Err(message) if message.starts_with("Full-resolution decode exceeds")),
+            "{:?}",
+            refused.err()
+        );
+        let frame = run(&job(Quality::Detail, Some(hint)).unwrap());
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (2048, 1536));
+        assert!(frame.detail.is_none());
+    }
+
+    #[test]
+    fn a_fitted_16_bit_detail_reserves_its_resize_at_full_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        deep_png(&path, 2048, 1536);
+        let mut book = scheduled_book(&path);
+        book.policy.maximum_source_size =
+            Some((1200.try_into().unwrap(), 1200.try_into().unwrap()));
+        book.provider = still_version(&book.policy);
+        let preview = book
+            .job(
+                0,
+                Quality::Preview,
+                None,
+                DecodeUrgency::Visible,
+                Limits::default(),
+            )
+            .unwrap();
+        let output =
+            (preview.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
+        let hint = output.detail.unwrap();
+        assert_eq!(hint.oriented_size, (1200, 900));
+        assert_eq!(hint.peak_output, hint.frame_bytes + 1200 * 900 * 8);
     }
 
     #[test]

@@ -2,8 +2,8 @@ use std::io;
 use std::sync::Arc;
 
 use libheif_rs::{
-    ColorPrimaries, ColorProfileNCLX, ColorSpace, CompressionFormat, FileTypeResult, HeifContext,
-    HeifError, HeifErrorCode, LibHeif, Reader, ReaderGrowStatus, RgbChroma,
+    Chroma, ColorPrimaries, ColorProfileNCLX, ColorSpace, CompressionFormat, FileTypeResult,
+    HeifContext, HeifError, HeifErrorCode, LibHeif, Reader, ReaderGrowStatus, RgbChroma,
     TransferCharacteristics, check_file_type,
 };
 use lt_format_api::{
@@ -387,7 +387,7 @@ fn scan_oversized_icc_boxes(
     Ok(scan)
 }
 
-/// Maps NCLX metadata fields into the CICP metadata of the decoded RGBA8 pixels
+/// Maps NCLX metadata fields into the CICP metadata of the decoded RGBA pixels
 /// produced by [`HeifSession::decode`].
 ///
 /// `libheif` (`v1_17`–`v1_23`) decodes YCbCr into full-range RGB using the
@@ -395,7 +395,7 @@ fn scan_oversized_icc_boxes(
 /// `color_primaries` and `transfer_characteristics` unconverted. On `v1_17`,
 /// `preferred_decoding_colorspace()` also reports `ColorSpace::Rgb(_)` for
 /// identity-matrix (`matrix_coefficients == 0`) YCbCr where `Op_YCbCr_to_RGB`
-/// still expands limited range, so decoded `Rgba8` output always reports
+/// still expands limited range, so decoded RGBA output always reports
 /// `matrix = 0` and `full_range = true` to avoid double range expansion.
 fn cicp_from_nclx_fields(primaries: ColorPrimaries, transfer: TransferCharacteristics) -> Cicp {
     let primaries = match primaries {
@@ -489,10 +489,25 @@ impl FormatProvider for HeifProvider {
             .color_profile_nclx()
             .map(|nclx| nclx_to_decoded_rgb_cicp(&nclx));
         let bit_depth = handle.luma_bits_per_pixel();
+        // libheif reports -1, read here as 255, when it cannot tell, as for
+        // an overlay it composes at 8 bits.
+        let deep = [bit_depth, handle.chroma_bits_per_pixel()]
+            .iter()
+            .any(|bits| (9..=16).contains(bits));
+        // Only a deep decode's working set depends on the coded planes.
+        let planes = if deep {
+            handle.preferred_decoding_colorspace().ok()
+        } else {
+            None
+        };
         let description = Description {
             width,
             height,
-            format: PixelFormat::Rgba8,
+            format: if deep {
+                PixelFormat::Rgba16
+            } else {
+                PixelFormat::Rgba8
+            },
             alpha,
             frames: Vec::new(),
             plays: lt_format_api::PlayCount::ONCE,
@@ -514,7 +529,7 @@ impl FormatProvider for HeifProvider {
                 region: true,
             },
             vector: false,
-            peak_working_set: peak_working_set(width, height),
+            peak_working_set: peak_working_set(width, height, deep, alpha, planes),
         };
         Ok(Box::new(HeifSession {
             heif: Arc::clone(&self.heif),
@@ -527,10 +542,26 @@ impl FormatProvider for HeifProvider {
 /// The decoded RGBA image plus libheif's YCbCr planes, which every decode
 /// makes whole, a region's too. The host refuses a decode whose working set
 /// exceeds its budget, so a canvas too large to count stays undecoded.
-fn peak_working_set(width: u32, height: u32) -> u64 {
+///
+/// A deep image decodes to 16-bit RGB. libheif 1.23.7 peaked at 9.4 bytes a
+/// pixel converting an opaque 10-bit 4:2:0 photo of 4032x3024, and at 15.6
+/// with alpha and 18.3 at 4:4:4, which convert through a planar RGB copy;
+/// other or unknown planes count as the latter.
+fn peak_working_set(
+    width: u32,
+    height: u32,
+    deep: bool,
+    alpha: AlphaMode,
+    planes: Option<ColorSpace>,
+) -> u64 {
+    let per_pixel = match (deep, alpha, planes) {
+        (false, ..) => 6,
+        (true, AlphaMode::Opaque, Some(ColorSpace::YCbCr(Chroma::C420))) => 10,
+        (true, ..) => 19,
+    };
     u64::from(width)
         .saturating_mul(u64::from(height))
-        .saturating_mul(6)
+        .saturating_mul(per_pixel)
 }
 
 struct HeifSession {
@@ -567,29 +598,48 @@ impl Session for HeifSession {
             .context
             .primary_image_handle()
             .map_err(|error| map_error(&error))?;
+        let format = self.description.format;
+        let opaque = self.description.alpha == AlphaMode::Opaque;
+        // An opaque deep image skips libheif's alpha plane; the sink fills it.
+        let (chroma, storage) = match (format, opaque) {
+            (PixelFormat::Rgba16, true) => (RgbChroma::HdrRgbLe, 48),
+            (PixelFormat::Rgba16, false) => (RgbChroma::HdrRgbaLe, 64),
+            _ => (RgbChroma::Rgba, 32),
+        };
         let image = self
             .heif
-            .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
+            .decode(&handle, ColorSpace::Rgb(chroma), None)
             .map_err(|error| map_error(&error))?;
         let planes = image.planes();
         let plane = planes.interleaved.ok_or_else(|| {
             ProviderError::Corrupt("libheif returned no interleaved plane".into())
         })?;
-        if (plane.width, plane.height) != (width, height) || plane.storage_bits_per_pixel != 32 {
+        let bits = plane.bits_per_pixel;
+        let depth_matches = if format == PixelFormat::Rgba16 {
+            (9..=16).contains(&bits)
+        } else {
+            bits == 8
+        };
+        if (plane.width, plane.height) != (width, height)
+            || plane.storage_bits_per_pixel != storage
+            || !depth_matches
+        {
             return Err(ProviderError::Corrupt(format!(
-                "decoded {}x{} at {} bits, described {width}x{height}",
+                "decoded {}x{} at {bits} of {} bits, described {width}x{height} {format:?}",
                 plane.width, plane.height, plane.storage_bits_per_pixel
             )));
         }
         sink.reserve(FrameShape {
             width: region.width,
             height: region.height,
-            format: PixelFormat::Rgba8,
+            format,
             alpha: self.description.alpha,
         })?;
-        let row_bytes = region.width as usize * 4;
+        let pixel_bytes = usize::from(storage / 8);
+        let row_bytes = region.width as usize * format.bytes_per_pixel() as usize;
         let batch_rows = (WRITE_BATCH / row_bytes).max(1);
-        let columns = region.x as usize * 4..region.x as usize * 4 + row_bytes;
+        let columns =
+            region.x as usize * pixel_bytes..(region.x + region.width) as usize * pixel_bytes;
         let mut rows = Vec::with_capacity(batch_rows * row_bytes);
         for first in (0..region.height).step_by(batch_rows) {
             rows.clear();
@@ -598,11 +648,39 @@ impl Session for HeifSession {
                 .min(first + u32::try_from(batch_rows).unwrap_or(u32::MAX));
             for y in first..last {
                 let start = (region.y + y) as usize * plane.stride;
-                rows.extend_from_slice(&plane.data[start + columns.start..start + columns.end]);
+                let decoded = &plane.data[start + columns.start..start + columns.end];
+                if format == PixelFormat::Rgba16 {
+                    widen_row(decoded, bits, opaque, &mut rows);
+                } else {
+                    rows.extend_from_slice(decoded);
+                }
             }
             sink.write_rows(first, &rows)?;
         }
         sink.commit()
+    }
+}
+
+/// Appends libheif's little-endian `bits`-deep RGB or RGBA samples to `out`
+/// as full-scale 16-bit RGBA, repeating the top bits below so that the
+/// deepest level becomes 65535, and opaque alpha when `opaque`.
+fn widen_row(decoded: &[u8], bits: u8, opaque: bool, out: &mut Vec<u8>) {
+    let mask = u16::MAX >> (16 - bits);
+    let widen = |pair: &[u8; 2]| {
+        let sample = u16::from_le_bytes(*pair) & mask;
+        let wide = (u32::from(sample) << (16 - bits)) | (u32::from(sample) >> (2 * bits - 16));
+        u16::try_from(wide)
+            .expect("a widened sample fits 16 bits")
+            .to_le_bytes()
+    };
+    let channels = if opaque { 3 } else { 4 };
+    for pixel in decoded.chunks_exact(channels * 2) {
+        for pair in pixel.as_chunks::<2>().0 {
+            out.extend_from_slice(&widen(pair));
+        }
+        if opaque {
+            out.extend_from_slice(&[0xff, 0xff]);
+        }
     }
 }
 
@@ -614,9 +692,45 @@ mod tests {
 
     #[test]
     fn the_working_set_of_any_canvas_is_counted_without_overflow() {
-        assert_eq!(peak_working_set(16, 12), 16 * 12 * 6);
-        assert_eq!(peak_working_set(32_768, 32_768), 6 << 30);
-        assert_eq!(peak_working_set(u32::MAX, u32::MAX), u64::MAX);
+        let c420 = Some(ColorSpace::YCbCr(Chroma::C420));
+        let shallow =
+            |width, height| peak_working_set(width, height, false, AlphaMode::Opaque, c420);
+        assert_eq!(shallow(16, 12), 16 * 12 * 6);
+        assert_eq!(shallow(32_768, 32_768), 6 << 30);
+        assert_eq!(shallow(u32::MAX, u32::MAX), u64::MAX);
+        let opaque = peak_working_set(4032, 3024, true, AlphaMode::Opaque, c420);
+        assert_eq!(opaque, 4032 * 3024 * 10);
+        assert!(
+            opaque < 128 << 20,
+            "an opaque 12 Mpx photo fits the host's workspace"
+        );
+        for (alpha, planes) in [
+            (AlphaMode::Straight, c420),
+            (AlphaMode::Opaque, Some(ColorSpace::YCbCr(Chroma::C444))),
+            (AlphaMode::Opaque, Some(ColorSpace::Monochrome)),
+            (AlphaMode::Opaque, None),
+        ] {
+            assert_eq!(peak_working_set(16, 12, true, alpha, planes), 16 * 12 * 19);
+        }
+    }
+
+    #[test]
+    fn deep_samples_widen_to_full_scale_16_bits() {
+        let le = |samples: &[u16]| -> Vec<u8> {
+            samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect()
+        };
+        let mut out = Vec::new();
+        widen_row(&le(&[0, 1023, 512, 0xfc00 | 513]), 10, false, &mut out);
+        assert_eq!(out, le(&[0, 0xffff, 0x8020, 0x8060]));
+        out.clear();
+        widen_row(&le(&[4095, 1, 2048]), 12, true, &mut out);
+        assert_eq!(out, le(&[0xffff, 0x0010, 0x8008, 0xffff]));
+        out.clear();
+        widen_row(&le(&[0xabcd, 0, 1, 0xffff]), 16, false, &mut out);
+        assert_eq!(out, le(&[0xabcd, 0, 1, 0xffff]));
     }
 
     struct Bytes(Vec<u8>);

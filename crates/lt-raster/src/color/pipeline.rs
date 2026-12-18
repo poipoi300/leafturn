@@ -511,12 +511,15 @@ impl ColorPipeline {
         &self.diagnostics
     }
 
-    /// Whether this pipeline is an exact sRGB pass-through for straight/opaque RGBA8.
+    /// Whether this pipeline passes straight or opaque RGBA through
+    /// unchanged. `Rgba16` rounds once to RGBA8, as the linear-light path
+    /// would, without its float plane, since an identity transform has no
+    /// precision to keep.
     #[must_use]
     pub const fn is_srgb_passthrough(&self, format: PixelFormat) -> bool {
         matches!(self.transform, ActiveTransform::SrgbIdentity)
             && matches!(self.surface, PresentationSurface::CompositorManagedSrgb)
-            && matches!(format, PixelFormat::Rgba8)
+            && matches!(format, PixelFormat::Rgba8 | PixelFormat::Rgba16)
             && !matches!(self.alpha, AlphaMode::Premultiplied)
     }
 
@@ -697,7 +700,7 @@ impl ColorPipeline {
         pixels: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
         if self.is_srgb_passthrough(format) {
-            return Ok(pixels);
+            return Ok(passthrough_rgba8(format, pixels));
         }
         let bgra = self
             .to_linear(width, height, format, &pixels)?
@@ -724,6 +727,7 @@ impl ColorPipeline {
         orientation: u8,
     ) -> Result<Bgra8Image, String> {
         if self.is_srgb_passthrough(format) {
+            let pixels = passthrough_rgba8(format, pixels);
             return Ok(oriented_bgra(width, height, pixels, orientation));
         }
         let linear = self.to_linear(width, height, format, &pixels)?;
@@ -746,6 +750,7 @@ impl ColorPipeline {
         orientation: u8,
     ) -> Result<LevelSprites, String> {
         if self.is_srgb_passthrough(format) {
+            let pixels = passthrough_rgba8(format, pixels);
             return Ok(LevelSprites::from_rgba(width, height, pixels, orientation)
                 .with_color_diagnostics(self.diagnostics.clone()));
         }
@@ -764,6 +769,30 @@ impl ColorPipeline {
         Ok(LevelSprites::from_levels(pyramid, levels)
             .with_color_diagnostics(self.diagnostics.clone()))
     }
+}
+
+/// The RGBA8 that a pass-through pipeline
+/// ([`ColorPipeline::is_srgb_passthrough`]) presents for `pixels`: RGBA8
+/// unchanged, and little-endian `Rgba16` rounded to the nearest 8-bit level.
+/// The rounding writes the lower half of the buffer, and the system
+/// allocators shrink a large block where it lies, so no second plane is
+/// held and the frame's reservation covers the conversion.
+pub(crate) fn passthrough_rgba8(format: PixelFormat, mut pixels: Vec<u8>) -> Vec<u8> {
+    if format != PixelFormat::Rgba16 {
+        return pixels;
+    }
+    let samples = pixels.len() / 2;
+    for index in 0..samples {
+        let sample = u32::from(u16::from_le_bytes([
+            pixels[2 * index],
+            pixels[2 * index + 1],
+        ]));
+        // round(sample * 255 / 65535): 65535 is 255 * 257.
+        pixels[index] = u8::try_from((sample + 128) / 257).expect("a u16 over 257 fits u8");
+    }
+    pixels.truncate(samples);
+    pixels.shrink_to_fit();
+    pixels
 }
 
 struct BuiltCicp {

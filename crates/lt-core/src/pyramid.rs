@@ -55,11 +55,17 @@ impl TileGrid {
         self.interior + 2 * self.gutter
     }
 
+    /// Pixels of one sprite.
+    #[must_use]
+    pub const fn sprite_pixels(self) -> u64 {
+        let edge = self.sprite_edge() as u64;
+        edge * edge
+    }
+
     /// Bytes of one BGRA8 sprite.
     #[must_use]
     pub const fn sprite_bytes(self) -> u64 {
-        let edge = self.sprite_edge() as u64;
-        edge * edge * 4
+        self.sprite_pixels() * 4
     }
 }
 

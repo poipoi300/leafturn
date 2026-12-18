@@ -55,5 +55,35 @@ orientation byte of the Exif item, the value of the only TIFF entry
 `12 01 03 00 01 00 00 00 01 00`, is then set back to 6. The file thus
 carries two orientations, and a reader must apply `irot` alone.
 
+`levels-4032x3024-10bit.heic` is a 12-megapixel opaque photo for the book's
+frame and workspace budgets. Its source is a 16-bit RGB PNG of gray level
+512 of 1023, with a 256x64 strip at (64, 64) of four 64-pixel steps of
+levels 512 to 515, which 8 bits all round to 128:
+
+```python
+import struct, zlib
+from pathlib import Path
+
+def chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+def level(x, y):
+    return 512 + (x - 64) // 64 if 64 <= y < 128 and 64 <= x < 320 else 512
+
+rows = b"".join(
+    b"\0" + b"".join(struct.pack(">3H", *[level(x, y) * 64] * 3) for x in range(4032))
+    for y in range(3024))
+Path("levels.png").write_bytes(
+    b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", 4032, 3024, 16, 2, 0, 0, 0))
+    + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+```
+
+libheif 1.23.7 with x265 4.4 encodes it lossily at 10 bits, 4:2:0:
+
+```sh
+heif-enc -q 95 -b 10 -p chroma=420 -p x265:pools=none \
+    -p x265:frame-threads=1 -o levels-4032x3024-10bit.heic levels.png
+```
+
 Licence: the HEIF files are CC0-1.0 (generated test data).
 `precision-srgb.icc` keeps Little CMS's terms: "No copyright, use freely".

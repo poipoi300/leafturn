@@ -14,4 +14,5 @@ pub use diagnostics::{
     alpha_mode_label, cicp_label, cicp_matrix_name, cicp_primaries_name, cicp_transfer_name,
     color_model_label,
 };
+pub(crate) use pipeline::passthrough_rgba8;
 pub use pipeline::{ColorMetadata, ColorPipeline, LinearRgbaImage};

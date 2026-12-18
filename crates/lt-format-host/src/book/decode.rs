@@ -22,6 +22,26 @@ pub const LOCAL_STILL_BYTES: u64 = 8 << 30;
 const FRAME_BYTES: u64 = 64 << 20;
 const WORKING_BYTES: u64 = 128 << 20;
 const PREVIEW_EDGE: u32 = 1024;
+/// Pixels in the largest frame the host accepts: 64 MiB of `Rgba8`.
+const FRAME_PIXELS: u64 = FRAME_BYTES / 4;
+
+/// Bytes of the largest decoded frame the host accepts in `format`: 64 MiB,
+/// or 16 Mi pixels when a deeper format needs more bytes for the same
+/// image, so a 16-bit photo is not refused where its 8-bit twin opens.
+#[must_use]
+pub const fn frame_limit(format: PixelFormat) -> u64 {
+    let pixels = FRAME_PIXELS * format.bytes_per_pixel() as u64;
+    if pixels > FRAME_BYTES {
+        pixels
+    } else {
+        FRAME_BYTES
+    }
+}
+
+/// Bytes of the largest preview frame: 1024 pixels square in `Rgba16`.
+pub const PREVIEW_FRAME_BYTES: u64 =
+    PREVIEW_EDGE as u64 * PREVIEW_EDGE as u64 * PixelFormat::Rgba16.bytes_per_pixel() as u64;
+
 pub(super) const ARCHIVE_CHUNK: usize = 64 << 10;
 
 /// Output requested by the reader.
@@ -65,7 +85,7 @@ impl Default for DecodeBudget {
             input: LOCAL_STILL_BYTES,
             codec_input: None,
             scratch: WORKING_BYTES,
-            frame: FRAME_BYTES,
+            frame: frame_limit(PixelFormat::Rgba16),
         }
     }
 }
@@ -84,12 +104,20 @@ pub struct RegionDecode {
 }
 
 impl RegionDecode {
+    /// Pixel format of the sampled sprites.
+    #[must_use]
+    pub const fn format(&self) -> PixelFormat {
+        self.format
+    }
+
     fn describe(
         candidate: &Candidate,
         still: &dyn Session,
         description: &Description,
     ) -> Option<Self> {
-        if !description.modes.region || description.format != PixelFormat::Rgba8 {
+        if !description.modes.region
+            || !matches!(description.format, PixelFormat::Rgba8 | PixelFormat::Rgba16)
+        {
             return None;
         }
         Some(Self {
@@ -613,7 +641,7 @@ impl PageDecode {
                     },
                     format: description.format,
                     alpha: description.alpha,
-                    max_bytes: budget.frame.min(FRAME_BYTES),
+                    max_bytes: budget.frame.min(frame_limit(description.format)),
                 };
                 let mut sink = CancelSink {
                     frame: FrameBuf::new(contract),
@@ -1107,6 +1135,7 @@ fn decode_image(
     let native_bytes = u64::from(native.0)
         .saturating_mul(u64::from(native.1))
         .saturating_mul(u64::from(description.format.bytes_per_pixel()));
+    let frame_cap = frame_limit(description.format);
     let maximum = policy.maximum_source_size;
     let detail_size = maximum.map_or(native, |size| crate::still::fitted_size(native, size));
     let preview = quality == DecodeQuality::Preview;
@@ -1116,7 +1145,7 @@ fn decode_image(
                 native,
                 edge,
                 u64::from(description.format.bytes_per_pixel()),
-                budget.frame.min(FRAME_BYTES),
+                budget.frame.min(frame_cap),
             ))
         }
         _ => None,
@@ -1130,9 +1159,7 @@ fn decode_image(
         DecodeTarget::Full
     };
     if target == DecodeTarget::Full
-        && (native.0.max(native.1) > 16_384
-            || native_bytes > FRAME_BYTES
-            || !description.modes.full)
+        && (native.0.max(native.1) > 16_384 || native_bytes > frame_cap || !description.modes.full)
     {
         return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
     }
@@ -1152,11 +1179,11 @@ fn decode_image(
     let edge = NonZeroU32::new(PREVIEW_EDGE).unwrap();
     let frame = if preview && !scaled {
         let (width, height) = crate::still::fitted_size(detail_size, (edge, edge));
-        let contract = OutputContract::for_request(&description, 0, target, FRAME_BYTES)?;
+        let contract = OutputContract::for_request(&description, 0, target, frame_cap)?;
         FrameBuf::preview(contract, width, height, budget.frame)
     } else {
         let contract =
-            OutputContract::for_request(&description, 0, target, budget.frame.min(FRAME_BYTES))?;
+            OutputContract::for_request(&description, 0, target, budget.frame.min(frame_cap))?;
         FrameBuf::new(contract)
     };
     let mut sink = CancelSink { frame, cancelled };

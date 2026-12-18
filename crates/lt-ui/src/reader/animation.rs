@@ -1309,6 +1309,7 @@ mod tests {
                             input: 1024,
                             oriented_size: (DETAIL_EDGE, DETAIL_EDGE),
                             frame_bytes: u64::from(DETAIL_EDGE).pow(2) * 4,
+                            frame_limit: u64::MAX,
                             peak_output: 4 << 20,
                             scratch: 1024,
                         });

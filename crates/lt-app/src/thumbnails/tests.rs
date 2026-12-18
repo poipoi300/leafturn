@@ -248,3 +248,23 @@ fn a_shortfall_carries_only_what_the_page_asked_for() {
         DecodeFailure::Page(_)
     ));
 }
+
+#[test]
+fn a_16_bit_png_has_a_thumbnail() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("page.png");
+    crate::tests::deep_png(&path, 2048, 1536);
+    let policy = StillPolicy::default();
+    let book = open(&path, &OpenOptions::default(), stills(policy.clone())).unwrap();
+    let source = BookThumbnails {
+        reader: book.page_reader(),
+        policy,
+        providers: StillProviders::builtin(true),
+        provider: still_version(&StillPolicy::default()),
+        cache: None,
+    };
+    let page = book.order().request(0).unwrap().handle();
+    let thumbnail = run(&source, page).unwrap();
+    // 0x00ff of 0xffff rounds to 1 of 255.
+    assert_eq!(&thumbnail.as_bytes()[..4], &[1, 1, 1, 255]);
+}

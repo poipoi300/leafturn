@@ -5470,6 +5470,7 @@ dependencies = [
  "lt-source",
  "memmap2",
  "minisign-verify",
+ "png 0.18.1",
  "regex",
  "rustix",
  "serde",

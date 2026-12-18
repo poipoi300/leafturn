@@ -21,7 +21,8 @@ pub const READ_CHUNK: u32 = 256 << 10;
 pub const WRITE_BATCH: usize = 256 << 10;
 
 // A streaming region may come from a larger canvas. Adam7 needs the full
-// canvas as scratch even for a region, so it shares the full-frame ceiling.
+// canvas as scratch even for a region, so it shares the full-frame ceiling:
+// the book's 16 Mi pixels in any format.
 const MAX_RGBA_PIXELS: u64 = (64 << 20) / 4;
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -153,7 +154,11 @@ impl FormatProvider for PngProvider {
                 Description {
                     width: info.width,
                     height: info.height,
-                    format: PixelFormat::Rgba8,
+                    format: if info.bit_depth == BitDepth::Sixteen {
+                        PixelFormat::Rgba16
+                    } else {
+                        PixelFormat::Rgba8
+                    },
                     alpha,
                     frames: Vec::new(),
                     plays: lt_format_api::PlayCount::ONCE,
@@ -181,22 +186,22 @@ impl FormatProvider for PngProvider {
     }
 }
 
-/// Interlaced images deinterlace into a whole-frame buffer; others stream
-/// two rows.
+/// Two rows of up to 16-bit RGBA and an output batch; an interlaced image
+/// also deinterlaces into a whole-frame buffer.
 fn working_set(width: u32, height: u32, interlaced: bool) -> u64 {
     let row = u64::from(width) * 8;
-    if interlaced {
+    let frame = if interlaced {
         row * u64::from(height)
     } else {
-        2 * row + WRITE_BATCH as u64
-    }
+        0
+    };
+    frame + 2 * row + WRITE_BATCH as u64
 }
 
 fn decoder(source: &dyn ByteSource) -> Decoder<SourceReader<'_>> {
     let mut decoder = Decoder::new(SourceReader::new(source, READ_CHUNK));
-    decoder.set_transformations(
-        Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA,
-    );
+    // 16-bit samples stay 16-bit, for `Rgba16`.
+    decoder.set_transformations(Transformations::EXPAND | Transformations::ALPHA);
     decoder
 }
 
@@ -243,9 +248,10 @@ fn bounded_reader(
 ) -> Result<png::Reader<SourceReader<'_>>, ProviderError> {
     let mut decoder = decoder(source);
     // Bound parser metadata inflation before reading chunks on BOTH reader and
-    // default paths; headroom covers palette/chunk scratch so profiles right at
-    // the exact byte cap still fit.
-    const PARSER_HEADROOM: usize = 64 << 10;
+    // default paths. The headroom covers palette and chunk scratch, and the
+    // output line `read_info` reserves last, at most 16,384 pixels of 16-bit
+    // RGBA, so profiles right at the exact byte cap still fit.
+    const PARSER_HEADROOM: usize = (64 << 10) + 16_384 * 8;
     let icc_cap = if reader {
         READER_MAX_ICC_PROFILE_BYTES
     } else {
@@ -328,17 +334,23 @@ impl Session for PngSession {
         if u64::from(region.width) * u64::from(region.height) > MAX_RGBA_PIXELS {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
         }
+        let format = self.description.format;
         lt_format_api::OutputContract::for_request(
             &self.description,
             request.index,
             request.target,
-            MAX_RGBA_PIXELS * 4,
+            MAX_RGBA_PIXELS * u64::from(format.bytes_per_pixel()),
         )?;
         let mut reader = bounded_reader(&*self.source, Some((width, height)), self.reader, true)?;
-        let (color, depth) = reader.output_color_type();
-        let samples = match (color, depth) {
-            (ColorType::Rgba, BitDepth::Eight) => 4,
-            (ColorType::GrayscaleAlpha, BitDepth::Eight) => 2,
+        let layout = match (reader.output_color_type(), format) {
+            ((ColorType::Rgba, BitDepth::Eight), PixelFormat::Rgba8) => Layout::Rgba8,
+            ((ColorType::GrayscaleAlpha, BitDepth::Eight), PixelFormat::Rgba8) => {
+                Layout::GrayAlpha8
+            }
+            ((ColorType::Rgba, BitDepth::Sixteen), PixelFormat::Rgba16) => Layout::Rgba16,
+            ((ColorType::GrayscaleAlpha, BitDepth::Sixteen), PixelFormat::Rgba16) => {
+                Layout::GrayAlpha16
+            }
             other => {
                 return Err(ProviderError::Corrupt(format!(
                     "unexpected output layout {other:?}"
@@ -348,10 +360,10 @@ impl Session for PngSession {
         sink.reserve(FrameShape {
             width: region.width,
             height: region.height,
-            format: PixelFormat::Rgba8,
+            format,
             alpha: self.description.alpha,
         })?;
-        let mut out = RowBatch::new(sink, region, samples);
+        let mut out = RowBatch::new(sink, region, layout);
         if reader.info().interlaced {
             let size = reader
                 .output_buffer_size()
@@ -383,11 +395,42 @@ impl Session for PngSession {
     }
 }
 
-/// Converts decoded rows to RGBA8 and hands them to the sink in batches.
+/// The decoder's expanded row layout.
+#[derive(Clone, Copy)]
+enum Layout {
+    Rgba8,
+    GrayAlpha8,
+    /// Big-endian samples.
+    Rgba16,
+    /// Big-endian samples.
+    GrayAlpha16,
+}
+
+impl Layout {
+    /// Bytes of one decoded pixel.
+    const fn decoded_bytes(self) -> usize {
+        match self {
+            Self::GrayAlpha8 => 2,
+            Self::Rgba8 | Self::GrayAlpha16 => 4,
+            Self::Rgba16 => 8,
+        }
+    }
+
+    /// Bytes of one output pixel.
+    const fn output_bytes(self) -> usize {
+        match self {
+            Self::Rgba8 | Self::GrayAlpha8 => 4,
+            Self::Rgba16 | Self::GrayAlpha16 => 8,
+        }
+    }
+}
+
+/// Converts decoded rows to RGBA8 or little-endian RGBA16 and hands them
+/// to the sink in batches.
 struct RowBatch<'a> {
     sink: &'a mut dyn FrameSink,
     columns: std::ops::Range<usize>,
-    samples: usize,
+    layout: Layout,
     rows: Vec<u8>,
     first_row: u32,
     pending: u32,
@@ -395,13 +438,13 @@ struct RowBatch<'a> {
 }
 
 impl<'a> RowBatch<'a> {
-    fn new(sink: &'a mut dyn FrameSink, region: Region, samples: usize) -> Self {
-        let row_bytes = region.width as usize * 4;
+    fn new(sink: &'a mut dyn FrameSink, region: Region, layout: Layout) -> Self {
+        let row_bytes = region.width as usize * layout.output_bytes();
         let batch_rows = (WRITE_BATCH / row_bytes).max(1);
         Self {
             sink,
             columns: region.x as usize..(region.x + region.width) as usize,
-            samples,
+            layout,
             rows: Vec::with_capacity(batch_rows * row_bytes),
             first_row: 0,
             pending: 0,
@@ -410,14 +453,29 @@ impl<'a> RowBatch<'a> {
     }
 
     fn push(&mut self, decoded: &[u8]) -> Result<(), ProviderError> {
+        let bytes = self.layout.decoded_bytes();
         let pixels = decoded
-            .get(self.columns.start * self.samples..self.columns.end * self.samples)
+            .get(self.columns.start * bytes..self.columns.end * bytes)
             .ok_or(ProviderError::Truncated)?;
-        if self.samples == 4 {
-            self.rows.extend_from_slice(pixels);
-        } else {
-            for &[gray, alpha] in pixels.as_chunks::<2>().0 {
-                self.rows.extend_from_slice(&[gray, gray, gray, alpha]);
+        match self.layout {
+            Layout::Rgba8 => self.rows.extend_from_slice(pixels),
+            Layout::GrayAlpha8 => {
+                for &[gray, alpha] in pixels.as_chunks::<2>().0 {
+                    self.rows.extend_from_slice(&[gray, gray, gray, alpha]);
+                }
+            }
+            Layout::Rgba16 => {
+                for &[high, low] in pixels.as_chunks::<2>().0 {
+                    self.rows.extend_from_slice(&[low, high]);
+                }
+            }
+            Layout::GrayAlpha16 => {
+                for &[gray_high, gray_low, alpha_high, alpha_low] in pixels.as_chunks::<4>().0 {
+                    self.rows.extend_from_slice(&[
+                        gray_low, gray_high, gray_low, gray_high, gray_low, gray_high, alpha_low,
+                        alpha_high,
+                    ]);
+                }
             }
         }
         self.pending += 1;

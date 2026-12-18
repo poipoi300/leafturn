@@ -148,12 +148,6 @@ fn other_layouts_expand_to_rgba8() {
     )
     .unwrap();
     assert_eq!(gray_alpha.pixels, [9, 9, 9, 99]);
-    let rgb16 = decode(
-        encode(1, 1, ColorType::Rgb, BitDepth::Sixteen, &[1, 2, 3, 4, 5, 6]),
-        DecodeTarget::Full,
-    )
-    .unwrap();
-    assert_eq!(rgb16.pixels, [1, 3, 5, 255]);
     let indexed = decode(
         encode(3, 1, ColorType::Indexed, BitDepth::Eight, &[0, 1, 2]),
         DecodeTarget::Full,
@@ -161,6 +155,131 @@ fn other_layouts_expand_to_rgba8() {
     .unwrap();
     assert_eq!(indexed.pixels, [0, 0, 0, 255, 255, 0, 0, 128, 0, 255, 0, 0]);
     assert_eq!(indexed.shape.alpha, AlphaMode::Straight);
+}
+
+/// Big-endian PNG samples as the little-endian bytes of `Rgba16`.
+fn le(samples: &[u16]) -> Vec<u8> {
+    samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect()
+}
+
+fn be(samples: &[u16]) -> Vec<u8> {
+    samples
+        .iter()
+        .flat_map(|sample| sample.to_be_bytes())
+        .collect()
+}
+
+fn describe(png: Vec<u8>) -> Description {
+    PngProvider::default()
+        .open(Memory::boxed(png))
+        .unwrap()
+        .describe()
+        .unwrap()
+}
+
+#[test]
+fn sixteen_bit_layouts_keep_their_depth_as_little_endian_rgba16() {
+    let rgb = encode(1, 1, ColorType::Rgb, BitDepth::Sixteen, &[1, 2, 3, 4, 5, 6]);
+    let description = describe(rgb.clone());
+    assert_eq!(description.format, PixelFormat::Rgba16);
+    assert_eq!(description.alpha, AlphaMode::Opaque);
+    assert_eq!(description.color.bit_depth, 16);
+    let frame = decode(rgb, DecodeTarget::Full).unwrap();
+    assert_eq!(frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(frame.pixels, le(&[0x0102, 0x0304, 0x0506, 0xffff]));
+
+    let gray = decode(
+        encode(
+            2,
+            1,
+            ColorType::Grayscale,
+            BitDepth::Sixteen,
+            &be(&[0x1234, 0xabcd]),
+        ),
+        DecodeTarget::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        gray.pixels,
+        le(&[
+            0x1234, 0x1234, 0x1234, 0xffff, 0xabcd, 0xabcd, 0xabcd, 0xffff
+        ])
+    );
+    let gray_alpha = decode(
+        encode(
+            1,
+            1,
+            ColorType::GrayscaleAlpha,
+            BitDepth::Sixteen,
+            &be(&[0x1234, 0x5678]),
+        ),
+        DecodeTarget::Full,
+    )
+    .unwrap();
+    assert_eq!(gray_alpha.pixels, le(&[0x1234, 0x1234, 0x1234, 0x5678]));
+    assert_eq!(gray_alpha.shape.alpha, AlphaMode::Straight);
+
+    // A 16-bit tRNS colour is transparent only where every sample matches.
+    let mut keyed = Vec::new();
+    let mut encoder = png::Encoder::new(&mut keyed, 2, 1);
+    encoder.set_color(ColorType::Rgb);
+    encoder.set_depth(BitDepth::Sixteen);
+    encoder.set_trns(be(&[0x0102, 0x0304, 0x0506]));
+    let mut writer = encoder.write_header().unwrap();
+    writer
+        .write_image_data(&be(&[0x0102, 0x0304, 0x0506, 0x0102, 0x0304, 0x0507]))
+        .unwrap();
+    writer.finish().unwrap();
+    assert_eq!(describe(keyed.clone()).alpha, AlphaMode::Straight);
+    assert_eq!(
+        decode(keyed, DecodeTarget::Full).unwrap().pixels,
+        le(&[0x0102, 0x0304, 0x0506, 0, 0x0102, 0x0304, 0x0507, 0xffff])
+    );
+
+    // Shallow layouts stay RGBA8.
+    let shallow = encode(2, 1, ColorType::Grayscale, BitDepth::Four, &[0x1f]);
+    assert_eq!(describe(shallow).format, PixelFormat::Rgba8);
+}
+
+#[test]
+fn ten_bit_levels_that_eight_bits_merge_stay_distinct() {
+    // 512 and 513 of 1023, scaled to 16 bits, both round to 128 of 255.
+    let (low, high) = (512 << 6, 513 << 6);
+    assert_eq!((low + 128) / 257, (high + 128) / 257);
+    let pixels: Vec<u16> = [low, high, low, 0xffff, high, low, high, 0x8000].into();
+    let frame = decode(
+        encode(2, 1, ColorType::Rgba, BitDepth::Sixteen, &be(&pixels)),
+        DecodeTarget::Full,
+    )
+    .unwrap();
+    assert_eq!(frame.pixels, le(&pixels));
+}
+
+#[test]
+fn regions_of_a_sixteen_bit_image_crop_its_full_decode() {
+    let samples: Vec<u16> = (0..64 * 48 * 4_u16)
+        .map(|i| i.wrapping_mul(2_741))
+        .collect();
+    let png = encode(64, 48, ColorType::Rgba, BitDepth::Sixteen, &be(&samples));
+    let region = Region {
+        x: 5,
+        y: 9,
+        width: 30,
+        height: 20,
+    };
+    let full = decode(png.clone(), DecodeTarget::Full).unwrap();
+    let frame = decode(png, DecodeTarget::Region(region)).unwrap();
+    assert_eq!(frame.shape.format, PixelFormat::Rgba16);
+    let expected: Vec<u8> = (region.y..region.y + region.height)
+        .flat_map(|y| {
+            let start = ((y * 64 + region.x) * 8) as usize;
+            full.pixels[start..start + region.width as usize * 8].to_vec()
+        })
+        .collect();
+    assert_eq!(frame.pixels, expected);
 }
 
 #[test]
@@ -298,7 +417,7 @@ fn read_budget_and_sink_rejections_propagate() {
 
 #[test]
 fn working_set_covers_the_deinterlace_buffer() {
-    assert_eq!(working_set(10, 10, true), 800);
+    assert_eq!(working_set(10, 10, true), 800 + 160 + WRITE_BATCH as u64);
     assert_eq!(working_set(10, 10, false), 160 + WRITE_BATCH as u64);
 }
 
@@ -385,6 +504,34 @@ fn the_reader_skips_large_profiles_while_preserving_pixel_metadata() {
         2 << 20
     );
     assert!(description.color.icc_oversized);
+}
+
+#[test]
+fn a_profile_at_the_cap_survives_the_widest_line() {
+    use std::borrow::Cow;
+
+    for (depth, bytes_per_pixel) in [(BitDepth::Eight, 4), (BitDepth::Sixteen, 8)] {
+        let mut bytes = Vec::new();
+        let mut info = png::Info::with_size(16_384, 1);
+        info.color_type = ColorType::Rgba;
+        info.bit_depth = depth;
+        info.icc_profile = Some(Cow::Owned(vec![42; MAX_ICC_PROFILE_BYTES]));
+        let mut writer = png::Encoder::with_info(&mut bytes, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        writer
+            .write_image_data(&vec![0; 16_384 * bytes_per_pixel])
+            .unwrap();
+        writer.finish().unwrap();
+        let description = describe(bytes);
+        assert_eq!(
+            description.icc_profile.map(|profile| profile.len()),
+            Some(MAX_ICC_PROFILE_BYTES),
+            "{depth:?}"
+        );
+        assert!(!description.color.icc_oversized);
+    }
 }
 
 #[test]
