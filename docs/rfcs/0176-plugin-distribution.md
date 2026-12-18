@@ -428,7 +428,8 @@ detached minisign signature:
 A release sets every index key's floor to the serial of the newest
 published index when it is cut, and never above a published serial: a
 floor ahead of the live index refuses every fetch until the index catches
-up. A retired key is dropped from the release: while bundled, it could
+up. The first official index carries serial 1, so a release cut before any
+index is published sets the floor to 1, and `lt-app` refuses a floor of 0. A retired key is dropped from the release: while bundled, it could
 still sign a new index with any serial above the floor.
 
 The index is fetched only when the user asks, or on an interval of 1 to 90
@@ -436,6 +437,15 @@ days the user opts into; the default is manual. A fetch requests the index
 and its signature and sends nothing else: no account, identifier, cookie or
 usage data. An index already on disk, such as one the user downloaded, is
 verified exactly as a fetched one.
+
+The application names one index: its URL, the index keys that alone may
+sign it, each with its floor, and any keys that sign only plugins. Every
+key it bundles, index keys included, also signs plugins, so a plugin such a
+key signs is `signed` and may use the `org.leafturn` IDs. Where the
+official index is hosted and who keeps its key are not decided yet (#368):
+until they are, `lt-app` names no index and bundles no key, so no index can
+be fetched or trusted. Naming them later adds one URL and at least one
+index key to `lt-app`; a URL without an index key is refused by a test.
 
 ### Fetching over HTTPS
 
@@ -550,12 +560,35 @@ manages plugins without the reader:
 - `enable ID --review CODE` enables the plugin, or accepts its update, only
   if the code matches the plugin as it is now, so a plugin that changed after
   `show` is refused;
-- `disable ID` turns it off and keeps its approval, and `forget ID` drops it.
+- `disable ID` turns it off and keeps its approval, and `forget ID` drops it;
+- `fetch` fetches and verifies the index, records its serial and the time,
+  and prints each entry's ID, version, kind, whether it is installable here,
+  not installable here (a kind this host does not run) or for another
+  Leafturn API, and its summary;
+- `install ID` fetches the index and installs the package it lists for
+  `ID`, then prints its status: a new plugin is off until it is reviewed
+  and enabled, and an update waits for review while the approved version
+  keeps running, as any other update does;
+- `interval DAYS` lets the reader fetch the index once the last fetch is
+  `DAYS` old, 1 to 90, and `interval manual` turns that off; `interval`
+  alone prints the setting.
 
-The changing commands take the profile lock, so they never write
-`plugins.toml` while a reader runs, and take effect from the reader's next
-start. The plugin manager window, "Open with" pins, other media classes and
-changes without a restart are #333.
+The changing commands, including `fetch`, take the profile lock, so they
+never write `plugins.toml` while a reader runs, and take effect from the
+reader's next start.
+
+A reader that holds its profile and is not a measurement run checks the
+interval once its plugins start. When a fetch is due, it runs on a thread of
+its own, so the reader never waits for it. The thread downloads the index
+and its signature first, and only then reads `plugins.toml`, verifies the
+index and saves its serial and the time. A save therefore cannot undo a
+change made while the download ran. That holds while nothing else in the
+reader writes `plugins.toml` after its plugins start; the plugin manager
+window (#333) must fetch through the reader's own manager. A failed fetch is
+one line on standard error and saves nothing, so the next start tries
+again. The reader does not show what a background fetch finds yet;
+`fetch` lists it. The plugin manager window, "Open with" pins, other media
+classes and changes without a restart are #333.
 
 ## Not in this RFC
 
@@ -564,8 +597,7 @@ changes without a restart are #333.
   (#333).
 - Native workers on macOS and Windows (#175), and a confined Wasm worker
   where no systemd user manager runs, such as the Flatpak.
-- The official index's URL and key, and fetching and installing from it in
-  `lt-app` (#368).
+- The official index's URL and key, and who holds the key (#368).
 - An index that stops changing: a source may keep serving the newest index
   it holds that is no older than the floor (#369).
 - Delivering setting values to providers (#335).
