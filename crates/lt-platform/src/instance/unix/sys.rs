@@ -4,8 +4,8 @@
 //! timeout; and the effective user ID.
 //!
 //! The constants are the kernel's `asm-generic` values, with each
-//! architecture that differs named beside them (`uapi/asm/fcntl.h` and
-//! `asm/socket.h`). Tests check them against the running kernel.
+//! architecture that differs named beside them (`uapi/asm/fcntl.h`,
+//! `uapi/asm/errno.h` and `asm/socket.h`). Tests check them against the running kernel.
 
 use std::{
     ffi::c_int,
@@ -59,6 +59,26 @@ pub(in super::super) const O_NOFOLLOW: c_int = 0o100_000;
     target_arch = "m68k"
 )))]
 pub(in super::super) const O_NOFOLLOW: c_int = 0o400_000;
+
+/// `ELOOP`, what an open with `O_NOFOLLOW` returns for a symlink.
+#[cfg(any(
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6"
+))]
+pub(in super::super) const ELOOP: c_int = 90;
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+pub(in super::super) const ELOOP: c_int = 62;
+#[cfg(not(any(
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6",
+    target_arch = "sparc",
+    target_arch = "sparc64"
+)))]
+pub(in super::super) const ELOOP: c_int = 40;
 
 /// `O_NONBLOCK`.
 #[cfg(any(
@@ -276,7 +296,11 @@ mod tests {
             .read(true)
             .custom_flags(O_NOFOLLOW)
             .open(&link);
-        assert!(nofollow.is_err(), "the symlink was followed");
+        assert_eq!(
+            nofollow.map(drop).map_err(|error| error.raw_os_error()),
+            Err(Some(ELOOP)),
+            "the symlink was followed, or refused with another error"
+        );
         // Opening a FIFO without a writer returns at once only with
         // `O_NONBLOCK`; wait on another thread, so a wrong flag fails the
         // test instead of hanging it.
