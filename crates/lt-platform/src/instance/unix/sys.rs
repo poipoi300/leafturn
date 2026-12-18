@@ -1,7 +1,7 @@
 //! The Linux system calls the standard library does not expose: a stream
 //! socket made before it is bound, so its file is created `0600` instead of
 //! being chmodded once it exists; a connect bounded by the socket's send
-//! timeout; and the effective user ID.
+//! timeout.
 //!
 //! The constants are the kernel's `asm-generic` values, with each
 //! architecture that differs named beside them (`uapi/asm/fcntl.h`,
@@ -107,21 +107,13 @@ struct SockaddrUn {
     sun_path: [u8; SUN_PATH],
 }
 
-// `mode_t`, `socklen_t` and `uid_t` are `unsigned int` on every Linux
-// architecture.
+// `mode_t` and `socklen_t` are `unsigned int` on every Linux architecture.
 unsafe extern "C" {
-    safe fn geteuid() -> u32;
     fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
     fn fchmod(fd: c_int, mode: u32) -> c_int;
     fn bind(fd: c_int, address: *const SockaddrUn, length: u32) -> c_int;
     fn listen(fd: c_int, backlog: c_int) -> c_int;
     fn connect(fd: c_int, address: *const SockaddrUn, length: u32) -> c_int;
-}
-
-/// The effective user ID: the owner of every file this process makes, and
-/// the only user whose lock and socket it trusts.
-pub(super) fn euid() -> u32 {
-    geteuid()
 }
 
 /// The system's error when a call returned -1.
@@ -227,14 +219,6 @@ mod tests {
             .prefix("lt-")
             .tempdir_in("/tmp")
             .unwrap()
-    }
-
-    #[test]
-    fn the_effective_user_owns_what_this_process_makes() {
-        let directory = short();
-        let made = directory.path().join("made");
-        fs::write(&made, "").unwrap();
-        assert_eq!(fs::metadata(&made).unwrap().uid(), euid());
     }
 
     #[test]

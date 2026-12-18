@@ -40,8 +40,11 @@ use std::{
 
 use crate::activation::{ActivationQueue, OpenRequest, OpenSource};
 
+mod lock_file;
 #[cfg(target_os = "linux")]
 mod unix;
+
+use lock_file::{OpenError, User, lock_private, try_lock_private};
 
 #[cfg(target_os = "linux")]
 use unix::{Runtime, open_lock};
@@ -299,6 +302,18 @@ pub enum ProfileLockError {
         /// The link.
         path: PathBuf,
     },
+    /// Another user owns the lock file, so they could hold it whenever they
+    /// liked.
+    #[error(
+        "Could not take the profile lock: {} belongs to another user, who could hold it and \
+         block every launch. If an elevated Leafturn launch left it, close all Leafturn \
+         instances using this profile. Remove the file, or ask an administrator to, and retry",
+        path.display()
+    )]
+    Foreign {
+        /// The lock file.
+        path: PathBuf,
+    },
     /// Another session holds the profile.
     #[error(
         "Could not acquire the profile lock. Close other Leafturn sessions using this profile \
@@ -323,7 +338,7 @@ impl ProfileLock {
     /// Takes the profile whose instance directory is `directory`, without
     /// waiting for another session to let it go.
     pub fn take(directory: &Path) -> Result<Self, ProfileLockError> {
-        Self::try_take(directory)?.ok_or_else(|| ProfileLockError::Busy {
+        Self::try_take(directory, User::current())?.ok_or_else(|| ProfileLockError::Busy {
             path: Self::path(directory),
         })
     }
@@ -334,25 +349,21 @@ impl ProfileLock {
         directory.join(PROFILE_LOCK_NAME)
     }
 
-    /// [`ProfileLock::take`], with `None` when another session holds the
-    /// profile.
-    fn try_take(directory: &Path) -> Result<Option<Self>, ProfileLockError> {
+    /// [`ProfileLock::take`] as `user`, with `None` when another session
+    /// holds the profile.
+    fn try_take(directory: &Path, user: User) -> Result<Option<Self>, ProfileLockError> {
         fs::create_dir_all(directory).map_err(|source| ProfileLockError::Open {
             path: directory.to_path_buf(),
             source,
         })?;
         let path = Self::path(directory);
-        let file = match open_private(&path) {
-            Ok(file) => file,
-            Err(source) if is_refused_link(&path, &source) => {
-                return Err(ProfileLockError::Link { path });
+        match try_lock_private(&path, user) {
+            Ok(file) => Ok(file.map(|file| Self { _file: file })),
+            Err(OpenError::Io(source) | OpenError::Lock(source)) => {
+                Err(ProfileLockError::Open { path, source })
             }
-            Err(source) => return Err(ProfileLockError::Open { path, source }),
-        };
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(source)) => Err(ProfileLockError::Open { path, source }),
+            Err(OpenError::Link(_)) => Err(ProfileLockError::Link { path }),
+            Err(OpenError::Foreign) => Err(ProfileLockError::Foreign { path }),
         }
     }
 }
@@ -424,7 +435,10 @@ impl Address {
     /// deciding meanwhile. Returns the guard, for the caller to hold while it
     /// lets the profile go.
     fn withdraw(&self) -> Option<Result<File, InstanceError>> {
-        let guard = self.path.parent().map(guard);
+        let guard = self
+            .path
+            .parent()
+            .map(|directory| guard(directory, User::current()));
         let Some(publication) = self
             .published
             .lock()
@@ -731,52 +745,27 @@ fn read_chunk_by(
     }
 }
 
-/// Opens the file at `path` in the instance directory, or creates it so only
-/// this user may open it: a user who can open a lock file can hold it. The
-/// profile directory can be shared, so on Linux a symlink planted there
-/// must not choose the file, and the open refuses one.
-fn open_private(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-        #[cfg(target_os = "linux")]
-        options.custom_flags(unix::O_NOFOLLOW);
-    }
-    options.open(path)
-}
-
-/// Whether [`open_private`] failed with `error` because `path` is a symlink.
-#[cfg(target_os = "linux")]
-fn is_refused_link(path: &Path, error: &io::Error) -> bool {
-    error.raw_os_error() == Some(unix::ELOOP)
-        && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-}
-
-/// Only Linux refuses a symlink, so elsewhere a failed open had another
-/// cause.
-#[cfg(not(target_os = "linux"))]
-fn is_refused_link(_path: &Path, _error: &io::Error) -> bool {
-    false
-}
-
 /// Held while a launch reads, probes and publishes the lock, so two launches
 /// never decide at once which of them is the running program. The system
 /// releases it if the holder dies.
-fn guard(directory: &Path) -> Result<File, InstanceError> {
+fn guard(directory: &Path, user: User) -> Result<File, InstanceError> {
     let path = directory.join(GUARD_NAME);
-    let file = open_private(&path).map_err(|source| {
-        if source.kind() == io::ErrorKind::PermissionDenied {
+    lock_private(&path, user).map_err(|error| match error {
+        OpenError::Io(source) if source.kind() == io::ErrorKind::PermissionDenied => {
             InstanceError::GuardAccess { path, source }
-        } else {
+        }
+        OpenError::Io(source) | OpenError::Link(source) => {
             io_error("cannot open the instance guard")(source)
         }
-    })?;
-    file.lock()
-        .map_err(io_error("cannot take the instance guard"))?;
-    Ok(file)
+        OpenError::Lock(source) => io_error("cannot take the instance guard")(source),
+        OpenError::Foreign => InstanceError::GuardAccess {
+            path,
+            source: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "it belongs to another user, who could hold it",
+            ),
+        },
+    })
 }
 
 /// Becomes the running program for the profile whose instance directory is
@@ -824,9 +813,10 @@ fn busy(directory: &Path) -> InstanceError {
 /// Takes the guard, then tries the profile: `None` beside the guard means
 /// another session holds it.
 fn decide(directory: &Path) -> Result<(File, Option<ProfileLock>), InstanceError> {
+    let user = User::current();
     fs::create_dir_all(directory).map_err(io_error("cannot create the instance directory"))?;
-    let guard = guard(directory)?;
-    Ok((guard, ProfileLock::try_take(directory)?))
+    let guard = guard(directory, user)?;
+    Ok((guard, ProfileLock::try_take(directory, user)?))
 }
 
 /// Delivers `handoff` to the program that holds the profile, for a launch
@@ -1520,6 +1510,105 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    /// An earlier build, or a loose umask, left both files open to others,
+    /// who could hold either and block every launch.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_makes_a_guard_and_profile_lock_that_others_can_open_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let files = [GUARD_NAME, PROFILE_LOCK_NAME].map(|name| directory.path().join(name));
+        for file in &files {
+            fs::write(file, "").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let running = primary(directory.path());
+        for file in &files {
+            let mode = fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o600, "{}: {mode:o}", file.display());
+        }
+        drop(running);
+    }
+
+    /// A user who owns the guard or the profile lock can hold it whenever
+    /// they like, so a launch refuses both and says how to recover.
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_and_profile_lock_another_user_owns_are_refused_with_how_to_recover() {
+        let directory = tempfile::tempdir().unwrap();
+        let names = |message: &str, path: &Path| {
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert!(message.contains("another user"), "{message}");
+            assert!(message.contains("administrator"), "{message}");
+        };
+        let refused = guard(directory.path(), User::someone_else()).unwrap_err();
+        assert!(
+            matches!(refused, InstanceError::GuardAccess { .. }),
+            "{refused:?}"
+        );
+        names(&refused.to_string(), &directory.path().join(GUARD_NAME));
+        let refused = ProfileLock::try_take(directory.path(), User::someone_else()).unwrap_err();
+        assert!(
+            matches!(refused, ProfileLockError::Foreign { .. }),
+            "{refused:?}"
+        );
+        names(&refused.to_string(), &ProfileLock::path(directory.path()));
+        assert!(refused.to_string().contains("Remove the file"), "{refused}");
+    }
+
+    /// A hard link planted at either path, to a file others can open, gives
+    /// up its name, and the file it shares keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_never_changes_a_file_a_guard_or_profile_lock_is_linked_to() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        fs::write(&elsewhere, "kept").unwrap();
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o644)).unwrap();
+        let files = [GUARD_NAME, PROFILE_LOCK_NAME].map(|name| directory.path().join(name));
+        for file in &files {
+            fs::hard_link(&elsewhere, file).unwrap();
+        }
+        let running = primary(directory.path());
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        for file in &files {
+            assert_eq!(mode(file), 0o600, "{}", file.display());
+        }
+        assert_eq!(mode(&elsewhere), 0o644);
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
+        drop(running);
+    }
+
+    /// A command takes the profile without a launch's guard. A lock another
+    /// session holds is left alone, as that session may be an earlier build
+    /// that would not see a new file in its place, and is made private once
+    /// it is let go.
+    #[cfg(unix)]
+    #[test]
+    fn taking_the_profile_makes_its_lock_private_once_no_session_holds_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join(PROFILE_LOCK_NAME);
+        let mode = || fs::metadata(&lock).unwrap().permissions().mode() & 0o7777;
+        fs::write(&lock, "").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o666)).unwrap();
+        let held = ProfileLock::take(directory.path()).unwrap();
+        assert_eq!(mode(), 0o600);
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(matches!(
+            ProfileLock::take(directory.path()),
+            Err(ProfileLockError::Busy { .. })
+        ));
+        assert_eq!(mode(), 0o640);
+        drop(held);
+        drop(ProfileLock::take(directory.path()).unwrap());
+        assert_eq!(mode(), 0o600);
     }
 
     #[test]

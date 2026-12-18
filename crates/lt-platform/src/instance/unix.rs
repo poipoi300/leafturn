@@ -49,7 +49,7 @@ use std::{
 
 pub(super) use sys::{ELOOP, O_NOFOLLOW};
 
-use super::{TIMEOUT, is_gone, remove_if_present};
+use super::{TIMEOUT, is_gone, lock_file::euid, remove_if_present};
 
 /// The bytes in `sockaddr_un.sun_path`, which must also hold the closing NUL.
 const SUN_PATH: usize = 108;
@@ -170,7 +170,7 @@ fn flatpak_app_target(base: &Path, link: &Path) -> Option<(PathBuf, PathBuf)> {
 fn flatpak_app_symlink(base: &Path, app: &Path) -> Option<(PathBuf, PathBuf)> {
     owned_directory(base, OTHERS).ok()?;
     let metadata = fs::symlink_metadata(app).ok()?;
-    if !metadata.file_type().is_symlink() || metadata.uid() != sys::euid() {
+    if !metadata.file_type().is_symlink() || metadata.uid() != euid() {
         return None;
     }
     let target = fs::read_link(app).ok()?;
@@ -231,7 +231,7 @@ fn owned_directory(directory: &Path, forbidden: u32) -> io::Result<()> {
     if !metadata.file_type().is_dir() {
         return Err(refused(directory, "is not a directory"));
     }
-    if metadata.uid() != sys::euid() {
+    if metadata.uid() != euid() {
         return Err(refused(directory, "belongs to another user"));
     }
     if metadata.mode() & forbidden != 0 {
@@ -425,7 +425,7 @@ pub(super) fn open_lock(path: &Path) -> io::Result<File> {
         .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.file_type().is_file() || metadata.uid() != sys::euid() {
+    if !metadata.file_type().is_file() || metadata.uid() != euid() {
         return Err(refused(path, "is not this user's lock"));
     }
     Ok(file)
@@ -472,7 +472,7 @@ pub(super) fn connect(path: &Path) -> io::Result<UnixStream> {
     };
     owned_directory(path.parent().unwrap_or(Path::new("/")), forbidden).map_err(gone_if_missing)?;
     let metadata = fs::symlink_metadata(path).map_err(gone_if_missing)?;
-    if !is_users_socket(&metadata, sys::euid()) {
+    if !is_users_socket(&metadata, euid()) {
         return Err(refused(path, "is not this user's instance socket"));
     }
     connect_within(path, TIMEOUT).map_err(gone_if_missing)
@@ -1048,7 +1048,7 @@ mod tests {
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
         drop(running);
         // A directory another user owns, when this one is not root.
-        if sys::euid() != 0 {
+        if euid() != 0 {
             let error = owned_directory(Path::new("/"), OTHERS_WRITE).unwrap_err();
             assert!(error.to_string().contains("another user"), "{error}");
         }
@@ -1170,9 +1170,9 @@ mod tests {
         let running = primary(profile.path(), &runtime);
         let socket = socket_of(&running);
         let metadata = fs::symlink_metadata(&socket).unwrap();
-        assert!(is_users_socket(&metadata, sys::euid()));
+        assert!(is_users_socket(&metadata, euid()));
         // A socket that another user owns is never sent the token.
-        assert!(!is_users_socket(&metadata, sys::euid().wrapping_add(1)));
+        assert!(!is_users_socket(&metadata, euid().wrapping_add(1)));
         let lock = running.lock.address.path.clone();
         let contents = running.lock.address.contents.clone();
         // It stays published, and holds the profile, but no longer listens.
@@ -1296,7 +1296,7 @@ mod tests {
         }
         drop(live);
         // A file another user owns, when this one is not root.
-        if sys::euid() != 0 {
+        if euid() != 0 {
             let error = open_lock(Path::new("/etc/passwd")).unwrap_err();
             assert!(
                 error.to_string().contains("not this user's lock"),
