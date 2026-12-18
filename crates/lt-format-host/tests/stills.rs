@@ -445,7 +445,7 @@ const PNG_DECODED: (&str, &str) = (
 );
 /// The same for lt-image and the baseline's other pages.
 const IMAGE_DECODED: (&str, &str) = (
-    "r1",
+    "r2",
     "5cc3cb14d88ec97da8e3b5c00676c7d5d4fb7855542d72b81202c73d8b61b3cc",
 );
 

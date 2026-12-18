@@ -140,16 +140,21 @@ pub(super) fn profile(
     }
 }
 
+/// A decoder of a whole image of up to 16 Mi pixels of four 16-bit samples.
+fn whole_image_decoder(source: &dyn ByteSource) -> Result<Decoder<Input<'_>>, ProviderError> {
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = usize::try_from(super::MAX_DECODE_BYTES * 2).expect("fits usize");
+    limits.intermediate_buffer_size = limits.decoding_buffer_size;
+    Decoder::new(Input::new(source)?)
+        .map(|decoder| decoder.with_limits(limits))
+        .map_err(error)
+}
+
 pub(super) fn decode_cmyk(
     source: &dyn ByteSource,
     expected: (u32, u32),
 ) -> Result<Vec<u8>, ProviderError> {
-    let mut limits = Limits::default();
-    limits.decoding_buffer_size = usize::try_from(super::MAX_DECODE_BYTES * 2).expect("fits usize");
-    limits.intermediate_buffer_size = limits.decoding_buffer_size;
-    let mut decoder = Decoder::new(Input::new(source)?)
-        .map(|decoder| decoder.with_limits(limits))
-        .map_err(error)?;
+    let mut decoder = whole_image_decoder(source)?;
     check_dimensions(decoder.dimensions().map_err(error)?, expected)?;
     let count = usize::try_from(rgba_bytes(expected)?).expect("bounded CMYK output");
     match decoder.read_image().map_err(error)? {
@@ -163,7 +168,117 @@ pub(super) fn decode_cmyk(
     }
 }
 
-fn error(cause: TiffError) -> ProviderError {
+/// Whether every sample is an unsigned integer, the default.
+fn unsigned_samples(decoder: &mut Decoder<Input<'_>>) -> Result<bool, ProviderError> {
+    let formats = decoder
+        .find_tag_unsigned_vec::<u16>(Tag::SampleFormat)
+        .map_err(error)?;
+    Ok(!formats.is_some_and(|values| values.iter().any(|&value| value != 1)))
+}
+
+/// The compression, if tiff decodes it a strip or tile at a time into the
+/// output. JPEG sizes its output from its own header, past any budget for
+/// the page.
+fn streaming_compression(
+    decoder: &mut Decoder<Input<'_>>,
+) -> Result<Option<CompressionMethod>, ProviderError> {
+    let tag = decoder
+        .find_tag_unsigned::<u16>(Tag::Compression)
+        .map_err(error)?
+        .unwrap_or(1);
+    let compression = CompressionMethod::from_u16_exhaustive(tag);
+    Ok(matches!(
+        compression,
+        CompressionMethod::None
+            | CompressionMethod::LZW
+            | CompressionMethod::Deflate
+            | CompressionMethod::OldDeflate
+            | CompressionMethod::PackBits
+    )
+    .then_some(compression))
+}
+
+/// Channels of a TIFF of unsigned 16-bit gray, RGB or RGBA samples in a
+/// streaming codec, which decodes to `Rgba16`. Others keep the 8-bit paths.
+pub(super) fn deep_channels(
+    decoder: &mut Decoder<Input<'_>>,
+) -> Result<Option<usize>, ProviderError> {
+    let channels = match decoder.colortype() {
+        Ok(ColorType::Gray(16)) => 1,
+        Ok(ColorType::RGB(16)) => 3,
+        Ok(ColorType::RGBA(16)) => 4,
+        _ => return Ok(None),
+    };
+    let deep = unsigned_samples(decoder)? && streaming_compression(decoder)?.is_some();
+    Ok(deep.then_some(channels))
+}
+
+/// Decodes a TIFF that [`deep_channels`] took to `Rgba16` with `channels`,
+/// expanding its native samples into the sink a strip at a time.
+pub(super) fn decode_deep(
+    source: &dyn ByteSource,
+    channels: usize,
+    shape: FrameShape,
+    sink: &mut dyn FrameSink,
+) -> Result<(), ProviderError> {
+    let mut decoder = whole_image_decoder(source)?;
+    check_dimensions(
+        decoder.dimensions().map_err(error)?,
+        (shape.width, shape.height),
+    )?;
+    let changed = || ProviderError::Corrupt("TIFF layout changed after open".into());
+    if deep_channels(&mut decoder)? != Some(channels) {
+        return Err(changed());
+    }
+    let pixels = shape.width as usize * shape.height as usize;
+    let mut result = DecodingResult::U16(Vec::new());
+    let layout = decoder.read_image_to_buffer(&mut result).map_err(error)?;
+    let DecodingResult::U16(samples) = result else {
+        return Err(changed());
+    };
+    // tiff reads only the first plane of a planar image it cannot hold whole.
+    if samples.len() != pixels * channels {
+        return Err(changed());
+    }
+    // Planar samples lie a plane apart; chunky ones a pixel's channels apart.
+    let (pixel_step, channel_step) = if layout.planes > 1 {
+        (1, pixels)
+    } else {
+        (channels, 1)
+    };
+    let sample =
+        |pixel: usize, channel: usize| samples[pixel * pixel_step + channel * channel_step];
+    let rgba = |pixel| match channels {
+        1 => {
+            let gray = sample(pixel, 0);
+            [gray, gray, gray, u16::MAX]
+        }
+        3 => [
+            sample(pixel, 0),
+            sample(pixel, 1),
+            sample(pixel, 2),
+            u16::MAX,
+        ],
+        _ => [0, 1, 2, 3].map(|channel| sample(pixel, channel)),
+    };
+    sink.reserve(shape)?;
+    let width = shape.width as usize;
+    let rows = (super::STRIP_BYTES / (width * 8)).max(1);
+    let mut strip = Vec::with_capacity(rows * width * 8);
+    for first in (0..shape.height as usize).step_by(rows) {
+        strip.clear();
+        let end = (first + rows).min(shape.height as usize);
+        strip.extend(
+            (first * width..end * width)
+                .flat_map(rgba)
+                .flat_map(u16::to_le_bytes),
+        );
+        sink.write_rows(u32::try_from(first).expect("TIFF rows fit u32"), &strip)?;
+    }
+    sink.commit()
+}
+
+pub(super) fn error(cause: TiffError) -> ProviderError {
     match cause {
         TiffError::IoError(error) => io_error(error),
         TiffError::LimitsExceeded => ProviderError::LimitExceeded(Limit::Memory),
@@ -226,25 +341,15 @@ impl Layout {
             ColorType::RGB(8) => 3,
             _ => return Ok(None),
         };
-        let samples = decoder
-            .find_tag_unsigned_vec::<u16>(Tag::SampleFormat)
-            .map_err(error)?;
         if usize::from(tag(decoder, Tag::SamplesPerPixel, 1)?) != channels
             || tag(decoder, Tag::PlanarConfiguration, 1)? != 1
-            || samples.is_some_and(|values| values.iter().any(|&value| value != 1))
+            || !unsigned_samples(decoder)?
         {
             return Ok(None);
         }
-        let compression =
-            CompressionMethod::from_u16_exhaustive(tag(decoder, Tag::Compression, 1)?);
-        match compression {
-            CompressionMethod::None
-            | CompressionMethod::LZW
-            | CompressionMethod::Deflate
-            | CompressionMethod::OldDeflate
-            | CompressionMethod::PackBits => {}
-            _ => return Ok(None),
-        }
+        let Some(compression) = streaming_compression(decoder)? else {
+            return Ok(None);
+        };
         if size.0 == 0 || size.1 == 0 {
             return Err(ProviderError::Corrupt("empty TIFF".into()));
         }
@@ -829,19 +934,6 @@ mod tests {
         }
     }
 
-    /// A source whose bytes a test replaces after the provider opened it.
-    struct Replaced(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl ByteSource for Replaced {
-        fn len(&self) -> Option<u64> {
-            crate::tests::Bytes(self.0.lock().unwrap().clone()).len()
-        }
-
-        fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<usize, ReadError> {
-            crate::tests::Bytes(self.0.lock().unwrap().clone()).read_at(offset, data)
-        }
-    }
-
     #[test]
     fn a_tiff_whose_layout_changed_after_open_is_refused() {
         let bytes = |packbits| {
@@ -852,7 +944,9 @@ mod tests {
         };
         let shared = std::sync::Arc::new(std::sync::Mutex::new(bytes(false)));
         let mut session = ImageProvider::reader()
-            .open(Box::new(Replaced(std::sync::Arc::clone(&shared))))
+            .open(Box::new(crate::tests::Replaced(std::sync::Arc::clone(
+                &shared,
+            ))))
             .unwrap();
         let description = session.describe().unwrap();
         // Raw tiles, budgeted as a strip of rows, become compressed ones,
@@ -914,14 +1008,16 @@ mod tests {
         assert!(pages.len() << 12 < 48 << 20, "{} pages", pages.len());
     }
 
-    /// An uncompressed little-endian tiled TIFF whose sample `channel` at
-    /// (x, y) is [`sample`], widened to 16 bits by repeating the byte.
+    /// A tiled TIFF whose sample `channel` at (x, y) is [`sample`], or
+    /// [`level`] when 16 bits deep, stored raw or as literal PackBits runs.
     fn tiled(width: u32, height: u32, tile: u32, config: Config) -> Vec<u8> {
         let Config {
             photometric,
             samples,
             bits,
             planar,
+            big_endian,
+            packbits,
         } = config;
         let depth = u32::from(bits / 8);
         let (planes, interleaved) = if planar {
@@ -931,13 +1027,18 @@ mod tests {
         };
         let cols = width.div_ceil(tile);
         let grid = cols * height.div_ceil(tile);
-        let tile_bytes = tile * tile * interleaved * depth;
+        let raw_bytes = tile * tile * interleaved * depth;
+        let tile_bytes = if packbits {
+            raw_bytes + raw_bytes.div_ceil(128)
+        } else {
+            raw_bytes
+        };
         let count = usize::try_from(grid * planes).unwrap();
         let mut fields: Vec<(u16, u16, Vec<u32>)> = vec![
             (256, 4, vec![width]),
             (257, 4, vec![height]),
             (258, 3, vec![u32::from(bits); usize::from(samples)]),
-            (259, 3, vec![1]),
+            (259, 3, vec![if packbits { 32_773 } else { 1 }]),
             (262, 3, vec![u32::from(photometric)]),
             (277, 3, vec![u32::from(samples)]),
             (284, 3, vec![if planar { 2 } else { 1 }]),
@@ -949,6 +1050,20 @@ mod tests {
         if photometric != 5 && samples % 2 == 0 {
             fields.push((338, 3, vec![2]));
         }
+        let short = |value: u16| {
+            if big_endian {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            }
+        };
+        let long = |value: u32| {
+            if big_endian {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            }
+        };
         let width_of = |kind: u16| if kind == 3 { 2 } else { 4 };
         let outside = |(_, kind, values): &(u16, u16, Vec<u32>)| {
             let len = values.len() * width_of(*kind);
@@ -958,23 +1073,28 @@ mod tests {
         let data = directory + fields.iter().map(outside).sum::<usize>();
         let data = u32::try_from(data).unwrap();
         fields[9].2 = (0..grid * planes).map(|i| data + i * tile_bytes).collect();
-        let mut head = b"II\x2a\0\x08\0\0\0".to_vec();
+        let mut head = if big_endian {
+            b"MM\0\x2a".to_vec()
+        } else {
+            b"II\x2a\0".to_vec()
+        };
+        head.extend(long(8));
         let mut values = Vec::new();
-        head.extend(u16::try_from(fields.len()).unwrap().to_le_bytes());
+        head.extend(short(u16::try_from(fields.len()).unwrap()));
         for (tag, kind, field) in &fields {
             let mut bytes: Vec<u8> = field
                 .iter()
                 .flat_map(|&value| match kind {
-                    3 => u16::try_from(value).unwrap().to_le_bytes().to_vec(),
-                    _ => value.to_le_bytes().to_vec(),
+                    3 => short(u16::try_from(value).unwrap()).to_vec(),
+                    _ => long(value).to_vec(),
                 })
                 .collect();
-            head.extend(tag.to_le_bytes());
-            head.extend(kind.to_le_bytes());
-            head.extend(u32::try_from(field.len()).unwrap().to_le_bytes());
+            head.extend(short(*tag));
+            head.extend(short(*kind));
+            head.extend(long(u32::try_from(field.len()).unwrap()));
             if bytes.len() > 4 {
                 let at = u32::try_from(directory + values.len()).unwrap();
-                head.extend(at.to_le_bytes());
+                head.extend(long(at));
                 values.append(&mut bytes);
             } else {
                 bytes.resize(4, 0);
@@ -987,18 +1107,28 @@ mod tests {
         for plane in 0..planes {
             for ty in 0..height.div_ceil(tile) {
                 for tx in 0..cols {
+                    let mut raw = Vec::new();
                     for y in ty * tile..(ty + 1) * tile {
                         for x in tx * tile..(tx + 1) * tile {
                             for channel in 0..interleaved {
                                 let channel = u16::try_from(plane + channel).unwrap();
-                                let value = if x < width && y < height {
-                                    sample(x, y, channel)
+                                let inside = x < width && y < height;
+                                if depth == 1 {
+                                    raw.push(if inside { sample(x, y, channel) } else { 0 });
                                 } else {
-                                    0
-                                };
-                                head.extend(&[value, value][..depth as usize]);
+                                    let value = if inside { level(x, y, channel) } else { 0 };
+                                    raw.extend(short(value));
+                                }
                             }
                         }
+                    }
+                    if packbits {
+                        for run in raw.chunks(128) {
+                            head.push(u8::try_from(run.len() - 1).unwrap());
+                            head.extend(run);
+                        }
+                    } else {
+                        head.extend(raw);
                     }
                 }
             }
@@ -1006,17 +1136,26 @@ mod tests {
         head
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, Default)]
     struct Config {
         photometric: u16,
         samples: u16,
         bits: u16,
         planar: bool,
+        big_endian: bool,
+        packbits: bool,
     }
 
     fn sample(x: u32, y: u32, channel: u16) -> u8 {
         let [r, g, b] = pixel_at(x, y);
         [r, g, b, u8::try_from((x + 2 * y) % 256).unwrap()][usize::from(channel)]
+    }
+
+    /// The 16-bit sample of `channel` at (x, y): [`sample`] above a low
+    /// byte of its own, so 8 bits cannot carry it.
+    fn level(x: u32, y: u32, channel: u16) -> u16 {
+        let low = u16::try_from((3 * x + 5 * y + u32::from(channel)) % 256).unwrap();
+        u16::from(sample(x, y, channel)) << 8 | low
     }
 
     #[test]
@@ -1027,6 +1166,7 @@ mod tests {
             samples,
             bits,
             planar,
+            ..Config::default()
         };
         // The sampled path, with partial tiles along the right and bottom.
         for (config, expected) in [
@@ -1081,13 +1221,10 @@ mod tests {
                 assert_eq!(*pixel, expected(x, y), "{config:?} ({x}, {y})");
             }
         }
-        // Alpha, 16-bit and planar layouts keep the full-image adapter,
-        // which must agree with the image crate's own decode.
-        for config in [
-            config(2, 4, 8, false),
-            config(2, 3, 16, false),
-            config(1, 1, 16, false),
-        ] {
+        // An alpha layout keeps the full-image adapter, which must agree
+        // with the image crate's own decode.
+        {
+            let config = config(2, 4, 8, false);
             let bytes = tiled(width, height, tile, config);
             let expected = image::load_from_memory(&bytes).unwrap().to_rgba8();
             let mut session = ImageProvider::reader()
@@ -1126,6 +1263,82 @@ mod tests {
         }
     }
 
+    /// The `Rgba16` pixel, little-endian, that a 16-bit `config` holds at
+    /// (x, y): gray spread to three channels, opaque without alpha.
+    fn deep_pixel(config: Config, x: u32, y: u32) -> [u8; 8] {
+        let level = |channel| level(x, y, channel);
+        let samples = match config.samples {
+            1 => {
+                let gray = if config.photometric == 0 {
+                    u16::MAX - level(0)
+                } else {
+                    level(0)
+                };
+                [gray, gray, gray, u16::MAX]
+            }
+            3 => [level(0), level(1), level(2), u16::MAX],
+            _ => [level(0), level(1), level(2), level(3)],
+        };
+        let mut pixel = [0; 8];
+        for (bytes, sample) in pixel.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+            *bytes = sample.to_le_bytes();
+        }
+        pixel
+    }
+
+    #[test]
+    fn sixteen_bit_tiled_tiffs_decode_to_rgba16_with_every_level() {
+        let deep = |photometric, samples| Config {
+            photometric,
+            samples,
+            bits: 16,
+            ..Config::default()
+        };
+        for (config, size) in [
+            (deep(2, 3), (300, 200)),
+            (deep(1, 1), (300, 200)),
+            (deep(0, 1), (300, 200)),
+            (
+                Config {
+                    big_endian: true,
+                    ..deep(2, 3)
+                },
+                (300, 200),
+            ),
+            (
+                Config {
+                    packbits: true,
+                    ..deep(2, 3)
+                },
+                (300, 200),
+            ),
+            (deep(2, 4), (300, 200)),
+            // Planar tiles need whole tile rows.
+            (
+                Config {
+                    planar: true,
+                    big_endian: true,
+                    ..deep(2, 3)
+                },
+                (300, 192),
+            ),
+        ] {
+            let bytes = tiled(size.0, size.1, 64, config);
+            let mut session = ImageProvider::reader()
+                .open(Box::new(crate::tests::Bytes(bytes)))
+                .unwrap();
+            let description = session.describe().unwrap();
+            assert_eq!(description.format, PixelFormat::Rgba16, "{config:?}");
+            assert_eq!(description.color.bit_depth, 16, "{config:?}");
+            let full = decode(&mut *session, DecodeTarget::Full);
+            assert_eq!(full.shape.format, PixelFormat::Rgba16);
+            let all = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y)));
+            for (pixel, (x, y)) in full.pixels.as_chunks::<8>().0.iter().zip(all) {
+                assert_eq!(*pixel, deep_pixel(config, x, y), "{config:?} ({x}, {y})");
+            }
+        }
+    }
+
     #[test]
     fn planar_tiles_with_a_partial_bottom_row_are_refused_not_panicked_on() {
         let planar = |height| {
@@ -1138,6 +1351,7 @@ mod tests {
                     samples: 3,
                     bits: 8,
                     planar: true,
+                    ..Config::default()
                 },
             )
         };

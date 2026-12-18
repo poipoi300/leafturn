@@ -507,3 +507,97 @@ fn a_12_megapixel_16_bit_png_opens_as_rgba16_and_keeps_10_bit_levels() {
     );
     assert_eq!(pixel(4031, 3023), [512 << 6, 512 << 6, 512 << 6, 0xffff]);
 }
+
+fn image_stills() -> Registry {
+    let mut stills = Registry::default();
+    stills
+        .register(Registration {
+            provider: Box::new(lt_image::ImageProvider::reader()),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+    stills
+}
+
+/// A 1200x900 16-bit RGB strip TIFF of [`png_level`].
+fn deep_strip_tiff() -> tempfile::NamedTempFile {
+    let file = tempfile::Builder::new().suffix(".tiff").tempfile().unwrap();
+    let raster = image::ImageBuffer::<image::Rgb<u16>, _>::from_fn(1200, 900, |x, y| {
+        image::Rgb([png_level(x, y); 3])
+    });
+    raster
+        .write_to(
+            &mut std::io::BufWriter::new(file.as_file()),
+            image::ImageFormat::Tiff,
+        )
+        .unwrap();
+    file
+}
+
+/// The `Rgba16` samples of pixel (x, y) of `frame`.
+fn rgba16_at(frame: &lt_format_api::Frame, x: u32, y: u32) -> [u16; 4] {
+    let at = (y as usize * frame.shape.width as usize + x as usize) * 8;
+    std::array::from_fn(|channel| {
+        let byte = at + channel * 2;
+        u16::from_le_bytes([frame.pixels[byte], frame.pixels[byte + 1]])
+    })
+}
+
+#[test]
+fn a_16_bit_strip_tiff_opens_as_rgba16_and_keeps_10_bit_levels() {
+    let file = deep_strip_tiff();
+    let book = Book::open(file.path(), &mut Registry::default(), image_stills()).unwrap();
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let mut stills = image_stills();
+    let mut decode = |quality, budget| {
+        page.decode(
+            &mut stills,
+            quality,
+            budget,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+    };
+    let preview = decode(
+        DecodeQuality::Preview,
+        DecodeBudget {
+            frame: PREVIEW_FRAME_BYTES,
+            ..DecodeBudget::default()
+        },
+    );
+    assert_eq!(preview.frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(
+        (preview.frame.shape.width, preview.frame.shape.height),
+        (1024, 768)
+    );
+    let detail = decode(DecodeQuality::Detail, DecodeBudget::default());
+    assert_eq!(detail.frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(detail.native_frame_bytes, 1200 * 900 * 8);
+    let patch: Vec<u16> = [64, 128, 192, 256]
+        .map(|x| rgba16_at(&detail.frame, x, 96)[0])
+        .into();
+    assert_eq!(patch, [512 << 6, 513 << 6, 514 << 6, 515 << 6]);
+    assert!(
+        patch
+            .iter()
+            .all(|&sample| lt_format_api::rgba8_sample(sample) == 128)
+    );
+    assert_eq!(
+        rgba16_at(&detail.frame, 1199, 899),
+        [512 << 6, 512 << 6, 512 << 6, 0xffff]
+    );
+
+    // Its detail narrows to Rgba8 within the 8-bit frame, as #378 has it.
+    let narrowed = decode(
+        DecodeQuality::Detail,
+        DecodeBudget {
+            frame: 1200 * 900 * 4,
+            narrow: true,
+            ..DecodeBudget::default()
+        },
+    );
+    assert_eq!(narrowed.frame.shape.format, PixelFormat::Rgba8);
+    let at = (96 * 1200 + 64) * 4;
+    assert_eq!(narrowed.frame.pixels[at..at + 4], [128, 128, 128, 255]);
+}
