@@ -34,8 +34,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -662,27 +660,54 @@ type SpawnRequest = (Command, mpsc::SyncSender<std::io::Result<Child>>);
 /// with that thread. The spawner thread never exits: its sender is a static.
 #[cfg(target_os = "linux")]
 fn spawn_child(command: Command) -> std::io::Result<Child> {
-    static SPAWNER: OnceLock<mpsc::Sender<SpawnRequest>> = OnceLock::new();
-    let spawner = SPAWNER.get_or_init(|| {
-        let (sender, requests) = mpsc::channel::<SpawnRequest>();
-        std::thread::Builder::new()
-            .name("lt-worker-spawner".into())
-            .spawn(move || {
-                for (mut command, reply) in requests {
-                    // The requester blocks on this reply, so it is listening.
-                    let _ = reply.send(command.spawn());
-                }
-            })
-            .expect("the spawner thread starts");
-        sender
-    });
-    let (reply, spawned) = mpsc::sync_channel(1);
-    spawner
-        .send((command, reply))
-        .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?;
-    spawned
-        .recv()
-        .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?
+    static SPAWNER: Spawner = Spawner::new();
+    SPAWNER.spawn(
+        command,
+        std::thread::Builder::new().name("lt-worker-spawner".into()),
+    )
+}
+
+/// The request queue of a thread that forks workers.
+#[cfg(target_os = "linux")]
+struct Spawner(Mutex<Option<mpsc::Sender<SpawnRequest>>>);
+
+#[cfg(target_os = "linux")]
+impl Spawner {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// Spawns `command` on this spawner's thread, starting the thread from
+    /// `thread` on first use.
+    ///
+    /// A thread that fails to start is an error like a failed fork, and the
+    /// next spawn tries again.
+    fn spawn(&self, command: Command, thread: std::thread::Builder) -> std::io::Result<Child> {
+        let spawner = {
+            // Held until the thread is stored: a second thread would replace
+            // the first, which then exits and kills every worker it forked.
+            let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(sender) = &*slot {
+                sender.clone()
+            } else {
+                let (sender, requests) = mpsc::channel::<SpawnRequest>();
+                thread.spawn(move || {
+                    for (mut command, reply) in requests {
+                        // The requester blocks on this reply, so it is listening.
+                        let _ = reply.send(command.spawn());
+                    }
+                })?;
+                slot.insert(sender).clone()
+            }
+        };
+        let (reply, spawned) = mpsc::sync_channel(1);
+        spawner
+            .send((command, reply))
+            .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?;
+        spawned
+            .recv()
+            .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?
+    }
 }
 
 /// How long `stop` waits for the stderr reader to see end of file.
