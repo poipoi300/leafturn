@@ -2,6 +2,8 @@
 //! plugin index `signed`.
 //!
 //! A key is trusted when the application bundles it or the user pins it.
+//! Only a key the application bundles as an index key, with the oldest
+//! index serial its release accepts, may sign the plugin index.
 //! Only prehashed signatures (minisign 0.8 and later) verify; legacy ones
 //! are refused rather than checked over the raw bytes.
 
@@ -10,6 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use minisign_verify::{Error as MinisignError, PublicKey, Signature};
 
 use super::discovery::MAX_SIGNATURE_BYTES;
+use super::index::MAX_SERIAL;
 use super::manifest::PluginKind;
 
 /// How far Leafturn trusts a provider, stored with its approval.
@@ -99,6 +102,16 @@ pub struct TrustedKey {
     /// Where it comes from.
     pub origin: KeyOrigin,
     key: PublicKey,
+    index_floor: Option<u64>,
+}
+
+impl TrustedKey {
+    /// For a key bundled to sign the plugin index, the oldest index serial
+    /// its release accepts; `None` for a key that may not sign the index.
+    #[must_use]
+    pub const fn index_floor(&self) -> Option<u64> {
+        self.index_floor
+    }
 }
 
 /// A key the trust store refuses.
@@ -116,6 +129,9 @@ pub enum TrustError {
     /// Bundled keys cannot be removed, and unknown ones are not there.
     #[error("key {0} is not a pinned key")]
     NotPinned(String),
+    /// An index floor beyond any serial an index may carry.
+    #[error("index floor {0} is above the largest index serial")]
+    Floor(u64),
 }
 
 /// The outcome of checking a signature against the trust store.
@@ -185,6 +201,38 @@ impl TrustStore {
     ///
     /// [`TrustError`] for a malformed or duplicate key or a missing name.
     pub fn add(&mut self, name: &str, key: &str, origin: KeyOrigin) -> Result<(), TrustError> {
+        self.insert(name, key, origin, None)
+    }
+
+    /// Bundles `key` as one that may sign the plugin index. `min_serial` is
+    /// the serial of the newest index published when the release was cut:
+    /// an index older than the highest floor in the store is refused, even
+    /// on a profile's first fetch, so an old signed index cannot be replayed
+    /// to it.
+    ///
+    /// # Errors
+    ///
+    /// [`TrustError::Floor`] for a floor above 2^53 - 1, and the errors of
+    /// [`Self::add`].
+    pub fn add_index_key(
+        &mut self,
+        name: &str,
+        key: &str,
+        min_serial: u64,
+    ) -> Result<(), TrustError> {
+        if min_serial > MAX_SERIAL {
+            return Err(TrustError::Floor(min_serial));
+        }
+        self.insert(name, key, KeyOrigin::Bundled, Some(min_serial))
+    }
+
+    fn insert(
+        &mut self,
+        name: &str,
+        key: &str,
+        origin: KeyOrigin,
+        index_floor: Option<u64>,
+    ) -> Result<(), TrustError> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
             return Err(TrustError::Name);
@@ -202,8 +250,16 @@ impl TrustStore {
             encoded,
             origin,
             key,
+            index_floor,
         });
         Ok(())
+    }
+
+    /// The oldest index serial accepted: the highest floor among the index
+    /// keys, whichever of them signed. `None` when no key may sign the index.
+    #[must_use]
+    pub fn index_floor(&self) -> Option<u64> {
+        self.keys.iter().filter_map(TrustedKey::index_floor).max()
     }
 
     /// Stops trusting a pinned key.
@@ -449,5 +505,41 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         store.add("pinned", &pinned, KeyOrigin::Pinned).unwrap();
         assert_eq!(store.remove(&pinned).unwrap().name, "pinned");
         assert!(TrustStore::bundled([("bad", "x")]).is_err());
+    }
+
+    #[test]
+    fn index_keys_carry_the_floor_their_release_accepts() {
+        let mut store = TrustStore::default();
+        assert_eq!(store.index_floor(), None);
+        let plugins = TestKey::new(3).public();
+        store.add("Plugins", &plugins, KeyOrigin::Bundled).unwrap();
+        assert_eq!(store.index_floor(), None, "a plugin key has no floor");
+        assert_eq!(store.keys()[0].index_floor(), None);
+        let (old, new) = (TestKey::new(4).public(), TestKey::new(5).public());
+        store.add_index_key("Current", &new, 12).unwrap();
+        store.add_index_key("Retiring", &old, 3).unwrap();
+        assert_eq!(store.index_floor(), Some(12), "the highest floor holds");
+        let key = &store.keys()[2];
+        assert_eq!(
+            (key.origin, key.index_floor()),
+            (KeyOrigin::Bundled, Some(3))
+        );
+        assert_eq!(store.remove(&old), Err(TrustError::NotPinned(old.clone())));
+        assert_eq!(
+            store.add_index_key("Again", &plugins, 1),
+            Err(TrustError::Duplicate(plugins))
+        );
+        let largest = (1 << 53) - 1;
+        let edge = TestKey::new(6).public();
+        assert_eq!(
+            store.add_index_key("Beyond", &edge, largest + 1),
+            Err(TrustError::Floor(largest + 1))
+        );
+        assert_eq!(
+            TrustError::Floor(largest + 1).to_string(),
+            "index floor 9007199254740992 is above the largest index serial"
+        );
+        store.add_index_key("Edge", &edge, largest).unwrap();
+        assert_eq!(store.index_floor(), Some(largest));
     }
 }

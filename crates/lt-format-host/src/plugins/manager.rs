@@ -383,7 +383,9 @@ pub struct ManagerConfig {
     pub store: Store,
     /// `plugins.toml`; without one, choices last for the session.
     pub state_path: Option<PathBuf>,
-    /// The keys the application ships, which alone may sign the index.
+    /// The keys the application ships. Those added with
+    /// [`TrustStore::add_index_key`] alone may sign the index, and their
+    /// highest floor is the oldest index any profile accepts.
     pub bundled_keys: TrustStore,
     /// The built-in providers, which the manager lists and whose IDs no
     /// plugin may take over.
@@ -1203,7 +1205,7 @@ impl PluginManager {
     }
 
     /// Fetches the index from `source` and keeps it once its signature, by a
-    /// bundled key, and its serial check out.
+    /// bundled index key, and its serial check out.
     ///
     /// # Errors
     ///

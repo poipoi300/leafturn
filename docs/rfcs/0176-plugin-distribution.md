@@ -382,10 +382,19 @@ detached minisign signature:
 ```
 
 - The signature is checked first, offline, against the keys the application
-  bundles; a key the user pinned for plugins cannot sign the index. Only
-  then is the JSON parsed, at most 4 MiB of it.
-- `serial` only grows, up to 2^53 - 1. An index older than the last one
-  accepted is refused, so an old signed index cannot be replayed.
+  bundles as index keys; a key bundled only to sign plugins, or one the user
+  pinned, cannot sign the index. Only then is the JSON parsed, at most 4 MiB
+  of it.
+- `serial` only grows, up to 2^53 - 1, and keeps growing across a change of
+  key. An index older than the last one accepted is refused, so an old
+  signed index cannot be replayed.
+- Each bundled index key carries a floor: the serial of the newest index
+  published when its release was cut. An index older than the highest
+  floor among the bundled index keys is refused, whichever of them signed
+  it, so a profile that has never accepted an index, or one an older
+  release fetched with, cannot be handed an index older than its release.
+  The floor is not saved; the next index accepted saves a serial at least
+  as high.
 - Entries follow the manifest's rules; `url` must be `https`, name a host
   and carry no user name, password or fragment, and `size` is at most
   512 MiB. An entry for another API is listed and not installable.
@@ -400,6 +409,12 @@ detached minisign signature:
   the manifest's name, description and extensions, the license and the
   manifest's own signature are whatever the download holds, and the review
   shows them as such.
+
+A release sets every index key's floor to the serial of the newest
+published index when it is cut, and never above a published serial: a
+floor ahead of the live index refuses every fetch until the index catches
+up. A retired key is dropped from the release: while bundled, it could
+still sign a new index with any serial above the floor.
 
 The index is fetched only when the user asks, or on an interval of 1 to 90
 days the user opts into; the default is manual. A fetch requests the index
@@ -536,8 +551,8 @@ changes without a restart are #333.
   where no systemd user manager runs, such as the Flatpak.
 - The official index's URL and key, and fetching and installing from it in
   `lt-app` (#368).
-- Refusing a replayed index on the first fetch, and an index that stops
-  changing (#369).
+- An index that stops changing: a source may keep serving the newest index
+  it holds that is no older than the floor (#369).
 - Delivering setting values to providers (#335).
 - The per-page cost of probing every enabled plugin, and thumbnail keys
   without the provider set (#336).

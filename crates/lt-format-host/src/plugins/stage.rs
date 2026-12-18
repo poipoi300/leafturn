@@ -123,7 +123,7 @@ pub(crate) mod tests {
     use crate::plugins::index::verify_index;
     use crate::plugins::manifest::tests::wasm_manifest;
     use crate::plugins::testing::TestKey;
-    use crate::plugins::trust::{KeyOrigin, TrustStore};
+    use crate::plugins::trust::TrustStore;
 
     /// A ZIP of `members` at `path`, deflated where asked.
     pub(crate) fn zip(path: &Path, members: &[(&str, &[u8], Storage)]) {
@@ -155,9 +155,7 @@ pub(crate) mod tests {
         let key = TestKey::new(7);
         let json = index_json(1, &[entry_json(id, PayloadHash::of(payload))]);
         let mut trust = TrustStore::default();
-        trust
-            .add("Index", &key.public(), KeyOrigin::Bundled)
-            .unwrap();
+        trust.add_index_key("Index", &key.public(), 0).unwrap();
         verify_index(json.as_bytes(), &key.sign(json.as_bytes()), &trust, None)
             .unwrap()
             .entries

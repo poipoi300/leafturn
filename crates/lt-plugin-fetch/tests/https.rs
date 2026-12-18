@@ -11,9 +11,8 @@ use std::time::SystemTime;
 
 use lt_format_host::plugins::testing::{TestKey, index_json, wasm_manifest};
 use lt_format_host::plugins::{
-    Activation, IndexError, IndexSource as _, KeyOrigin, MAX_INDEX_BYTES, ManagerConfig,
-    ManagerError, PackageSource as _, PayloadHash, PluginKind, PluginManager, Roots, Store,
-    TrustStore,
+    Activation, IndexError, IndexSource as _, MAX_INDEX_BYTES, ManagerConfig, ManagerError,
+    PackageSource as _, PayloadHash, PluginKind, PluginManager, Roots, Store, TrustStore,
 };
 use lt_plugin_fetch::{HttpsSource, MAX_REDIRECTS};
 use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
@@ -262,7 +261,7 @@ fn publish(server: &Server, serial: u64, entries: &[String]) -> String {
 fn manager(dir: &Path) -> PluginManager {
     let mut bundled = TrustStore::default();
     bundled
-        .add("Leafturn index", &index_key().public(), KeyOrigin::Bundled)
+        .add_index_key("Leafturn index", &index_key().public(), 0)
         .unwrap();
     let config = ManagerConfig {
         state_path: Some(dir.join("plugins.toml")),
