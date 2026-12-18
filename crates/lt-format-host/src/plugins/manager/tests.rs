@@ -1327,7 +1327,7 @@ fn the_index_is_verified_with_bundled_keys_and_never_rolls_back() {
     let index_key = TestKey::new(13);
     setup
         .bundled
-        .add("Leafturn index", &index_key.public(), KeyOrigin::Bundled)
+        .add_index_key("Leafturn index", &index_key.public(), 0)
         .unwrap();
     let staged = setup.dir.path().join("download/a");
     wasm_plugin(&staged, "org.example.a", b"payload");
@@ -1441,6 +1441,60 @@ fn the_index_is_verified_with_bundled_keys_and_never_rolls_back() {
         Some(8),
         "but its serial is remembered"
     );
+}
+
+#[test]
+fn a_profile_never_accepts_an_index_older_than_its_release_shipped_with() {
+    let mut setup = Setup::new();
+    let index_key = TestKey::new(13);
+    let source = |serial: u64| {
+        let json = index_json(serial, &[]);
+        let source = FileSource {
+            index: setup.dir.path().join(format!("index-{serial}.json")),
+            signature: setup.dir.path().join(format!("index-{serial}.minisig")),
+        };
+        fs::write(&source.index, &json).unwrap();
+        fs::write(&source.signature, index_key.sign(json.as_bytes())).unwrap();
+        source
+    };
+    let (three, four, five) = (source(3), source(4), source(5));
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let release = |floor| {
+        let mut keys = TrustStore::default();
+        keys.add_index_key("Leafturn index", &index_key.public(), floor)
+            .unwrap();
+        keys
+    };
+    setup.bundled = release(5);
+    let mut fresh = setup.open();
+    assert_eq!(
+        fresh.refresh_index(&four, now),
+        Err(ManagerError::Index(IndexError::Stale {
+            serial: 4,
+            minimum: 5
+        })),
+        "a first fetch"
+    );
+    assert_eq!((fresh.index(), fresh.state.last_serial), (None, None));
+    assert!(!setup.state_path().exists(), "nothing is saved");
+
+    // A profile an older release fetched with keeps its lower serial on
+    // disk until the next index the floor allows.
+    setup.bundled = release(0);
+    setup.open().refresh_index(&three, now).unwrap();
+    setup.bundled = release(5);
+    let mut upgraded = setup.open();
+    assert_eq!(upgraded.state.last_serial, Some(3));
+    assert_eq!(
+        upgraded.refresh_index(&four, now),
+        Err(ManagerError::Index(IndexError::Stale {
+            serial: 4,
+            minimum: 5
+        }))
+    );
+    assert_eq!(upgraded.state.last_serial, Some(3));
+    assert_eq!(upgraded.refresh_index(&five, now).unwrap().serial, 5);
+    assert_eq!(setup.open().state.last_serial, Some(5));
 }
 
 #[test]
@@ -1565,7 +1619,7 @@ fn failed_saves_roll_back_approvals_pins_and_settings() {
     let mut setup2 = Setup::new();
     setup2
         .bundled
-        .add("Index", &index_key.public(), KeyOrigin::Bundled)
+        .add_index_key("Index", &index_key.public(), 0)
         .unwrap();
     let json = index_json(1, &[]);
     let source = FileSource {
@@ -1726,7 +1780,7 @@ fn indexed(setup: &mut Setup, entries: &[String]) -> PluginManager {
     if setup.bundled.keys().is_empty() {
         setup
             .bundled
-            .add("Leafturn index", &key.public(), KeyOrigin::Bundled)
+            .add_index_key("Leafturn index", &key.public(), 0)
             .unwrap();
     }
     let json = index_json(1, entries);
