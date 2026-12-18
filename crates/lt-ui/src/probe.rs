@@ -880,7 +880,7 @@ impl Probe {
             let view_log = log.clone();
             let config = config.clone();
             let shared = shared.clone();
-            let handle = cx.open_window(options, move |window, cx| {
+            let handle = crate::window::open(options, cx, move |window, cx| {
                 let scale = f64::from(window.scale_factor());
                 let viewport = Rect::from_size(f64::from(width) * scale, f64::from(height) * scale);
                 cx.new(|cx| ProbeView::new(index, &config, viewport, view_log, shared, cx))

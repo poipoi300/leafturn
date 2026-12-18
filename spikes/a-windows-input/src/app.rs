@@ -323,6 +323,10 @@ impl Probe {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the spike's windows carry its own app id, not Leafturn's"
+    )]
     fn open_reader(
         &mut self,
         window_id: &WindowId,
@@ -387,6 +391,10 @@ impl Probe {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the spike's windows carry its own app id, not Leafturn's"
+    )]
     fn open_float(
         &mut self,
         window_id: &WindowId,

@@ -1687,7 +1687,7 @@ mod tests {
         let mut app = gpui_kit::TestAppContext::single();
         let window = app.update(|cx| {
             gpui_kit::init(cx);
-            cx.open_window(
+            lt_ui::window::open(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         point(px(0.0), px(0.0)),
@@ -1695,6 +1695,7 @@ mod tests {
                     ))),
                     ..Default::default()
                 },
+                cx,
                 |window, cx| {
                     cx.new(|cx| {
                         ReaderView::with_scheduled_loader(

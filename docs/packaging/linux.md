@@ -11,8 +11,9 @@ licence notices, the Flatpak permissions and the formats the desktop entry adver
 | AppImage | Not offered for the MVP | A third format would need its own signing and update path. |
 
 The app ID `io.github.poipoi300.Leafturn` is `lt_platform::APP_ID`. The desktop entry, the AppStream
-`<id>`, the Flatpak `id`, the reader’s Wayland `app_id` and the reader’s X11 `WM_CLASS` all use it, so
-shells match reader windows to the launcher.
+`<id>`, the Flatpak `id`, and every window’s Wayland `app_id` and X11 `WM_CLASS` use it, so shells
+match Leafturn’s windows to the launcher. Windows open through `lt_ui::window`, which sets it; the
+workspace `clippy.toml` refuses GPUI’s own openers elsewhere.
 
 ## What the checks hold
 

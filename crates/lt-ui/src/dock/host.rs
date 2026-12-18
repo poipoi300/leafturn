@@ -43,9 +43,6 @@ use super::{
     windows::{DockWindow, FloatWindow, SAVE_DELAY, Snapshot, window_state},
 };
 
-/// The application id the host's windows carry.
-pub const APP_ID: &str = lt_platform::APP_ID;
-
 /// Told whether the window is in auto-hide mode (`Window.IsAutoHideIn*`),
 /// whenever the layout changes; a host hands it to the page view.
 pub type AutoHideHook = Rc<dyn Fn(bool, &mut App)>;
@@ -650,7 +647,6 @@ impl DockHost {
                 })),
                 ..TitlebarOptions::default()
             }),
-            app_id: Some(APP_ID.to_owned()),
             ..WindowOptions::default()
         };
         let (host, id) = (cx.weak_entity(), layout.id.clone());
@@ -659,7 +655,7 @@ impl DockHost {
         let snapshot = self.snapshot(&layout.id);
         let opened = match (&layout.content, snapshot) {
             (WindowContent::Reader(_), Some(snapshot)) => {
-                gpui_kit::open_window(options, cx, |window, cx| {
+                crate::window::open_in_root(options, cx, |window, cx| {
                     let (area, _) = DockSkin::dock_area(label, Some(1), window, cx);
                     area.update(cx, |area, cx| install(area, built, window, cx));
                     // Closing a reader window saves the layout first; the
@@ -688,7 +684,7 @@ impl DockHost {
                     (handle, area, Root::Reader(root))
                 })
             }
-            (_, _) => gpui_kit::open_window(options, cx, |window, cx| {
+            (_, _) => crate::window::open_in_root(options, cx, |window, cx| {
                 let (area, _) = DockSkin::dock_area(label, Some(1), window, cx);
                 area.update(cx, |area, cx| install(area, built, window, cx));
                 // Closing a floating window docks its panel back.

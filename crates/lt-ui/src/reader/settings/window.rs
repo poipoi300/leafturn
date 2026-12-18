@@ -208,11 +208,10 @@ impl SettingsWindow {
                 title: Some(settings_title().into()),
                 ..TitlebarOptions::default()
             }),
-            app_id: Some(lt_platform::APP_ID.to_owned()),
             ..WindowOptions::default()
         };
         let reader = reader.clone();
-        let handle = cx.open_window(options, |window, cx| {
+        let handle = crate::window::open(options, cx, |window, cx| {
             cx.new(|cx| Self::new(model, &reader, window, cx))
         })?;
         cx.set_global(Open(handle));

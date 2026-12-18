@@ -890,10 +890,9 @@ fn open_bare_reader(
             }),
             ..Default::default()
         }),
-        app_id: Some(lt_platform::APP_ID.to_owned()),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    lt_ui::window::open(options, cx, |window, cx| {
         cx.new(|cx| launch.reader_for(opening, window, cx))
     })
 }

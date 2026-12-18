@@ -13,3 +13,4 @@ pub mod probe;
 pub mod reader;
 #[cfg(target_os = "linux")]
 pub mod video;
+pub mod window;
