@@ -712,7 +712,8 @@ fn run(
     // Requests that arrive while the program runs: a second launch's
     // hand-off, and the open events a macOS shell sends.
     let (outgoing, incoming) = async_channel::unbounded::<OpenRequest>();
-    // The published address stays until the program ends.
+    // The program holds the profile until it ends. Its address stays
+    // published while it listens.
     let _instance = primary.map(|Primary { server, lock }| {
         if let Err(error) = session::listen(server, outgoing.clone()) {
             eprintln!("Could not listen for a second launch — {error}");
