@@ -119,6 +119,9 @@ pub struct WorkerSpec {
     pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
+/// The output arena a worker gets unless its spec says otherwise.
+pub(crate) const ARENA_BYTES: u64 = 256 << 20;
+
 impl WorkerSpec {
     /// PLAN §6.3 defaults: restarts after 100 ms, 400 ms and 1.6 s, a 256 MiB
     /// arena, and confinement on. Linux and Windows start with a 1 GiB
@@ -130,7 +133,7 @@ impl WorkerSpec {
             program,
             args: Vec::new(),
             deadlines: CallDeadlines::default(),
-            arena_bytes: 256 << 20,
+            arena_bytes: ARENA_BYTES,
             #[cfg(target_os = "linux")]
             transient_output_bytes: None,
             memory_bytes: (!cfg!(target_os = "macos")).then_some(1 << 30),
@@ -874,7 +877,8 @@ impl Supervisor {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if let WorkerLaunch::Wasm(launch) = launch
-            && let Err(error) = launch.memory.verify(process.process.child.id())
+            && let Err(error) =
+                crate::wasm::worker::verify_scope(launch.memory.worker, process.process.child.id())
         {
             process.stop();
             return Err(error.into());

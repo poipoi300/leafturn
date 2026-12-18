@@ -70,6 +70,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 lt-codec-worker = { path = "../../workers/lt-codec-worker", version = "0.1.0" }
 
 [dev-dependencies]
+# The SDK starter plugin and its fixtures, for the confined Wasm worker's
+# end-to-end test.
+conformance = { path = "../../providers/conformance", version = "0.1.0" }
 # Sign test manifests and indexes the way minisign does (prehashed Ed25519).
 blake2 = "0.11.0"
 ed25519-compact = { version = "2.6.1", default-features = false }

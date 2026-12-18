@@ -151,7 +151,7 @@ fn enabling_takes_the_exact_review_and_survives_a_restart() {
     let banner: Vec<_> = manager
         .banner()
         .iter()
-        .map(|(status, trust)| (status.id.as_str(), *trust))
+        .map(|(status, trust, _)| (status.id.as_str(), *trust))
         .collect();
     assert_eq!(
         banner,
@@ -585,7 +585,7 @@ fn signatures_from_trusted_keys_make_a_plugin_signed() {
     let banner: Vec<_> = manager
         .banner()
         .iter()
-        .map(|(status, trust)| (status.id.as_str(), *trust))
+        .map(|(status, trust, _)| (status.id.as_str(), *trust))
         .collect();
     assert_eq!(banner, [("org.example.signed", TrustLevel::UserWasm)]);
     assert!(setup.open().trust().keys().is_empty());

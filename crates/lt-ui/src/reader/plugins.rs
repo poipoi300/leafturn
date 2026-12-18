@@ -22,7 +22,7 @@ use gpui_kit::{
     div, px, transparent_black,
 };
 use lt_format_host::plugins::{
-    Activation, ManagerError, PluginKind, PluginManager, PluginStatus, Review, SettingKind,
+    Activation, Loader, ManagerError, PluginKind, PluginManager, PluginStatus, Review, SettingKind,
     SettingSpec, SettingValue,
 };
 use lt_theme::{BackgroundMode, ColorToken, ReaderTheme};
@@ -49,9 +49,11 @@ const NATIVE_NOTE: &str = "Leafturn starts the approved copy of a native plugin 
 system restrictions and your memory limit before it runs. Enable native plugins only \
 from publishers you trust.";
 
-/// The plugin manager the windows share.
+/// The plugin manager the windows share, and the loader that starts its
+/// plugins, which decides where they run.
 pub struct PluginsModel {
     manager: PluginManager,
+    loader: Loader,
 }
 
 /// The plugins, their approvals, settings or "Open with" choices changed.
@@ -62,10 +64,11 @@ pub struct PluginsChanged;
 impl EventEmitter<PluginsChanged> for PluginsModel {}
 
 impl PluginsModel {
-    /// Shares `manager` with the views built on this model.
+    /// Shares `manager` with the views built on this model, whose banner
+    /// says where `loader` runs each plugin.
     #[must_use]
-    pub const fn new(manager: PluginManager) -> Self {
-        Self { manager }
+    pub const fn new(manager: PluginManager, loader: Loader) -> Self {
+        Self { manager, loader }
     }
 
     /// The manager, for reading.
@@ -101,15 +104,18 @@ impl PluginsModel {
 }
 
 /// What the persistent banner says while unsigned plugins run: each one's
-/// name, ID and trust level. `None` while none runs.
+/// name, ID and trust level, and whether `loader` runs it inside Leafturn.
+/// `None` while none runs.
 #[must_use]
-pub fn banner(manager: &PluginManager) -> Option<String> {
-    lt_format_host::plugins::banner(
-        manager
-            .banner()
-            .into_iter()
-            .map(|(status, trust)| (status.name.as_str(), status.id.as_str(), trust)),
-    )
+pub fn banner(manager: &PluginManager, loader: &Loader) -> Option<String> {
+    lt_format_host::plugins::banner(manager.banner().into_iter().map(|(status, trust, kind)| {
+        (
+            status.name.as_str(),
+            status.id.as_str(),
+            trust,
+            loader.isolation(kind),
+        )
+    }))
 }
 
 /// Something the page offers to do.
@@ -1192,7 +1198,8 @@ impl PluginManagerView {
 impl Render for PluginManagerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(&self.theme);
-        let banner = banner(self.model.read(cx).manager()).map(|text| {
+        let model = self.model.read(cx);
+        let banner = banner(model.manager(), &model.loader).map(|text| {
             div()
                 .id("plugin-banner")
                 .role(Role::Status)

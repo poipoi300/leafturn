@@ -65,7 +65,7 @@ read runs on the caller's thread and depends on the source returning.
 
 ## Linux Wasm worker
 
-The opt-in launcher starts the trusted `lt-wasm-worker` helper in a
+The launcher starts the trusted `lt-wasm-worker` helper in a
 transient systemd user scope with a finite cgroup v2 `memory.max` and zero
 `memory.swap.max`. The helper checks both caps and installs Landlock and
 seccomp while single-threaded. It then reads raw component bytes from the
@@ -76,11 +76,14 @@ arena size and the caller's ceiling. The supervisor requires the helper's
 confinement report and checks the kernel's seccomp, no-new-privileges and
 cgroup state before publishing the worker. A failed check fails the launch.
 
-This launcher is explicit. Packaging and linking the helper into the
-reader's plugin activation policy remain release work, including the
-policy for systems without a systemd user scope. Existing installations
-use the executor selected by their loader. `lt:stream` remains a separate
-contract for long-running media.
+The plugin loader starts every Wasm plugin through this launcher when the
+application gives it the helper (`Loader::with_wasm_worker`). The reader
+does so when it finds `lt-wasm-worker` beside itself and
+`Loader::probe_wasm_worker` succeeds: the helper, started with
+`--probe <cap>` in the same kind of scope, checks that cap, confines itself
+and exits. Otherwise Wasm plugins run in the reader's process and its
+banner says so (RFC 176). `lt:stream` remains a separate contract for
+long-running media.
 
 ## Conformance
 
@@ -92,4 +95,9 @@ can reopen. PNG, the native PDFium worker and the GIF, APNG and WebP
 tests preserve their still, paged and animated conformance paths.
 The Linux scope test runs the same helper entry point, checks confinement
 and the kernel cap, compares PNG pixels and exercises replacement after
-the worker's memory cutoff.
+the worker's memory cutoff. The plugin test enables the SDK starter as a
+user would, decodes through the worker, checks its scope's cap and swap,
+its seccomp and no-new-privileges state, kills it and decodes again. The
+probe test checks that the probe passes exactly where the user manager
+grants a capped scope. Without a user manager both report why and pass,
+unless `LT_REQUIRE_WASM_SCOPE` is set.

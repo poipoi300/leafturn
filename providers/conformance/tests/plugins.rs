@@ -10,9 +10,9 @@ use lt_format_api::{AlphaMode, Frame, FrameShape, MediaClass, PixelFormat};
 use lt_format_host::book::{Book, FolderOptions};
 use lt_format_host::conformance::frame_hash;
 use lt_format_host::plugins::{
-    Activation, Fixture, LICENSE_FILE, Loader, MANIFEST_FILE, ManagerConfig, PayloadHash,
-    PluginError, PluginManager, PluginStatus, Review, Roots, Store, TrustLevel, TrustStore,
-    conform, validate,
+    Activation, Fixture, Isolation, LICENSE_FILE, Loader, MANIFEST_FILE, ManagerConfig,
+    PayloadHash, PluginError, PluginManager, PluginStatus, Review, Roots, Store, TrustLevel,
+    TrustStore, conform, validate,
 };
 use lt_format_host::registry::Registry;
 use lt_format_host::source::MemorySource;
@@ -370,9 +370,13 @@ fn one_started_plugin_serves_every_registry_and_names_what_runs() {
     assert_eq!(started.provider.info().extensions, ["pgm", "ppm", "pnm"]);
     assert!(format!("{started:?}").contains(STARTER_ID));
     assert_eq!(running.fingerprint(), format!("{STARTER_ID}@{approved}"));
+    assert_eq!(started.isolation, Isolation::InProcess);
     assert_eq!(
         running.banner().as_deref(),
-        Some("Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm)")
+        Some(
+            "Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm, \
+             inside Leafturn)"
+        )
     );
     let ppm = fixtures::ppm(6, 4);
     for _ in 0..3 {

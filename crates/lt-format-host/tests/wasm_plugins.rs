@@ -1,0 +1,230 @@
+//! Done when (#332): an enabled unsigned Wasm plugin decodes in a separate,
+//! confined worker, capped by its own cgroup and filtered by seccomp, and
+//! killing that worker leaves the reader working.
+//!
+//! The worker needs a systemd user manager that grants a memory-capped
+//! scope. Without one the test says why and passes, unless
+//! `LT_REQUIRE_WASM_SCOPE` is set, which makes that a failure.
+
+#![cfg(all(
+    target_os = "linux",
+    feature = "wasm",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use conformance::{STARTER_DIR, STARTER_GUEST, fixtures};
+use lt_format_api::{DecodeRequest, DecodeTarget, FrameBuf, OutputContract};
+use lt_format_host::plugins::{
+    Isolation, LICENSE_FILE, Loader, MANIFEST_FILE, ManagerConfig, PluginManager, Roots, Store,
+    TrustLevel,
+};
+use lt_format_host::registry::{Executor, Registration, Registry};
+use lt_format_host::source::MemorySource;
+use lt_format_host::wasm::worker::MemoryLimits;
+
+const HELPER: &str = env!("CARGO_BIN_EXE_lt-wasm-worker");
+const STARTER_ID: &str = "org.example.netpbm";
+
+/// Whether the user manager grants the helper its capped scope here.
+fn scoped() -> bool {
+    match Loader::probe_wasm_worker(Path::new(HELPER)) {
+        Ok(()) => true,
+        Err(reason) => {
+            assert!(
+                std::env::var_os("LT_REQUIRE_WASM_SCOPE").is_none(),
+                "LT_REQUIRE_WASM_SCOPE is set, but the confined Wasm worker cannot run: {reason}"
+            );
+            eprintln!("skipped the confined Wasm worker: {reason}");
+            false
+        }
+    }
+}
+
+/// The SDK starter, dropped into `user` as a third party ships it, and the
+/// manager over it with the starter enabled as reviewed.
+fn enabled_starter(dir: &Path) -> PluginManager {
+    let package = dir.join("plugins/netpbm");
+    fs::create_dir_all(&package).unwrap();
+    let starter = Path::new(STARTER_DIR);
+    fs::copy(starter.join(MANIFEST_FILE), package.join(MANIFEST_FILE)).unwrap();
+    fs::copy(starter.join(LICENSE_FILE), package.join(LICENSE_FILE)).unwrap();
+    fs::write(package.join("netpbm.wasm"), STARTER_GUEST).unwrap();
+    let config = ManagerConfig {
+        state_path: Some(dir.join("plugins.toml")),
+        ..ManagerConfig::new(
+            Roots::new([], None, Some(dir.join("plugins")), None),
+            Store::new(dir.join("store")),
+        )
+    };
+    let mut manager = PluginManager::open(config).unwrap();
+    let review = manager.status(STARTER_ID).unwrap().review().unwrap();
+    manager.enable(&review).unwrap();
+    manager
+}
+
+/// Opens `bytes` as `name` through `registry` and decodes its first page.
+fn decode(registry: &mut Registry, name: &str, bytes: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let bytes: Arc<[u8]> = bytes.into();
+    let (candidate, mut session) = registry
+        .open(Some(name), || Box::new(MemorySource(Arc::clone(&bytes))))
+        .map_err(|error| error.to_string())?;
+    let description = session.describe().map_err(|error| error.to_string())?;
+    let request = DecodeRequest {
+        index: 0,
+        target: DecodeTarget::Full,
+    };
+    let contract = OutputContract::for_request(&description, 0, request.target, u64::MAX)
+        .map_err(|error| error.to_string())?;
+    let mut frame = FrameBuf::new(contract);
+    session
+        .decode(&request, &mut frame)
+        .map_err(|error| error.to_string())?;
+    Ok((
+        candidate.id,
+        frame.finish().map_err(|error| error.to_string())?.pixels,
+    ))
+}
+
+/// The helper processes this test started: `systemd-run --scope` becomes
+/// the helper, so each is a direct child named after the helper. A confined
+/// worker is not dumpable, so its `/proc/<pid>/exe` cannot be read.
+fn workers() -> Vec<u32> {
+    let parent = std::process::id().to_string();
+    let mut pids: Vec<u32> = fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|pid| {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // `pid (comm) state ppid …`; the name may hold spaces.
+            let Some((head, rest)) = stat.rsplit_once(") ") else {
+                return false;
+            };
+            head.ends_with("(lt-wasm-worker")
+                && rest.split_whitespace().nth(1) == Some(parent.as_str())
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// `/proc/<pid>/status`'s value for `field`.
+fn status_field(pid: u32, field: &str) -> String {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .unwrap_or_else(|| panic!("no {field} for {pid}"))
+        .trim()
+        .to_owned()
+}
+
+/// The cgroup v2 directory process `pid` runs in.
+fn cgroup(pid: u32) -> PathBuf {
+    let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let path = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .unwrap();
+    Path::new("/sys/fs/cgroup").join(path)
+}
+
+fn cgroup_value(pid: u32, file: &str) -> String {
+    fs::read_to_string(cgroup(pid).join(file))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn an_enabled_unsigned_wasm_plugin_decodes_in_a_confined_worker_that_may_die() {
+    if !scoped() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = enabled_starter(dir.path());
+    let loader = Loader::new().with_wasm_worker(HELPER.into());
+    let (running, failures) = manager.start_active(&loader, |_| true);
+    assert!(failures.is_empty(), "{failures:?}");
+    let [started] = running.plugins() else {
+        panic!("one plugin runs: {running:?}");
+    };
+    assert_eq!(
+        (started.id(), started.trust, started.isolation),
+        (STARTER_ID, TrustLevel::UserWasm, Isolation::Worker)
+    );
+    assert_eq!(
+        running.banner().as_deref(),
+        Some("Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm)"),
+        "a confined plugin's banner says nothing more"
+    );
+
+    // The reader's registry: a built-in provider beside the plugin.
+    let mut registry = Registry::default();
+    registry
+        .register(Registration {
+            provider: Box::new(lt_png::PngProvider::default()),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+    assert!(running.register_into(&mut registry).is_empty());
+    let ppm = fixtures::ppm(6, 4);
+    assert_eq!(
+        decode(&mut registry, "page.ppm", &ppm).unwrap(),
+        (STARTER_ID.to_owned(), fixtures::ppm_rgba(6, 4))
+    );
+
+    // It ran in its own process, in its own capped scope, under seccomp.
+    let [worker] = workers()[..] else {
+        panic!("one helper runs: {:?}", workers());
+    };
+    let cap = MemoryLimits::for_plugin(
+        std::num::NonZeroUsize::new(256 << 20).unwrap(),
+        STARTER_GUEST.len() as u64,
+    )
+    .worker
+    .get();
+    let max: u64 = cgroup_value(worker, "memory.max").parse().unwrap();
+    assert!(
+        max <= cap && cap - max < 64 << 10,
+        "memory.max {max} is the {cap}-byte cap in whole pages"
+    );
+    assert_eq!(cgroup_value(worker, "memory.swap.max"), "0");
+    assert_ne!(cgroup(worker), cgroup(std::process::id()));
+    assert_eq!(status_field(worker, "Seccomp:"), "2");
+    assert_eq!(status_field(worker, "NoNewPrivs:"), "1");
+
+    // Killing the worker leaves this process and the built-in working, and
+    // the plugin comes back in a new worker.
+    // SAFETY: `kill` takes no pointers; the pid is this test's own child.
+    assert_eq!(
+        unsafe { libc::kill(i32::try_from(worker).unwrap(), libc::SIGKILL) },
+        0
+    );
+    let (provider, _) = decode(&mut registry, "page.png", &fixtures::png(2, 2)).unwrap();
+    assert_eq!(provider, "org.leafturn.png");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let decoded = loop {
+        match decode(&mut registry, "page.ppm", &ppm) {
+            Ok(decoded) => break decoded,
+            Err(error) if Instant::now() < deadline => {
+                eprintln!("waiting for the replacement worker: {error}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => panic!("the plugin never came back: {error}"),
+        }
+    };
+    assert_eq!(decoded, (STARTER_ID.to_owned(), fixtures::ppm_rgba(6, 4)));
+    let [replacement] = workers()[..] else {
+        panic!("one helper runs: {:?}", workers());
+    };
+    assert_ne!(replacement, worker);
+    assert_eq!(status_field(replacement, "Seccomp:"), "2");
+}
