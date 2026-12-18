@@ -42,7 +42,9 @@ pub use index::{
     FetchPolicy, FileSource, INDEX_SCHEMA, Index, IndexEntry, IndexError, IndexSource,
     MAX_INDEX_BYTES, PackageSource, plain_https_url, verify_index,
 };
-pub use load::{Granted, Isolation, Loader, PluginError, RunningPlugins, StartedPlugin};
+pub use load::{
+    Granted, Isolation, Loader, PluginError, RunningPlugins, StartedPlugin, WorkerProbeError,
+};
 pub use manager::{
     Activation, ManagerConfig, ManagerError, OpenWithChoice, PendingReview, PluginDetail,
     PluginManager, PluginStatus, Problem, Review,

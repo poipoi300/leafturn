@@ -181,7 +181,7 @@ fn an_enabled_unsigned_wasm_plugin_decodes_in_a_confined_worker_that_may_die() {
     let dir = tempfile::tempdir().unwrap();
     let manager = enabled_starter(dir.path());
     let loader = Loader::new().with_wasm_worker(HELPER.into());
-    let (running, failures) = manager.start_active(&loader, |_| true);
+    let (running, failures) = manager.start_active(&loader, |_, _| true);
     assert!(failures.is_empty(), "{failures:?}");
     let [started] = running.plugins() else {
         panic!("one plugin runs: {running:?}");

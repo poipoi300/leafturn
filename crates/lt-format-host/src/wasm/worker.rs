@@ -11,7 +11,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::CallDeadlines;
-use crate::plugins::MAX_PAYLOAD_BYTES;
+use crate::plugins::{MAX_PAYLOAD_BYTES, WorkerProbeError};
 use crate::source::MemorySource;
 use crate::worker::{ARENA_BYTES, StartError, WorkerProvider, WorkerSpec, spool};
 
@@ -231,41 +231,61 @@ fn scope_args(worker: NonZeroU64) -> [String; 7] {
 /// The worker cap the probe's scope gets.
 const PROBE_MEMORY: NonZeroU64 = NonZeroU64::new(64 << 20).unwrap();
 
-/// How long the probe waits for the user manager and the helper.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Whether [`start`] can run `helper` here: the user manager grants it a
 /// transient scope with a finite memory cap and swap off, and the helper
-/// confines itself there with no-new-privileges, Landlock and seccomp. The
-/// answer depends on the system alone, never on a plugin.
+/// confines itself there with no-new-privileges, Landlock and seccomp,
+/// within `timeout`. The answer depends on the system alone, never on a
+/// plugin.
 ///
 /// # Errors
 ///
-/// Why the helper cannot run, in one line.
-pub fn probe(helper: &Path) -> Result<(), String> {
+/// Why the helper cannot run, in one line: [`WorkerProbeError::NoAnswer`]
+/// when nothing answered in time.
+pub fn probe(helper: &Path, timeout: Duration) -> Result<(), WorkerProbeError> {
     let mut command = Command::new(SYSTEMD_RUN);
     command
         .args(scope_args(PROBE_MEMORY))
         .arg(helper)
         .args([PROBE_FLAG, &PROBE_MEMORY.to_string()]);
-    probe_with(command, PROBE_TIMEOUT)
+    probe_with(command, timeout)
+}
+
+/// Why `program` did not start: missing or forbidden is an answer, any
+/// other failure (too many processes or descriptors, no memory) is not.
+fn not_started(program: &str, error: &io::Error) -> WorkerProbeError {
+    let reason = format!("{program} did not start: {error}");
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+            WorkerProbeError::Unavailable(reason)
+        }
+        _ => WorkerProbeError::NoAnswer(reason),
+    }
 }
 
 /// Runs `command` with stdio alone and waits up to `timeout` for it to
-/// succeed.
-fn probe_with(mut command: Command, timeout: Duration) -> Result<(), String> {
+/// succeed. A command that exits with a failure answered; one that runs out
+/// of time, is killed by a signal or exits [`SHORT_OF_RESOURCES`] did not.
+fn probe_with(mut command: Command, timeout: Duration) -> Result<(), WorkerProbeError> {
     let program = command.get_program().to_string_lossy().into_owned();
-    // SAFETY: the hook runs between fork and exec and makes one
-    // async-signal-safe syscall.
+    // SAFETY: the hook runs between fork and exec and makes two
+    // async-signal-safe syscalls.
     unsafe {
-        command.pre_exec(|| crate::worker::close_on_exec_from(libc::STDERR_FILENO + 1));
+        command.pre_exec(|| {
+            crate::worker::close_on_exec_from(libc::STDERR_FILENO + 1)?;
+            // The probing thread waits for the probe, so a reader that
+            // quits meanwhile takes it along.
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("{program} did not start: {error}"))?;
+        .map_err(|error| not_started(&program, &error))?;
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -277,10 +297,10 @@ fn probe_with(mut command: Command, timeout: Duration) -> Result<(), String> {
                 // Ending it closes its scope with it.
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(match waited {
+                return Err(WorkerProbeError::NoAnswer(match waited {
                     Err(error) => format!("{program} could not be waited for: {error}"),
                     Ok(_) => format!("{program} did not finish within {timeout:?}"),
-                });
+                }));
             }
         }
     };
@@ -291,10 +311,18 @@ fn probe_with(mut command: Command, timeout: Duration) -> Result<(), String> {
     if let Some(mut pipe) = child.stderr.take() {
         let _ = pipe.read_to_string(&mut stderr);
     }
-    Err(stderr
+    let reason = stderr
         .lines()
         .rfind(|line| !line.trim().is_empty())
-        .map_or_else(|| format!("{program} failed: {status}"), str::to_owned))
+        .map_or_else(|| format!("{program} failed: {status}"), str::to_owned);
+    // A signal, the OOM killer's included, ends it without an answer, as
+    // does a helper that ran short of resources.
+    Err(match status.code() {
+        Some(code) if code != i32::from(SHORT_OF_RESOURCES) => {
+            WorkerProbeError::Unavailable(reason)
+        }
+        _ => WorkerProbeError::NoAnswer(reason),
+    })
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -355,9 +383,38 @@ pub fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Wasm worker: {error}");
-            ExitCode::FAILURE
+            ExitCode::from(exit_code(error.as_ref()))
         }
     }
+}
+
+/// The exit code that tells a probe the helper ran short of processes,
+/// descriptors or memory (`EX_TEMPFAIL`): the system did not answer whether
+/// it can confine the worker.
+const SHORT_OF_RESOURCES: u8 = 75;
+
+/// The helper's exit code for `error`: [`SHORT_OF_RESOURCES`] when the
+/// system ran short of something, and 1 when it answered that it cannot.
+fn exit_code(error: &(dyn std::error::Error + 'static)) -> u8 {
+    if short_of_resources(error) {
+        SHORT_OF_RESOURCES
+    } else {
+        1
+    }
+}
+
+/// Whether `error`, or an error it wraps, is the system running short of
+/// processes, descriptors or memory.
+fn short_of_resources(error: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(error) = error.downcast_ref::<io::Error>() {
+        if let Some(code) = error.raw_os_error() {
+            return [libc::EAGAIN, libc::EMFILE, libc::ENFILE, libc::ENOMEM].contains(&code);
+        }
+        if let Some(inner) = error.get_ref() {
+            return short_of_resources(inner);
+        }
+    }
+    error.source().is_some_and(short_of_resources)
 }
 
 #[cfg(test)]
@@ -366,6 +423,7 @@ mod tests {
 
     use super::super::LoadError;
     use super::*;
+    use crate::plugins::WorkerProbeError::{NoAnswer, Unavailable};
 
     const PAGE_4K: NonZeroU64 = NonZeroU64::new(4 << 10).unwrap();
     const PAGE_64K: NonZeroU64 = NonZeroU64::new(64 << 10).unwrap();
@@ -507,25 +565,88 @@ mod tests {
                 shell("echo first >&2; echo 'scope refused' >&2; echo >&2; exit 3"),
                 Duration::from_secs(5)
             ),
-            Err("scope refused".into())
+            Err(Unavailable("scope refused".into()))
         );
         assert_eq!(
             probe_with(shell("exit 4"), Duration::from_secs(5)),
-            Err("/bin/sh failed: exit status: 4".into())
-        );
-        assert_eq!(
-            probe_with(shell("exec sleep 10"), Duration::from_millis(50)),
-            Err("/bin/sh did not finish within 50ms".into())
+            Err(Unavailable("/bin/sh failed: exit status: 4".into()))
         );
         let missing = probe_with(
             Command::new("/nonexistent/systemd-run"),
             Duration::from_secs(5),
         )
         .unwrap_err();
+        let Unavailable(missing) = missing else {
+            panic!("{missing}");
+        };
         assert!(
             missing.starts_with("/nonexistent/systemd-run did not start: "),
             "{missing}"
         );
+    }
+
+    #[test]
+    fn a_probe_that_gets_no_answer_is_not_told_the_worker_cannot_run() {
+        // Out of time: the user manager may still be starting.
+        assert_eq!(
+            probe_with(shell("exec sleep 10"), Duration::from_millis(50)),
+            Err(NoAnswer("/bin/sh did not finish within 50ms".into()))
+        );
+        // A helper short of resources did not answer either.
+        assert_eq!(
+            probe_with(
+                shell("echo 'Too many open files' >&2; exit 75"),
+                Duration::from_secs(5)
+            ),
+            Err(NoAnswer("Too many open files".into()))
+        );
+        // Killed by a signal, as the kernel's OOM killer would: nothing
+        // answered either.
+        assert_eq!(
+            probe_with(shell("kill -9 $$"), Duration::from_secs(5)),
+            Err(NoAnswer("/bin/sh failed: signal: 9 (SIGKILL)".into()))
+        );
+    }
+
+    #[test]
+    fn a_helper_short_of_resources_exits_without_answering() {
+        for code in [libc::EAGAIN, libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+            assert_eq!(
+                exit_code(&io::Error::from_raw_os_error(code)),
+                SHORT_OF_RESOURCES
+            );
+        }
+        // Wrapped, as a later caller might.
+        let wrapped = io::Error::other(io::Error::from_raw_os_error(libc::EMFILE));
+        assert_eq!(exit_code(&wrapped), SHORT_OF_RESOURCES);
+        for refusal in [
+            io::Error::from_raw_os_error(libc::ENOENT),
+            io::Error::other("worker must be in a cgroup v2 child scope"),
+        ] {
+            assert_eq!(exit_code(&refusal), 1, "{refusal}");
+        }
+        let parsed: Box<dyn std::error::Error> = "x".parse::<u64>().unwrap_err().into();
+        assert_eq!(exit_code(parsed.as_ref()), 1);
+    }
+
+    #[test]
+    fn only_a_missing_or_forbidden_program_is_a_spawn_failure_that_answers() {
+        for (kind, definite) in [
+            (io::ErrorKind::NotFound, true),
+            (io::ErrorKind::PermissionDenied, true),
+            (io::ErrorKind::WouldBlock, false),
+            (io::ErrorKind::OutOfMemory, false),
+            (io::ErrorKind::Other, false),
+        ] {
+            let error = not_started("/usr/bin/systemd-run", &io::Error::from(kind));
+            assert_eq!(error.is_definite(), definite, "{kind:?}");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("/usr/bin/systemd-run did not start: "),
+                "{error}"
+            );
+        }
     }
 
     #[test]

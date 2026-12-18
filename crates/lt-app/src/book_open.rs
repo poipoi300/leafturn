@@ -209,16 +209,50 @@ impl ReaderLaunch {
     /// waits until the launch is the program that will run: a launch that
     /// hands its books to another, or is refused, runs no plugin.
     #[must_use]
-    pub fn with_plugins(mut self) -> Self {
-        self.plugins = self.plugins.start();
+    pub fn with_plugins(self) -> Self {
+        self.with_plugins_from(AppPlugins::start)
+    }
+
+    /// [`Self::with_plugins`], with `start` starting them.
+    pub(crate) fn with_plugins_from(
+        mut self,
+        start: impl FnOnce(AppPlugins) -> AppPlugins,
+    ) -> Self {
+        self.plugins = start(self.plugins);
         self
     }
 
-    /// The still-image providers this launch's registries get.
+    /// Shows the banner of the plugins that run once Wasm plugins held for
+    /// the confined worker start, or the reader gives up on it, in every
+    /// reader window already open. Windows opened later read it themselves.
+    fn bind_plugin_banner(&self, cx: &mut App) {
+        let Some(settled) = self.plugins.settled() else {
+            return;
+        };
+        let plugins = self.plugins.clone();
+        cx.spawn(async move |cx| {
+            // Closing is the signal.
+            let _ = settled.recv().await;
+            let banner = plugins.current().banner();
+            cx.update(|cx| {
+                for window in cx.windows() {
+                    if let Some(reader) = ReaderWindow::from_window(window, cx) {
+                        let _ = reader.update(cx, |reader, _, cx| {
+                            reader.set_plugin_banner(banner.clone(), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The still-image providers this launch's registries get: the plugins
+    /// running now, which stay the same for every page they decode.
     pub(super) fn still_providers(&self) -> StillProviders {
         StillProviders {
             svg: self.settings.image_svg.is_enabled,
-            plugins: self.plugins.clone(),
+            plugins: self.plugins.current(),
         }
     }
 
@@ -249,7 +283,7 @@ impl ReaderLaunch {
     pub fn supports(&self, path: &Path) -> bool {
         path.is_dir()
             || self.is_archive(path)
-            || self.plugins.lists(path)
+            || self.plugins.current().lists(path)
             || is_page(
                 &stills_with(self.still.clone(), &self.still_providers()),
                 path,
@@ -267,8 +301,10 @@ impl ReaderLaunch {
     }
 
     /// Binds the open shortcuts and shares the settings with every window,
-    /// saving edits when a settings file was given.
+    /// saving edits when a settings file was given. Open windows' plugin
+    /// banners follow Wasm plugins that start late.
     pub fn bind_open(&self, cx: &mut App) {
+        self.bind_plugin_banner(cx);
         let model = SettingsModel::install(self.settings.clone(), self.settings_path.clone(), cx);
         #[cfg(target_os = "linux")]
         if let Some(profile) = self.profile() {
@@ -596,7 +632,7 @@ impl ReaderLaunch {
         let playlist = this.library.clone().map(crate::playlist::BookPlaylist::new);
         ActiveBooks::set_playlist(id, playlist.clone(), cx);
         let theme = this.theme.clone();
-        let banner = this.plugins.banner();
+        let banner = this.plugins.current().banner();
         let options = this.options();
         let journal = this.library.as_ref().map(remember::Library::handle);
         if let Some(journal) = journal.clone() {

@@ -161,7 +161,7 @@ fn probe_rounds(name: &str, plugin: &StillProviders, head: &[u8], rounds: usize)
 /// The confined Wasm worker this build made, when the system can run it:
 /// `lt-wasm-worker` in the nearest directory above the test binary that
 /// holds one, as the target directory does once the workspace is built.
-fn confined_worker() -> Option<PathBuf> {
+pub(crate) fn confined_worker() -> Option<PathBuf> {
     let test = std::env::current_exe().ok()?;
     let Some(helper) = test
         .ancestors()

@@ -11,6 +11,7 @@
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use lt_format_host::CallDeadlines;
 use lt_format_host::plugins::Loader;
@@ -144,7 +145,7 @@ fn the_probe_refuses_to_pass_outside_a_scope_with_its_memory_cap() {
 #[test]
 fn the_probe_passes_only_where_the_user_manager_grants_a_capped_scope() {
     let scoped = user_scope_available();
-    let probed = probe(Path::new(HELPER));
+    let probed = probe(Path::new(HELPER), Duration::from_secs(5));
     assert_eq!(Loader::probe_wasm_worker(Path::new(HELPER)), probed);
     match &probed {
         Ok(()) => assert!(scoped, "the probe passed without a capped scope"),
@@ -158,8 +159,10 @@ fn the_probe_passes_only_where_the_user_manager_grants_a_capped_scope() {
             // too loaded to answer in time.
             assert!(
                 !scoped
-                    || reason.starts_with("Wasm worker: confinement is incomplete")
-                    || reason.contains("did not finish within"),
+                    || reason
+                        .to_string()
+                        .starts_with("Wasm worker: confinement is incomplete")
+                    || !reason.is_definite(),
                 "{reason}"
             );
             eprintln!("the confined Wasm worker cannot run here: {reason}");

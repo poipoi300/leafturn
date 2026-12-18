@@ -10,13 +10,14 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command, value_parser};
 use lt_format_api::{FormatProvider as _, MediaClass, ProviderInfo};
 use lt_format_host::plugins::{
     Activation, Grant, Loader, ManagerConfig, PluginKind, PluginManager, PluginStatus, Roots,
-    RunningPlugins, Store, printable, system_root,
+    RunningPlugins, Store, WorkerProbeError, printable, system_root,
 };
 use lt_format_host::registry::Registry;
 use lt_format_host::wasm::WasmRuntime;
@@ -125,43 +126,164 @@ pub(crate) fn plugin_dir_arg() -> Arg {
 /// The confined Wasm worker, installed beside the reader.
 const WASM_WORKER: &str = "lt-wasm-worker";
 
+/// How the reader starts its Wasm plugins.
+enum WasmStart {
+    /// Now, with this loader.
+    Now(Loader),
+    /// Not yet: the probe of the confined worker `helper` got no answer,
+    /// for `reason`. The worker is asked again in the background, and Wasm
+    /// plugins start in it if it answers; until then none runs.
+    Held { helper: PathBuf, reason: String },
+}
+
 /// What starts the reader's Wasm plugins: the confined worker `helper` when
-/// `probe` finds the system can run it, and otherwise the reader's own
-/// Wasm engine from `runtime`, saying why on standard error. The banner
-/// names each unsigned plugin that runs inside the reader. The choice is
-/// the system's alone: a plugin whose worker fails to start does not run.
+/// `probe` finds the system can run it, and the reader's own Wasm engine
+/// from `runtime` only when the system answers that it cannot, saying why
+/// on standard error. The banner names each unsigned plugin that runs
+/// inside the reader. A probe that gets no answer holds Wasm plugins for
+/// the worker (#387). The choice is the system's alone: a plugin whose
+/// worker fails to start does not run.
 fn wasm_loader(
     helper: Result<PathBuf, String>,
-    probe: impl FnOnce(&Path) -> Result<(), String>,
+    probe: impl FnOnce(&Path) -> Result<(), WorkerProbeError>,
     runtime: impl FnOnce() -> Result<Arc<WasmRuntime>, String>,
-) -> Result<Loader, String> {
-    match helper.and_then(|helper| probe(&helper).map(|()| helper)) {
-        Ok(helper) => Ok(Loader::new().with_wasm_worker(helper)),
-        Err(reason) => {
-            eprintln!(
-                "Wasm plugins run inside Leafturn, not in a confined worker — {}",
-                printable(&reason)
-            );
-            runtime().map(|runtime| Loader::new().with_wasm(runtime))
+) -> Result<WasmStart, String> {
+    let reason = match helper {
+        Ok(helper) => match probe(&helper) {
+            Ok(()) => return Ok(WasmStart::Now(Loader::new().with_wasm_worker(helper))),
+            Err(WorkerProbeError::NoAnswer(reason)) => {
+                return Ok(WasmStart::Held { helper, reason });
+            }
+            Err(WorkerProbeError::Unavailable(reason)) => reason,
+        },
+        Err(reason) => reason,
+    };
+    eprintln!(
+        "Wasm plugins run inside Leafturn, not in a confined worker — {}",
+        printable(&reason)
+    );
+    runtime().map(|runtime| WasmStart::Now(Loader::new().with_wasm(runtime)))
+}
+
+/// The pauses before each new probe of a worker that did not answer: with
+/// the probes, under three minutes in all, long enough for a user manager
+/// slow to answer at login or on a loaded machine.
+const ASK_AGAIN_AFTER: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// How long each new probe waits for an answer. It is off the reader's
+/// startup, so it can wait longer than the first.
+const ASK_AGAIN_WITHIN: Duration = Duration::from_secs(15);
+
+/// Asks the confined worker `helper` again with `probe`, after each pause
+/// of [`ASK_AGAIN_AFTER`] taken with `pause`, until the system answers or
+/// the tries run out.
+///
+/// # Errors
+///
+/// The system's answer that the worker cannot run, or the last probe's
+/// reason when none answered.
+fn ask_again(
+    helper: &Path,
+    mut probe: impl FnMut(&Path, Duration) -> Result<(), WorkerProbeError>,
+    mut pause: impl FnMut(Duration),
+) -> Result<(), WorkerProbeError> {
+    let mut unanswered = WorkerProbeError::NoAnswer(String::new());
+    for delay in ASK_AGAIN_AFTER {
+        pause(delay);
+        match probe(helper, ASK_AGAIN_WITHIN) {
+            Err(error @ WorkerProbeError::NoAnswer(_)) => unanswered = error,
+            answer => return answer,
         }
     }
+    Err(unanswered)
 }
+
+/// What the banner says while Wasm plugins wait for the confined worker.
+const HELD: &str = "Wasm plugins are off until the confined worker answers";
 
 /// The plugins of one program: what discovery found, then, once the
 /// program holds its profile, the plugins it started. Cloning shares them.
+///
+/// Each value is one fixed set of plugins, so a registry and the cache key
+/// of what it decodes always agree. Wasm plugins held for the confined
+/// worker start later in a new set, which [`Self::current`] returns.
 #[derive(Clone, Default)]
 pub(crate) struct AppPlugins(Arc<Plugins>);
 
 #[derive(Default)]
 struct Plugins {
     /// The manager, or why it did not open, until the plugins start.
-    found: Option<Result<PluginManager, String>>,
+    found: Option<Result<Arc<PluginManager>, String>>,
     /// The extensions active plugins list: before they start, those a book
     /// named on the command line may have; once started, those of the
     /// plugins that did.
     extensions: Vec<String>,
     running: RunningPlugins,
     fingerprint: String,
+    /// Why some plugins do not run, for the banner.
+    notice: Option<&'static str>,
+    /// While Wasm plugins wait for the confined worker, what replaces these.
+    held: Option<Held>,
+}
+
+/// The plugins that replace a set holding its Wasm plugins for the
+/// confined worker.
+struct Held {
+    /// The plugins once the held Wasm plugins started, or the reader gave
+    /// up on the worker.
+    later: OnceLock<AppPlugins>,
+    /// Closed once `later` is set.
+    settled: async_channel::Receiver<()>,
+}
+
+/// Publishes what replaces `plugins` as it drops, and then closes their
+/// channel: the answer it was given, or, if the thread asking the worker
+/// panicked or never started, that Wasm plugins are off for the session.
+struct Settle {
+    plugins: AppPlugins,
+    answer: Option<AppPlugins>,
+    _settle: async_channel::Sender<()>,
+}
+
+impl Settle {
+    /// Publishes `answer` and closes the channel.
+    fn publish(mut self, answer: AppPlugins) {
+        self.answer = Some(answer);
+    }
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        let later = self.answer.take().unwrap_or_else(|| {
+            let error = WorkerProbeError::NoAnswer("asking the worker again failed".into());
+            off_for_session(&self.plugins.0.running, &error)
+        });
+        let held = (self.plugins.0.held.as_ref()).expect("a Settle is made only for held plugins");
+        // Only this guard sets it.
+        let _ = held.later.set(later);
+    }
+}
+
+impl Plugins {
+    /// The plugins `running` started, with `notice` on the banner.
+    fn started(running: RunningPlugins, notice: Option<&'static str>) -> Self {
+        Self {
+            extensions: running
+                .plugins()
+                .iter()
+                .flat_map(|started| started.provider.info().extensions.iter().cloned())
+                .collect(),
+            fingerprint: running.fingerprint(),
+            running,
+            notice,
+            ..Self::default()
+        }
+    }
 }
 
 impl AppPlugins {
@@ -176,7 +298,7 @@ impl AppPlugins {
             }
             return Self::default();
         };
-        let found = paths.open(command_line);
+        let found = paths.open(command_line).map(Arc::new);
         let extensions = found
             .as_ref()
             .map(|manager| {
@@ -211,25 +333,35 @@ impl AppPlugins {
     /// [`Self::start`] for the reader `program`, whose confined Wasm worker
     /// is installed beside it.
     fn start_beside(self, program: io::Result<PathBuf>) -> Self {
-        self.start_with(|wasm| {
-            if !wasm {
-                return Ok(Loader::new());
-            }
-            let helper = program
-                .map(|program| program.with_file_name(WASM_WORKER))
-                .map_err(|error| error.to_string());
-            wasm_loader(helper, Loader::probe_wasm_worker, || {
-                WasmRuntime::new(None).map_err(|error| error.to_string())
-            })
-        })
+        self.start_with(
+            |wasm| {
+                if !wasm {
+                    return Ok(WasmStart::Now(Loader::new()));
+                }
+                let helper = program
+                    .map(|program| program.with_file_name(WASM_WORKER))
+                    .map_err(|error| error.to_string());
+                wasm_loader(helper, Loader::probe_wasm_worker, || {
+                    WasmRuntime::new(None).map_err(|error| error.to_string())
+                })
+            },
+            |helper| ask_again(helper, Loader::probe_wasm_worker_within, std::thread::sleep),
+        )
     }
 
-    fn start_with(self, loader: impl FnOnce(bool) -> Result<Loader, String>) -> Self {
+    /// Starts the plugins with what `loader` chooses for Wasm plugins.
+    /// Wasm plugins it holds start in the background once `reprobe` finds
+    /// the confined worker can run them.
+    fn start_with(
+        self,
+        loader: impl FnOnce(bool) -> Result<WasmStart, String>,
+        reprobe: impl FnOnce(&Path) -> Result<(), WorkerProbeError> + Send + 'static,
+    ) -> Self {
         let Some(found) = &self.0.found else {
             return self;
         };
         let manager = match found {
-            Ok(manager) => manager,
+            Ok(manager) => Arc::clone(manager),
             Err(error) => {
                 eprintln!("Plugins are off — {}", for_terminal(&error.to_string()));
                 return Self::default();
@@ -245,30 +377,73 @@ impl AppPlugins {
                     .approval(&status.id)
                     .is_some_and(|approval| approval.kind == PluginKind::Wasm)
         });
-        let (running, failures) = match loader(wasm) {
-            Ok(loader) => manager.start_active(&loader, serves_stills),
+        let stills = |_: PluginKind, grant: &Grant| serves_stills(grant);
+        let (running, failures, held) = match loader(wasm) {
+            Ok(WasmStart::Now(loader)) => {
+                let (running, failures) = manager.start_active(&loader, stills);
+                (running, failures, None)
+            }
+            Ok(WasmStart::Held { helper, reason }) => {
+                eprintln!("{HELD} — {}", printable(&reason));
+                let (running, failures) = manager.start_active(&Loader::new(), |kind, grant| {
+                    kind != PluginKind::Wasm && serves_stills(grant)
+                });
+                (running, failures, Some(helper))
+            }
             Err(error) => {
                 eprintln!("Wasm plugins cannot run — {error}");
-                manager.start_active(&Loader::new(), serves_stills)
+                let (running, failures) = manager.start_active(&Loader::new(), stills);
+                (running, failures, None)
             }
         };
-        // One line each: the error can carry the plugin's own text.
-        for (id, error) in failures {
-            eprintln!(
-                "Plugin {id} did not start — {}",
-                printable(&error.to_string())
-            );
+        report(failures);
+        let Some(helper) = held else {
+            return Self(Arc::new(Plugins::started(running, None)));
+        };
+        let (settle, settled) = async_channel::bounded(1);
+        let started = Self(Arc::new(Plugins {
+            held: Some(Held {
+                later: OnceLock::new(),
+                settled,
+            }),
+            ..Plugins::started(running, Some(HELD))
+        }));
+        let settle = Settle {
+            plugins: started.clone(),
+            answer: None,
+            _settle: settle,
+        };
+        let asking = std::thread::Builder::new()
+            .name("lt-wasm-probe".into())
+            .spawn(move || {
+                let running = &settle.plugins.0.running;
+                let answer = match reprobe(&helper) {
+                    Ok(()) => started_in_worker(&manager, running, helper),
+                    Err(error) => off_for_session(running, &error),
+                };
+                settle.publish(answer);
+            });
+        if let Err(error) = asking {
+            eprintln!("The confined worker cannot be asked again — {error}");
         }
-        Self(Arc::new(Plugins {
-            found: None,
-            extensions: running
-                .plugins()
-                .iter()
-                .flat_map(|started| started.provider.info().extensions.iter().cloned())
-                .collect(),
-            fingerprint: running.fingerprint(),
-            running,
-        }))
+        started
+    }
+
+    /// The latest plugins: these, or those that replaced them once the
+    /// confined worker answered or the reader gave up on it.
+    pub(crate) fn current(&self) -> Self {
+        self.0
+            .held
+            .as_ref()
+            .and_then(|held| held.later.get())
+            .unwrap_or(self)
+            .clone()
+    }
+
+    /// Closes once [`Self::current`] changes, while Wasm plugins wait for
+    /// the confined worker.
+    pub(crate) fn settled(&self) -> Option<async_channel::Receiver<()>> {
+        self.0.held.as_ref().map(|held| held.settled.clone())
     }
 
     /// Adds the started plugins to `registry`, after its built-in
@@ -298,9 +473,65 @@ impl AppPlugins {
         &self.0.fingerprint
     }
 
-    /// What the reader's banner says while unsigned plugins run.
+    /// What the reader's banner says while unsigned plugins run, after why
+    /// Wasm plugins do not, if they do not.
     pub(crate) fn banner(&self) -> Option<String> {
-        self.0.running.banner()
+        banner_text(self.0.notice, self.0.running.banner())
+    }
+}
+
+/// The banner: `notice`, why some plugins do not run, then `running`, what
+/// the running plugins' banner says.
+fn banner_text(notice: Option<&str>, running: Option<String>) -> Option<String> {
+    match (notice, running) {
+        (Some(notice), Some(running)) => Some(format!("{notice}. {running}")),
+        (Some(notice), None) => Some(notice.to_owned()),
+        (None, running) => running,
+    }
+}
+
+/// The plugins once the confined worker `helper` answered that it can run
+/// Wasm plugins, for a reader running `running` while it held them:
+/// those plugins and the Wasm plugins `manager` starts in the worker.
+fn started_in_worker(
+    manager: &PluginManager,
+    running: &RunningPlugins,
+    helper: PathBuf,
+) -> AppPlugins {
+    eprintln!("The confined worker answered; Wasm plugins start in it");
+    let loader = Loader::new().with_wasm_worker(helper);
+    let (wasm, failures) = manager.start_active(&loader, |kind, grant| {
+        kind == PluginKind::Wasm && serves_stills(grant)
+    });
+    report(failures);
+    AppPlugins(Arc::new(Plugins::started(
+        running.clone().merged(wasm),
+        None,
+    )))
+}
+
+/// The plugins once the reader gave up on the confined worker for `error`,
+/// for a reader running `running` while it held its Wasm plugins: those
+/// plugins alone. Wasm plugins never run in the reader once a probe got no
+/// answer, since a refusal after that can still be about timing.
+fn off_for_session(running: &RunningPlugins, error: &WorkerProbeError) -> AppPlugins {
+    let notice = if error.is_definite() {
+        "Wasm plugins are off for this session: the confined worker cannot run"
+    } else {
+        "Wasm plugins are off for this session: the confined worker did not answer"
+    };
+    eprintln!("{notice} — {}", printable(&error.to_string()));
+    AppPlugins(Arc::new(Plugins::started(running.clone(), Some(notice))))
+}
+
+/// Reports each plugin that did not start on standard error, one line each:
+/// the error can carry the plugin's own text.
+fn report(failures: Vec<(String, lt_format_host::plugins::PluginError)>) {
+    for (id, error) in failures {
+        eprintln!(
+            "Plugin {id} did not start — {}",
+            printable(&error.to_string())
+        );
     }
 }
 
