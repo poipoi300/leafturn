@@ -33,12 +33,11 @@ use lt_ui::reader::{
     ThumbnailWork,
 };
 
-use crate::{MIB, STAGING_BYTES, StillProviders, codec_input_credit, input_credit, stills_with};
+use crate::{
+    MIB, PREVIEW_OUTPUT, STAGING_BYTES, StillProviders, codec_input_credit, input_credit,
+    stills_with,
+};
 
-/// Decoded preview bytes a thumbnail's decode may hold, as a visible preview's.
-const PREVIEW_OUTPUT: u64 = 8 * MIB;
-/// The preview frame the provider may produce.
-const PREVIEW_FRAME: u64 = 4 * MIB;
 /// Provider workspace for a first attempt, as a visible preview's.
 const PREVIEW_SCRATCH: u64 = 24 * MIB;
 /// Separate cache entries when the SVG provider is unavailable to the reader.
@@ -148,7 +147,7 @@ impl ThumbnailSource for BookThumbnails {
                 required: codec_input_credit,
             }),
             scratch: reserved.workspace,
-            frame: PREVIEW_FRAME,
+            frame: lt_format_host::book::PREVIEW_FRAME_BYTES,
         };
         // A stored thumbnail is found only by reading the cache, which is the
         // job's first step, so the job reserves what a decode needs.

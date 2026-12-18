@@ -326,3 +326,95 @@ fn sampled_regions_of_an_rgba16_still_keep_their_depth() {
         )))
     ));
 }
+
+/// The 10-bit level, as a 16-bit sample, of every channel of pixel (x, y)
+/// in [`deep_png`]: 512 of 1023, with four levels in a row that 8 bits all
+/// round to 128.
+fn png_level(x: u32, y: u32) -> u16 {
+    let level = if (64..128).contains(&y) && (64..320).contains(&x) {
+        512 + (x - 64) / 64
+    } else {
+        512
+    };
+    u16::try_from(level << 6).unwrap()
+}
+
+/// A 4032x3024 16-bit RGB PNG of [`png_level`].
+fn deep_png() -> tempfile::NamedTempFile {
+    let file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+    {
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file.as_file()), 4032, 3024);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().unwrap();
+        let mut stream = writer.stream_writer().unwrap();
+        for y in 0..3024 {
+            let row: Vec<u8> = (0..4032)
+                .flat_map(|x| png_level(x, y).to_be_bytes().repeat(3))
+                .collect();
+            std::io::Write::write_all(&mut stream, &row).unwrap();
+        }
+        stream.finish().unwrap();
+    }
+    file
+}
+
+#[test]
+fn a_12_megapixel_16_bit_png_opens_as_rgba16_and_keeps_10_bit_levels() {
+    let file = deep_png();
+    let png = || {
+        let mut stills = Registry::default();
+        stills
+            .register(Registration {
+                provider: Box::new(lt_png::PngProvider::reader()),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+        stills
+    };
+    let book = Book::open(file.path(), &mut Registry::default(), png()).unwrap();
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let mut stills = png();
+    let mut decode = |quality, budget| {
+        page.decode(
+            &mut stills,
+            quality,
+            budget,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+    };
+    let preview = decode(
+        DecodeQuality::Preview,
+        DecodeBudget {
+            frame: PREVIEW_FRAME_BYTES,
+            ..DecodeBudget::default()
+        },
+    );
+    assert_eq!(preview.frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(
+        (preview.frame.shape.width, preview.frame.shape.height),
+        (1024, 768)
+    );
+    let detail = decode(DecodeQuality::Detail, DecodeBudget::default());
+    assert_eq!(detail.frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(detail.native_frame_bytes, 4032 * 3024 * 8);
+    let pixel = |x: u32, y: u32| {
+        let at = (y as usize * 4032 + x as usize) * 8;
+        let samples: [u16; 4] = std::array::from_fn(|channel| {
+            let byte = at + channel * 2;
+            u16::from_le_bytes([detail.frame.pixels[byte], detail.frame.pixels[byte + 1]])
+        });
+        samples
+    };
+    let patch: Vec<u16> = [64, 128, 192, 256].map(|x| pixel(x, 96)[0]).into();
+    assert_eq!(patch, [512 << 6, 513 << 6, 514 << 6, 515 << 6]);
+    assert!(
+        patch
+            .iter()
+            .all(|&sample| (u32::from(sample) + 128) / 257 == 128)
+    );
+    assert_eq!(pixel(4031, 3023), [512 << 6, 512 << 6, 512 << 6, 0xffff]);
+}

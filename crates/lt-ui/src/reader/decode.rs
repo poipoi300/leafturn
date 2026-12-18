@@ -170,6 +170,9 @@ pub struct DetailHint {
     pub oriented_size: (u32, u32),
     /// Full-resolution frame bytes before source resizing.
     pub frame_bytes: u64,
+    /// Largest full-resolution frame the host decodes in the page's pixel
+    /// format; a larger frame keeps the preview.
+    pub frame_limit: u64,
     /// Peak output credit through resizing, orientation and pyramid assembly.
     pub peak_output: u64,
     /// Provider workspace needed by a full decode.

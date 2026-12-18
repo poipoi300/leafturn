@@ -37,6 +37,7 @@ const HINT: DetailHint = DetailHint {
     input: 2 * MIB,
     oriented_size: (48, 64),
     frame_bytes: 8 * MIB,
+    frame_limit: u64::MAX,
     peak_output: 12 * MIB,
     scratch: 8 * MIB,
 };
