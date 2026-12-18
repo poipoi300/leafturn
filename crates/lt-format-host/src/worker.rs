@@ -328,7 +328,8 @@ impl WorkerLaunch {
 impl ChildProcess {
     /// Starts `program` with `connection` on [`WORKER_FD`], no core dumps, a
     /// parent-death signal and, when given, an address-space cap and a CPU
-    /// affinity mask.
+    /// affinity mask. The worker inherits no other descriptor, even one the
+    /// host left open without close-on-exec.
     #[cfg(target_os = "linux")]
     pub(crate) fn spawn(
         program: &std::path::Path,
@@ -404,8 +405,9 @@ impl ChildProcess {
         }
         let pinned = !cpus.is_empty();
         // SAFETY: the closure runs between fork and exec and calls only
-        // async-signal-safe functions (dup2, fcntl, prctl, setrlimit,
-        // sched_setaffinity) and the sealed launch's prebuilt syscall setup.
+        // async-signal-safe functions (dup2, fcntl, close_range, prctl,
+        // setrlimit, sched_setaffinity) and the sealed launch's prebuilt
+        // syscall setup.
         unsafe {
             command.pre_exec(move || {
                 if child_fd == WORKER_FD {
@@ -415,6 +417,7 @@ impl ChildProcess {
                 } else if libc::dup2(child_fd, WORKER_FD) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                close_on_exec_from(WORKER_FD + 1)?;
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -619,6 +622,33 @@ fn arena(bytes: u64) -> std::io::Result<(File, Arena)> {
     // untrusted pixels.
     let map = unsafe { Arena::map(&file)? };
     Ok((file, map))
+}
+
+/// Marks every descriptor from `first` up close-on-exec, so a child keeps
+/// only the descriptors below `first` across exec, whatever the host left
+/// open: C libraries in the reader may leave a display connection, a GPU
+/// node or an audio socket without close-on-exec. Marking rather than
+/// closing keeps `Command`'s failure pipe open until the exec succeeds.
+///
+/// Async-signal-safe, for a `pre_exec` hook. `CLOSE_RANGE_CLOEXEC` needs
+/// Linux 5.11, so every Linux worker launch does, unconfined media backends
+/// included; confined workers need 5.13 for Landlock anyway. On an older
+/// kernel the spawn fails rather than leak.
+#[cfg(target_os = "linux")]
+pub(crate) fn close_on_exec_from(first: i32) -> std::io::Result<()> {
+    // SAFETY: close_range takes integers and touches no memory.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first.cast_unsigned(),
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A spawn request for the spawner thread.

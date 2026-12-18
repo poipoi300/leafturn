@@ -330,3 +330,68 @@ fn panic_messages_read_text_payloads() {
     assert_eq!(panic_message(&String::from("formatted")), "formatted");
     assert_eq!(panic_message(&339_u32), "non-text panic payload");
 }
+
+/// Every Linux worker launch, the confined Wasm worker's included (#383),
+/// starts with stdio and its channel and none of the descriptors the host
+/// left open without close-on-exec.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worker_inherits_only_stdio_and_its_channel() {
+    use std::io::Write as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
+
+    const NAME: &str = "worker::tests::a_worker_inherits_only_stdio_and_its_channel";
+    const CHILD: &str = "LEAFTURN_TEST_INHERITED_DESCRIPTORS";
+    if std::env::var_os(CHILD).is_some() {
+        // The worker side: say it is ready, then hold still until the host
+        // closes the channel, so the host lists a settled descriptor table.
+        // SAFETY: the host placed the channel on WORKER_FD; this adopts it once.
+        let mut channel = UnixStream::from(unsafe { OwnedFd::from_raw_fd(WORKER_FD) });
+        channel.write_all(b"r").unwrap();
+        let _ = channel.read(&mut [0]);
+        return;
+    }
+
+    // As a C library linked into the reader would leave it.
+    let leaked = fcntl_dupfd_cloexec(File::open("/dev/null").unwrap(), 100).unwrap();
+    fcntl_setfd(&leaked, FdFlags::empty()).unwrap();
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    let child = ChildProcess::spawn_with(
+        &std::env::current_exe().unwrap(),
+        &["--exact".into(), NAME.into()],
+        &theirs,
+        None,
+        &[],
+        &[(CHILD.into(), "1".into())],
+    )
+    .unwrap();
+    drop(theirs);
+    ours.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut ready = [0];
+    if let Err(error) = ours.read_exact(&mut ready) {
+        panic!(
+            "the worker never said it was ready: {error}\n{}",
+            child.stop()
+        );
+    }
+
+    let mut held: Vec<i32> = std::fs::read_dir(format!("/proc/{}/fd", child.child.id()))
+        .unwrap()
+        .map(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    held.sort_unstable();
+    drop(ours);
+    let stderr = child.retire();
+    assert_eq!(held, [0, 1, 2, WORKER_FD], "{stderr}");
+}

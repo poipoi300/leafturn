@@ -67,10 +67,13 @@ read runs on the caller's thread and depends on the source returning.
 
 The launcher starts the trusted `lt-wasm-worker` helper in a
 transient systemd user scope with a finite cgroup v2 `memory.max` and zero
-`memory.swap.max`. The helper checks both caps and installs Landlock and
-seccomp while single-threaded. It then reads raw component bytes from the
-sealed attachment, starts Wasmtime, and compiles with the configured guest
-memory limit. The cgroup cap covers the compiler and the rest of the worker
+`memory.swap.max`. Before running `systemd-run`, the launch marks every
+descriptor above the protocol connection close-on-exec, so the helper holds
+only stdio and that connection, never a descriptor the reader left open. The
+helper checks both caps and installs Landlock and seccomp while
+single-threaded. It then reads raw component bytes from the sealed
+attachment, starts Wasmtime, and compiles with the configured guest memory
+limit. The cgroup cap covers the compiler and the rest of the worker
 process. The worker also limits a component member to the smaller of the
 arena size and the caller's ceiling. The supervisor requires the helper's
 confinement report and checks the kernel's seccomp, no-new-privileges and
