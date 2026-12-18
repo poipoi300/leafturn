@@ -79,16 +79,17 @@ arena size and the caller's ceiling. The supervisor requires the helper's
 confinement report and checks the kernel's seccomp, no-new-privileges and
 cgroup state before publishing the worker. A failed check fails the launch.
 
-The plugin loader starts every Wasm plugin through this launcher when the
-application gives it the helper (`Loader::with_wasm_worker`). The reader
-does so when it finds `lt-wasm-worker` beside itself and
-`Loader::probe_wasm_worker` succeeds: the helper, started with
-`--probe <cap>` in the same kind of scope, checks that cap, confines itself
-and exits. Otherwise Wasm plugins run in the reader's process and its
-banner says so (RFC 176). The Linux tarball and the Flatpak ship the
-helper; the Flatpak's probe fails, since its manifest may not reach the
-systemd user manager. `lt:stream` remains a separate contract for
-long-running media.
+The plugin loader starts every Wasm plugin through this launcher when
+the application gives it the helper (`Loader::with_wasm_worker`). The
+reader does so when it finds `lt-wasm-worker` beside itself and
+`Loader::probe_wasm_worker` succeeds: the helper, started with `--probe
+<cap>` in the same kind of scope, checks that cap, confines itself and
+exits. When the system answers that it cannot, Wasm plugins run in the
+reader's process and its banner says so; when the probe gets no answer
+in time, they wait for the worker instead (RFC 176). The Linux tarball
+and the Flatpak ship the helper; the Flatpak's probe fails, since its
+manifest may not reach the systemd user manager. `lt:stream` remains a
+separate contract for long-running media.
 
 ## Conformance
 

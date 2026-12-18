@@ -223,7 +223,7 @@ systemd user scope, under Landlock and seccomp. Each instance's linear
 memory is still capped at the grant, and the scope's `memory.max` is the
 grant plus the 256 MiB output arena, four times the component's size and
 256 MiB for the helper, Wasmtime and the compiler, with swap off. The
-reader decides once per start, from the system alone, whether the worker
+reader decides at each start, from the system alone, whether the worker
 runs plugins: `lt-wasm-worker` must sit beside the reader, and a probe must
 get a capped scope from the user manager in which the helper confines
 itself. A plugin whose worker then fails to start does not run; it never
@@ -233,6 +233,21 @@ one, macOS and Windows), Wasm components run in the reader's process within
 their memory grant, as before; Spike D measured every runaway case survived
 there. The reader then says why on standard error, and the banner says
 which unsigned plugins run inside Leafturn.
+
+Only a definite answer lets Wasm components run in the reader's process:
+the helper is missing, or `systemd-run` or the helper exits with a
+failure. A probe that runs out of time, is killed by a signal, cannot start
+`systemd-run` for want of processes, descriptors or memory, or whose
+helper runs short of them while it checks its scope (it then exits 75)
+got no answer, and a loaded machine or a user manager too slow to answer must
+not decide confinement. Wasm plugins then stay off, with the reason on
+standard error and the banner saying so, while the reader asks four more
+times in the background, for up to about three minutes. If the worker
+answers, they start in it for books opened from then on, and every open
+window's banner changes. Otherwise they stay off until the reader
+restarts, even if a later probe gets a refusal, since that can still be
+about timing. A user manager that refuses outright, as when it is not yet
+listening, is a definite answer.
 
 ## Review and updates
 

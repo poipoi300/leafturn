@@ -2,9 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use conformance::{STARTER_DIR, STARTER_GUEST, fixtures};
-use lt_format_host::plugins::{Isolation, LICENSE_FILE, MANIFEST_FILE, PayloadHash, RootKind};
+use lt_format_host::plugins::{
+    Isolation, LICENSE_FILE, MANIFEST_FILE, PayloadHash, RootKind, WorkerProbeError,
+};
 use lt_format_host::still::StillPolicy;
 use lt_platform::profile::Os;
+
+use std::sync::mpsc;
 
 use super::*;
 use crate::book_open::ReaderLaunch;
@@ -128,6 +132,41 @@ pub(crate) fn isolation(plugins: &AppPlugins) -> Vec<Isolation> {
         .iter()
         .map(|started| started.isolation)
         .collect()
+}
+
+/// An `ask_again` for a start whose probe answered at once.
+fn never_asked(_: &Path) -> Result<(), WorkerProbeError> {
+    unreachable!("the probe answered, so nothing asks again")
+}
+
+/// The plugins started from `home` when the probe gets no answer, with
+/// `helper` as the confined worker. The background probe answers with what
+/// is sent on the returned channel.
+fn held(home: &Home, helper: &Path) -> (AppPlugins, mpsc::Sender<Result<(), WorkerProbeError>>) {
+    let (answer, answered) = mpsc::channel();
+    let helper = helper.to_owned();
+    let plugins = AppPlugins::discover(Some(&home.paths()), &[]).start_with(
+        |wasm| {
+            assert!(wasm);
+            Ok(WasmStart::Held {
+                helper,
+                reason: "systemd-run did not finish within 5s".into(),
+            })
+        },
+        move |_: &Path| answered.recv().unwrap(),
+    );
+    (plugins, answer)
+}
+
+/// Waits until the background probe of `plugins` has answered and its
+/// plugins are published.
+fn wait_until_settled(plugins: &AppPlugins) {
+    let settled = plugins.settled().expect("the probe is being asked again");
+    assert!(settled.recv_blocking().is_err(), "settling only closes it");
+    assert!(
+        plugins.0.held.as_ref().unwrap().later.get().is_some(),
+        "published before the channel closed"
+    );
 }
 
 /// `wasm` with a custom section appended: the same component under a new
@@ -262,10 +301,13 @@ fn a_dropped_plugin_starts_off_shows_its_hash_and_request_and_runs_nothing() {
     // The reader finds it and runs nothing: no Wasm runtime is made, no
     // page opens with it, and no banner shows.
     let mut asked_for_wasm = None;
-    let plugins = AppPlugins::discover(Some(&home.paths()), &[]).start_with(|wasm| {
-        asked_for_wasm = Some(wasm);
-        Ok(Loader::new())
-    });
+    let plugins = AppPlugins::discover(Some(&home.paths()), &[]).start_with(
+        |wasm| {
+            asked_for_wasm = Some(wasm);
+            Ok(WasmStart::Now(Loader::new()))
+        },
+        never_asked,
+    );
     assert_eq!(asked_for_wasm, Some(false));
     assert!(!plugins.lists(Path::new("page.ppm")));
     assert_eq!(plugins.banner(), None);
@@ -365,10 +407,15 @@ fn the_reader_starts_only_plugins_for_still_images() {
     let plugins = AppPlugins::discover(Some(&home.paths()), &[]);
     assert!(!plugins.lists(Path::new("page.ppm")));
     // A loader that could run it, so only the reader's choice keeps it off.
-    let plugins = plugins.start_with(|wasm| {
-        asked_for_wasm = wasm;
-        Ok(Loader::new().with_wasm(WasmRuntime::new(None).unwrap()))
-    });
+    let plugins = plugins.start_with(
+        |wasm| {
+            asked_for_wasm = wasm;
+            Ok(WasmStart::Now(
+                Loader::new().with_wasm(WasmRuntime::new(None).unwrap()),
+            ))
+        },
+        never_asked,
+    );
     assert!(!asked_for_wasm, "no engine for a plugin the reader skips");
     assert_eq!(
         plugins.fingerprint(),
@@ -558,7 +605,7 @@ fn a_plugins_file_that_does_not_load_turns_plugins_off_and_stays_as_it_is() {
 fn without_a_profile_no_plugin_is_found_or_started() {
     let plugins = AppPlugins::discover(None, &[PathBuf::from("/given")]);
     assert!(!plugins.lists(Path::new("page.ppm")));
-    let plugins = plugins.start_with(|_| unreachable!("nothing to start"));
+    let plugins = plugins.start_with(|_| unreachable!("nothing to start"), never_asked);
     assert_eq!(plugins.fingerprint(), "");
     assert_eq!(plugins.banner(), None);
 }
@@ -568,10 +615,13 @@ fn a_plugin_that_cannot_start_is_reported_and_leaves_the_reader_working() {
     let home = Home::new();
     home.drop_starter(STARTER_GUEST, "");
     home.enable();
-    let plugins = AppPlugins::discover(Some(&home.paths()), &[]).start_with(|wasm| {
-        assert!(wasm);
-        Err("no runtime".into())
-    });
+    let plugins = AppPlugins::discover(Some(&home.paths()), &[]).start_with(
+        |wasm| {
+            assert!(wasm);
+            Err("no runtime".into())
+        },
+        never_asked,
+    );
     assert_eq!(plugins.fingerprint(), "");
     assert!(decode_with(&plugins, "page.ppm", &fixtures::ppm(1, 1)).is_err());
 }
@@ -611,19 +661,26 @@ fn changes_wait_for_the_profile_and_off_keeps_the_approval() {
     assert!(home.cli(&["forget", "org.example.absent"]).is_err());
 }
 
+/// The Wasm start `wasm_loader` chose, as a loader.
+fn now(start: Result<WasmStart, String>) -> Loader {
+    match start.unwrap() {
+        WasmStart::Now(loader) => loader,
+        WasmStart::Held { reason, .. } => panic!("held: {reason}"),
+    }
+}
+
 #[test]
 fn wasm_plugins_run_in_the_confined_worker_when_the_system_can_run_it() {
     let helper = PathBuf::from("/opt/leafturn/lt-wasm-worker");
     let mut probed = None;
-    let loader = wasm_loader(
+    let loader = now(wasm_loader(
         Ok(helper.clone()),
         |path| {
             probed = Some(path.to_owned());
             Ok(())
         },
         || panic!("the reader makes no Wasm engine of its own"),
-    )
-    .unwrap();
+    ));
     assert_eq!(probed, Some(helper));
     assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::Worker);
     assert!(format!("{loader:?}").contains("/opt/leafturn/lt-wasm-worker"));
@@ -633,20 +690,22 @@ fn wasm_plugins_run_in_the_confined_worker_when_the_system_can_run_it() {
 fn without_a_usable_worker_wasm_plugins_run_inside_leafturn() {
     let runtime = || WasmRuntime::new(None).map_err(|error| error.to_string());
     // The user manager refuses a scope, as in the Flatpak.
-    let loader = wasm_loader(
+    let loader = now(wasm_loader(
         Ok(PathBuf::from("/app/bin/lt-wasm-worker")),
-        |_| Err("Failed to connect to user scope bus".into()),
+        |_| {
+            Err(WorkerProbeError::Unavailable(
+                "Failed to connect to user scope bus".into(),
+            ))
+        },
         runtime,
-    )
-    .unwrap();
+    ));
     assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::InProcess);
     // The program's own path is unknown, so no helper is asked.
-    let loader = wasm_loader(
+    let loader = now(wasm_loader(
         Err("no program path".into()),
         |_| panic!("no helper to probe"),
         runtime,
-    )
-    .unwrap();
+    ));
     assert_eq!(loader.isolation(PluginKind::Wasm), Isolation::InProcess);
     // Without an engine either, no Wasm plugin runs.
     assert_eq!(
@@ -655,9 +714,191 @@ fn without_a_usable_worker_wasm_plugins_run_inside_leafturn() {
             |_| Ok(()),
             || Err("no engine".into())
         )
-        .unwrap_err(),
-        "no engine"
+        .err(),
+        Some("no engine".into())
     );
+}
+
+/// #387: a probe that only runs out of time is no answer, so Wasm plugins
+/// wait for the worker instead of running inside the reader.
+#[test]
+fn a_probe_that_gets_no_answer_holds_wasm_plugins_for_the_worker() {
+    let helper = PathBuf::from("/usr/libexec/leafturn/lt-wasm-worker");
+    let start = wasm_loader(
+        Ok(helper.clone()),
+        |_| {
+            Err(WorkerProbeError::NoAnswer(
+                "/usr/bin/systemd-run did not finish within 5s".into(),
+            ))
+        },
+        || panic!("no Wasm engine of the reader's own"),
+    )
+    .unwrap();
+    let WasmStart::Held {
+        helper: held,
+        reason,
+    } = start
+    else {
+        panic!("the reader must not run Wasm plugins in process");
+    };
+    assert_eq!(held, helper);
+    assert_eq!(reason, "/usr/bin/systemd-run did not finish within 5s");
+}
+
+/// #387 done when: with a probe that times out, no Wasm plugin starts in
+/// process. When the probe later answers, they start in the confined
+/// worker, and the banner says what happened.
+#[test]
+fn wasm_plugins_held_for_the_worker_start_in_it_once_it_answers() {
+    let home = Home::new();
+    home.drop_starter(STARTER_GUEST, "");
+    home.enable();
+    let worker = crate::plugin_cost_tests::confined_worker();
+    let helper = worker
+        .clone()
+        .unwrap_or_else(|| home.profile().join("lt-wasm-worker"));
+    let (plugins, answer) = held(&home, &helper);
+    // Nothing runs while the worker has not answered, and the banner says
+    // why the plugin is off.
+    assert!(isolation(&plugins).is_empty());
+    assert_eq!(plugins.fingerprint(), "");
+    assert!(!plugins.lists(Path::new("page.ppm")));
+    assert_eq!(
+        plugins.banner().as_deref(),
+        Some("Wasm plugins are off until the confined worker answers")
+    );
+    assert_eq!(plugins.current().fingerprint(), "");
+    let before = plugins.current();
+
+    answer.send(Ok(())).unwrap();
+    wait_until_settled(&plugins);
+    let late = plugins.current();
+    // What was taken before keeps its plugins: a page decoded under one
+    // set is never cached under another's fingerprint.
+    assert_eq!(before.fingerprint(), "");
+    assert!(isolation(&before).is_empty());
+    if worker.is_some() {
+        assert_eq!(isolation(&late), [Isolation::Worker]);
+        assert_eq!(
+            late.banner().as_deref(),
+            Some("Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm)")
+        );
+        assert!(late.lists(Path::new("scan.ppm")));
+        assert_eq!(
+            decode_with(&late, "page.ppm", &fixtures::ppm(3, 2)).unwrap(),
+            fixtures::ppm_rgba(3, 2)
+        );
+    } else {
+        // Here the worker cannot start, so the plugin does not run at all.
+        assert!(isolation(&late).is_empty());
+        assert_eq!(late.banner(), None);
+    }
+    assert!(late.settled().is_none(), "the answer is final");
+}
+
+#[test]
+fn wasm_plugins_stay_off_for_the_session_when_the_worker_never_answers() {
+    let home = Home::new();
+    home.drop_starter(STARTER_GUEST, "");
+    home.enable();
+    for (answer, banner) in [
+        (
+            WorkerProbeError::NoAnswer("systemd-run did not finish within 15s".into()),
+            "Wasm plugins are off for this session: the confined worker did not answer",
+        ),
+        // A refusal after a probe ran out of time can still be about timing,
+        // so it does not let them run in process either.
+        (
+            WorkerProbeError::Unavailable("Failed to connect to bus".into()),
+            "Wasm plugins are off for this session: the confined worker cannot run",
+        ),
+    ] {
+        let (plugins, sender) = held(&home, &home.profile().join("lt-wasm-worker"));
+        sender.send(Err(answer)).unwrap();
+        wait_until_settled(&plugins);
+        let late = plugins.current();
+        assert!(isolation(&late).is_empty());
+        assert_eq!(late.fingerprint(), "");
+        assert_eq!(late.banner().as_deref(), Some(banner));
+    }
+}
+
+#[test]
+fn the_worker_is_asked_again_until_it_answers_or_the_tries_run_out() {
+    let helper = Path::new("/usr/lib/leafturn/lt-wasm-worker");
+    let no_answer = || WorkerProbeError::NoAnswer("did not finish within 15s".into());
+    let ask = |answers: Vec<Result<(), WorkerProbeError>>| {
+        let mut answers = answers.into_iter();
+        let mut pauses = Vec::new();
+        let mut waits = Vec::new();
+        let answer = ask_again(
+            helper,
+            |asked, within| {
+                assert_eq!(asked, helper);
+                waits.push(within);
+                answers.next().expect("asked once too often")
+            },
+            |pause| pauses.push(pause),
+        );
+        assert!(waits.iter().all(|&within| within == ASK_AGAIN_WITHIN));
+        assert_eq!(waits.len(), pauses.len());
+        (answer, pauses)
+    };
+    let (answer, pauses) = ask(vec![Err(no_answer()), Err(no_answer()), Ok(())]);
+    assert_eq!(answer, Ok(()));
+    assert_eq!(pauses, ASK_AGAIN_AFTER[..3]);
+    let refused = WorkerProbeError::Unavailable("Failed to connect to bus".into());
+    let (answer, pauses) = ask(vec![Err(no_answer()), Err(refused.clone())]);
+    assert_eq!(answer, Err(refused));
+    assert_eq!(pauses.len(), 2);
+    let (answer, pauses) = ask(vec![Err(no_answer()); ASK_AGAIN_AFTER.len()]);
+    assert_eq!(answer, Err(no_answer()));
+    assert_eq!(pauses, ASK_AGAIN_AFTER);
+}
+
+/// The banner of a window opened while Wasm plugins wait changes once the
+/// worker answers.
+#[test]
+fn an_open_window_shows_what_the_late_answer_changed() {
+    let home = Home::new();
+    home.drop_starter(STARTER_GUEST, "");
+    home.enable();
+    let (answer, answered) = mpsc::channel();
+    let helper = home.profile().join("lt-wasm-worker");
+    let launch = home.launch().with_plugins_from(|plugins| {
+        plugins.start_with(
+            |_| {
+                Ok(WasmStart::Held {
+                    helper,
+                    reason: "did not finish within 5s".into(),
+                })
+            },
+            move |_: &Path| answered.recv().unwrap(),
+        )
+    });
+    let plugins = launch.still_providers().plugins;
+    let app = gpui_kit::TestAppContext::single();
+    let window = app.update(|cx| {
+        launch.bind_open(cx);
+        crate::open_window_for(crate::book_open::Opening::empty(), launch, cx).unwrap()
+    });
+    let banner = |app: &gpui_kit::TestAppContext| {
+        app.update(|cx| window.read(cx).unwrap().plugin_banner().map(str::to_owned))
+    };
+    assert_eq!(
+        banner(&app).as_deref(),
+        Some("Wasm plugins are off until the confined worker answers")
+    );
+    answer
+        .send(Err(WorkerProbeError::NoAnswer("no answer".into())))
+        .unwrap();
+    wait_until_settled(&plugins);
+    app.run_until_parked();
+    assert_eq!(
+        banner(&app).as_deref(),
+        Some("Wasm plugins are off for this session: the confined worker did not answer")
+    );
+    app.update(gpui_kit::App::shutdown);
 }
 
 #[test]
@@ -729,4 +970,43 @@ fn a_plugin_thumbnail_is_made_again_after_the_plugin_payload_changes() {
     assert_eq!(thumbnail(&updated, true), Ok(64));
     // The new payload's thumbnail replaced the old one.
     assert_eq!(cache.stats().unwrap().entries, 1);
+}
+
+/// A thread asking the worker that panics still settles the plugins, with
+/// Wasm plugins off for the session rather than waiting forever.
+#[test]
+fn a_probe_thread_that_fails_leaves_wasm_plugins_off_for_the_session() {
+    let home = Home::new();
+    home.drop_starter(STARTER_GUEST, "");
+    home.enable();
+    let plugins = AppPlugins::discover(Some(&home.paths()), &[]).start_with(
+        |_| {
+            Ok(WasmStart::Held {
+                helper: PathBuf::from("lt-wasm-worker"),
+                reason: "did not finish within 5s".into(),
+            })
+        },
+        |_: &Path| panic!("the probe thread failed"),
+    );
+    wait_until_settled(&plugins);
+    assert_eq!(
+        plugins.current().banner().as_deref(),
+        Some("Wasm plugins are off for this session: the confined worker did not answer")
+    );
+}
+
+#[test]
+fn the_banner_says_why_wasm_plugins_are_off_before_what_runs() {
+    let running =
+        || Some("Unsigned plugins are running: Raw (org.example.raw, Unsigned native)".to_owned());
+    assert_eq!(
+        banner_text(Some(HELD), running()).as_deref(),
+        Some(
+            "Wasm plugins are off until the confined worker answers. Unsigned plugins are \
+             running: Raw (org.example.raw, Unsigned native)"
+        )
+    );
+    assert_eq!(banner_text(Some(HELD), None).as_deref(), Some(HELD));
+    assert_eq!(banner_text(None, running()), running());
+    assert_eq!(banner_text(None, None), None);
 }
