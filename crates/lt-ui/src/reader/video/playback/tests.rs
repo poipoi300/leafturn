@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::thread::JoinHandle;
-use std::time::Instant;
 
 use gpui_kit::{KeyUpEvent, MouseButton, TestApp, point, size};
 use lt_command::CommandId;
@@ -110,8 +109,33 @@ fn phase(view: &ReaderView) -> Option<Phase> {
         .map(|video| video.phase().clone())
 }
 
+/// How many times `run_until` looks before it gives up.
+const LOOKS: u32 = 1000;
+
+/// The longest a look waits for the real threads: the scripted worker and
+/// a stopping stream. The wait ends early when a frame comes in or the
+/// stream ends or fails. A stall fails after `LOOKS` such waits plus the
+/// looks themselves.
+const WAIT: Duration = Duration::from_millis(5);
+
+/// The first page's running stream, if any.
+fn player(window: &mut gpui_kit::TestAppWindow<ReaderView>) -> Option<Arc<Player>> {
+    window.read(|view, _| view.visible_page(0)?.video.as_ref()?.page.stream().cloned())
+}
+
+/// How many frames the first page's running stream has received.
+fn received(window: &mut gpui_kit::TestAppWindow<ReaderView>) -> Option<u64> {
+    player(window).map(|player| player.session().stats().1.frames_received)
+}
+
 /// Runs the reader, the virtual clocks and the scripted worker's real
-/// thread until `done` holds.
+/// thread until `done` holds, looking at most `LOOKS` times.
+///
+/// Each look moves the scripted clock and the reader's clock by `step`. A
+/// zero step holds the scripted clock still and moves the reader's as far
+/// as the frame loop's longest sleep, so a picture that comes in after one
+/// look shows at the next.
+#[track_caller]
 fn run_until(
     app: &mut TestApp,
     window: &mut gpui_kit::TestAppWindow<ReaderView>,
@@ -119,18 +143,34 @@ fn run_until(
     step: Duration,
     done: impl Fn(&ReaderView) -> bool,
 ) {
-    let until = Instant::now() + Duration::from_secs(10);
-    loop {
+    for _ in 0..LOOKS {
+        let before = received(window).unwrap_or(0);
         app.run_until_parked();
         window.draw();
         if window.read(|view, _| done(view)) {
             return;
         }
-        assert!(Instant::now() < until, "timed out");
+        // Returns as soon as a frame came in, or the stream ended or failed.
+        match player(window) {
+            Some(player) => {
+                let _ = player.session().wait_frames_received(before + 1, WAIT);
+            }
+            None => std::thread::sleep(WAIT),
+        }
         video.clock.advance(step);
-        app.background_executor().advance_clock(step);
-        std::thread::sleep(Duration::from_millis(2));
+        let reader_step = if step.is_zero() {
+            SETTLE.max(LATEST)
+        } else {
+            step
+        };
+        app.background_executor().advance_clock(reader_step);
     }
+    let (phase, drawn) = window.read(|view, _| (phase(view), drawn_index(view)));
+    let received = received(window);
+    panic!(
+        "not done after {LOOKS} looks: phase {phase:?}, drawn frame {drawn:?}, \
+         frames received {received:?}"
+    );
 }
 
 /// Presses and releases `key`, as activating the focused control does.
@@ -448,6 +488,38 @@ fn the_transport_bar_plays_seeks_and_mutes_from_the_keyboard() {
     assert_eq!(seek_step(&Keystroke::parse("up").unwrap()), None);
 }
 
+/// A seek's picture that comes after the reader looked still shows, both
+/// playing and paused, with the scripted clock holding still.
+#[test]
+fn a_seek_whose_picture_comes_late_still_shows() {
+    let video = Scripted::new(Script::new(300).slow_to_seek(Duration::from_millis(100)));
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, &video);
+    toggle(&mut window);
+    run_until(
+        &mut app,
+        &mut window,
+        &video,
+        Duration::from_millis(10),
+        |view| drawn_index(view).is_some(),
+    );
+    window.update(|view, window, cx| view.seek_video(0, 5_000_000, window, cx));
+    run_until(&mut app, &mut window, &video, Duration::ZERO, |view| {
+        drawn_index(view) == Some(150)
+    });
+    window.read(|view, _| assert_eq!(phase(view), Some(Phase::Playing)));
+
+    toggle(&mut window);
+    window.update(|view, window, cx| view.seek_video(0, 2_000_000, window, cx));
+    run_until(&mut app, &mut window, &video, Duration::ZERO, |view| {
+        drawn_index(view) == Some(60)
+    });
+    window.read(|view, _| assert_eq!(phase(view), Some(Phase::Paused)));
+    window.update(|_, window, _| window.remove_window());
+    app.run_until_parked();
+    video.join_workers();
+}
+
 #[test]
 fn a_press_on_a_worker_that_died_while_paused_brings_the_poster_back() {
     for seek in [false, true] {
@@ -465,15 +537,13 @@ fn a_press_on_a_worker_that_died_while_paused_brings_the_poster_back() {
         toggle(&mut window);
         app.run_until_parked();
         // The worker fails behind the paused reader's back.
-        let player = window
-            .read(|view, _| view.visible_page(0)?.video.as_ref()?.page.stream().cloned())
-            .unwrap();
+        let player = player(&mut window).unwrap();
         player.session().seek(5_000_000, SeekMode::Exact).unwrap();
-        let until = Instant::now() + Duration::from_secs(10);
-        while player.failure().is_none() {
-            assert!(Instant::now() < until, "the worker did not fail");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        // Returns as soon as the failure comes in.
+        let _ = player
+            .session()
+            .wait_frames_received(u64::MAX, LOOKS * WAIT);
+        assert!(player.failure().is_some(), "the worker did not fail");
         drop(player);
         window.read(|view, _| assert!(drawn_index(view).is_some()));
 
