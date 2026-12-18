@@ -13,6 +13,10 @@ workspace = true
 fixtures = []
 
 [dependencies]
+# A new version of a decoder, from a moved pin or from Cargo.lock, can change
+# the pixels it returns: bump the `+rN` of `ImageProvider::VERSION` or
+# `SvgProvider::VERSION` when it does, so kept thumbnails are made again. The
+# baseline test in lt-format-host's tests/stills.rs catches most such changes.
 # `animated` prices the buffers these exact gif, png and image-webp decoders
 # allocate for a frame and the metadata they keep; re-check it before moving
 # a pin.

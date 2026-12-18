@@ -7,12 +7,18 @@ use lt_format_api::{
 
 use lt_format_api::scene::MAX_SCENE_EDGE;
 
+/// The version reported at hello. Kept thumbnails and cached decodes are
+/// keyed by it, so bump the `+rN` renderer revision in any change that can
+/// alter the still previews drawn for the same scene, including moving a
+/// rendering or glTF dependency's pin.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+r1");
+
 /// Identity reported at hello.
 #[must_use]
 pub fn info() -> ProviderInfo {
     ProviderInfo {
         id: "org.leafturn.scene".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: VERSION.into(),
         media: vec![MediaClass::Model3d],
         extensions: vec!["glb".into(), "gltf".into()],
     }

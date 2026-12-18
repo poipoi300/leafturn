@@ -121,13 +121,19 @@ impl SvgProvider {
     /// Stable registry identifier.
     pub const ID: &'static str = "org.leafturn.image.svg";
 
+    /// What this provider reports as its version. Kept thumbnails and
+    /// cached decodes are keyed by it, so bump the `+rN` decoder revision in
+    /// any change that can alter the pixels or colour metadata it renders
+    /// for the same bytes, including moving a codec dependency's pin.
+    pub const VERSION: &'static str = concat!(env!("CARGO_PKG_VERSION"), "+r1");
+
     /// A renderer whose text uses `fonts`.
     #[must_use]
     pub fn new(fonts: SvgFonts) -> Self {
         Self {
             info: ProviderInfo {
                 id: Self::ID.into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: Self::VERSION.into(),
                 media: vec![MediaClass::Still],
                 extensions: vec!["svg".into()],
             },

@@ -45,7 +45,7 @@ impl Default for ImageProvider {
             reader: false,
             info: ProviderInfo {
                 id: Self::ID.into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: Self::VERSION.into(),
                 media: vec![MediaClass::Still],
                 extensions: [
                     "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "ico", "dds", "qoi",
@@ -60,6 +60,12 @@ impl Default for ImageProvider {
 impl ImageProvider {
     /// Stable registry identifier.
     pub const ID: &'static str = "org.leafturn.image";
+
+    /// What this provider reports as its version. Kept thumbnails and
+    /// cached decodes are keyed by it, so bump the `+rN` decoder revision in
+    /// any change that can alter the pixels or colour metadata it returns
+    /// for the same bytes, including moving a codec dependency's pin.
+    pub const VERSION: &'static str = concat!(env!("CARGO_PKG_VERSION"), "+r1");
 
     /// Upper bound for retained metadata and descriptor growth during open.
     #[must_use]
