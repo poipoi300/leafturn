@@ -383,26 +383,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::plugins::capability::Capability;
 
-    /// A complete Wasm manifest for `id`.
-    pub(crate) fn wasm_manifest(id: &str, payload: &str) -> String {
-        format!(
-            r#"schema = 1
-
-[plugin]
-id = "{id}"
-name = "Test plugin"
-version = "1.2.0"
-api = "1.0"
-kind = "wasm"
-payload = "{payload}"
-license = "MIT"
-
-[provides]
-media = ["still"]
-extensions = ["tst"]
-"#
-        )
-    }
+    pub(crate) use crate::plugins::testing::wasm_manifest;
 
     const FULL: &str = r#"schema = 1
 

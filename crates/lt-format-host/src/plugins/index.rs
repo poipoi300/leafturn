@@ -8,6 +8,7 @@
 //! cannot be replayed. An entry pins the payload's hash and grant; a staged
 //! download is installed only when it matches.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -16,7 +17,10 @@ use serde::Deserialize;
 
 use super::PayloadHash;
 use super::capability::{Grant, parse_request};
-use super::discovery::{Discovered, MAX_PAYLOAD_BYTES, MAX_SIGNATURE_BYTES, read_optional};
+use super::discovery::{
+    Discovered, MAX_LICENSE_BYTES, MAX_MANIFEST_BYTES, MAX_PAYLOAD_BYTES, MAX_SIGNATURE_BYTES,
+    read_optional,
+};
 use super::manifest::{PluginKind, parse_api, text, valid_id, valid_version};
 use super::trust::{TrustStore, Verdict};
 
@@ -28,6 +32,10 @@ pub const MAX_INDEX_BYTES: usize = 4 << 20;
 const MAX_SERIAL: u64 = (1 << 53) - 1;
 const MAX_URL: usize = 2048;
 const MAX_INTERVAL_DAYS: u32 = 90;
+/// What a package download may hold beyond its payload: the other package
+/// files at their caps, and room for the archive's own headers.
+pub(crate) const PACKAGE_OVERHEAD: u64 =
+    MAX_MANIFEST_BYTES + MAX_LICENSE_BYTES + MAX_SIGNATURE_BYTES + (64 << 10);
 
 /// When the index is fetched. Leafturn never fetches it unless the user asks
 /// or opted into an interval.
@@ -100,6 +108,14 @@ impl IndexEntry {
     #[must_use]
     pub fn loads_here(&self) -> bool {
         self.api.loads_on(API_VERSION)
+    }
+
+    /// The most bytes a download of this entry's package may take: the
+    /// payload, with room for compression that does not shrink it, the
+    /// other package files at their caps and 64 KiB of archive headers.
+    #[must_use]
+    pub const fn package_limit(&self) -> u64 {
+        self.size + self.size / 1024 + PACKAGE_OVERHEAD
     }
 
     /// Checks a staged download against the entry: same provider, version,
@@ -235,14 +251,11 @@ impl RawEntry {
         }
         let api =
             parse_api(&self.api).ok_or_else(|| problem("api must be `major.minor`".into()))?;
-        let https = self.url.starts_with("https://")
-            && self.url.len() <= MAX_URL
-            && !self
-                .url
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control());
-        if !https {
-            return Err(problem("url must be an https URL".into()));
+        if !plain_https_url(&self.url) {
+            return Err(problem(
+                "url must be an https URL with a host and no user name, password or fragment"
+                    .into(),
+            ));
         }
         let sha256 = PayloadHash::parse(&self.sha256)
             .ok_or_else(|| problem("sha256 must be 64 hexadecimal digits".into()))?;
@@ -273,6 +286,22 @@ impl RawEntry {
             grant,
         })
     }
+}
+
+/// Whether `url` is an `https` URL a fetch can request as it stands: it
+/// names a host, and carries no user name or password, which would be sent
+/// as a header, and no fragment.
+#[must_use]
+pub fn plain_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    url.len() <= MAX_URL
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !url.contains('#')
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// Verifies and reads an index: the signature first, against `trust`, then
@@ -337,6 +366,19 @@ pub trait IndexSource {
     fn fetch(&self) -> Result<(Vec<u8>, String), String>;
 }
 
+/// Where plugin packages come from. A source requests the entry's `url` and
+/// sends nothing else.
+pub trait PackageSource {
+    /// Writes the package `entry` lists into `out`. A source should stop
+    /// past [`IndexEntry::package_limit`]; the plugin manager refuses more
+    /// whatever the source does.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be downloaded.
+    fn download(&self, entry: &IndexEntry, out: &mut dyn Write) -> Result<(), String>;
+}
+
 /// An index already on disk, such as one the user downloaded: verified
 /// exactly as a fetched one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,6 +414,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::plugins::discovery::{RootKind, inspect, tests::wasm_plugin};
     use crate::plugins::testing::TestKey;
+    pub(crate) use crate::plugins::testing::index_json;
     use crate::plugins::trust::KeyOrigin;
 
     pub(crate) fn entry_json(id: &str, sha256: PayloadHash) -> String {
@@ -380,13 +423,6 @@ pub(crate) mod tests {
                 "api": "1.0", "summary": "Reads test files.", "license": "MIT",
                 "url": "https://plugins.example.org/{id}.zip", "sha256": "{sha256}",
                 "size": 7, "media": ["still"]}}"#
-        )
-    }
-
-    pub(crate) fn index_json(serial: u64, entries: &[String]) -> String {
-        format!(
-            r#"{{"schema": 1, "serial": {serial}, "plugins": [{}]}}"#,
-            entries.join(", ")
         )
     }
 
@@ -495,6 +531,19 @@ pub(crate) mod tests {
                 entry.replace("https://plugins", "http://plugins"),
                 "url must be an https URL",
             ),
+            (
+                entry.replace("https://plugins", "https://user:secret@plugins"),
+                "no user name, password",
+            ),
+            (entry.replace(".zip\"", ".zip#part\""), "or fragment"),
+            (
+                entry.replace("https://plugins.example.org", "https://"),
+                "with a host",
+            ),
+            (
+                entry.replace("https://plugins.example.org", "https://?q"),
+                "with a host",
+            ),
             (entry.replace(&hash.to_string(), "abc"), "sha256 must be 64"),
             (
                 entry.replace("\"size\": 7", "\"size\": 99999999999"),
@@ -520,6 +569,12 @@ pub(crate) mod tests {
             assert!(error.starts_with("index entry "), "{error}");
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
+        let query = entry.replace(".zip\"", ".zip?mirror=2\"");
+        let index = check(&index_json(1, &[query]), None).unwrap();
+        assert!(
+            index.entries[0].url.ends_with("?mirror=2"),
+            "a query is kept"
+        );
         let newer = entry.replace("\"api\": \"1.0\"", "\"api\": \"2.0\"");
         let index = check(&index_json(1, &[newer]), None).unwrap();
         assert!(
@@ -570,6 +625,26 @@ pub(crate) mod tests {
         assert_eq!(
             entry.matches(&wider),
             Err("the download's requested grant differs from the index".into())
+        );
+    }
+
+    #[test]
+    fn a_package_may_exceed_its_payload_only_by_the_other_files_and_headers() {
+        let key = TestKey::new(7);
+        let json = index_json(1, &[entry_json("org.example.a", PayloadHash::of(b"x"))]);
+        let index = verify_index(
+            json.as_bytes(),
+            &key.sign(json.as_bytes()),
+            &trusted(&key),
+            None,
+        )
+        .unwrap();
+        let mut entry = index.entries[0].clone();
+        assert_eq!(entry.package_limit(), 7 + PACKAGE_OVERHEAD);
+        entry.size = MAX_PAYLOAD_BYTES;
+        assert_eq!(
+            entry.package_limit(),
+            MAX_PAYLOAD_BYTES + (512 << 10) + PACKAGE_OVERHEAD
         );
     }
 

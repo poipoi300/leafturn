@@ -20,6 +20,7 @@ mod manager;
 mod manifest;
 mod present;
 mod settings;
+mod stage;
 mod state;
 mod store;
 mod trust;
@@ -38,7 +39,8 @@ pub use discovery::{
     system_root,
 };
 pub use index::{
-    FetchPolicy, FileSource, INDEX_SCHEMA, Index, IndexEntry, IndexError, IndexSource, verify_index,
+    FetchPolicy, FileSource, INDEX_SCHEMA, Index, IndexEntry, IndexError, IndexSource,
+    MAX_INDEX_BYTES, PackageSource, plain_https_url, verify_index,
 };
 pub use load::{Granted, Loader, PluginError, RunningPlugins, StartedPlugin};
 pub use manager::{
@@ -194,8 +196,8 @@ impl std::fmt::Debug for PayloadHash {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testing;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 #[cfg(test)]
 mod tests {
