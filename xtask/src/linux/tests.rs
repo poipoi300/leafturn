@@ -582,6 +582,12 @@ fn metadata_drift_is_reported() {
         ),
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--metadata=Context=filesystems=host;\",",
+            "`--metadata=Context=filesystems=host;` is forbidden (--metadata=)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
             " /app/bin/lt-wasm-worker\"",
             " /usr/bin/lt-wasm-worker\"",
             "does not install /app/bin/lt-wasm-worker",

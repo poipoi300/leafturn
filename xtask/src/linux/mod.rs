@@ -27,7 +27,8 @@ const KINDS: [&str; 3] = ["flatpak", "tarball", "appimage"];
 /// folders, warm activation uses the app runtime Unix socket, and nothing needs
 /// the host's network, buses or devices. The systemd user manager would start
 /// any host command, so the confined Wasm worker's scope stays out of reach.
-const FORBIDDEN: [&str; 10] = [
+/// `--metadata` writes any key of the app's metadata, permissions included.
+const FORBIDDEN: [&str; 11] = [
     "--filesystem=",
     "--share=network",
     "--socket=x11",
@@ -38,6 +39,7 @@ const FORBIDDEN: [&str; 10] = [
     "--talk-name=org.freedesktop.systemd1",
     "--allow=devel",
     "--persist=",
+    "--metadata=",
 ];
 
 /// The options that grant D-Bus names. Flatpak reads a trailing `.*` as the
