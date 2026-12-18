@@ -26,15 +26,25 @@
 //! one, every lock checks that the name still leads to the file it locked,
 //! and opens the name again when it does not.
 //!
+//! Only a wait on a private file blocks until the lock is free, as only
+//! this user can hold it. Someone else may hold a file others can open, and
+//! keep holding it after it is replaced, so a wait on one tries the name
+//! again and again, which finds a replacement, and gives up with
+//! [`LockFileError::Busy`] after [`PATIENCE`]. On a filesystem without
+//! Unix modes, such as FAT, every file has the mode its mount gives, usually
+//! one open to others, and a wait there is then bounded.
+//!
 //! Windows has no owner check and no mode to read (#413): its access lists
-//! decide who may open a file. A lock there refuses a link and never
-//! replaces the file.
+//! decide who may open a file. A lock there refuses a link, never replaces
+//! the file, and waits as long as the lock is held.
 
 use std::{
     fs::{self, File, OpenOptions},
     io,
     ops::ControlFlow,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(windows)]
@@ -100,6 +110,16 @@ compile_error!("lock files need a way to open a file without following a symlink
 /// file meanwhile. Each file is replaced at most once, as its replacement is
 /// private, so only someone replacing it over and over runs out.
 const ATTEMPTS: usize = 16;
+
+/// How long [`lock_private`] tries a file others can open before it gives
+/// up. A process of this user holds a lock file for one save, or at most
+/// one import; longer, someone else is likely holding it.
+pub const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The first and the longest pause between two tries of a file others can
+/// open.
+const FIRST_PAUSE: Duration = Duration::from_millis(10);
+const LAST_PAUSE: Duration = Duration::from_millis(250);
 
 /// The user a lock file must belong to: on Unix the effective user, who owns
 /// every file this process makes. Elsewhere the system's access lists decide
@@ -195,6 +215,18 @@ pub enum LockFileError {
         /// The lock file.
         path: PathBuf,
     },
+    /// Others can open the file, and it stayed locked for all of
+    /// [`PATIENCE`].
+    #[error(
+        "{} stayed locked, and other users can open it, so one of them may be holding it. \
+         Close other Leafturn sessions using this profile and retry. If none is running, \
+         remove the file and retry",
+        path.display()
+    )]
+    Busy {
+        /// The lock file.
+        path: PathBuf,
+    },
 }
 
 impl From<LockFileError> for io::Error {
@@ -205,20 +237,23 @@ impl From<LockFileError> for io::Error {
             LockFileError::Link { .. } | LockFileError::Foreign { .. } => {
                 io::ErrorKind::PermissionDenied
             }
+            LockFileError::Busy { .. } => io::ErrorKind::WouldBlock,
         };
         Self::new(kind, error)
     }
 }
 
 /// Opens the lock file at `path`, or creates it so only this user may open
-/// it, and waits for its lock. The open refuses a symlink at `path`.
+/// it, and waits for its lock: until it is free on a private file, and up to
+/// [`PATIENCE`] on one others can open. The open refuses a symlink at
+/// `path`.
 ///
 /// # Errors
 ///
-/// The file is a link or another user's, or cannot be opened, locked or
-/// replaced.
+/// The file is a link or another user's, cannot be opened, locked or
+/// replaced, or, open to others, stayed locked.
 pub fn lock_private(path: &Path) -> Result<File, LockFileError> {
-    lock_private_as(path, User::current())
+    lock_private_as(path, User::current(), PATIENCE)
 }
 
 /// [`lock_private`] without waiting: `None` when someone else holds the
@@ -232,12 +267,39 @@ pub fn try_lock_private(path: &Path) -> Result<Option<File>, LockFileError> {
     try_lock_private_as(path, User::current())
 }
 
-/// [`lock_private`] for `user`.
-pub(crate) fn lock_private_as(path: &Path, user: User) -> Result<File, LockFileError> {
+/// [`lock_private`] for `user`, giving up on a file others can open after
+/// `patience`.
+pub(crate) fn lock_private_as(
+    path: &Path,
+    user: User,
+    patience: Duration,
+) -> Result<File, LockFileError> {
+    let deadline = Instant::now() + patience;
+    let mut pause = FIRST_PAUSE;
     retry(path, || {
-        let file = open(path, user)?;
-        file.lock().map_err(lock_error(path))?;
-        settle(path, file)
+        loop {
+            let file = open(path, user)?;
+            if only_this_user_opens(&file).map_err(io_error(path))? {
+                file.lock().map_err(lock_error(path))?;
+                return settle(path, file);
+            }
+            match file.try_lock() {
+                Ok(()) => return settle(path, file),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(source)) => return Err(lock_error(path)(source)),
+            }
+            // Opening the name again on the next try finds the private file
+            // a process of this user may put in its place.
+            drop(file);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LockFileError::Busy {
+                    path: path.to_owned(),
+                });
+            }
+            thread::sleep(pause.min(left));
+            pause = (pause * 2).min(LAST_PAUSE);
+        }
     })
 }
 
@@ -280,6 +342,29 @@ fn retry<T>(
     Err(io_error(path)(io::Error::other(
         "the file was replaced each time it was locked",
     )))
+}
+
+/// Whether only this user can have opened `file`, which it owns, so no one
+/// else can hold it however long a wait for it lasts. A file is never made
+/// more private, so no one else opened it earlier either. Windows decides
+/// with access lists, which are not read: a wait there blocks as before.
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the Unix check, which reads the file"
+    )
+)]
+#[cfg_attr(
+    not(unix),
+    expect(unused_variables, reason = "only Unix reads the mode")
+)]
+fn only_this_user_opens(file: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    let private = file.metadata()?.mode() & 0o077 == 0;
+    #[cfg(not(unix))]
+    let private = true;
+    Ok(private)
 }
 
 /// Opens the lock file at `path`, or creates it private, refusing a symlink
@@ -572,6 +657,10 @@ mod errors {
                 LockFileError::Foreign { path: path.clone() },
                 io::ErrorKind::PermissionDenied,
             ),
+            (
+                LockFileError::Busy { path: path.clone() },
+                io::ErrorKind::WouldBlock,
+            ),
         ] {
             let message = error.to_string();
             assert!(message.contains(&path.display().to_string()), "{message}");
@@ -685,19 +774,21 @@ mod tests {
         assert!(is_named(&held, &path));
     }
 
-    /// A launch waiting on the old file must not hold it once it gets it, or
-    /// it would hold one lock while a later launch holds the new one.
+    /// A launch that waited on a file must not hold it once it gets it if
+    /// another file took the name meanwhile, or it would hold one lock while
+    /// a later launch holds the new one.
     #[test]
     fn a_launch_that_waited_on_a_replaced_file_takes_the_new_one() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("lock");
         fs::write(&path, "").unwrap();
-        with_mode(&path, 0o644);
+        with_mode(&path, 0o600);
         let holder = File::open(&path).unwrap();
         holder.lock().unwrap();
         thread::scope(|scope| {
             let waiter = scope.spawn(|| lock_private(&path).unwrap());
-            thread::sleep(Duration::from_millis(50));
+            // Long enough for the waiter to block on the old file first.
+            thread::sleep(Duration::from_millis(200));
             // The holder puts a private file in the old one's place.
             let fresh = directory.path().join("fresh");
             fs::write(&fresh, "").unwrap();
@@ -716,7 +807,7 @@ mod tests {
         fs::write(&path, "").unwrap();
         with_mode(&path, 0o666);
         let before = inode(&path);
-        let refused = lock_private_as(&path, User::someone_else()).unwrap_err();
+        let refused = lock_private_as(&path, User::someone_else(), PATIENCE).unwrap_err();
         assert!(
             matches!(refused, LockFileError::Foreign { .. }),
             "{refused:?}"
@@ -744,7 +835,7 @@ mod tests {
             // A process that can bypass file permissions cannot exercise this case.
             return;
         }
-        let refused = lock_private_as(&path, User::someone_else()).unwrap_err();
+        let refused = lock_private_as(&path, User::someone_else(), PATIENCE).unwrap_err();
         assert!(
             matches!(refused, LockFileError::Foreign { .. }),
             "{refused:?}"
@@ -889,5 +980,92 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(names(directory.path()), ["taken"]);
+    }
+
+    /// Gives what `lock` returns on another thread, which may wait.
+    fn spawn<T: Send + 'static>(
+        lock: impl FnOnce() -> T + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<T> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(lock());
+        });
+        receiver
+    }
+
+    /// Someone who can open the file may hold it as long as they like: a
+    /// wait gives up after its patience, names the file, and leaves it.
+    #[test]
+    fn a_wait_on_a_file_others_can_open_that_stays_locked_gives_up_and_names_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        fs::write(&path, "").unwrap();
+        with_mode(&path, 0o644);
+        let before = inode(&path);
+        // A descriptor opened only to read is enough to hold it.
+        let holder = File::open(&path).unwrap();
+        holder.lock().unwrap();
+        let waited = path.clone();
+        let started = Instant::now();
+        let refused = spawn(move || {
+            lock_private_as(&waited, User::current(), Duration::from_millis(200)).map(drop)
+        })
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the wait did not give up")
+        .unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(matches!(refused, LockFileError::Busy { .. }), "{refused:?}");
+        let message = refused.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("other users"), "{message}");
+        assert_eq!((mode(&path), inode(&path)), (0o644, before));
+    }
+
+    /// Someone else may hold the old file after a process of this user put
+    /// a private one in its place. A wait must take the file the name leads
+    /// to, not wait on the old one for as long as they like.
+    #[test]
+    fn a_wait_takes_the_private_file_put_in_place_of_one_someone_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        fs::write(&path, "").unwrap();
+        with_mode(&path, 0o644);
+        let holder = File::open(&path).unwrap();
+        holder.lock().unwrap();
+        let waited = path.clone();
+        let taken = spawn(move || {
+            lock_private_as(&waited, User::current(), Duration::from_secs(60))
+                .map(|file| file.metadata().unwrap().ino())
+        });
+        // Long enough for the waiter to try the old file first.
+        thread::sleep(Duration::from_millis(200));
+        let fresh = directory.path().join("fresh");
+        fs::write(&fresh, "").unwrap();
+        with_mode(&fresh, 0o600);
+        fs::rename(&fresh, &path).unwrap();
+        let taken = taken
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the wait stayed on the old file")
+            .unwrap();
+        assert_eq!(taken, inode(&path));
+        drop(holder);
+    }
+
+    /// Only this user can hold a private file, so a wait on it lasts as
+    /// long as the lock is held, however short its patience.
+    #[test]
+    fn a_private_file_is_waited_on_until_it_is_let_go() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        let holder = lock_private(&path).unwrap();
+        let waited = path.clone();
+        let taken = spawn(move || lock_private_as(&waited, User::current(), Duration::ZERO));
+        assert!(taken.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(holder);
+        let taken = taken
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(is_named(&taken, &path));
     }
 }

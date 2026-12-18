@@ -43,7 +43,7 @@ use crate::activation::{ActivationQueue, OpenRequest, OpenSource};
 #[cfg(target_os = "linux")]
 mod unix;
 
-use crate::lock_file::{LockFileError, User, lock_private_as, try_lock_private_as};
+use crate::lock_file::{LockFileError, PATIENCE, User, lock_private_as, try_lock_private_as};
 
 #[cfg(target_os = "linux")]
 use unix::{Runtime, open_lock};
@@ -375,6 +375,11 @@ impl ProfileLock {
             }
             Err(LockFileError::Link { .. }) => Err(ProfileLockError::Link { path }),
             Err(LockFileError::Foreign { .. }) => Err(ProfileLockError::Foreign { path }),
+            // Never returned: only a wait gives up, and this one does not wait.
+            Err(error @ LockFileError::Busy { .. }) => Err(ProfileLockError::Open {
+                path,
+                source: error.into(),
+            }),
         }
     }
 }
@@ -761,13 +766,16 @@ fn read_chunk_by(
 /// releases it if the holder dies.
 fn guard(directory: &Path, user: User) -> Result<File, InstanceError> {
     let path = directory.join(GUARD_NAME);
-    lock_private_as(&path, user).map_err(|error| match error {
+    lock_private_as(&path, user, PATIENCE).map_err(|error| match error {
         LockFileError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied => {
             InstanceError::GuardAccess { path, source }
         }
         LockFileError::Io { source, .. } => io_error("cannot open the instance guard")(source),
         LockFileError::Link { .. } => InstanceError::GuardLink { path },
         LockFileError::Lock { source, .. } => io_error("cannot take the instance guard")(source),
+        error @ LockFileError::Busy { .. } => {
+            io_error("cannot take the instance guard")(error.into())
+        }
         LockFileError::Foreign { .. } => InstanceError::GuardAccess {
             path,
             source: io::Error::new(
