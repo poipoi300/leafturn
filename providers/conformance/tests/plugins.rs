@@ -352,13 +352,13 @@ fn one_started_plugin_serves_every_registry_and_names_what_runs() {
     starter_package(&env.user().join("netpbm"), STARTER_GUEST, "");
     let approved = PayloadHash::of(STARTER_GUEST);
     let mut manager = env.default_manager();
-    let (running, failures) = manager.start_active(&loader, |_| true);
+    let (running, failures) = manager.start_active(&loader, |_, _| true);
     assert!(running.is_empty() && failures.is_empty(), "nothing enabled");
     assert_eq!(running.banner(), None);
     assert!(env.compiled().is_empty());
 
     manager.enable(&review(&manager, STARTER_ID)).unwrap();
-    let (running, failures) = manager.start_active(&loader, |_| true);
+    let (running, failures) = manager.start_active(&loader, |_, _| true);
     assert!(failures.is_empty(), "{failures:?}");
     let [started] = running.plugins() else {
         panic!("one plugin runs: {running:?}");
@@ -403,12 +403,12 @@ fn one_started_plugin_serves_every_registry_and_names_what_runs() {
         "\n[capabilities]\nmemory-mib = 512\n",
     );
     manager.rescan();
-    let (running, _) = manager.start_active(&loader, |_| true);
+    let (running, _) = manager.start_active(&loader, |_, _| true);
     assert_eq!(running.fingerprint(), format!("{STARTER_ID}@{approved}"));
     assert!(running.banner().is_some());
     // An application starts only the plugins it can serve.
     let (running, failures) =
-        manager.start_active(&loader, |grant| grant.allows_media(MediaClass::Archive));
+        manager.start_active(&loader, |_, grant| grant.allows_media(MediaClass::Archive));
     assert!(running.is_empty() && failures.is_empty());
 }
 

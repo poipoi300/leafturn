@@ -123,6 +123,14 @@ impl RunningPlugins {
         self.0.is_empty()
     }
 
+    /// These plugins and those `later` started, in provider ID order.
+    #[must_use]
+    pub fn merged(mut self, later: Self) -> Self {
+        self.0.extend(later.0);
+        self.0.sort_by(|left, right| left.id().cmp(right.id()));
+        self
+    }
+
     /// Adds every started plugin to `registry`, after its built-in
     /// providers, returning those it refused and why. One whose ID a
     /// built-in already holds, or that panicked, is left out.
@@ -255,6 +263,36 @@ impl FormatProvider for Granted {
     }
 }
 
+/// Why the confined Wasm worker cannot run Wasm plugins, as its probe found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerProbeError {
+    /// The system answered that it cannot: the helper is missing, the user
+    /// manager refused a capped scope, or the helper could not confine
+    /// itself there.
+    Unavailable(String),
+    /// Nothing answered: the probe ran out of time, was killed, or it or
+    /// the helper ran short of processes, descriptors or memory. The same
+    /// system may answer when asked again.
+    NoAnswer(String),
+}
+
+impl WorkerProbeError {
+    /// Whether the system answered that the worker cannot run.
+    #[must_use]
+    pub const fn is_definite(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+}
+
+impl std::fmt::Display for WorkerProbeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Unavailable(reason) | Self::NoAnswer(reason)) = self;
+        formatter.write_str(reason)
+    }
+}
+
+impl std::error::Error for WorkerProbeError {}
+
 /// What starts approved payloads: the confined Wasm worker or the Wasm
 /// runtime, if the application provides either, and the call deadlines.
 #[derive(Clone, Default)]
@@ -304,13 +342,26 @@ impl Loader {
     /// Whether this system can run Wasm plugins in the confined worker
     /// `helper`: this build has one, `helper` is a file, and on Linux a
     /// systemd user manager grants it a memory-capped scope in which it
-    /// confines itself.
+    /// confines itself, in the few seconds a reader's start can wait.
     ///
     /// # Errors
     ///
-    /// Why it cannot, in one line.
-    pub fn probe_wasm_worker(helper: &Path) -> Result<(), String> {
-        probe_confined_wasm(helper)
+    /// Why it cannot, in one line, and whether the system answered.
+    pub fn probe_wasm_worker(helper: &Path) -> Result<(), WorkerProbeError> {
+        Self::probe_wasm_worker_within(helper, WASM_PROBE_TIMEOUT)
+    }
+
+    /// [`Self::probe_wasm_worker`], giving the user manager and the helper
+    /// `timeout` to answer.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot, in one line, and whether the system answered.
+    pub fn probe_wasm_worker_within(
+        helper: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<(), WorkerProbeError> {
+        probe_confined_wasm(helper, timeout)
     }
 
     /// Whether this build can run Wasm plugins in the confined worker: one
@@ -480,11 +531,17 @@ impl Loader {
     target_endian = "little",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn probe_confined_wasm(helper: &Path) -> Result<(), String> {
+fn probe_confined_wasm(
+    helper: &Path,
+    timeout: std::time::Duration,
+) -> Result<(), WorkerProbeError> {
     if !helper.is_file() {
-        return Err(format!("{} is not installed", helper.display()));
+        return Err(WorkerProbeError::Unavailable(format!(
+            "{} is not installed",
+            helper.display()
+        )));
     }
-    crate::wasm::worker::probe(helper)
+    crate::wasm::worker::probe(helper, timeout)
 }
 
 #[cfg(not(all(
@@ -494,9 +551,15 @@ fn probe_confined_wasm(helper: &Path) -> Result<(), String> {
     target_endian = "little",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-fn probe_confined_wasm(_: &Path) -> Result<(), String> {
-    Err("this build has no confined Wasm worker".into())
+fn probe_confined_wasm(_: &Path, _: std::time::Duration) -> Result<(), WorkerProbeError> {
+    Err(WorkerProbeError::Unavailable(
+        "this build has no confined Wasm worker".into(),
+    ))
 }
+
+/// How long [`Loader::probe_wasm_worker`] gives the user manager and the
+/// helper.
+const WASM_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Starts the component `bytes` in the confined worker `helper` within
 /// `grant`: its memory is each instance's cap, and the worker's scope is
@@ -593,13 +656,13 @@ impl PluginManager {
     }
 
     /// Starts once, for every registry the application builds, each active
-    /// plugin whose running grant `serves` accepts, returning those that
-    /// failed and why. A plugin `serves` refuses is not started at all.
+    /// plugin whose kind and running grant `serves` accepts, returning those
+    /// that failed and why. A plugin `serves` refuses is not started at all.
     #[must_use]
     pub fn start_active(
         &self,
         loader: &Loader,
-        serves: impl Fn(&Grant) -> bool,
+        serves: impl Fn(PluginKind, &Grant) -> bool,
     ) -> (RunningPlugins, Vec<(String, PluginError)>) {
         let mut running = Vec::new();
         let mut failures = Vec::new();
@@ -610,7 +673,7 @@ impl PluginManager {
             let Some(active) = self.active(status) else {
                 continue;
             };
-            if !serves(&active.grant) {
+            if !serves(active.kind, &active.grant) {
                 continue;
             }
             match self.load(&status.id, loader) {
@@ -634,7 +697,7 @@ impl PluginManager {
         registry: &mut Registry,
         loader: &Loader,
     ) -> Vec<(String, PluginError)> {
-        let (running, mut failures) = self.start_active(loader, |_| true);
+        let (running, mut failures) = self.start_active(loader, |_, _| true);
         failures.extend(running.register_into(registry));
         failures
     }
@@ -788,6 +851,40 @@ mod tests {
         );
     }
 
+    fn started(id: &str) -> StartedPlugin {
+        StartedPlugin {
+            name: id.to_owned(),
+            hash: PayloadHash::of(id.as_bytes()),
+            trust: TrustLevel::UserWasm,
+            isolation: Isolation::Worker,
+            provider: SharedProvider::new(Registration {
+                provider: fake(id, &[MediaClass::Still], MediaClass::Still),
+                executor: Executor::Wasm,
+                priority: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn plugins_started_later_join_the_running_ones_in_id_order() {
+        let first = RunningPlugins(vec![started("org.example.a"), started("org.example.c")]);
+        let later = RunningPlugins(vec![started("org.example.b")]);
+        let merged = first.clone().merged(later);
+        let ids: Vec<_> = merged.plugins().iter().map(StartedPlugin::id).collect();
+        assert_eq!(ids, ["org.example.a", "org.example.b", "org.example.c"]);
+        assert!(merged.fingerprint().starts_with(&format!(
+            "org.example.a@{}",
+            PayloadHash::of(b"org.example.a")
+        )));
+        assert_eq!(
+            first
+                .clone()
+                .merged(RunningPlugins::default())
+                .fingerprint(),
+            first.fingerprint()
+        );
+    }
+
     /// A store holding one payload, and its hash.
     fn stored(dir: &std::path::Path) -> (Store, PayloadHash) {
         let source = dir.join("plugin.wasm");
@@ -840,10 +937,13 @@ mod tests {
         } else {
             "this build has no confined Wasm worker".to_owned()
         };
+        // Either is a definite answer: the reader may run Wasm plugins in
+        // its own process.
+        let expected = WorkerProbeError::Unavailable(expected);
         assert_eq!(Loader::probe_wasm_worker(&helper), Err(expected.clone()));
         std::fs::create_dir(&helper).unwrap();
         assert_eq!(
-            Loader::probe_wasm_worker(&helper),
+            Loader::probe_wasm_worker_within(&helper, std::time::Duration::from_secs(1)),
             Err(expected),
             "a directory is no helper"
         );

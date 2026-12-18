@@ -218,7 +218,10 @@ impl AppPlugins {
             let helper = program
                 .map(|program| program.with_file_name(WASM_WORKER))
                 .map_err(|error| error.to_string());
-            wasm_loader(helper, Loader::probe_wasm_worker, || {
+            let probe = |helper: &Path| {
+                Loader::probe_wasm_worker(helper).map_err(|error| error.to_string())
+            };
+            wasm_loader(helper, probe, || {
                 WasmRuntime::new(None).map_err(|error| error.to_string())
             })
         })
@@ -246,10 +249,10 @@ impl AppPlugins {
                     .is_some_and(|approval| approval.kind == PluginKind::Wasm)
         });
         let (running, failures) = match loader(wasm) {
-            Ok(loader) => manager.start_active(&loader, serves_stills),
+            Ok(loader) => manager.start_active(&loader, |_, grant| serves_stills(grant)),
             Err(error) => {
                 eprintln!("Wasm plugins cannot run — {error}");
-                manager.start_active(&Loader::new(), serves_stills)
+                manager.start_active(&Loader::new(), |_, grant| serves_stills(grant))
             }
         };
         // One line each: the error can carry the plugin's own text.

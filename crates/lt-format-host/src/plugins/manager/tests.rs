@@ -1220,6 +1220,47 @@ fn only_loading_an_enabled_native_plugin_starts_it() {
     assert_eq!(failures[0].0, "org.example.native");
 }
 
+/// An application can start its active plugins kind by kind: the filter
+/// sees each one's kind before anything starts.
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "wasm"
+))]
+#[test]
+fn the_application_chooses_which_kinds_start() {
+    let setup = Setup::new();
+    setup.drop_wasm("wasm", "org.example.wasm", b"w");
+    let native = wasm_manifest("org.example.native", "worker")
+        .replace("kind = \"wasm\"", "kind = \"native\"")
+        + "\n[capabilities]\nrequest = [\"fd\"]\n";
+    plugin(&setup.user().join("native"), &native, "worker", b"worker");
+    let config = ManagerConfig {
+        state_path: Some(setup.state_path()),
+        ..ManagerConfig::new(
+            Roots::new([], None, Some(setup.user()), None),
+            setup.store(),
+        )
+    }
+    .with_native();
+    let mut manager = PluginManager::open(config).unwrap();
+    for id in ["org.example.wasm", "org.example.native"] {
+        manager.enable(&review(&manager, id)).unwrap();
+    }
+    // Neither can start with a bare loader, so the failures show which
+    // were tried.
+    let tried = |kind: PluginKind| {
+        let (running, failures) =
+            manager.start_active(&Loader::new(), |started, _| started == kind);
+        assert!(running.is_empty());
+        failures.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(tried(PluginKind::Wasm), ["org.example.wasm"]);
+    assert_eq!(tried(PluginKind::Native), ["org.example.native"]);
+}
+
 /// A default configuration leaves native plugins off even with a saved approval.
 #[cfg(all(
     target_os = "linux",
