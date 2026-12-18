@@ -51,11 +51,19 @@ const BUS_NAME_OPTIONS: [&str; 4] = [
 ];
 
 /// Why `arg` may not be a Leafturn Flatpak permission, if it may not.
+/// flatpak-builder passes each finish-arg to `flatpak build-finish` as its own
+/// argument, and build-finish reads `--share network` as `--share=network`:
+/// only the joined form can be held to `FORBIDDEN`. A control character could
+/// cut the argument short, so none is allowed.
 fn forbidden_reason(arg: &str) -> Option<&'static str> {
-    if let Some((option, value)) = arg.split_once('=')
-        && BUS_NAME_OPTIONS.contains(&option)
-        && value.contains('*')
-    {
+    let Some((option, value)) = arg
+        .split_once('=')
+        .filter(|(o, _)| o.strip_prefix("--").is_some_and(|name| !name.is_empty()))
+        .filter(|_| !arg.chars().any(char::is_control))
+    else {
+        return Some("not written `--option=value`");
+    };
+    if BUS_NAME_OPTIONS.contains(&option) && value.contains('*') {
         return Some("a wildcard bus name");
     }
     FORBIDDEN.iter().copied().find(|f| arg.starts_with(f))

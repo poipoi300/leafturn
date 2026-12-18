@@ -558,6 +558,30 @@ fn metadata_drift_is_reported() {
         ),
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--share\", \"network\",",
+            "`--share` is forbidden (not written `--option=value`)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"share=network\",",
+            "`share=network` is forbidden (not written `--option=value`)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--=network\",",
+            "`--=network` is forbidden (not written `--option=value`)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--filesystem\\u0000=host\",",
+            "is forbidden (not written `--option=value`)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
             " /app/bin/lt-wasm-worker\"",
             " /usr/bin/lt-wasm-worker\"",
             "does not install /app/bin/lt-wasm-worker",
