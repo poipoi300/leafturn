@@ -3610,6 +3610,31 @@ mod tests {
         assert!(!target.config_dir.join("instance.lock").exists());
     }
 
+    /// A link planted at the profile lock stops every kind of launch, and
+    /// none creates the file it points to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launch_refuses_a_symlink_at_the_profile_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let (target, args) = portable_launch(directory.path(), &[]);
+        let plugins = directory.path().to_str().unwrap();
+        let (_, alone) = portable_launch(directory.path(), &["--plugin-dir", plugins]);
+        let elsewhere = directory.path().join("elsewhere");
+        std::os::unix::fs::symlink(
+            &elsewhere,
+            target.config_dir.join("neeview-import-session.lock"),
+        )
+        .unwrap();
+        for (args, probing) in [(&args, false), (&alone, false), (&args, true)] {
+            assert_eq!(
+                start(&target, args, directory.path(), probing).unwrap_err(),
+                ExitCode::FAILURE
+            );
+        }
+        assert!(!elsewhere.exists());
+        assert!(!target.config_dir.join("instance.lock").exists());
+    }
+
     #[test]
     fn a_launch_that_cannot_hand_over_runs_alone() {
         let directory = tempfile::tempdir().unwrap();

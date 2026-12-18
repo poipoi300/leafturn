@@ -218,6 +218,27 @@ fn a_session_lock_blocks_writes_but_not_search() {
     assert!(success(call(&["search", "other"])).is_empty());
 }
 
+/// A link planted at the profile lock stops a write, says how to recover,
+/// and the file it points to is never made.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_symlink_at_the_profile_lock_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let profile = home.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let elsewhere = home.join("elsewhere");
+    let lock = profile.join("neeview-import-session.lock");
+    std::os::unix::fs::symlink(&elsewhere, &lock).unwrap();
+    let refused = run(home, &profile, &["bookmark-folder", "Manga", "--apply"]);
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains(&lock.display().to_string()), "{message}");
+    assert!(message.contains("Remove the link"), "{message}");
+    assert!(!elsewhere.exists());
+    assert!(!profile.join("library.sqlite").exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_commands_use_the_configuration_lock_and_the_data_catalog() {

@@ -47,7 +47,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) use sys::O_NOFOLLOW;
+pub(super) use sys::{ELOOP, O_NOFOLLOW};
 
 use super::{TIMEOUT, is_gone, remove_if_present};
 
