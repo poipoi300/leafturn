@@ -85,5 +85,42 @@ heif-enc -q 95 -b 10 -p chroma=420 -p x265:pools=none \
     -p x265:frame-threads=1 -o levels-4032x3024-10bit.heic levels.png
 ```
 
+`levels-2560x1920-10bit.heic` is the same at 5 megapixels, small enough to
+decode whole on libheif 1.17: the same script with 2560 and 1920 for 4032
+and 3024, encoded the same way.
+
+The `flat-4032x3024-*` images are 12-megapixel images of one colour for the
+working-set test (`tests/working_set.rs`): 8-bit gray 128 opaque, the same
+with alpha 192, and 10-bit gray 512 with alpha 768. Their sources are PNGs
+of that one pixel:
+
+```python
+import struct, zlib
+from pathlib import Path
+
+def chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+def png(name, depth, samples):
+    colour = {3: 2, 4: 6}[len(samples)]
+    pixel = struct.pack(f">{len(samples)}{'H' if depth == 16 else 'B'}", *samples)
+    Path(name).write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", 4032, 3024, depth, colour, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress((b"\0" + pixel * 4032) * 3024, 9)) + chunk(b"IEND", b""))
+
+png("flat-8bit.png", 8, (128, 128, 128))
+png("flat-8bit-alpha.png", 8, (128, 128, 128, 192))
+png("flat-16bit-alpha.png", 16, (512 * 64, 512 * 64, 512 * 64, 768 * 64))
+```
+
+libheif 1.23.7 with x265 4.4 encodes them at 4:2:0:
+
+```sh
+x265='-p x265:pools=none -p x265:frame-threads=1'
+heif-enc -q 95 -p chroma=420 $x265 -o flat-4032x3024-8bit.heic flat-8bit.png
+heif-enc -q 95 -p chroma=420 $x265 -o flat-4032x3024-8bit-alpha.heic flat-8bit-alpha.png
+heif-enc -q 95 -p chroma=420 $x265 -b 10 -o flat-4032x3024-10bit-alpha.heic flat-16bit-alpha.png
+```
+
 Licence: the HEIF files are CC0-1.0 (generated test data).
 `precision-srgb.icc` keeps Little CMS's terms: "No copyright, use freely".

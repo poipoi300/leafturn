@@ -178,18 +178,30 @@ fn check_precision(provider: &mut dyn FormatProvider) {
     assert_eq!(&crop.pixels[24..], &frame.pixels[(9 * 32 + 12) * 8..][..24]);
 }
 
-/// A 4032x3024 opaque 10-bit 4:2:0 photo of level 512 with a 256x64 strip
+/// Opaque 10-bit 4:2:0 photos of level 512 with a 256x64 strip at (64, 64)
 /// of levels 512 to 515, which 8 bits all round to 128.
-const LEVELS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/levels-4032x3024-10bit.heic"
-);
+fn levels(size: &str) -> String {
+    format!(
+        "{}/tests/fixtures/levels-{size}-10bit.heic",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
 
-#[test]
-fn a_12_megapixel_10_bit_photo_opens_through_the_book_as_rgba16() {
+/// Whether the loaded libheif decodes a 12-megapixel 10-bit photo within
+/// the host's 128 MiB workspace: libheif 1.17 holds over 21 bytes a pixel.
+fn fits_12_megapixels_deep() -> bool {
+    libheif_rs::LibHeif::new().version() >= [1, 23, 0]
+}
+
+/// Decodes the only page of a book of `path` through the HEIF provider.
+fn decode_through_the_book(
+    path: &str,
+    quality: lt_format_host::book::DecodeQuality,
+    budget: lt_format_host::book::DecodeBudget,
+) -> Result<lt_format_host::book::DecodedPage, lt_format_host::book::BookError> {
     use std::sync::atomic::AtomicBool;
 
-    use lt_format_host::book::{Book, DecodeBudget, DecodeQuality};
+    use lt_format_host::book::Book;
     use lt_format_host::registry::{Executor, Registration, Registry};
 
     let heif = || {
@@ -203,40 +215,48 @@ fn a_12_megapixel_10_bit_photo_opens_through_the_book_as_rgba16() {
             .unwrap();
         stills
     };
-    let book = Book::open(LEVELS.as_ref(), &mut Registry::default(), heif()).unwrap();
+    let book = Book::open(path.as_ref(), &mut Registry::default(), heif()).unwrap();
     let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
-    let mut stills = heif();
-    let mut decode = |quality, budget| {
-        page.decode(
-            &mut stills,
-            quality,
-            budget,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap()
-    };
-    let preview = decode(
-        DecodeQuality::Preview,
-        DecodeBudget {
-            frame: lt_format_host::book::PREVIEW_FRAME_BYTES,
-            ..DecodeBudget::default()
-        },
-    );
+    page.decode(
+        &mut heif(),
+        quality,
+        budget,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// The preview budget of a still.
+fn preview_budget() -> lt_format_host::book::DecodeBudget {
+    lt_format_host::book::DecodeBudget {
+        frame: lt_format_host::book::PREVIEW_FRAME_BYTES,
+        ..lt_format_host::book::DecodeBudget::default()
+    }
+}
+
+/// Opens a levels photo of `width` by `height` through the book as `Rgba16`,
+/// preview and detail, its strip keeping levels 8 bits would merge, and
+/// crops it as the detail does.
+fn check_levels_through_the_book(width: usize, height: usize) {
+    use lt_format_host::book::{DecodeBudget, DecodeQuality};
+
+    let path = levels(&format!("{width}x{height}"));
+    let preview = decode_through_the_book(&path, DecodeQuality::Preview, preview_budget()).unwrap();
     assert_eq!(preview.frame.shape.format, PixelFormat::Rgba16);
     assert_eq!(
         (preview.frame.shape.width, preview.frame.shape.height),
         (1024, 768)
     );
-    let detail = decode(DecodeQuality::Detail, DecodeBudget::default());
+    let detail =
+        decode_through_the_book(&path, DecodeQuality::Detail, DecodeBudget::default()).unwrap();
     assert_eq!(detail.frame.shape.format, PixelFormat::Rgba16);
-    assert_eq!(detail.native_frame_bytes, 4032 * 3024 * 8);
+    assert_eq!(detail.native_frame_bytes, (width * height * 8) as u64);
     assert!(
         detail.scratch_bytes <= 128 << 20,
         "{}",
         detail.scratch_bytes
     );
     let red = |x: usize, y: usize| {
-        let at = (y * 4032 + x) * 8;
+        let at = (y * width + x) * 8;
         u16::from_le_bytes([detail.frame.pixels[at], detail.frame.pixels[at + 1]])
     };
     // The middle of each 64-pixel step, away from chroma and block edges.
@@ -256,7 +276,7 @@ fn a_12_megapixel_10_bit_photo_opens_through_the_book_as_rgba16() {
     };
     let crop = lt_format_host::conformance::decode(
         &mut HeifProvider::default(),
-        Box::new(FileSource::open(LEVELS.as_ref()).unwrap()),
+        Box::new(FileSource::open(path.as_ref()).unwrap()),
         DecodeRequest {
             index: 0,
             target: DecodeTarget::Region(region),
@@ -266,12 +286,46 @@ fn a_12_megapixel_10_bit_photo_opens_through_the_book_as_rgba16() {
     .unwrap();
     assert_eq!(crop.shape.format, PixelFormat::Rgba16);
     for row in 0..64 {
-        let start = ((64 + row) * 4032 + 64) * 8;
+        let start = ((64 + row) * width + 64) * 8;
         assert_eq!(
             &crop.pixels[row * 256 * 8..(row + 1) * 256 * 8],
             &detail.frame.pixels[start..start + 256 * 8]
         );
     }
+}
+
+#[test]
+fn a_5_megapixel_10_bit_photo_opens_through_the_book_as_rgba16() {
+    check_levels_through_the_book(2560, 1920);
+}
+
+#[test]
+fn a_12_megapixel_10_bit_photo_opens_as_rgba16_from_libheif_1_23() {
+    if fits_12_megapixels_deep() {
+        check_levels_through_the_book(4032, 3024);
+    }
+}
+
+#[test]
+fn a_12_megapixel_10_bit_photo_is_refused_before_libheif_1_23() {
+    if fits_12_megapixels_deep() {
+        return;
+    }
+    let refused = decode_through_the_book(
+        &levels("4032x3024"),
+        lt_format_host::book::DecodeQuality::Preview,
+        preview_budget(),
+    )
+    .err();
+    assert!(
+        matches!(
+            refused,
+            Some(lt_format_host::book::BookError::Provider(
+                ProviderError::LimitExceeded(Limit::Memory)
+            ))
+        ),
+        "{refused:?}"
+    );
 }
 
 #[test]
