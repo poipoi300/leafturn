@@ -1246,6 +1246,7 @@ impl ScheduledBook for ReaderBook {
             }),
             scratch: workspace,
             frame,
+            narrow: false,
         };
         let policy = self.policy.clone();
         let providers = self.providers.clone();
@@ -1557,6 +1558,7 @@ impl AppPageAnimation {
             }),
             scratch: workspace,
             frame: 64 * MIB,
+            narrow: false,
         };
         self.page
             .open_animation(
@@ -1708,6 +1710,7 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
             }),
             scratch: scratch - STAGING_BYTES,
             frame: u64::from(width) * u64::from(height) * 4,
+            narrow: false,
         };
         let root = self.page.root();
         let volume = root.stamp.id.map_or(0, |id| id.volume);

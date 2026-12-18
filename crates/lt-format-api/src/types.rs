@@ -105,6 +105,14 @@ impl PixelFormat {
     }
 }
 
+/// The 8-bit level nearest a 16-bit sample, as [`PixelFormat::Rgba16`]
+/// narrows to [`PixelFormat::Rgba8`]: `round(sample * 255 / 65535)`.
+#[must_use]
+pub fn rgba8_sample(sample: u16) -> u8 {
+    // 65535 is 255 * 257, and no sample lies halfway between two levels.
+    u8::try_from((u32::from(sample) + 128) / 257).expect("a u16 over 257 fits u8")
+}
+
 /// Source colour model prior to RGBA expansion, or CMYK for [`PixelFormat::Cmyk8`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColorModel {
@@ -556,6 +564,15 @@ pub enum Level {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_16_bit_sample_rounds_to_the_nearest_8_bit_level() {
+        for sample in 0..=u16::MAX {
+            let nearest = (f64::from(sample) * 255.0 / 65_535.0).round();
+            assert_eq!(f64::from(rgba8_sample(sample)), nearest, "{sample}");
+        }
+        assert_eq!(rgba8_sample(0x00ff), 1, "rounding, not the high byte");
+    }
 
     fn entry() -> Entry {
         Entry {

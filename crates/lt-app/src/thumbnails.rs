@@ -148,6 +148,7 @@ impl ThumbnailSource for BookThumbnails {
             }),
             scratch: reserved.workspace,
             frame: lt_format_host::book::PREVIEW_FRAME_BYTES,
+            narrow: false,
         };
         // A stored thumbnail is found only by reading the cache, which is the
         // job's first step, so the job reserves what a decode needs.
