@@ -540,6 +540,60 @@ fn metadata_drift_is_reported() {
         ),
         (
             "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--own-name=org.freedesktop.Flatpak\",",
+            "`--own-name=org.freedesktop.Flatpak` is forbidden (a host bus name)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--talk-name=org.freedesktop.*\",",
+            "`--talk-name=org.freedesktop.*` is forbidden (a wildcard bus name)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--talk-name=*\",",
+            "`--talk-name=*` is forbidden (a wildcard bus name)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--system-own-name=org.freedesktop.*\",",
+            "`--system-own-name=org.freedesktop.*` is forbidden (a wildcard bus name)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--share\", \"network\",",
+            "`--share` is forbidden (not written `--option=value`)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"share=network\",",
+            "`share=network` is forbidden (not written `--option=value`)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--=network\",",
+            "`--=network` is forbidden (not written `--option=value`)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--filesystem\\u0000=host\",",
+            "is forbidden (not written `--option=value`)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
+            "\"--device=dri\",",
+            "\"--device=dri\", \"--metadata=Context=filesystems=host;\",",
+            "`--metadata=Context=filesystems=host;` is forbidden (--metadata=)",
+        ),
+        (
+            "packaging/linux/io.github.poipoi300.Leafturn.json",
             " /app/bin/lt-wasm-worker\"",
             " /usr/bin/lt-wasm-worker\"",
             "does not install /app/bin/lt-wasm-worker",
@@ -602,6 +656,15 @@ fn metadata_drift_is_reported() {
     assert!(
         broken.starts_with("1 Linux release problem(s):"),
         "{broken}"
+    );
+}
+
+#[test]
+fn bus_names_without_a_wildcard_are_not_refused_as_one() {
+    assert_eq!(forbidden_reason("--talk-name=org.example.Notes"), None);
+    assert_eq!(
+        forbidden_reason("--own-name=org.example.Notes.*"),
+        Some("a wildcard bus name")
     );
 }
 

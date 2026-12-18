@@ -25,20 +25,61 @@ const KINDS: [&str; 3] = ["flatpak", "tarball", "appimage"];
 
 /// Permissions no Leafturn Flatpak may hold: the portals grant files and
 /// folders, warm activation uses the app runtime Unix socket, and nothing needs
-/// the host's network, buses or devices. The systemd user manager would start
-/// any host command, so the confined Wasm worker's scope stays out of reach.
-const FORBIDDEN: [&str; 10] = [
+/// the host's network, buses or devices. `--metadata` writes any key of the
+/// app's metadata, permissions included.
+const FORBIDDEN: [&str; 9] = [
     "--filesystem=",
     "--share=network",
     "--socket=x11",
     "--socket=session-bus",
     "--socket=system-bus",
     "--device=all",
-    "--talk-name=org.freedesktop.Flatpak",
-    "--talk-name=org.freedesktop.systemd1",
     "--allow=devel",
     "--persist=",
+    "--metadata=",
 ];
+
+/// The options that grant D-Bus names. Flatpak reads a trailing `.*` as the
+/// name and every name under it, so `--talk-name=org.freedesktop.*` reaches
+/// the `HOST_BUS_NAMES`: a wildcard is refused outright.
+const BUS_NAME_OPTIONS: [&str; 4] = [
+    "--talk-name",
+    "--own-name",
+    "--system-talk-name",
+    "--system-own-name",
+];
+
+/// The options that reach a session-bus name: owning a name also lets the app
+/// talk to it.
+const SESSION_BUS_OPTIONS: [&str; 2] = ["--talk-name", "--own-name"];
+
+/// Session-bus names that reach outside the sandbox: Flatpak spawns host
+/// commands, and the systemd user manager would start any host command, so the
+/// confined Wasm worker's scope stays out of reach.
+const HOST_BUS_NAMES: [&str; 2] = ["org.freedesktop.Flatpak", "org.freedesktop.systemd1"];
+
+/// Why `arg` may not be a Leafturn Flatpak permission, if it may not.
+/// flatpak-builder passes each finish-arg to `flatpak build-finish` as its own
+/// argument, and build-finish reads `--share network` as `--share=network`:
+/// only the joined form can be held to these rules. A control character could
+/// cut the argument short, so none is allowed.
+fn forbidden_reason(arg: &str) -> Option<&'static str> {
+    let Some((option, value)) = arg
+        .split_once('=')
+        .filter(|(o, _)| o.strip_prefix("--").is_some_and(|name| !name.is_empty()))
+        .filter(|_| !arg.chars().any(char::is_control))
+    else {
+        return Some("not written `--option=value`");
+    };
+    if BUS_NAME_OPTIONS.contains(&option) && value.contains('*') {
+        return Some("a wildcard bus name");
+    }
+    if SESSION_BUS_OPTIONS.contains(&option) && HOST_BUS_NAMES.iter().any(|n| value.starts_with(n))
+    {
+        return Some("a host bus name");
+    }
+    FORBIDDEN.iter().copied().find(|f| arg.starts_with(f))
+}
 
 /// The Linux release inventory.
 #[derive(Debug, Deserialize)]
@@ -694,9 +735,9 @@ fn check_flatpak(text: &str, inventory: &Inventory, problems: &mut Vec<String>) 
         ));
     }
     for arg in args.iter().chain(&allowed) {
-        if let Some(forbidden) = FORBIDDEN.iter().find(|f| arg.starts_with(*f)) {
+        if let Some(reason) = forbidden_reason(arg) {
             problems.push(format!(
-                "Flatpak permission `{arg}` is forbidden ({forbidden})"
+                "Flatpak permission `{arg}` is forbidden ({reason})"
             ));
         }
     }
