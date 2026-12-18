@@ -301,6 +301,12 @@ impl Registry {
         self.book_pin = id.map(str::to_owned);
     }
 
+    /// Every registered provider's identity, as it reported it when
+    /// registered, in ID order whatever order they were registered in.
+    pub fn providers(&self) -> impl Iterator<Item = &ProviderInfo> {
+        self.entries.values().map(|entry| &entry.info)
+    }
+
     /// The identity of the registered provider with `id`, as it reported it
     /// when registered. Asking never waits for a call into it.
     #[must_use]
@@ -745,6 +751,25 @@ mod tests {
             registry.provider_mut("x").map(|entry| entry.executor),
             Some(Executor::Builtin)
         );
+    }
+
+    #[test]
+    fn providers_lists_every_registration_by_id_whatever_the_order() {
+        let shared = SharedProvider::new(fake("org.example.plugin", 1, Executor::Wasm, 0));
+        let mut registry = Registry::default();
+        registry
+            .register(fake("org.example.b", 1, Executor::Worker, 0))
+            .unwrap();
+        registry.register_shared(&shared).unwrap();
+        registry
+            .register(fake("org.example.a", 1, Executor::Builtin, 0))
+            .unwrap();
+        let ids: Vec<_> = registry.providers().map(|info| info.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["org.example.a", "org.example.b", "org.example.plugin"]
+        );
+        assert!(Registry::default().providers().next().is_none());
     }
 
     #[test]
