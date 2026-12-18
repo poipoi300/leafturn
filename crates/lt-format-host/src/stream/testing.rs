@@ -65,6 +65,8 @@ pub struct Script {
     pub height: u32,
     /// Report a corrupt stream instead of delivering this frame.
     pub fail_at: Option<u32>,
+    /// How long the worker takes after a seek before its first frame.
+    pub seek_delay: Duration,
 }
 
 impl Script {
@@ -77,6 +79,7 @@ impl Script {
             width: 640,
             height: 360,
             fail_at: None,
+            seek_delay: Duration::ZERO,
         }
     }
 
@@ -84,6 +87,14 @@ impl Script {
     #[must_use]
     pub const fn failing_at(mut self, at: u32) -> Self {
         self.fail_at = Some(at);
+        self
+    }
+
+    /// The same clip, sending each seek's first frame `by` late, as a busy
+    /// worker does.
+    #[must_use]
+    pub const fn slow_to_seek(mut self, by: Duration) -> Self {
+        self.seek_delay = by;
         self
     }
 
@@ -254,6 +265,7 @@ pub fn scripted_worker(theirs: UnixStream, script: Script) -> JoinHandle<()> {
                     next = script.index_at(pts_us);
                     ended = false;
                     let _ = channel.send(&StreamWorker::Flushed { generation }, &[]);
+                    std::thread::sleep(script.seek_delay);
                     deliver(&mut free, generation, &mut next, &mut ended);
                 }
                 Ok(_) => {}
