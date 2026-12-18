@@ -247,6 +247,15 @@ impl ReaderLaunch {
         .detach();
     }
 
+    /// Fetches the plugin index in the background when an interval the
+    /// user opted into says it is due, and returns the thread that does.
+    /// Call it after [`Self::with_plugins`], which records whether a fetch
+    /// is due; before, it fetches nothing.
+    pub fn refresh_plugin_index(&self) -> Option<std::thread::JoinHandle<Result<(), String>>> {
+        self.plugins
+            .refresh_index_if_due(&crate::plugins::Catalog::official())
+    }
+
     /// The still-image providers this launch's registries get: the plugins
     /// running now, which stay the same for every page they decode.
     pub(super) fn still_providers(&self) -> StillProviders {

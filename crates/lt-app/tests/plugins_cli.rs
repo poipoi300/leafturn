@@ -92,3 +92,31 @@ fn plugins_are_listed_and_reviewed_without_the_reader() {
         "Put plugin options after `lt-app plugins`.\n"
     );
 }
+
+#[test]
+fn this_build_fetches_no_plugin_index_until_one_is_chosen() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = home.path().join("profile");
+    let profile = profile.to_str().unwrap();
+    for command in [["fetch"].as_slice(), &["install", "org.example.netpbm"]] {
+        let args = [["plugins", "--profile", profile].as_slice(), command].concat();
+        let refused = app(home.path(), &args);
+        assert_eq!(refused.status.code(), Some(1));
+        assert_eq!(
+            stderr(&refused),
+            "This build names no plugin index to fetch.\n"
+        );
+        assert!(refused.stdout.is_empty());
+    }
+    let interval = app(
+        home.path(),
+        &["plugins", "--profile", profile, "interval", "14"],
+    );
+    assert!(interval.status.success(), "{}", stderr(&interval));
+    assert_eq!(
+        String::from_utf8_lossy(&interval.stdout),
+        "The reader fetches the plugin index every 14 days. This build names no plugin index to fetch.\n"
+    );
+    let state = fs::read_to_string(home.path().join("profile/plugins.toml")).unwrap();
+    assert!(state.contains("interval-days = 14"), "{state}");
+}

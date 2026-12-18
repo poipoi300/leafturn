@@ -11,13 +11,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command, value_parser};
 use lt_format_api::{FormatProvider as _, MediaClass, ProviderInfo};
 use lt_format_host::plugins::{
     Activation, Grant, Loader, ManagerConfig, PluginKind, PluginManager, PluginStatus, Roots,
-    RunningPlugins, Store, WorkerProbeError, printable, system_root,
+    RunningPlugins, Store, TrustStore, WorkerProbeError, printable, system_root,
 };
 use lt_format_host::registry::Registry;
 use lt_format_host::wasm::WasmRuntime;
@@ -25,6 +25,11 @@ use lt_platform::profile::{Environment, Profile, ProfileMode};
 use lt_settings::neeview::apply::ProfileTarget;
 
 use crate::import::{profile_target, session_lock};
+
+mod index;
+
+pub(crate) use index::Catalog;
+use index::IndexFetch;
 
 /// Where one profile keeps its plugins.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,11 +76,16 @@ impl PluginPaths {
         Roots::new(command_line.iter().cloned(), portable, user, system_root())
     }
 
-    /// Opens the plugin manager. It reads `plugins.toml` and the plugin
-    /// directories and starts nothing.
-    fn open(&self, command_line: &[PathBuf]) -> Result<PluginManager, String> {
+    /// Opens the plugin manager, trusting the `bundled` keys. It reads
+    /// `plugins.toml` and the plugin directories and starts nothing.
+    fn open(
+        &self,
+        command_line: &[PathBuf],
+        bundled: &TrustStore,
+    ) -> Result<PluginManager, String> {
         let config = ManagerConfig {
             state_path: Some(self.state.clone()),
+            bundled_keys: bundled.clone(),
             builtins: builtins(),
             ..ManagerConfig::new(self.roots(command_line), Store::new(&self.store))
         }
@@ -229,6 +239,8 @@ struct Plugins {
     notice: Option<&'static str>,
     /// While Wasm plugins wait for the confined worker, what replaces these.
     held: Option<Held>,
+    /// What the reader's unattended fetch of the plugin index needs.
+    index: IndexFetch,
 }
 
 /// The plugins that replace a set holding its Wasm plugins for the
@@ -261,7 +273,7 @@ impl Drop for Settle {
     fn drop(&mut self) {
         let later = self.answer.take().unwrap_or_else(|| {
             let error = WorkerProbeError::NoAnswer("asking the worker again failed".into());
-            off_for_session(&self.plugins.0.running, &error)
+            off_for_session(&self.plugins.0, &error)
         });
         let held = (self.plugins.0.held.as_ref()).expect("a Settle is made only for held plugins");
         // Only this guard sets it.
@@ -270,8 +282,9 @@ impl Drop for Settle {
 }
 
 impl Plugins {
-    /// The plugins `running` started, with `notice` on the banner.
-    fn started(running: RunningPlugins, notice: Option<&'static str>) -> Self {
+    /// The plugins `running` started, with `notice` on the banner and the
+    /// `index` state of the set they start from or replace.
+    fn started(running: RunningPlugins, notice: Option<&'static str>, index: IndexFetch) -> Self {
         Self {
             extensions: running
                 .plugins()
@@ -281,6 +294,7 @@ impl Plugins {
             fingerprint: running.fingerprint(),
             running,
             notice,
+            index,
             ..Self::default()
         }
     }
@@ -298,7 +312,9 @@ impl AppPlugins {
             }
             return Self::default();
         };
-        let found = paths.open(command_line).map(Arc::new);
+        let found = paths
+            .open(command_line, Catalog::official().keys())
+            .map(Arc::new);
         let extensions = found
             .as_ref()
             .map(|manager| {
@@ -318,6 +334,10 @@ impl AppPlugins {
         Self(Arc::new(Plugins {
             found: Some(found),
             extensions,
+            index: IndexFetch {
+                paths: Some(paths.clone()),
+                due: false,
+            },
             ..Plugins::default()
         }))
     }
@@ -397,8 +417,12 @@ impl AppPlugins {
             }
         };
         report(failures);
+        let index = IndexFetch {
+            paths: self.0.index.paths.clone(),
+            due: manager.index_due(SystemTime::now()),
+        };
         let Some(helper) = held else {
-            return Self(Arc::new(Plugins::started(running, None)));
+            return Self(Arc::new(Plugins::started(running, None, index)));
         };
         let (settle, settled) = async_channel::bounded(1);
         let started = Self(Arc::new(Plugins {
@@ -406,7 +430,7 @@ impl AppPlugins {
                 later: OnceLock::new(),
                 settled,
             }),
-            ..Plugins::started(running, Some(HELD))
+            ..Plugins::started(running, Some(HELD), index)
         }));
         let settle = Settle {
             plugins: started.clone(),
@@ -416,10 +440,10 @@ impl AppPlugins {
         let asking = std::thread::Builder::new()
             .name("lt-wasm-probe".into())
             .spawn(move || {
-                let running = &settle.plugins.0.running;
+                let held = &settle.plugins.0;
                 let answer = match reprobe(&helper) {
-                    Ok(()) => started_in_worker(&manager, running, helper),
-                    Err(error) => off_for_session(running, &error),
+                    Ok(()) => started_in_worker(&manager, held, helper),
+                    Err(error) => off_for_session(held, &error),
                 };
                 settle.publish(answer);
             });
@@ -491,13 +515,9 @@ fn banner_text(notice: Option<&str>, running: Option<String>) -> Option<String> 
 }
 
 /// The plugins once the confined worker `helper` answered that it can run
-/// Wasm plugins, for a reader running `running` while it held them:
+/// Wasm plugins, replacing the `held` set a reader ran while it held them:
 /// those plugins and the Wasm plugins `manager` starts in the worker.
-fn started_in_worker(
-    manager: &PluginManager,
-    running: &RunningPlugins,
-    helper: PathBuf,
-) -> AppPlugins {
+fn started_in_worker(manager: &PluginManager, held: &Plugins, helper: PathBuf) -> AppPlugins {
     eprintln!("The confined worker answered; Wasm plugins start in it");
     let loader = Loader::new().with_wasm_worker(helper);
     let (wasm, failures) = manager.start_active(&loader, |kind, grant| {
@@ -505,23 +525,28 @@ fn started_in_worker(
     });
     report(failures);
     AppPlugins(Arc::new(Plugins::started(
-        running.clone().merged(wasm),
+        held.running.clone().merged(wasm),
         None,
+        held.index.clone(),
     )))
 }
 
 /// The plugins once the reader gave up on the confined worker for `error`,
-/// for a reader running `running` while it held its Wasm plugins: those
-/// plugins alone. Wasm plugins never run in the reader once a probe got no
+/// replacing the `held` set a reader ran while it held its Wasm plugins:
+/// those plugins alone. Wasm plugins never run in the reader once a probe got no
 /// answer, since a refusal after that can still be about timing.
-fn off_for_session(running: &RunningPlugins, error: &WorkerProbeError) -> AppPlugins {
+fn off_for_session(held: &Plugins, error: &WorkerProbeError) -> AppPlugins {
     let notice = if error.is_definite() {
         "Wasm plugins are off for this session: the confined worker cannot run"
     } else {
         "Wasm plugins are off for this session: the confined worker did not answer"
     };
     eprintln!("{notice} — {}", printable(&error.to_string()));
-    AppPlugins(Arc::new(Plugins::started(running.clone(), Some(notice))))
+    AppPlugins(Arc::new(Plugins::started(
+        held.running.clone(),
+        Some(notice),
+        held.index.clone(),
+    )))
 }
 
 /// Reports each plugin that did not start on standard error, one line each:
@@ -604,6 +629,7 @@ pub(crate) fn command() -> Command {
                 .about("Turn a plugin off and drop its approval")
                 .arg(id()),
         )
+        .subcommands(index::commands())
 }
 
 fn flag(name: &'static str, help: &'static str) -> Arg {
@@ -631,6 +657,16 @@ pub(crate) fn run(args: &ArgMatches) -> ExitCode {
 }
 
 fn execute(args: &ArgMatches, env: &Environment, out: &mut impl Write) -> Result<(), String> {
+    execute_with(args, env, out, &Catalog::official())
+}
+
+/// Runs `lt-app plugins` with the index of `catalog`.
+fn execute_with(
+    args: &ArgMatches,
+    env: &Environment,
+    out: &mut impl Write,
+    catalog: &Catalog,
+) -> Result<(), String> {
     let (target, portable) = match args.get_one::<PathBuf>("profile") {
         Some(dir) => (ProfileTarget::single(dir), false),
         None => {
@@ -649,11 +685,12 @@ fn execute(args: &ArgMatches, env: &Environment, out: &mut impl Write) -> Result
     let id = || args.get_one::<String>("id").map_or("", String::as_str);
     // A change needs the profile lock, so it never races the reader or
     // another change over `plugins.toml`; while a reader runs, it fails.
-    let _lock = match command {
-        "enable" | "disable" | "forget" => Some(session_lock(&target)?),
-        _ => None,
+    let changes = match command {
+        "enable" | "disable" | "forget" => true,
+        other => index::changes(other, args),
     };
-    let mut manager = paths.open(&command_line)?;
+    let _lock = changes.then(|| session_lock(&target)).transpose()?;
+    let mut manager = paths.open(&command_line, catalog.keys())?;
     let write = |out: &mut dyn Write, text: String| {
         writeln!(out, "{text}").map_err(|error| error.to_string())
     };
@@ -732,7 +769,7 @@ fn execute(args: &ArgMatches, env: &Environment, out: &mut impl Write) -> Result
             manager.forget(id).map_err(|error| error.to_string())?;
             write(out, format!("Forgot the approval of {id}."))?;
         }
-        _ => unreachable!("clap accepts only the commands above"),
+        other => index::execute(other, args, &mut manager, catalog, out)?,
     }
     Ok(())
 }

@@ -794,6 +794,11 @@ fn start_reader(
     cx: &mut gpui_kit::App,
 ) -> Result<(), String> {
     let launch = launch.with_library().with_plugins();
+    // A measurement run makes no network request.
+    if probe.is_none() {
+        // The fetch carries on alone; the reader never waits for it.
+        let _ = launch.refresh_plugin_index();
+    }
     launch.bind_open(cx);
     let windows = session::start(&launch, request, probe.as_ref().map(|p| p.windows), cx)
         .map_err(|error| error.to_string())?;

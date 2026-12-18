@@ -24,6 +24,7 @@ lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-featur
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
 lt-i18n = { path = "../lt-i18n", version = "0.1.0" }
 lt-platform = { path = "../lt-platform", version = "0.1.0" }
+lt-plugin-fetch = { path = "../lt-plugin-fetch", version = "0.1.0" }
 lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
 lt-provider-zip.workspace = true
@@ -41,11 +42,17 @@ tempfile = "3.27.0"
 blocking = "~1.6.2"
 # The SDK starter plugin and Netpbm fixtures, built by its build script.
 conformance = { path = "../../providers/conformance", version = "0.1.0" }
+# The test index key and fixtures.
+lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["testing"] }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 image = { workspace = true, features = ["jpeg", "png"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 pollster.workspace = true
+# A local HTTPS server under a certificate authority made at test time, as
+# lt-plugin-fetch's tests run.
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rusqlite = { version = "0.43", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

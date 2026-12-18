@@ -5301,6 +5301,7 @@ dependencies = [
  "lt-input",
  "lt-layout",
  "lt-platform",
+ "lt-plugin-fetch",
  "lt-png",
  "lt-provider-zip",
  "lt-raster",
@@ -5309,7 +5310,9 @@ dependencies = [
  "lt-source",
  "lt-ui",
  "pollster 0.4.0",
+ "rcgen",
  "rusqlite",
+ "rustls",
  "tempfile",
  "x11rb 0.14.0",
 ]
