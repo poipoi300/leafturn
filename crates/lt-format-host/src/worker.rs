@@ -899,7 +899,16 @@ impl Supervisor {
                     process.stop(),
                 ));
             }
-            Err(error) => return Err(StartError::Hello(error, process.stop())),
+            Err(error) => {
+                // A worker that hung up is exiting, and says why on stderr
+                // as it does; one that is still silent is ended now.
+                let stderr = if matches!(error, WireError::Closed) {
+                    process.process.retire()
+                } else {
+                    process.stop()
+                };
+                return Err(StartError::Hello(error, stderr));
+            }
         };
         if protocol != PROTOCOL_VERSION {
             return Err(StartError::Hello(
