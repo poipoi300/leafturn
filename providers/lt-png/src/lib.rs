@@ -39,8 +39,8 @@ impl Default for PngProvider {
         Self {
             reader: false,
             info: ProviderInfo {
-                id: "org.leafturn.png".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                id: Self::ID.into(),
+                version: Self::VERSION.into(),
                 media: vec![MediaClass::Still],
                 extensions: vec!["png".into()],
             },
@@ -49,6 +49,15 @@ impl Default for PngProvider {
 }
 
 impl PngProvider {
+    /// Stable registry identifier.
+    pub const ID: &'static str = "org.leafturn.png";
+
+    /// What this provider reports as its version. Kept thumbnails and
+    /// cached decodes are keyed by it, so bump the `+rN` decoder revision in
+    /// any change that can alter the pixels or colour metadata it returns
+    /// for the same bytes, including moving a codec dependency's pin.
+    pub const VERSION: &'static str = concat!(env!("CARGO_PKG_VERSION"), "+r1");
+
     /// Builds the reader provider with bounded metadata and ICC caps.
     #[must_use]
     pub fn reader() -> Self {

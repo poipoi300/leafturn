@@ -1442,26 +1442,29 @@ fn still_version(policy: &StillPolicy) -> Arc<str> {
     still_version_with(policy, &StillProviders::builtin(true))
 }
 
-/// What decoded pages are cached under: the providers that decode them,
-/// the started plugins' payload hashes included, and the policy.
+/// What decoded pages are cached under: every provider [`stills_with`]
+/// registers, the policy and the started plugins' payload hashes.
 fn still_version_with(policy: &StillPolicy, providers: &StillProviders) -> Arc<str> {
-    let png = lt_png::PngProvider::default();
-    let image = lt_image::ImageProvider::default();
-    let svg = if providers.svg {
-        let svg = lt_image::SvgProvider::default();
-        format!("{}@{};", svg.info().id, svg.info().version)
-    } else {
-        String::from("svg:off;")
-    };
+    still_version_of(
+        &stills_with(policy.clone(), providers),
+        providers.plugins.fingerprint(),
+    )
+}
+
+/// What pages `stills` decodes are cached under: the ID and version of each
+/// provider it holds, in ID order, then its still policy, the colour
+/// pipeline's revision and `plugins`, the started plugins' payload hashes.
+/// IDs and versions are quoted, so no provider's text can pass for another
+/// set's.
+fn still_version_of(stills: &Registry, plugins: &str) -> Arc<str> {
+    let named: String = stills
+        .providers()
+        .map(|info| format!("{:?}@{:?};", info.id, info.version))
+        .collect();
+    let policy = &stills.still_policy;
     format!(
-        "{}@{};{}@{};{svg}{:?};{};icc-srgb-v1;plugins:{}",
-        png.info().id,
-        png.info().version,
-        image.info().id,
-        image.info().version,
-        policy.maximum_source_size,
-        policy.use_pixel_aspect,
-        providers.plugins.fingerprint()
+        "{named}{:?};{};icc-srgb-v1;plugins:{plugins}",
+        policy.maximum_source_size, policy.use_pixel_aspect
     )
     .into()
 }
@@ -1535,8 +1538,10 @@ fn stills(policy: StillPolicy) -> Registry {
     stills_with(policy, &StillProviders::builtin(true))
 }
 
-/// A registry of the still-image providers: the built-ins, then the
-/// started plugins, which share one instance across every registry.
+/// A registry of the still-image providers: the built-ins, the scene and
+/// video-page workers when they run, then the started plugins, which share
+/// one instance across every registry. [`still_version_of`] names each of
+/// them.
 fn stills_with(policy: StillPolicy, providers: &StillProviders) -> Registry {
     let mut stills = Registry::default();
     stills.still_policy = policy;

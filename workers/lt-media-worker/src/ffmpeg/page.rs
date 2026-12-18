@@ -25,6 +25,37 @@ use crate::source::FormatSource;
 /// The provider's ID.
 pub const PROVIDER_ID: &str = "org.leafturn.media.ffmpeg";
 
+/// This backend's decoder revision. Kept thumbnails and cached decodes are
+/// keyed by the version it reports, so bump the `+rN` in any change that can
+/// alter the poster frames returned for the same video, including moving
+/// the FFmpeg bindings' pin. The FFmpeg libraries name themselves in that
+/// version, so a new FFmpeg (`packaging/ffmpeg` or the system's) needs no
+/// bump.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+r1");
+
+/// The version reported at hello: [`VERSION`] and the release of each FFmpeg
+/// library that makes a poster, which is linked at run time.
+fn version() -> String {
+    let libraries = [
+        ("libavformat", ffmpeg_next::format::version()),
+        ("libavcodec", ffmpeg_next::codec::version()),
+        ("libswscale", ffmpeg_next::software::scaling::version()),
+        ("libavutil", ffmpeg_next::util::version()),
+    ]
+    .map(|(library, packed)| release(library, packed));
+    format!("{VERSION} ({})", libraries.join(", "))
+}
+
+/// `library` at the release FFmpeg packs as `major << 16 | minor << 8 | micro`.
+fn release(library: &str, packed: u32) -> String {
+    format!(
+        "{library} {}.{}.{}",
+        packed >> 16,
+        (packed >> 8) & 0xff,
+        packed & 0xff
+    )
+}
+
 /// The extensions of the containers the backend opens.
 const EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "asf", "flv", "ts", "m2ts", "mts", "mpg",
@@ -81,7 +112,7 @@ impl Default for VideoProvider {
         Self {
             info: ProviderInfo {
                 id: PROVIDER_ID.into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: version(),
                 media: vec![MediaClass::Video],
                 extensions: EXTENSIONS.iter().map(|&ext| ext.into()).collect(),
             },
@@ -302,6 +333,23 @@ mod tests {
     fn the_provider_names_itself_and_probes_without_io() {
         let mut provider = VideoProvider::default();
         assert_eq!(provider.info().id, PROVIDER_ID);
+        // Another FFmpeg makes other posters, so it is another version.
+        let version = &provider.info().version;
+        assert!(version.starts_with(VERSION), "{version}");
+        for library in ["libavformat ", "libavcodec ", "libswscale ", "libavutil "] {
+            assert!(
+                version.contains(library),
+                "{library}is missing from {version}"
+            );
+        }
+        assert_eq!(
+            release("libavcodec", (61 << 16) | (13 << 8) | 100),
+            "libavcodec 61.13.100"
+        );
+        assert!(
+            version.contains(&release("libavcodec", ffmpeg_next::codec::version())),
+            "{version}"
+        );
         assert_eq!(provider.info().media, [MediaClass::Video]);
         assert!(provider.info().extensions.iter().any(|ext| ext == "webm"));
         assert!(provider.supports_large_source(&[]));

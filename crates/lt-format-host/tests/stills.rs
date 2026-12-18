@@ -436,3 +436,78 @@ fn local_tiff_samples_are_bound_to_the_preview_revision() {
         Err(BookError::Changed)
     ));
 }
+
+/// The decoder revision of lt-png, `+rN` of its version, and the SHA-256 of
+/// what it makes of the baseline PNG pages.
+const PNG_DECODED: (&str, &str) = (
+    "r1",
+    "89901ab7b01cb82038b89d0363601a27f40310c209cd033701707e571e43037e",
+);
+/// The same for lt-image and the baseline's other pages.
+const IMAGE_DECODED: (&str, &str) = (
+    "r1",
+    "5cc3cb14d88ec97da8e3b5c00676c7d5d4fb7855542d72b81202c73d8b61b3cc",
+);
+
+/// The revision part of a built-in provider's version.
+fn revision(version: &str) -> &str {
+    version.split_once('+').map_or("", |(_, revision)| revision)
+}
+
+#[test]
+fn baseline_pixels_change_only_with_a_decoder_revision() {
+    use sha2::{Digest as _, Sha256};
+
+    let mut native = book(StillPolicy::default());
+    let (mut png, mut image) = (Sha256::new(), Sha256::new());
+    for index in 0..native.count() {
+        let name = native.name(index).unwrap().into_owned();
+        let digest = if name.ends_with(".png") {
+            &mut png
+        } else {
+            &mut image
+        };
+        digest.update(name.as_bytes());
+        let Ok(page) = native.decode(index) else {
+            digest.update(b"failed");
+            continue;
+        };
+        digest.update(format!("{:?}", page.frame.shape).as_bytes());
+        // A JPEG's pixels follow the platform's SIMD, so they would differ
+        // between CI lanes. Its size, orientation and colour do not.
+        if !name.ends_with(".jpg") {
+            digest.update(&page.frame.pixels);
+        }
+        digest.update([page.orientation]);
+        digest.update(format!("{:?}", page.color).as_bytes());
+        digest.update(page.icc_profile.as_deref().unwrap_or_default());
+        digest.update(page.pixel_aspect.to_le_bytes());
+    }
+    for (version, reported, pinned, digest) in [
+        (
+            "lt_png::PngProvider::VERSION",
+            lt_png::PngProvider::VERSION,
+            PNG_DECODED,
+            png,
+        ),
+        (
+            "lt_image::ImageProvider::VERSION",
+            lt_image::ImageProvider::VERSION,
+            IMAGE_DECODED,
+            image,
+        ),
+    ] {
+        let digest: String = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            (revision(reported), digest.as_str()),
+            pinned,
+            "the baseline pages decode differently. Kept thumbnails and cached \
+             decodes are keyed by {version}, so bump its `+rN` and record the \
+             new revision and digest here"
+        );
+    }
+}

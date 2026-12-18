@@ -742,7 +742,12 @@ impl ReaderLaunch {
             NonZeroUsize::new(book.count()).ok_or("This folder has no supported image pages")?
         };
         let providers = self.still_providers();
-        let provider = still_version_with(&self.still, &providers);
+        // A PDF's pages are its renderer's alone; asking the still registry
+        // would start page workers it never uses.
+        let provider = match &book {
+            OpenedBook::Standard(_) => still_version_with(&self.still, &providers),
+            OpenedBook::Pdf(pdf) => pdf.renderer(),
+        };
         let window_title = folder.as_deref().map(title);
         Ok(Prepared {
             count,

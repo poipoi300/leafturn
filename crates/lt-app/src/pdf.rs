@@ -182,6 +182,12 @@ impl PdfBook {
         self.meta.resolve(locator)
     }
 
+    /// The provider and version that render the pages, which their kept
+    /// thumbnails are keyed by.
+    pub(crate) fn renderer(&self) -> Arc<str> {
+        Arc::clone(&self.renderer)
+    }
+
     pub(crate) fn thumbnails(
         &self,
         cache: Option<Arc<ThumbnailCache>>,
@@ -1551,6 +1557,7 @@ mod tests {
         let renders = |version: &str| {
             let (mut provider, spy) = FakePdfProvider::new(vec![(595, 842)], 32_768, Vec::new());
             provider.info.version = version.into();
+            let renderer = format!("{}@{version}", provider.info.id);
             let options = document_options(&PdfArchiveSettings::default(), None);
             let book = PdfBook::open_with(&path, options, |registry| {
                 registry
@@ -1563,6 +1570,7 @@ mod tests {
                 Ok(Box::new(|| Ok(false)))
             })
             .unwrap();
+            assert_eq!(*book.renderer(), *renderer);
             let page = book.order().request(0).unwrap().handle();
             let job = book
                 .thumbnails(Some(Arc::clone(&cache)))
