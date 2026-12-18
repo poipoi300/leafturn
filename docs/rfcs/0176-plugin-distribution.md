@@ -374,20 +374,61 @@ detached minisign signature:
   then is the JSON parsed, at most 4 MiB of it.
 - `serial` only grows, up to 2^53 - 1. An index older than the last one
   accepted is refused, so an old signed index cannot be replayed.
-- Entries follow the manifest's rules; `url` must be `https`, and `size` is
-  at most 512 MiB. An entry for another API is listed and not installable.
+- Entries follow the manifest's rules; `url` must be `https`, name a host
+  and carry no user name, password or fragment, and `size` is at most
+  512 MiB. An entry for another API is listed and not installable.
 - A staged download is installed only if its manifest's ID, version, kind
   and API, its payload's hash and size, and its request all equal the
-  entry's. The copy being installed is what is checked, not the staging
-  folder, which could change in between. It is then an ordinary installed
-  plugin: disabled until reviewed.
+  entry's, and only as the plugin it was asked for. The copy being
+  installed is what is checked, not the staging folder, which could change
+  in between. It is then an ordinary installed plugin: disabled until
+  reviewed. An update of an enabled plugin waits for review while the
+  approved copy keeps serving, as any other update does.
+- The index pins the payload and the request, not the rest of the package:
+  the manifest's name, description and extensions, the license and the
+  manifest's own signature are whatever the download holds, and the review
+  shows them as such.
 
 The index is fetched only when the user asks, or on an interval of 1 to 90
 days the user opts into; the default is manual. A fetch requests the index
 and its signature and sends nothing else: no account, identifier, cookie or
-usage data. This RFC defines the fetch policy and verification; an index
-already on disk, such as one the user downloaded, is verified exactly as a
-fetched one.
+usage data. An index already on disk, such as one the user downloaded, is
+verified exactly as a fetched one.
+
+### Fetching over HTTPS
+
+`lt-plugin-fetch` fetches the index, its signature (by default the index URL
+with `.minisig` added to its path) and the packages entries list. It is a
+crate of its own, so the format host and the workers that link it carry no
+network code.
+
+- A request is a `GET` with a `Host` header and nothing else: no user agent,
+  accepted types or encodings, cookie, credentials or body. A host name is
+  sent in the TLS handshake (SNI). The proxy environment is ignored. Each
+  request uses a client of its own, so no connection, cookie or TLS session
+  links one request to the next.
+- The server must prove its name to the system's root certificates, or to
+  roots the application gives instead. Redirects are followed only to
+  `https` URLs, to any host, at most five times.
+- The index is read up to 4 MiB and its signature up to 4 KiB, and the
+  signature must be UTF-8. Resolving the host and connecting may take 30
+  seconds each, and fetching the index or its signature two minutes in all.
+  A download has no overall deadline, but is dropped once the server stalls
+  for a minute, and is refused once it passes its limit: the entry's
+  `size`, plus 1/1024 of it for compression that does not shrink the
+  payload, plus the other package files at their caps and 64 KiB of
+  archive headers. The plugin manager enforces the limit too, whatever the
+  source does.
+
+A **package** is a ZIP archive, stored or deflated, whose root holds the
+plugin directory's files. The manifest, the payload it names, `LICENSE` and
+the optional signature are written into a hidden folder beside the install
+target, each as a new file private to the user, within its cap; the payload
+must be exactly the entry's `size`. Each member is read to its end, so its
+CRC-32 and length are checked. A name twice, or a missing manifest, payload
+or license, refuses the package. Everything else in the archive, such as a
+folder or a README, is ignored. The download and the folder are removed
+when the install ends, whether it succeeded or not.
 
 ## The SDK
 
@@ -480,7 +521,10 @@ changes without a restart are #333.
   (#333).
 - Confined Wasm workers for plugins (#332), and native workers on macOS and
   Windows (#175).
-- An HTTPS index source and download staging (#334).
+- The official index's URL and key, and fetching and installing from it in
+  `lt-app` (#368).
+- Refusing a replayed index on the first fetch, and an index that stops
+  changing (#369).
 - Delivering setting values to providers (#335).
 - The per-page cost of probing every enabled plugin, and thumbnail keys
   without the provider set (#336).

@@ -53,6 +53,15 @@ exceptions = [
 multiple-versions = "warn"
 wildcards = "deny"
 
+# 2026-12-17, #334: the plugin index fetch sends a URL's host and path and
+# nothing else (RFC 176). ureq's cookie store, compression, bundled roots,
+# proxy and other TLS features would add to that or change whom it trusts,
+# so no crate may turn them on.
+[[bans.features]]
+crate = "ureq"
+allow = ["_rustls", "_tls", "rustls-no-provider"]
+exact = true
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
