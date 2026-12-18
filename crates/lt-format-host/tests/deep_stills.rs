@@ -507,3 +507,237 @@ fn a_12_megapixel_16_bit_png_opens_as_rgba16_and_keeps_10_bit_levels() {
     );
     assert_eq!(pixel(4031, 3023), [512 << 6, 512 << 6, 512 << 6, 0xffff]);
 }
+
+fn image_stills() -> Registry {
+    let mut stills = Registry::default();
+    stills
+        .register(Registration {
+            provider: Box::new(lt_image::ImageProvider::reader()),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+    stills
+}
+
+/// A 1200x900 16-bit RGB strip TIFF of [`png_level`].
+fn deep_strip_tiff() -> tempfile::NamedTempFile {
+    let file = tempfile::Builder::new().suffix(".tiff").tempfile().unwrap();
+    let raster = image::ImageBuffer::<image::Rgb<u16>, _>::from_fn(1200, 900, |x, y| {
+        image::Rgb([png_level(x, y); 3])
+    });
+    raster
+        .write_to(
+            &mut std::io::BufWriter::new(file.as_file()),
+            image::ImageFormat::Tiff,
+        )
+        .unwrap();
+    file
+}
+
+/// The `Rgba16` samples of pixel (x, y) of `frame`.
+fn rgba16_at(frame: &lt_format_api::Frame, x: u32, y: u32) -> [u16; 4] {
+    let at = (y as usize * frame.shape.width as usize + x as usize) * 8;
+    std::array::from_fn(|channel| {
+        let byte = at + channel * 2;
+        u16::from_le_bytes([frame.pixels[byte], frame.pixels[byte + 1]])
+    })
+}
+
+#[test]
+fn a_16_bit_strip_tiff_opens_as_rgba16_and_keeps_10_bit_levels() {
+    let file = deep_strip_tiff();
+    let book = Book::open(file.path(), &mut Registry::default(), image_stills()).unwrap();
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let mut stills = image_stills();
+    let mut decode = |quality, budget| {
+        page.decode(
+            &mut stills,
+            quality,
+            budget,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+    };
+    let preview = decode(
+        DecodeQuality::Preview,
+        DecodeBudget {
+            frame: PREVIEW_FRAME_BYTES,
+            ..DecodeBudget::default()
+        },
+    );
+    assert_eq!(preview.frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(
+        (preview.frame.shape.width, preview.frame.shape.height),
+        (1024, 768)
+    );
+    let detail = decode(DecodeQuality::Detail, DecodeBudget::default());
+    assert_eq!(detail.frame.shape.format, PixelFormat::Rgba16);
+    assert_eq!(detail.native_frame_bytes, 1200 * 900 * 8);
+    let patch: Vec<u16> = [64, 128, 192, 256]
+        .map(|x| rgba16_at(&detail.frame, x, 96)[0])
+        .into();
+    assert_eq!(patch, [512 << 6, 513 << 6, 514 << 6, 515 << 6]);
+    assert!(
+        patch
+            .iter()
+            .all(|&sample| lt_format_api::rgba8_sample(sample) == 128)
+    );
+    assert_eq!(
+        rgba16_at(&detail.frame, 1199, 899),
+        [512 << 6, 512 << 6, 512 << 6, 0xffff]
+    );
+
+    // Its detail narrows to Rgba8 within the 8-bit frame, as #378 has it.
+    let narrowed = decode(
+        DecodeQuality::Detail,
+        DecodeBudget {
+            frame: 1200 * 900 * 4,
+            narrow: true,
+            ..DecodeBudget::default()
+        },
+    );
+    assert_eq!(narrowed.frame.shape.format, PixelFormat::Rgba8);
+    let at = (96 * 1200 + 64) * 4;
+    assert_eq!(narrowed.frame.pixels[at..at + 4], [128, 128, 128, 255]);
+}
+
+#[path = "../../../fixtures/large-stills/tiled_tiff.rs"]
+mod tiled_fixture;
+
+/// A file holding the first `resident` bytes of `fixture`, sparse after.
+fn tiff_file(fixture: &tiled_fixture::GeneratedTiff, resident: u64) -> tempfile::NamedTempFile {
+    use std::io::Write as _;
+
+    let file = tempfile::Builder::new().suffix(".tiff").tempfile().unwrap();
+    let mut writer = std::io::BufWriter::new(file.as_file());
+    let mut chunk = vec![0; 1 << 20];
+    let mut offset = 0;
+    while offset < resident.min(fixture.len()) {
+        let read = fixture.read(offset, &mut chunk);
+        writer.write_all(&chunk[..read]).unwrap();
+        offset += read as u64;
+    }
+    drop(writer);
+    file.as_file().set_len(fixture.len()).unwrap();
+    file
+}
+
+#[test]
+fn a_16_bit_tiled_tiff_opens_as_rgba16_and_keeps_its_low_bits() {
+    for packbits in [false, true] {
+        let fixture = tiled_fixture::GeneratedTiff::with_depth(799, 671, 256, 1, packbits, true);
+        let file = tiff_file(&fixture, u64::MAX);
+        let book = Book::open(file.path(), &mut Registry::default(), image_stills()).unwrap();
+        let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+        let mut stills = image_stills();
+        let mut decode = |budget| {
+            page.decode(
+                &mut stills,
+                DecodeQuality::Detail,
+                budget,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap()
+        };
+        let detail = decode(DecodeBudget::default());
+        assert_eq!(detail.frame.shape.format, PixelFormat::Rgba16);
+        assert_eq!(detail.native_frame_bytes, 799 * 671 * 8);
+        assert!(detail.regions.is_none());
+        for (x, y) in [(0, 0), (1, 0), (255, 256), (798, 670)] {
+            let [r, g, b] = tiled_fixture::level_at(x, y);
+            assert_eq!(rgba16_at(&detail.frame, x, y), [r, g, b, 0xffff]);
+        }
+        // Green 1 and 4 of 65535 both round to 0 in 8 bits.
+        let green = |x| rgba16_at(&detail.frame, x, 0)[1];
+        assert_eq!([green(0), green(1)], [1, 4]);
+        assert_eq!(lt_format_api::rgba8_sample(4), 0);
+
+        let narrowed = decode(DecodeBudget {
+            frame: 799 * 671 * 4,
+            narrow: true,
+            ..DecodeBudget::default()
+        });
+        assert_eq!(narrowed.frame.shape.format, PixelFormat::Rgba8);
+        let [r, g, b] = tiled_fixture::level_at(798, 670);
+        let last = narrowed.frame.pixels.len() - 4;
+        assert_eq!(
+            narrowed.frame.pixels[last..],
+            [r, g, b, 0xffff].map(lt_format_api::rgba8_sample)
+        );
+    }
+}
+
+#[test]
+fn the_8_bit_twin_of_a_tiled_tiff_keeps_rgba8() {
+    let fixture = tiled_fixture::GeneratedTiff::new(799, 671, 256, 1);
+    let file = tiff_file(&fixture, u64::MAX);
+    let book = Book::open(file.path(), &mut Registry::default(), image_stills()).unwrap();
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let detail = page
+        .decode(
+            &mut image_stills(),
+            DecodeQuality::Detail,
+            DecodeBudget::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+    assert_eq!(detail.frame.shape.format, PixelFormat::Rgba8);
+    assert_eq!(detail.native_frame_bytes, 799 * 671 * 4);
+    let [r, g, b] = tiled_fixture::pixel_at(1, 0);
+    assert_eq!(detail.frame.pixels[4..8], [r, g, b, 255]);
+}
+
+#[test]
+fn sampled_regions_of_a_16_bit_tiled_tiff_keep_their_depth() {
+    // 64 Mi pixels, past the full frame: the page decodes by sampled regions.
+    let fixture = tiled_fixture::GeneratedTiff::with_depth(8192, 8192, 512, 1, false, true);
+    let file = tiff_file(&fixture, 64 << 10);
+    let book = Book::open(file.path(), &mut Registry::default(), image_stills()).unwrap();
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let mut stills = image_stills();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let preview = page
+        .decode(
+            &mut stills,
+            DecodeQuality::Preview,
+            DecodeBudget::default(),
+            Arc::clone(&cancelled),
+        )
+        .unwrap();
+    assert_eq!(preview.frame.shape.format, PixelFormat::Rgba16);
+    let regions = preview.regions.expect("a page past the frame is sampled");
+    assert_eq!(regions.format(), PixelFormat::Rgba16);
+    assert_eq!(regions.limits.workspace, (16 << 20) + 512 * 512 * 8);
+    let (xs, ys) = ([0, 2, 5], [1, 3]);
+    let mut samples = |frame| {
+        page.decode_samples(
+            &mut stills,
+            &regions,
+            &xs,
+            &ys,
+            DecodeBudget {
+                frame,
+                ..DecodeBudget::default()
+            },
+            &cancelled,
+        )
+    };
+    let frame = samples(3 * 2 * 8).unwrap();
+    assert_eq!(frame.shape.format, PixelFormat::Rgba16);
+    for (row, &y) in ys.iter().enumerate() {
+        for (column, &x) in xs.iter().enumerate() {
+            let [r, g, b] = tiled_fixture::level_at(x, y);
+            let at = u32::try_from(column).unwrap();
+            let line = u32::try_from(row).unwrap();
+            assert_eq!(rgba16_at(&frame, at, line), [r, g, b, 0xffff], "({x}, {y})");
+        }
+    }
+    // The sprite counts 8 bytes a pixel.
+    assert!(matches!(
+        samples(3 * 2 * 8 - 1),
+        Err(BookError::Provider(ProviderError::LimitExceeded(
+            Limit::OutputBytes
+        )))
+    ));
+}
