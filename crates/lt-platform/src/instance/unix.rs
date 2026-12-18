@@ -491,8 +491,8 @@ mod tests {
 
     use super::{
         super::{
-            Claim, GUARD_NAME, Handoff, InstanceError, LOCK_MAGIC, LOCK_NAME, Primary,
-            ProfileLockError, TOKEN_BYTES, claim_with, hex,
+            Claim, GUARD_NAME, HELLO_TIMEOUT, Handoff, InstanceError, LOCK_MAGIC, LOCK_NAME,
+            Primary, ProfileLockError, TOKEN_BYTES, claim_with, hex,
         },
         *,
     };
@@ -541,7 +541,7 @@ mod tests {
     }
 
     fn socket_of(primary: &Primary) -> PathBuf {
-        primary.lock.socket.as_ref().unwrap().path().to_path_buf()
+        primary.lock.socket().unwrap()
     }
 
     /// Secures the runtime directories and returns where the socket for
@@ -904,7 +904,7 @@ mod tests {
         let long_session = session.path().join("r".repeat(100));
         DirBuilder::new().mode(0o700).create(&long_session).unwrap();
         let tcp = primary(&deep, &runtime(&long_session));
-        assert!(tcp.lock.socket.is_none());
+        assert!(tcp.lock.socket().is_none());
         let lock = fs::read_to_string(deep.join(LOCK_NAME)).unwrap();
         assert!(
             lock.lines().nth(1).unwrap().parse::<u16>().is_ok(),
@@ -925,8 +925,8 @@ mod tests {
         let running = primary(profile.path(), &runtime);
         assert_eq!(socket_of(&running), path);
         // The program dies without withdrawing: its lock and socket stay.
-        let lock = running.lock.path.clone();
-        let contents = running.lock.contents.clone();
+        let lock = running.lock.address.path.clone();
+        let contents = running.lock.address.contents.clone();
         running.kill();
         assert!(path.exists());
         let again = primary(profile.path(), &runtime);
@@ -959,6 +959,44 @@ mod tests {
             remover.join().unwrap().unwrap();
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    fn a_tcp_program_that_stops_listening_is_not_mistaken_for_whatever_takes_its_port() {
+        let session = short();
+        let profile = short();
+        // No socket path fits, so the program listens on loopback TCP.
+        let long_session = session.path().join("r".repeat(100));
+        DirBuilder::new().mode(0o700).create(&long_session).unwrap();
+        let runtime = runtime(&long_session);
+        let deep = profile.path().join(vec!["d".repeat(100); 4].join("/"));
+        let Primary { server, lock } = primary(&deep, &runtime);
+        let text = fs::read_to_string(deep.join(LOCK_NAME)).unwrap();
+        let port: u16 = text.lines().nth(1).unwrap().parse().unwrap();
+        drop(server);
+        // Another program takes the port the lock named, unless a parallel
+        // test took it first.
+        let stranger = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok();
+        if let Some(stranger) = &stranger {
+            stranger.set_nonblocking(true).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let refused = claim_with(&deep, &handoff(&["late.cbz"]), &runtime);
+        assert!(
+            matches!(
+                refused,
+                Err(InstanceError::Profile(ProfileLockError::Busy { .. }))
+            ),
+            "{refused:?}"
+        );
+        // Not after the stranger failed to send the hello.
+        assert!(started.elapsed() < HELLO_TIMEOUT);
+        assert!(stranger.is_none_or(|stranger| {
+            stranger
+                .accept()
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        }));
+        drop(lock);
     }
 
     #[test]
@@ -1097,7 +1135,7 @@ mod tests {
         let profile = short();
         chmod(profile.path(), 0o777);
         let running = primary(profile.path(), &Runtime::default());
-        assert!(running.lock.socket.is_none());
+        assert!(running.lock.socket().is_none());
         assert!(!fallback_socket(profile.path()).exists());
         drop(running);
         chmod(profile.path(), 0o700);
@@ -1135,8 +1173,10 @@ mod tests {
         assert!(is_users_socket(&metadata, sys::euid()));
         // A socket that another user owns is never sent the token.
         assert!(!is_users_socket(&metadata, sys::euid().wrapping_add(1)));
-        let lock = running.lock.path.clone();
-        let contents = running.lock.contents.clone();
+        let lock = running.lock.address.path.clone();
+        let contents = running.lock.address.contents.clone();
+        // It stays published, and holds the profile, but no longer listens.
+        running.lock.address.abandon();
         std::mem::forget(running.lock);
         drop(running.server);
         // The published socket was swapped for a symlink to another one.
@@ -1243,7 +1283,7 @@ mod tests {
         // any lock's size, is not that program's lock: nothing is handed
         // to it, and the launch cannot take the profile from it.
         let live = primary(profile.path(), &runtime);
-        let real = live.lock.contents.clone();
+        let real = live.lock.address.contents.clone();
         for planted in [
             format!("{real}extra\n"),
             format!("{real}{}", "#".repeat(600)),
@@ -1302,12 +1342,10 @@ mod tests {
         let profile = short();
         let running = primary(profile.path(), &runtime(session.path()));
         let socket = socket_of(&running);
-        let Primary { server, lock } = running;
-        drop(server);
         // Another program replaced the socket after judging it stale.
         fs::remove_file(&socket).unwrap();
         let _replacement = UnixListener::bind(&socket).unwrap();
-        drop(lock);
+        drop(running);
         assert!(socket.exists());
     }
 }

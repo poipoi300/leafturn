@@ -14,7 +14,9 @@
 //! protocol before the sender writes its token or arguments.
 //!
 //! A running program holds its profile's lock for as long as it is
-//! published. A launch tries that lock and publishes under one guard, so no
+//! published, and withdraws its address as soon as it stops listening, so a
+//! later launch fails on the profile at once instead of waiting on a socket
+//! no one reads. A launch tries that lock and publishes under one guard, so no
 //! launch comes between the two. A launch that gets the lock knows that
 //! whatever is published was left by a program that has ended, and replaces
 //! it without asking it anything. One that cannot get it hands off to the
@@ -32,6 +34,7 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -359,27 +362,67 @@ pub enum Claim {
 #[derive(Debug)]
 pub struct Primary {
     /// Receives the hand-offs. Share it with the thread that waits on it.
+    /// Dropping it withdraws the published address, as no one will read
+    /// what later launches send.
     pub server: Server,
-    /// Withdraws the published address when dropped.
+    /// Withdraws the published address when dropped, then lets the profile
+    /// go.
     pub lock: InstanceLock,
 }
 
-/// Removes the published address when the program ends, then lets the
-/// profile go.
+/// Holds the profile for the running program, and withdraws its published
+/// address when the program ends.
 #[derive(Debug)]
 pub struct InstanceLock {
-    path: PathBuf,
-    contents: String,
-    #[cfg(target_os = "linux")]
-    socket: Option<unix::SocketFile>,
+    address: Arc<Address>,
     profile: Option<ProfileLock>,
 }
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
+        let _guard = self.address.withdraw();
+        // Last, and still under the guard: a launch that then finds the
+        // profile free finds nothing published either.
+        drop(self.profile.take());
+    }
+}
+
+/// Where the running program is published: the lock that names its socket
+/// and, on Linux, the socket file. Its server and its lock share it, and
+/// whichever ends first withdraws it.
+#[derive(Debug)]
+struct Address {
+    path: PathBuf,
+    contents: String,
+    /// What is still published, until it is withdrawn.
+    published: Mutex<Option<Publication>>,
+}
+
+/// What a running program published besides its lock.
+#[derive(Debug)]
+struct Publication {
+    /// Removed when the address is withdrawn, unless another program has
+    /// bound one there since.
+    #[cfg(target_os = "linux")]
+    socket: Option<unix::SocketFile>,
+}
+
+impl Address {
+    /// Withdraws the address, once, under the guard, so no launch is
+    /// deciding meanwhile. Returns the guard, for the caller to hold while it
+    /// lets the profile go.
+    fn withdraw(&self) -> Option<Result<File, InstanceError>> {
+        let guard = self.path.parent().map(guard);
+        let Some(publication) = self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return guard;
+        };
         // Another launch may have replaced a lock it judged stale; remove
-        // only the one this program wrote, while no launch is deciding.
-        let _guard = self.path.parent().map(guard);
+        // only the one this program wrote.
         if lock_text(&self.path).is_some_and(|current| current == self.contents)
             && let Err(error) = remove_if_present(&self.path)
         {
@@ -388,10 +431,42 @@ impl Drop for InstanceLock {
         // The socket goes too while the guard is held, so the next launch
         // binds afresh even if this program's listener has not closed yet.
         #[cfg(target_os = "linux")]
-        drop(self.socket.take());
-        // Last, and still under the guard: a launch that then finds the
-        // profile free finds nothing published either.
-        drop(self.profile.take());
+        drop(publication.socket);
+        #[cfg(not(target_os = "linux"))]
+        let _ = publication;
+        guard
+    }
+
+    /// Forgets what was published, so nothing withdraws it: as a killed
+    /// program leaves it.
+    #[cfg(test)]
+    fn abandon(&self) {
+        let publication = self.published.lock().unwrap().take();
+        #[cfg(target_os = "linux")]
+        std::mem::forget(publication.and_then(|publication| publication.socket));
+        #[cfg(not(target_os = "linux"))]
+        let _ = publication;
+    }
+}
+
+/// Withdraws the published address when its server ends.
+#[derive(Debug)]
+struct Withdrawal(Arc<Address>);
+
+impl Drop for Withdrawal {
+    fn drop(&mut self) {
+        let _guard = self.0.withdraw();
+    }
+}
+
+#[cfg(test)]
+impl InstanceLock {
+    /// The socket file this program published, while it is published.
+    #[cfg(target_os = "linux")]
+    fn socket(&self) -> Option<PathBuf> {
+        let published = self.address.published.lock().unwrap();
+        let socket = published.as_ref()?.socket.as_ref()?;
+        Some(socket.path().to_path_buf())
     }
 }
 
@@ -400,10 +475,8 @@ impl Primary {
     /// Ends as a killed program does: the system lets the profile go, and
     /// the lock and socket stay behind.
     fn kill(self) {
-        let Self { server, mut lock } = self;
-        drop(lock.profile.take());
-        std::mem::forget(lock);
-        drop(server);
+        self.lock.address.abandon();
+        drop(self);
     }
 }
 
@@ -481,11 +554,16 @@ impl Endpoint {
     }
 }
 
-/// The socket a running program listens on.
+/// The socket a running program listens on. Dropping it withdraws the
+/// program's published address.
 #[derive(Debug)]
 pub struct Server {
     listener: Listener,
     token: [u8; TOKEN_BYTES],
+    /// After the listener, so it closes first: a launch whose connection
+    /// was never accepted fails at once instead of holding the guard the
+    /// withdrawal needs until it times out.
+    _withdrawal: Withdrawal,
 }
 
 impl Server {
@@ -493,23 +571,49 @@ impl Server {
     /// that carries the wrong token, is dropped and the wait goes on.
     pub fn wait(&self) -> io::Result<Handoff> {
         loop {
-            let handoff = match &self.listener {
-                Listener::Tcp(listener) => self.receive(listener.accept()?.0, TCP_HELLO, TCP_MAGIC),
-                #[cfg(target_os = "linux")]
-                Listener::Unix(listener) => self.receive(listener.accept()?.0, &[], UNIX_MAGIC),
-            };
-            if let Some(handoff) = handoff {
+            if let Some((handoff, ack)) = self.next()? {
+                ack.accept();
                 return Ok(handoff);
             }
         }
     }
 
+    /// Gives each valid hand-off to `forward`, and tells its sender that it
+    /// arrived only once `forward` took it. Returns when `forward` refuses
+    /// one, whose sender then fails instead of reporting it delivered, and
+    /// fails when the socket does. A hand-off `forward` took stays taken even
+    /// if its sender stopped waiting before the answer.
+    pub fn serve(&self, mut forward: impl FnMut(Handoff) -> bool) -> io::Result<()> {
+        loop {
+            if let Some((handoff, ack)) = self.next()? {
+                if !forward(handoff) {
+                    return Ok(());
+                }
+                ack.accept();
+            }
+        }
+    }
+
+    /// Takes the next connection, and the hand-off it carries if it carries
+    /// one.
+    fn next(&self) -> io::Result<Option<(Handoff, Ack)>> {
+        Ok(match &self.listener {
+            Listener::Tcp(listener) => {
+                self.receive(accept_next(|| listener.accept())?.0, TCP_HELLO, TCP_MAGIC)
+            }
+            #[cfg(target_os = "linux")]
+            Listener::Unix(listener) => {
+                self.receive(accept_next(|| listener.accept())?.0, &[], UNIX_MAGIC)
+            }
+        })
+    }
+
     fn receive(
         &self,
-        mut stream: impl Connection,
+        mut stream: impl Connection + 'static,
         hello: &[u8],
         magic: &[u8; 4],
-    ) -> Option<Handoff> {
+    ) -> Option<(Handoff, Ack)> {
         let deadline = Instant::now() + RECEIVE;
         stream.set_write_timeout(Some(TIMEOUT)).ok()?;
         stream.write_all(hello).ok()?;
@@ -525,10 +629,7 @@ impl Server {
         let mut body = vec![0; size];
         read_by(&mut stream, &mut body, deadline).ok()?;
         let handoff = Handoff::decode(&body).ok()?;
-        // The sender waits for this byte, so a request that was not read
-        // is never reported as delivered.
-        stream.write_all(&[ACCEPTED]).ok()?;
-        Some(handoff)
+        Some((handoff, Ack(Box::new(stream))))
     }
 
     /// A raw connection to the program, as a stray peer would make.
@@ -550,6 +651,37 @@ impl Server {
                 )
             }
         })
+    }
+}
+
+/// The connection a hand-off arrived on, until the program takes it. The
+/// sender waits for the answer, so a hand-off that was not taken is never
+/// reported as delivered: dropping this refuses it.
+struct Ack(Box<dyn Write>);
+
+impl Ack {
+    /// Tells the sender that its hand-off arrived.
+    fn accept(mut self) {
+        // A sender that stopped waiting learns nothing, but its hand-off
+        // was taken all the same.
+        let _ = self.0.write_all(&[ACCEPTED]);
+    }
+}
+
+/// Accepts the next connection through `accept`. A connection its peer
+/// gave up on before it was accepted is no reason to stop listening:
+/// Unix reports one as aborted, Windows as reset. A lack of file
+/// descriptors is, as the queued connection would fail again at once.
+fn accept_next<T>(mut accept: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match accept() {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                ) => {}
+            result => return result,
+        }
     }
 }
 
@@ -706,16 +838,22 @@ fn publish(
     getrandom::fill(&mut token).map_err(InstanceError::Random)?;
     let contents = format!("{LOCK_MAGIC}\n{}\n{}\n", bound.endpoint.line(), hex(&token));
     create_lock(&lock_path, &contents).map_err(io_error("cannot publish the instance"))?;
+    let address = Arc::new(Address {
+        path: lock_path,
+        contents,
+        published: Mutex::new(Some(Publication {
+            #[cfg(target_os = "linux")]
+            socket: bound.socket,
+        })),
+    });
     Ok(Primary {
         server: Server {
             listener: bound.listener,
             token,
+            _withdrawal: Withdrawal(Arc::clone(&address)),
         },
         lock: InstanceLock {
-            path: lock_path,
-            contents,
-            #[cfg(target_os = "linux")]
-            socket: bound.socket,
+            address,
             profile: Some(profile),
         },
     })
@@ -1172,18 +1310,108 @@ mod tests {
         let path = directory.path();
         let running = primary(path);
         assert!(!profile_is_free(path));
-        let lock = running.lock.path.clone();
+        let lock = running.lock.address.path.clone();
         drop(running);
         assert!(!lock.exists());
         assert!(profile_is_free(path));
         // A killed program leaves its lock, but the system lets the profile
         // go, and the next launch replaces the lock.
         let killed = primary(path);
-        let contents = killed.lock.contents.clone();
+        let contents = killed.lock.address.contents.clone();
         killed.kill();
         assert!(profile_is_free(path));
         let next = primary(path);
-        assert_ne!(next.lock.contents, contents);
+        assert_ne!(next.lock.address.contents, contents);
+    }
+
+    #[test]
+    fn a_program_that_stops_listening_withdraws_its_address_and_keeps_the_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let Primary { server, lock } = primary(path);
+        let published = read_lock(&path.join(LOCK_NAME)).unwrap();
+        // The listener ends, as when its thread stops, and the program runs on.
+        drop(server);
+        assert!(!path.join(LOCK_NAME).exists());
+        #[cfg(target_os = "linux")]
+        if let Endpoint::Unix(socket) = &published.endpoint {
+            assert!(!socket.exists(), "{}", socket.display());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = published;
+        assert!(!profile_is_free(path));
+        // Later launches meet the profile lock at once, not a timeout.
+        let started = Instant::now();
+        assert!(is_busy(claim_here(path, &handoff(&["late.cbz"]))));
+        assert!(is_busy(claim_alone_here(path)));
+        assert!(started.elapsed() < HELLO_TIMEOUT);
+        drop(lock);
+        assert!(profile_is_free(path));
+    }
+
+    #[test]
+    fn a_served_hand_off_is_acknowledged_only_once_it_is_taken() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let running = primary(path);
+        let mut received = Vec::new();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                running.server.serve(|handoff| {
+                    received.push(handoff);
+                    received.len() < 2
+                })
+            });
+            assert!(matches!(
+                claim_here(path, &handoff(&["a.cbz"])).unwrap(),
+                Claim::Delivered
+            ));
+            // The program read this one but could not take it: its sender
+            // fails instead of ending as if the books had opened.
+            let refused = claim_here(path, &handoff(&["b.cbz"]));
+            assert!(
+                matches!(refused, Err(InstanceError::Unresponsive(_))),
+                "{refused:?}"
+            );
+            server.join().unwrap().unwrap();
+        });
+        assert_eq!(received, [handoff(&["a.cbz"]), handoff(&["b.cbz"])]);
+    }
+
+    #[test]
+    fn a_socket_that_fails_ends_the_serving() {
+        let directory = tempfile::tempdir().unwrap();
+        let running = primary(directory.path());
+        match &running.server.listener {
+            Listener::Tcp(listener) => listener.set_nonblocking(true),
+            #[cfg(target_os = "linux")]
+            Listener::Unix(listener) => listener.set_nonblocking(true),
+        }
+        .unwrap();
+        let error = running.server.serve(|_| true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn only_a_connection_given_up_before_it_was_accepted_is_skipped() {
+        let mut errors = vec![
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ];
+        assert_eq!(
+            accept_next(|| errors.pop().map_or(Ok(7), |kind| Err(kind.into()))).unwrap(),
+            7
+        );
+        // Any other failure, such as running out of file descriptors, would
+        // come again at once, so the program stops listening instead of
+        // spinning.
+        let mut calls = 0;
+        let error = accept_next(|| -> io::Result<()> {
+            calls += 1;
+            Err(io::Error::other("no file descriptors left"))
+        })
+        .unwrap_err();
+        assert_eq!((calls, error.kind()), (1, io::ErrorKind::Other));
     }
 
     #[test]
@@ -1328,7 +1556,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let lock = directory.path().join(LOCK_NAME);
         let live = primary(directory.path());
-        let real = live.lock.contents.clone();
+        let real = live.lock.address.contents.clone();
         // A live program's lock with a line too many, or padded past any
         // lock's size, names no program: nothing is handed to it, and the
         // profile stays with the program that holds it.
@@ -1461,7 +1689,16 @@ mod tests {
         // A loopback endpoint's line is its port.
         let port: u16 = endpoint.line().parse().unwrap();
         let token = [1; TOKEN_BYTES];
-        let running = Server { listener, token };
+        let directory = tempfile::tempdir().unwrap();
+        let running = Server {
+            listener,
+            token,
+            _withdrawal: Withdrawal(Arc::new(Address {
+                path: directory.path().join(LOCK_NAME),
+                contents: String::new(),
+                published: Mutex::new(None),
+            })),
+        };
         let current = handoff(&["current.cbz"]);
         thread::scope(|scope| {
             let receiver = scope.spawn(|| running.wait().unwrap());
