@@ -5,7 +5,7 @@ use gpui_kit::{KeyUpEvent, Keystroke, PlatformInput, WindowHandle};
 use lt_format_api::{MediaClass, ProviderInfo};
 use lt_format_host::plugins::{
     Grant, GrantDiff, ManagerConfig, PayloadHash, PendingReview, PluginDetail, PluginKind,
-    RootKind, Roots, SettingsSchema, Store, TrustLevel,
+    RootKind, Roots, SettingsSchema, Store, TrustLevel, WorkerBound,
 };
 use lt_theme::ThemeType;
 
@@ -297,7 +297,10 @@ fn a_new_plugin_is_off_and_its_page_shows_the_exact_payload_and_request() {
              inside Leafturn)"
         ]
     );
-    let confined = Loader::new().with_wasm_worker("/usr/lib/leafturn/lt-wasm-worker".into());
+    let confined = Loader::new().with_wasm_worker(
+        "/usr/lib/leafturn/lt-wasm-worker".into(),
+        WorkerBound::Scope,
+    );
     assert_eq!(
         app.update(|cx| banner(model.read(cx).manager(), &confined)),
         Some(

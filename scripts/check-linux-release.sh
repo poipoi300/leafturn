@@ -117,7 +117,8 @@ fi
 objdump -T "${programs[@]/#/$prefix/bin/}" |
     grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | tee "$out/glibc-floor.txt"
 # The installed Wasm worker runs and refuses a launch it was not built for.
-# The reader starts it only in a capped systemd user scope.
+# The reader starts it only in a capped systemd user scope or under an
+# address-space limit.
 status=0
 refusal=$("$prefix/bin/lt-wasm-worker" 1 2 2>&1 < /dev/null) || status=$?
 if [[ $status != 1 || $refusal != "Wasm worker: expected guest and worker limits and five deadlines" ]]; then

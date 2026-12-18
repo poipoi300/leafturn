@@ -310,7 +310,8 @@ impl WorkerLaunch {
                 target_endian = "little",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
-            Self::Wasm(_) => Ok(()),
+            // SAFETY: the caller runs in the prepared single-threaded child.
+            Self::Wasm(launch) => unsafe { launch.exec() },
             #[cfg(all(
                 target_os = "linux",
                 target_pointer_width = "64",
@@ -941,8 +942,7 @@ impl Supervisor {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if let WorkerLaunch::Wasm(launch) = launch
-            && let Err(error) =
-                crate::wasm::worker::verify_scope(launch.memory.worker, process.process.child.id())
+            && let Err(error) = launch.verify(process.process.child.id())
         {
             process.stop();
             return Err(error.into());

@@ -1,4 +1,6 @@
-//! An opt-in Linux Wasm worker with a private, transient cgroup v2 scope.
+//! The confined Linux Wasm worker: a helper process under Landlock and
+//! seccomp whose memory a private, transient cgroup v2 scope caps where the
+//! systemd user manager grants one, and an address-space limit otherwise.
 
 use std::fs::{self, File};
 use std::io::{self, Read as _};
@@ -11,7 +13,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::CallDeadlines;
-use crate::plugins::{MAX_PAYLOAD_BYTES, WorkerProbeError};
+use crate::plugins::{MAX_PAYLOAD_BYTES, WorkerBound, WorkerProbeError};
 use crate::source::MemorySource;
 use crate::worker::{ARENA_BYTES, StartError, WorkerProvider, WorkerSpec, spool};
 
@@ -22,13 +24,68 @@ use super::{GuestLimits, WasmConfig, WasmProvider, WasmRuntime};
 pub struct MemoryLimits {
     /// Linear memory per Wasmtime instance.
     pub guest: NonZeroUsize,
-    /// Memory charged to the whole worker cgroup, compiler included.
+    /// The whole worker process's cap, compiler included: its cgroup's
+    /// `memory.max` in a scope, or its address-space limit.
     pub worker: NonZeroU64,
 }
 
 pub(crate) struct Launch {
     pub(crate) payload: OwnedFd,
+    pub(crate) bound: WorkerBound,
     pub(crate) memory: MemoryLimits,
+}
+
+impl Launch {
+    /// Whether the started worker `pid` is held as this launch asked.
+    pub(crate) fn verify(&self, pid: u32) -> io::Result<()> {
+        verify_bound(self.bound, self.memory.worker, pid)
+    }
+
+    /// Prepares the worker's process between fork and exec. A worker held
+    /// by an address-space limit shares the reader's cgroup, so when that
+    /// runs short of memory the kernel ends the worker first.
+    ///
+    /// # Safety
+    ///
+    /// Call only in the forked child before exec: it makes only
+    /// async-signal-safe syscalls.
+    pub(crate) unsafe fn exec(&self) -> io::Result<()> {
+        match self.bound {
+            WorkerBound::Scope => Ok(()),
+            // SAFETY: the caller runs in the forked child.
+            WorkerBound::AddressSpace => unsafe { prefer_oom_kill() },
+        }
+    }
+}
+
+/// Makes this process the kernel's first choice when memory runs out.
+/// Raising one's own score needs no privilege.
+///
+/// # Safety
+///
+/// Async-signal-safe: it opens, writes and closes one file.
+unsafe fn prefer_oom_kill() -> io::Result<()> {
+    const SCORE: &[u8] = b"1000";
+    // SAFETY: the path is a NUL-terminated literal.
+    let fd = unsafe {
+        libc::open(
+            c"/proc/self/oom_score_adj".as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `SCORE` is readable for its length and `fd` is open.
+    let written = unsafe { libc::write(fd, SCORE.as_ptr().cast(), SCORE.len()) };
+    let error = io::Error::last_os_error();
+    // SAFETY: `fd` is open and closed once.
+    unsafe { libc::close(fd) };
+    if usize::try_from(written).ok() == Some(SCORE.len()) {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 /// The only `systemd-run` the launcher and the probe use, never one found
@@ -41,18 +98,32 @@ const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 /// EPUB guest (277 KB) at 61 MiB, its guest's memory included.
 const WORKER_BASE_BYTES: u64 = 256 << 20;
 
+/// What a worker's address space holds besides its guest memory, its
+/// arena and its component: the helper's code and libraries, its thread
+/// stacks and allocator arenas, the guard regions around linear memory,
+/// Wasmtime and the compiler. With the default 256 MiB grant, a release
+/// helper serving the SDK starter peaked at 661 MiB of address space and
+/// one serving the EPUB guest at 669 MiB, 512 of them its guest's
+/// reservation and the arena, on x86-64; debug builds took 20 MiB more.
+const ADDRESS_SPACE_BASE_BYTES: u64 = 512 << 20;
+
 impl MemoryLimits {
     /// The caps for a plugin granted `guest` bytes of linear memory whose
-    /// component is `payload` bytes long. The worker cgroup also holds the
-    /// output arena the worker writes, the component as read and the
-    /// compiler's work on it, and [`WORKER_BASE_BYTES`].
+    /// component is `payload` bytes long, held by `bound`. The worker's cap
+    /// also holds the output arena the worker writes, the component as read
+    /// and the compiler's work on it, and [`WORKER_BASE_BYTES`] in a scope
+    /// or [`ADDRESS_SPACE_BASE_BYTES`] of address space.
     #[must_use]
-    pub fn for_plugin(guest: NonZeroUsize, payload: u64) -> Self {
+    pub fn for_plugin(bound: WorkerBound, guest: NonZeroUsize, payload: u64) -> Self {
         let guest_bytes = u64::try_from(guest.get()).unwrap_or(u64::MAX);
+        let base = match bound {
+            WorkerBound::Scope => WORKER_BASE_BYTES,
+            WorkerBound::AddressSpace => ADDRESS_SPACE_BASE_BYTES,
+        };
         let worker = guest_bytes
             .saturating_add(ARENA_BYTES)
             .saturating_add(payload.saturating_mul(COMPILE_FACTOR))
-            .saturating_add(WORKER_BASE_BYTES);
+            .saturating_add(base);
         Self {
             guest,
             worker: NonZeroU64::new(worker).unwrap_or(NonZeroU64::MAX),
@@ -64,9 +135,39 @@ impl MemoryLimits {
 /// read included.
 const COMPILE_FACTOR: u64 = 4;
 
+/// Whether process `pid` is held to `worker` bytes as `bound` says.
+pub(crate) fn verify_bound(bound: WorkerBound, worker: NonZeroU64, pid: u32) -> io::Result<()> {
+    match bound {
+        WorkerBound::Scope => verify_scope(worker, pid),
+        WorkerBound::AddressSpace => {
+            check_address_space(worker, &fs::read_to_string(format!("/proc/{pid}/limits"))?)
+        }
+    }
+}
+
+/// Whether a `/proc/<pid>/limits` listing caps the address space at
+/// `worker` bytes, with a hard limit no higher, so the process cannot
+/// raise it.
+fn check_address_space(worker: NonZeroU64, limits: &str) -> io::Result<()> {
+    let expected = worker.to_string();
+    let capped = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max address space"))
+        .is_some_and(|values| {
+            values.split_whitespace().collect::<Vec<_>>() == [&*expected, &*expected, "bytes"]
+        });
+    if capped {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "worker address-space limit does not match the launch",
+        ))
+    }
+}
+
 /// Whether process `pid` runs in a cgroup v2 scope capped at `worker` bytes
 /// with swap off.
-pub(crate) fn verify_scope(worker: NonZeroU64, pid: u32) -> io::Result<()> {
+fn verify_scope(worker: NonZeroU64, pid: u32) -> io::Result<()> {
     let membership = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
     let directory = Path::new("/sys/fs/cgroup").join(scope_path(&membership)?);
     check_scope(
@@ -117,10 +218,16 @@ fn scope_path(membership: &str) -> io::Result<&Path> {
         .ok_or_else(|| io::Error::other("worker must be in a cgroup v2 child scope"))
 }
 
-/// The helper's arguments after its path: the two memory caps, then the
-/// five call deadlines in nanoseconds. [`parse_args`] reads them back.
-fn helper_args(memory: MemoryLimits, deadlines: CallDeadlines) -> io::Result<Vec<String>> {
-    let mut args = vec![memory.guest.to_string(), memory.worker.to_string()];
+/// The helper's arguments after its path: [`ADDRESS_SPACE_FLAG`] when
+/// `bound` is an address-space limit, the two memory caps, then the five
+/// call deadlines in nanoseconds. [`parse_args`] reads them back.
+fn helper_args(
+    bound: WorkerBound,
+    memory: MemoryLimits,
+    deadlines: CallDeadlines,
+) -> io::Result<Vec<String>> {
+    let mut args = bound_args(bound);
+    args.extend([memory.guest.to_string(), memory.worker.to_string()]);
     for duration in [
         deadlines.start,
         deadlines.probe,
@@ -135,23 +242,39 @@ fn helper_args(memory: MemoryLimits, deadlines: CallDeadlines) -> io::Result<Vec
     Ok(args)
 }
 
-/// What the helper was asked to do.
+/// What the helper was asked to do, and what holds its memory.
 #[derive(Debug, PartialEq)]
 enum Mode {
-    /// Check its scope's cap and confine itself, then exit: [`probe`].
-    Probe(NonZeroU64),
+    /// Check its cap and confine itself, then exit: [`probe`].
+    Probe(WorkerBound, NonZeroU64),
     /// Serve the component it is handed.
-    Serve(MemoryLimits, CallDeadlines),
+    Serve(WorkerBound, MemoryLimits, CallDeadlines),
 }
 
 /// The flag before the worker cap that asks the helper to [`probe`].
 const PROBE_FLAG: &str = "--probe";
 
+/// The first flag of a helper held by an address-space limit rather than a
+/// scope.
+const ADDRESS_SPACE_FLAG: &str = "--address-space";
+
+/// The arguments that tell the helper what holds it.
+fn bound_args(bound: WorkerBound) -> Vec<String> {
+    match bound {
+        WorkerBound::Scope => Vec::new(),
+        WorkerBound::AddressSpace => vec![ADDRESS_SPACE_FLAG.into()],
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<Mode, Box<dyn std::error::Error>> {
+    let (bound, args) = match args {
+        [flag, rest @ ..] if flag == ADDRESS_SPACE_FLAG => (WorkerBound::AddressSpace, rest),
+        _ => (WorkerBound::Scope, args),
+    };
     if let [flag, worker] = args
         && flag == PROBE_FLAG
     {
-        return Ok(Mode::Probe(worker.parse()?));
+        return Ok(Mode::Probe(bound, worker.parse()?));
     }
     let [guest, worker, start, probe, open, decode, list] = args else {
         return Err(io::Error::other("expected guest and worker limits and five deadlines").into());
@@ -168,7 +291,7 @@ fn parse_args(args: &[String]) -> Result<Mode, Box<dyn std::error::Error>> {
         decode: duration(decode)?,
         list: duration(list)?,
     };
-    Ok(Mode::Serve(memory, deadlines))
+    Ok(Mode::Serve(bound, memory, deadlines))
 }
 
 /// Reads the whole component from offset zero: descriptor transfers share
@@ -183,9 +306,11 @@ fn read_payload(payload: &File) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(bytes)
 }
 
-/// Starts the trusted Leafturn helper through the systemd user manager. It
-/// receives a sealed descriptor with raw component bytes and installs
-/// Landlock and seccomp before reading them or initializing Wasmtime.
+/// Starts the trusted Leafturn helper, held by `bound`: through the systemd
+/// user manager in a capped scope, or directly as this process's child
+/// under an address-space limit. It receives a sealed descriptor with raw
+/// component bytes and installs Landlock and seccomp before reading them or
+/// initializing Wasmtime.
 ///
 /// # Errors
 ///
@@ -193,6 +318,7 @@ fn read_payload(payload: &File) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 /// capped cgroup v2 scope, or the helper cannot confine or load the component.
 pub fn start(
     helper: &Path,
+    bound: WorkerBound,
     component: MemorySource,
     memory: MemoryLimits,
     deadlines: CallDeadlines,
@@ -200,17 +326,37 @@ pub fn start(
     let helper = helper.canonicalize()?;
     let payload = spool(&component, MAX_PAYLOAD_BYTES)
         .map_err(|error| io::Error::other(error.to_string()))?;
-    let mut spec = WorkerSpec::new(PathBuf::from(SYSTEMD_RUN));
-    spec.memory_bytes = None;
+    let mut spec = match bound {
+        WorkerBound::Scope => {
+            let mut spec = WorkerSpec::new(PathBuf::from(SYSTEMD_RUN));
+            spec.memory_bytes = None;
+            spec.args = scope_args(memory.worker)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            spec.args.push(helper.into_os_string());
+            spec
+        }
+        WorkerBound::AddressSpace => {
+            let mut spec = WorkerSpec::new(helper);
+            spec.memory_bytes = Some(memory.worker.get());
+            spec
+        }
+    };
     spec.deadlines = deadlines;
-    spec.args = scope_args(memory.worker)
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    spec.args.push(helper.into_os_string());
-    spec.args
-        .extend(helper_args(memory, deadlines)?.into_iter().map(Into::into));
-    WorkerProvider::start_wasm(spec, Launch { payload, memory })
+    spec.args.extend(
+        helper_args(bound, memory, deadlines)?
+            .into_iter()
+            .map(Into::into),
+    );
+    WorkerProvider::start_wasm(
+        spec,
+        Launch {
+            payload,
+            bound,
+            memory,
+        },
+    )
 }
 
 /// `systemd-run`'s arguments for a transient user scope capped at `worker`
@@ -231,23 +377,77 @@ fn scope_args(worker: NonZeroU64) -> [String; 7] {
 /// The worker cap the probe's scope gets.
 const PROBE_MEMORY: NonZeroU64 = NonZeroU64::new(64 << 20).unwrap();
 
-/// Whether [`start`] can run `helper` here: the user manager grants it a
-/// transient scope with a finite memory cap and swap off, and the helper
-/// confines itself there with no-new-privileges, Landlock and seccomp,
-/// within `timeout`. The answer depends on the system alone, never on a
+/// The address space the probe gets without a scope: the least any plugin's
+/// worker gets, so a helper that passes can at least start for every plugin.
+fn probe_address_space() -> NonZeroU64 {
+    // One MiB is the smallest memory grant.
+    let least = NonZeroUsize::new(1 << 20).unwrap();
+    MemoryLimits::for_plugin(WorkerBound::AddressSpace, least, 0).worker
+}
+
+/// Whether and how [`start`] can run `helper` here, within `timeout`:
+/// preferably the user manager grants it a transient scope with a finite
+/// memory cap and swap off, and the helper confines itself there with
+/// no-new-privileges, Landlock and seccomp; otherwise it confines itself
+/// the same way as this process's child under an address-space limit. Both
+/// are asked at once. The answer depends on the system alone, never on a
 /// plugin.
 ///
 /// # Errors
 ///
-/// Why the helper cannot run, in one line: [`WorkerProbeError::NoAnswer`]
-/// when nothing answered in time.
-pub fn probe(helper: &Path, timeout: Duration) -> Result<(), WorkerProbeError> {
-    let mut command = Command::new(SYSTEMD_RUN);
-    command
+/// Why the helper cannot run either way, in one line:
+/// [`WorkerProbeError::NoAnswer`] when neither passed and either got no
+/// answer.
+pub fn probe(helper: &Path, timeout: Duration) -> Result<WorkerBound, WorkerProbeError> {
+    let mut scope = Command::new(SYSTEMD_RUN);
+    scope
         .args(scope_args(PROBE_MEMORY))
         .arg(helper)
         .args([PROBE_FLAG, &PROBE_MEMORY.to_string()]);
-    probe_with(command, timeout)
+    probe_both(scope, helper, timeout)
+}
+
+/// Asks `scope`, a command that probes `helper` in a capped scope, and
+/// `helper` itself under an address-space limit, both at once and both
+/// within `timeout`.
+fn probe_both(
+    scope: Command,
+    helper: &Path,
+    timeout: Duration,
+) -> Result<WorkerBound, WorkerProbeError> {
+    let space = probe_address_space();
+    let mut direct = Command::new(helper);
+    direct
+        .args(bound_args(WorkerBound::AddressSpace))
+        .args([PROBE_FLAG, &space.to_string()]);
+    let deadline = Instant::now() + timeout;
+    let scope = Probe::spawn(scope, None);
+    let direct = Probe::spawn(direct, Some(space));
+    either_bound(
+        || scope?.wait(deadline, timeout),
+        || direct?.wait(deadline, timeout),
+    )
+}
+
+/// The first way that holds the worker: a `scope` if its probe passes, or
+/// else an address-space limit if the `direct` probe passes. When neither
+/// does, the system answered only if both probes got an answer.
+fn either_bound(
+    scope: impl FnOnce() -> Result<(), WorkerProbeError>,
+    direct: impl FnOnce() -> Result<(), WorkerProbeError>,
+) -> Result<WorkerBound, WorkerProbeError> {
+    let Err(scope) = scope() else {
+        return Ok(WorkerBound::Scope);
+    };
+    let Err(direct) = direct() else {
+        return Ok(WorkerBound::AddressSpace);
+    };
+    let reason = format!("no capped scope: {scope}; no address-space limit: {direct}");
+    Err(if scope.is_definite() && direct.is_definite() {
+        WorkerProbeError::Unavailable(reason)
+    } else {
+        WorkerProbeError::NoAnswer(reason)
+    })
 }
 
 /// Why `program` did not start: missing or forbidden is an answer, any
@@ -263,79 +463,122 @@ fn not_started(program: &str, error: &io::Error) -> WorkerProbeError {
 }
 
 /// Runs `command` with stdio alone and waits up to `timeout` for it to
-/// succeed. A command that exits with a failure answered; one that runs out
-/// of time, is killed by a signal or exits [`SHORT_OF_RESOURCES`] did not.
-fn probe_with(mut command: Command, timeout: Duration) -> Result<(), WorkerProbeError> {
-    let program = command.get_program().to_string_lossy().into_owned();
-    // SAFETY: the hook runs between fork and exec and makes two
-    // async-signal-safe syscalls.
-    unsafe {
-        command.pre_exec(|| {
-            crate::worker::close_on_exec_from(libc::STDERR_FILENO + 1)?;
-            // The probing thread waits for the probe, so a reader that
-            // quits meanwhile takes it along.
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| not_started(&program, &error))?;
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            waited => {
-                // Ending it closes its scope with it.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(WorkerProbeError::NoAnswer(match waited {
-                    Err(error) => format!("{program} could not be waited for: {error}"),
-                    Ok(_) => format!("{program} did not finish within {timeout:?}"),
-                }));
-            }
+/// succeed, as [`Probe::wait`] judges.
+#[cfg(test)]
+fn probe_with(command: Command, timeout: Duration) -> Result<(), WorkerProbeError> {
+    Probe::spawn(command, None)?.wait(Instant::now() + timeout, timeout)
+}
+
+/// One probe's running command. Dropping it ends the command, and with it
+/// any scope it made.
+struct Probe {
+    program: String,
+    child: std::process::Child,
+}
+
+impl Probe {
+    /// Starts `command` with stdio alone, and when `address_space` is given
+    /// with its address space limited to that many bytes and the kernel's
+    /// out-of-memory preference a worker held that way gets.
+    fn spawn(
+        mut command: Command,
+        address_space: Option<NonZeroU64>,
+    ) -> Result<Self, WorkerProbeError> {
+        let program = command.get_program().to_string_lossy().into_owned();
+        // SAFETY: the hook runs between fork and exec and makes only
+        // async-signal-safe syscalls.
+        unsafe {
+            command.pre_exec(move || {
+                crate::worker::close_on_exec_from(libc::STDERR_FILENO + 1)?;
+                // The probing thread waits for the probe, so a reader that
+                // quits meanwhile takes it along.
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(bytes) = address_space {
+                    let limit = libc::rlimit {
+                        rlim_cur: bytes.get(),
+                        rlim_max: bytes.get(),
+                    };
+                    if libc::setrlimit(libc::RLIMIT_AS, &raw const limit) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    prefer_oom_kill()?;
+                }
+                Ok(())
+            });
         }
-    };
-    if status.success() {
-        return Ok(());
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| not_started(&program, &error))?;
+        Ok(Self { program, child })
     }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
-    let reason = stderr
-        .lines()
-        .rfind(|line| !line.trim().is_empty())
-        .map_or_else(|| format!("{program} failed: {status}"), str::to_owned);
-    // A signal, the OOM killer's included, ends it without an answer, as
-    // does a helper that ran short of resources.
-    Err(match status.code() {
-        Some(code) if code != i32::from(SHORT_OF_RESOURCES) => {
-            WorkerProbeError::Unavailable(reason)
+
+    /// Waits until `deadline`, `timeout` after the probes started, for the
+    /// command to succeed. A command that exits with a failure answered;
+    /// one that runs out of time, is killed by a signal or exits
+    /// [`SHORT_OF_RESOURCES`] did not.
+    fn wait(mut self, deadline: Instant, timeout: Duration) -> Result<(), WorkerProbeError> {
+        let program = &self.program;
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                waited => {
+                    return Err(WorkerProbeError::NoAnswer(match waited {
+                        Err(error) => format!("{program} could not be waited for: {error}"),
+                        Ok(_) => format!("{program} did not finish within {timeout:?}"),
+                    }));
+                }
+            }
+        };
+        if status.success() {
+            return Ok(());
         }
-        _ => WorkerProbeError::NoAnswer(reason),
-    })
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        let reason = stderr
+            .lines()
+            .rfind(|line| !line.trim().is_empty())
+            .map_or_else(|| format!("{program} failed: {status}"), str::to_owned);
+        // A signal, the OOM killer's included, ends it without an answer, as
+        // does a helper that ran short of resources.
+        Err(match status.code() {
+            Some(code) if code != i32::from(SHORT_OF_RESOURCES) => {
+                WorkerProbeError::Unavailable(reason)
+            }
+            _ => WorkerProbeError::NoAnswer(reason),
+        })
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        // A command that already exited is only reaped; one still running
+        // is ended, and closes its scope with it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match parse_args(&args)? {
-        Mode::Probe(worker) => {
-            verify_scope(worker, std::process::id())?;
+        Mode::Probe(bound, worker) => {
+            verify_bound(bound, worker, std::process::id())?;
             confine_alone()
         }
-        Mode::Serve(memory, deadlines) => {
-            verify_scope(memory.worker, std::process::id())?;
+        Mode::Serve(bound, memory, deadlines) => {
+            verify_bound(bound, memory.worker, std::process::id())?;
             lt_codec_worker::run_confined_payload(|payload| {
-                load(&File::from(payload), memory, deadlines)
+                load(&File::from(payload), bound, memory, deadlines)
             })
         }
     }
@@ -357,16 +600,21 @@ fn confine_alone() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Compiles the payload's component under the launch's guest memory cap
-/// and deadlines.
+/// and deadlines, within the address space `bound` may limit.
 fn load(
     payload: &File,
+    bound: WorkerBound,
     memory: MemoryLimits,
     deadlines: CallDeadlines,
 ) -> Result<WasmProvider, Box<dyn std::error::Error>> {
     let bytes = read_payload(payload)?;
     // Initialize guest memory by copying so Wasmtime does not need to
     // create a memfd under the worker's seccomp filter.
-    let runtime = WasmRuntime::configured(None, false)?;
+    let runtime = WasmRuntime::configured(None, false, |config| {
+        if bound == WorkerBound::AddressSpace {
+            fit_address_space(config, memory.guest);
+        }
+    })?;
     let config = WasmConfig {
         limits: GuestLimits {
             memory_bytes: memory.guest.get(),
@@ -375,6 +623,18 @@ fn load(
         deadlines,
     };
     Ok(runtime.load(&bytes, config)?)
+}
+
+/// Fits Wasmtime under an address-space limit sized from the `guest` grant.
+/// By default each linear memory reserves 4 GiB, with more on growth, and
+/// compiling starts a thread per processor, each with its own stack and
+/// allocator arena. Instead each memory reserves its grant and stays there,
+/// with explicit bounds checks, and the component compiles on this thread.
+fn fit_address_space(config: &mut wasmtime::Config, guest: NonZeroUsize) {
+    config.memory_reservation(u64::try_from(guest.get()).unwrap_or(u64::MAX));
+    config.memory_reservation_for_growth(0);
+    config.memory_may_move(false);
+    config.parallel_compilation(false);
 }
 
 /// Entry point for the bundled Linux Wasmtime helper.
@@ -514,15 +774,54 @@ mod tests {
             decode: Duration::new(4, 5),
             list: Duration::from_nanos(u64::MAX),
         };
-        let args = helper_args(MEMORY, deadlines).unwrap();
+        let args = helper_args(WorkerBound::Scope, MEMORY, deadlines).unwrap();
         assert_eq!(args.len(), 7);
-        assert_eq!(parse_args(&args).unwrap(), Mode::Serve(MEMORY, deadlines));
+        assert_eq!(
+            parse_args(&args).unwrap(),
+            Mode::Serve(WorkerBound::Scope, MEMORY, deadlines)
+        );
+        let args = helper_args(WorkerBound::AddressSpace, MEMORY, deadlines).unwrap();
+        assert_eq!(args.len(), 8);
+        assert_eq!(args[0], ADDRESS_SPACE_FLAG);
+        assert_eq!(
+            parse_args(&args).unwrap(),
+            Mode::Serve(WorkerBound::AddressSpace, MEMORY, deadlines)
+        );
     }
 
     #[test]
-    fn the_probe_flag_asks_only_for_the_scope_cap() {
+    fn the_probe_flag_asks_only_for_the_cap_of_its_bound() {
         let probe = [PROBE_FLAG.to_owned(), PROBE_MEMORY.to_string()];
-        assert_eq!(parse_args(&probe).unwrap(), Mode::Probe(PROBE_MEMORY));
+        assert_eq!(
+            parse_args(&probe).unwrap(),
+            Mode::Probe(WorkerBound::Scope, PROBE_MEMORY)
+        );
+        let space = probe_address_space();
+        let direct = [
+            ADDRESS_SPACE_FLAG.to_owned(),
+            PROBE_FLAG.to_owned(),
+            space.to_string(),
+        ];
+        assert_eq!(
+            parse_args(&direct).unwrap(),
+            Mode::Probe(WorkerBound::AddressSpace, space)
+        );
+        // The bound comes first, once.
+        for refused in [
+            vec![
+                PROBE_FLAG.to_owned(),
+                ADDRESS_SPACE_FLAG.to_owned(),
+                "1".into(),
+            ],
+            vec![
+                ADDRESS_SPACE_FLAG.to_owned(),
+                ADDRESS_SPACE_FLAG.to_owned(),
+                PROBE_FLAG.to_owned(),
+                "1".into(),
+            ],
+        ] {
+            assert!(parse_args(&refused).is_err(), "{refused:?}");
+        }
         for refused in [
             vec![PROBE_FLAG.to_owned()],
             vec![PROBE_FLAG.to_owned(), "0".into()],
@@ -535,20 +834,28 @@ mod tests {
     #[test]
     fn a_plugin_worker_holds_its_guest_arena_compiler_and_runtime() {
         let guest = NonZeroUsize::new(256 << 20).unwrap();
-        let memory = MemoryLimits::for_plugin(guest, 1 << 20);
-        assert_eq!(memory.guest, guest);
-        assert_eq!(
-            memory.worker.get(),
-            (256 << 20) + ARENA_BYTES + COMPILE_FACTOR * (1 << 20) + WORKER_BASE_BYTES
-        );
-        // The largest grant and payload stay finite.
-        let largest =
-            MemoryLimits::for_plugin(NonZeroUsize::new(1 << 30).unwrap(), MAX_PAYLOAD_BYTES);
-        assert!(largest.worker.get() < 4 << 30, "{largest:?}");
-        assert_eq!(
-            MemoryLimits::for_plugin(guest, u64::MAX).worker,
-            NonZeroU64::MAX
-        );
+        for (bound, base) in [
+            (WorkerBound::Scope, WORKER_BASE_BYTES),
+            (WorkerBound::AddressSpace, ADDRESS_SPACE_BASE_BYTES),
+        ] {
+            let memory = MemoryLimits::for_plugin(bound, guest, 1 << 20);
+            assert_eq!(memory.guest, guest);
+            assert_eq!(
+                memory.worker.get(),
+                (256 << 20) + ARENA_BYTES + COMPILE_FACTOR * (1 << 20) + base
+            );
+            // The largest grant and payload stay finite.
+            let largest = MemoryLimits::for_plugin(
+                bound,
+                NonZeroUsize::new(1 << 30).unwrap(),
+                MAX_PAYLOAD_BYTES,
+            );
+            assert!(largest.worker.get() < 4 << 30, "{largest:?}");
+            assert_eq!(
+                MemoryLimits::for_plugin(bound, guest, u64::MAX).worker,
+                NonZeroU64::MAX
+            );
+        }
     }
 
     fn shell(script: &str) -> Command {
@@ -670,20 +977,186 @@ mod tests {
     }
 
     #[test]
+    fn only_the_launch_cap_soft_and_hard_is_an_address_space_limit() {
+        let limits = |soft: &str, hard: &str| {
+            format!(
+                "Limit                     Soft Limit           Hard Limit           Units     \n\
+                 Max data size             unlimited            unlimited            bytes     \n\
+                 Max address space         {soft:<20} {hard:<20} bytes     \n"
+            )
+        };
+        let cap = MEMORY.worker;
+        check_address_space(cap, &limits("201326592", "201326592")).unwrap();
+        for (soft, hard) in [
+            ("unlimited", "unlimited"),
+            ("201326592", "unlimited"),
+            ("201326591", "201326592"),
+            ("201326592", "201326593"),
+        ] {
+            assert_eq!(
+                check_address_space(cap, &limits(soft, hard))
+                    .unwrap_err()
+                    .to_string(),
+                "worker address-space limit does not match the launch",
+                "{soft} {hard}"
+            );
+        }
+        assert!(check_address_space(cap, "").is_err());
+    }
+
+    #[test]
+    fn a_scope_wins_and_only_two_refusals_answer_that_the_worker_cannot_run() {
+        let pass = || Ok(());
+        let refuse = |why: &str| Err(Unavailable(why.into()));
+        let silent = |why: &str| Err(NoAnswer(why.into()));
+        assert_eq!(
+            either_bound(pass, || panic!("a passing scope is enough")),
+            Ok(WorkerBound::Scope)
+        );
+        for scope in [refuse("no bus"), silent("timed out")] {
+            assert_eq!(
+                either_bound(|| scope.clone(), pass),
+                Ok(WorkerBound::AddressSpace)
+            );
+        }
+        let reason = "no capped scope: no bus; no address-space limit: no Landlock".to_owned();
+        assert_eq!(
+            either_bound(|| refuse("no bus"), || refuse("no Landlock")),
+            Err(Unavailable(reason.clone()))
+        );
+        for (scope, direct) in [
+            (silent("no bus"), refuse("no Landlock")),
+            (refuse("no bus"), silent("no Landlock")),
+            (silent("no bus"), silent("no Landlock")),
+        ] {
+            assert_eq!(
+                either_bound(|| scope.clone(), || direct.clone()),
+                Err(NoAnswer(reason.clone()))
+            );
+        }
+    }
+
+    /// A stand-in helper in `dir` that runs the shell `script`.
+    fn stand_in(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let helper = dir.join("lt-wasm-worker");
+        fs::write(&helper, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        helper
+    }
+
+    /// A stand-in helper that passes its probe only when its address space
+    /// is limited to the cap it was given, soft and hard.
+    fn limited_helper(dir: &Path) -> PathBuf {
+        stand_in(
+            dir,
+            "[ \"$1 $2\" = '--address-space --probe' ] || exit 2\n\
+             set -- $(grep '^Max address space' /proc/$$/limits) \"$3\"\n\
+             [ \"$4 $5\" = \"$7 $7\" ] || { echo \"limited to $4 $5\" >&2; exit 1; }",
+        )
+    }
+
+    #[test]
+    fn without_a_scope_the_helper_is_probed_under_the_least_address_space_a_plugin_gets() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = limited_helper(dir.path());
+        assert_eq!(
+            probe_both(
+                shell("echo 'Failed to connect to bus' >&2; exit 1"),
+                &helper,
+                Duration::from_secs(5)
+            ),
+            Ok(WorkerBound::AddressSpace)
+        );
+        assert_eq!(
+            probe_both(shell("exit 0"), &helper, Duration::from_secs(5)),
+            Ok(WorkerBound::Scope)
+        );
+        assert_eq!(
+            probe_address_space().get(),
+            (1 << 20) + ARENA_BYTES + ADDRESS_SPACE_BASE_BYTES
+        );
+        // A helper that cannot run either way answers both ways.
+        let missing = dir.path().join("missing");
+        let Err(Unavailable(reason)) =
+            probe_both(shell("exit 1"), &missing, Duration::from_secs(5))
+        else {
+            panic!("a missing helper is an answer");
+        };
+        assert!(
+            reason.starts_with(
+                "no capped scope: /bin/sh failed: exit status: 1; no address-space limit: "
+            ),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn both_ways_are_asked_at_once_within_one_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = stand_in(dir.path(), "exec sleep 10");
+        let timeout = Duration::from_millis(500);
+        let started = Instant::now();
+        let Err(NoAnswer(reason)) = probe_both(shell("exec sleep 10"), &helper, timeout) else {
+            panic!("neither way answered");
+        };
+        assert!(
+            started.elapsed() < 2 * timeout,
+            "the probes waited {:?} in turn",
+            started.elapsed()
+        );
+        assert_eq!(
+            reason,
+            format!(
+                "no capped scope: /bin/sh did not finish within 500ms; \
+                 no address-space limit: {} did not finish within 500ms",
+                helper.display()
+            )
+        );
+        // A helper the scope never answered for still runs without one.
+        let quick = limited_helper(dir.path());
+        assert_eq!(
+            probe_both(shell("exec sleep 10"), &quick, timeout),
+            Ok(WorkerBound::AddressSpace)
+        );
+    }
+
+    /// Runs in its own process under nextest, whose score it raises.
+    #[test]
+    fn a_worker_under_an_address_space_limit_goes_first_when_memory_runs_out() {
+        let score = || fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+        let launch = |bound| Launch {
+            payload: tempfile::tempfile().unwrap().into(),
+            bound,
+            memory: MEMORY,
+        };
+        let before = score();
+        // SAFETY: the calls are async-signal-safe and safe here too.
+        unsafe { launch(WorkerBound::Scope).exec() }.unwrap();
+        assert_eq!(score(), before, "a scoped worker keeps its score");
+        // SAFETY: as above.
+        unsafe { launch(WorkerBound::AddressSpace).exec() }.unwrap();
+        assert_eq!(score(), "1000\n");
+    }
+
+    #[test]
     fn deadlines_past_the_transport_range_are_refused_at_launch() {
         let deadlines = CallDeadlines {
             decode: Duration::from_nanos(u64::MAX) + Duration::from_nanos(1),
             ..CallDeadlines::default()
         };
         assert_eq!(
-            helper_args(MEMORY, deadlines).unwrap_err().to_string(),
+            helper_args(WorkerBound::Scope, MEMORY, deadlines)
+                .unwrap_err()
+                .to_string(),
             "worker call deadline exceeds its transport range"
         );
     }
 
     #[test]
     fn malformed_helper_arguments_are_refused() {
-        let valid = helper_args(MEMORY, CallDeadlines::default()).unwrap();
+        let valid = helper_args(WorkerBound::Scope, MEMORY, CallDeadlines::default()).unwrap();
         assert_eq!(
             parse_args(&valid[..6]).unwrap_err().to_string(),
             "expected guest and worker limits and five deadlines"
@@ -706,23 +1179,25 @@ mod tests {
 
     #[test]
     fn the_loader_compiles_the_whole_payload_from_its_start() {
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"(component)").unwrap();
-        let Err(error) = load(&file, MEMORY, CallDeadlines::default()) else {
-            panic!("a component without exports is no provider");
-        };
-        assert!(
-            matches!(error.downcast_ref(), Some(LoadError::MissingExport)),
-            "{error}"
-        );
-        file.set_len(0).unwrap();
-        let Err(error) = load(&file, MEMORY, CallDeadlines::default()) else {
-            panic!("an empty payload is no component");
-        };
-        assert!(
-            matches!(error.downcast_ref(), Some(LoadError::Compile(_))),
-            "{error}"
-        );
+        let file = tempfile::tempfile().unwrap();
+        for bound in [WorkerBound::Scope, WorkerBound::AddressSpace] {
+            file.write_all_at(b"(component)", 0).unwrap();
+            let Err(error) = load(&file, bound, MEMORY, CallDeadlines::default()) else {
+                panic!("a component without exports is no provider");
+            };
+            assert!(
+                matches!(error.downcast_ref(), Some(LoadError::MissingExport)),
+                "{bound:?}: {error}"
+            );
+            file.set_len(0).unwrap();
+            let Err(error) = load(&file, bound, MEMORY, CallDeadlines::default()) else {
+                panic!("an empty payload is no component");
+            };
+            assert!(
+                matches!(error.downcast_ref(), Some(LoadError::Compile(_))),
+                "{bound:?}: {error}"
+            );
+        }
     }
 
     #[test]

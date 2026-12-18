@@ -43,7 +43,8 @@ pub use index::{
     MAX_INDEX_BYTES, PackageSource, plain_https_url, verify_index,
 };
 pub use load::{
-    Granted, Isolation, Loader, PluginError, RunningPlugins, StartedPlugin, WorkerProbeError,
+    Granted, Isolation, Loader, PluginError, RunningPlugins, StartedPlugin, WorkerBound,
+    WorkerProbeError,
 };
 pub use manager::{
     Activation, ManagerConfig, ManagerError, OpenWithChoice, PendingReview, PluginDetail,
