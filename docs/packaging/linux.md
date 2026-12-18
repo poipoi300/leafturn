@@ -26,10 +26,11 @@ tarball.
   the workspace `Cargo.toml`) must match. So must the `lt-app` binary, the media types, and a newest
   `<release>` equal to the workspace version.
 - **Flatpak manifest.** The `id`, `command` and `runtime` must match. `finish-args` must be exactly the
-  inventory's permissions, each with a reason. No `--filesystem=`, `--share=network`, `--socket=x11`,
-  session or system bus, `--device=all`, `--talk-name=org.freedesktop.Flatpak`,
-  `--talk-name=org.freedesktop.systemd1`, `--allow=devel` or
-  `--persist=` is allowed. Every tarball file must be installed to `/app/<same path>`, every cargo
+  inventory's permissions, each with a reason and written `--option=value`. No `--filesystem=`,
+  `--share=network`, `--socket=x11`, session or system bus, `--device=all`, `--allow=devel`,
+  `--persist=` or `--metadata=` is allowed. No bus name may hold a wildcard, and neither
+  `--talk-name` nor `--own-name` may reach `org.freedesktop.Flatpak` or `org.freedesktop.systemd1`.
+  Every tarball file must be installed to `/app/<same path>`, every cargo
   command must use `--locked`, and the module must list the generated `cargo-sources.json`.
 - **Formats.** The `still` extensions must equal the PNG and image providers' own lists, the `zip`
   extensions must equal `ZipOptions::default()`, and `cbr` goes to `lt-archive-worker`. A new decoder
