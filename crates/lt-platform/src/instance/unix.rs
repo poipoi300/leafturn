@@ -47,7 +47,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) use sys::{ELOOP, O_NOFOLLOW};
+pub(super) use sys::O_NOFOLLOW;
 
 use super::{TIMEOUT, is_gone, lock_file::euid, remove_if_present};
 
@@ -491,8 +491,8 @@ mod tests {
 
     use super::{
         super::{
-            Claim, GUARD_NAME, HELLO_TIMEOUT, Handoff, InstanceError, LOCK_MAGIC, LOCK_NAME,
-            Primary, ProfileLockError, TOKEN_BYTES, claim_with, hex,
+            Claim, HELLO_TIMEOUT, Handoff, InstanceError, LOCK_MAGIC, LOCK_NAME, Primary,
+            ProfileLockError, TOKEN_BYTES, claim_with, hex,
         },
         *,
     };
@@ -1303,18 +1303,6 @@ mod tests {
                 "{error}"
             );
         }
-    }
-
-    #[test]
-    fn a_symlinked_guard_is_refused_and_its_target_is_never_made() {
-        let session = short();
-        let profile = short();
-        let target = session.path().join("made-by-guard");
-        symlink(&target, profile.path().join(GUARD_NAME)).unwrap();
-        let error =
-            claim_with(profile.path(), &handoff(&[]), &runtime(session.path())).unwrap_err();
-        assert!(error.to_string().contains("instance guard"), "{error}");
-        assert!(!target.exists());
     }
 
     #[test]

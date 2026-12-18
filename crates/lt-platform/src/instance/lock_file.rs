@@ -6,14 +6,20 @@
 //! and one that belongs to another user is refused, as that user can open it
 //! whenever they like.
 //!
+//! The profile directory can be shared, so another user may plant a link
+//! at either name. The open refuses a symlink there, and on Windows any
+//! other link to a name elsewhere, such as a junction, so a launch never
+//! makes or locks a file where one points. Only the last part of the path
+//! is not followed: the profile directory is where its user put it.
+//!
 //! A file an earlier build or a loose umask left open to others is never
-//! changed. The profile directory can be shared, so its name may be a hard
-//! link or a symlink planted there to a file of this user's elsewhere, and
-//! no look at the name rules that out: another user can take a link away
-//! and put it back between the look and the change. Instead, once that file
-//! is locked, so no other session holds it, a new private file, locked
-//! already, takes its name. Whatever the name led to keeps its mode, and a
-//! descriptor someone else holds is left on a file no launch locks again.
+//! changed. Its name may be a hard link planted there to a file of this
+//! user's elsewhere, and no look at the name rules that out: another user
+//! can take a link away and put it back between the look and the change.
+//! Instead, once that file is locked, so no other session holds it, a new
+//! private file, locked already, takes its name. Whatever the name led to
+//! keeps its mode, and a descriptor someone else holds is left on a file no
+//! launch locks again.
 //!
 //! So a launch that waited on the old file does not hold it beside the new
 //! one, every launch checks that the name still leads to the file whose lock
@@ -26,12 +32,40 @@ use std::{
     path::Path,
 };
 
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt as _;
 #[cfg(unix)]
 use std::{
     ffi::OsString,
     fs::Metadata,
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
 };
+
+#[cfg(target_os = "linux")]
+use super::unix::O_NOFOLLOW;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+/// `O_NOFOLLOW` in `sys/fcntl.h` on macOS and the BSDs.
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: std::ffi::c_int = 0x100;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    windows
+)))]
+compile_error!("lock files need a way to open a file without following a symlink here");
 
 /// How many times a launch takes a lock again because the name moved to
 /// another file meanwhile. Each file is replaced at most once, as its
@@ -95,20 +129,16 @@ pub(super) enum OpenError {
     Io(io::Error),
     /// The file is open, and the system would not lock it.
     Lock(io::Error),
-    /// A symlink stands at the path, and the open refused to follow it.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only Linux refuses a symlink yet")
-    )]
-    Link(io::Error),
+    /// A symlink, or on Windows another link such as a junction, stands at
+    /// the path, and the open refused to follow it.
+    Link,
     /// Another user owns the file.
     #[cfg_attr(not(unix), expect(dead_code, reason = "only Unix checks the owner"))]
     Foreign,
 }
 
 /// Opens the lock file at `path`, or creates it, so only `user` may open
-/// it, and waits for its lock. On Linux the open refuses a symlink at
-/// `path`.
+/// it, and waits for its lock. The open refuses a symlink at `path`.
 pub(super) fn lock_private(path: &Path, user: User) -> Result<File, OpenError> {
     retry(|| {
         let file = open(path, user)?;
@@ -144,33 +174,46 @@ fn retry<T>(
     )))
 }
 
-/// Opens the lock file at `path`, or creates it private, refusing one that
-/// another user owns.
+/// Opens the lock file at `path`, or creates it private, refusing a symlink
+/// at `path` and a file that another user owns.
 fn open(path: &Path, user: User) -> Result<File, OpenError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
-    options.mode(0o600);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(super::unix::O_NOFOLLOW);
+    options.mode(0o600).custom_flags(O_NOFOLLOW);
+    // Opens a link itself, never what it points to, so it can be refused.
+    #[cfg(windows)]
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = options
         .open(path)
         .map_err(|error| refusal(path, user, error))?;
+    let metadata = file.metadata().map_err(OpenError::Io)?;
+    // A link to a name elsewhere: a symlink or a junction. A reparse point
+    // of another kind, such as a cloud file's placeholder, is the file
+    // itself, and only its lock is used.
+    #[cfg(windows)]
+    if metadata.is_symlink() {
+        return Err(OpenError::Link);
+    }
     #[cfg(unix)]
-    if !user.owns(&file.metadata().map_err(OpenError::Io)?) {
+    if !user.owns(&metadata) {
         return Err(OpenError::Foreign);
     }
     Ok(file)
 }
 
 /// Why opening `path` for `user` failed with `error`.
-#[cfg_attr(not(unix), expect(unused_variables, reason = "only Unix checks"))]
+#[cfg_attr(
+    not(unix),
+    expect(unused_variables, reason = "only Unix checks the owner")
+)]
 fn refusal(path: &Path, user: User, error: io::Error) -> OpenError {
-    #[cfg(target_os = "linux")]
-    if error.raw_os_error() == Some(super::unix::ELOOP)
-        && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        return OpenError::Link(error);
+    // Only a link at `path` decides, not the error, which differs by system:
+    // `ELOOP`, `EMLINK` on FreeBSD, `EFTYPE` on NetBSD, or on Windows the
+    // denial a directory link gives a file's open. Whatever else went wrong,
+    // the link must go first.
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
+        return OpenError::Link;
     }
     // A file another user made, under their umask, rarely lets this one
     // write it.
@@ -190,8 +233,7 @@ fn refusal(path: &Path, user: User, error: io::Error) -> OpenError {
 #[cfg(unix)]
 fn settle(path: &Path, file: File) -> Result<ControlFlow<File>, OpenError> {
     let held = file.metadata().map_err(OpenError::Io)?;
-    // Through a symlink, where the open follows one.
-    match fs::metadata(path) {
+    match fs::symlink_metadata(path) {
         Ok(named) if (named.dev(), named.ino()) == (held.dev(), held.ino()) => {}
         Ok(_) => return Ok(ControlFlow::Continue(())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -216,8 +258,8 @@ fn settle(_path: &Path, file: File) -> Result<ControlFlow<File>, OpenError> {
 /// Puts a new private file, locked already, in place of whatever `path`
 /// names, and returns it, letting the locked `file` go only once the new
 /// one has its name. Renaming replaces only the name: a hard link's other
-/// names and a symlink's target are left alone. Returns `file` when the
-/// new file would be no more private.
+/// names are left alone. Returns `file` when the new file would be no more
+/// private.
 #[cfg(unix)]
 fn replace(path: &Path, file: File) -> Result<File, OpenError> {
     let mut random = [0; 8];
@@ -257,6 +299,111 @@ fn place(fresh: &File, fresh_path: &Path, path: &Path) -> io::Result<bool> {
     fresh.try_lock().map_err(io::Error::from)?;
     fs::rename(fresh_path, path)?;
     Ok(true)
+}
+
+/// Plants a symlink at `link` to `target`, as another user of a shared
+/// profile directory could. `false`, after saying so, on a Windows machine
+/// that does not let this user make one; CI must.
+#[cfg(test)]
+pub(super) fn plant_symlink(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let planted = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let planted = std::os::windows::fs::symlink_file(target, link);
+    match planted {
+        Ok(()) => true,
+        // Only an administrator, or a user in developer mode, may.
+        #[cfg(windows)]
+        Err(error)
+            if error
+                .raw_os_error()
+                .and_then(|code| u32::try_from(code).ok())
+                == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD)
+                && std::env::var_os("CI").is_none() =>
+        {
+            eprintln!("skipped: this user may not make a symlink");
+            false
+        }
+        Err(error) => panic!(
+            "cannot plant a symlink at {}, which CI must let this user do: {error}",
+            link.display()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod links {
+    use super::*;
+
+    /// A symlink planted at a lock file's name must not make a launch create
+    /// or lock a file where it points.
+    #[test]
+    fn a_symlink_is_refused_and_where_it_points_is_never_made() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        let path = directory.path().join("lock");
+        if !plant_symlink(&elsewhere, &path) {
+            return;
+        }
+        let refused = lock_private(&path, User::current());
+        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
+        let refused = try_lock_private(&path, User::current());
+        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
+        assert!(!elsewhere.exists());
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    /// Nor is a file it points to locked, or made private in its place.
+    #[test]
+    fn a_symlink_to_a_file_is_refused_and_the_file_left_as_it_was() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        let path = directory.path().join("lock");
+        fs::write(&elsewhere, "kept").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(
+            &elsewhere,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        )
+        .unwrap();
+        if !plant_symlink(&elsewhere, &path) {
+            return;
+        }
+        let refused = lock_private(&path, User::current());
+        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
+        let refused = try_lock_private(&path, User::current());
+        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&elsewhere).unwrap().mode() & 0o7777, 0o644);
+        // No one holds it.
+        File::open(&elsewhere).unwrap().try_lock().unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    /// A junction needs no privilege to make. Opened as a file it is
+    /// denied, not followed, and still refused as a link.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_refused_and_nothing_is_made_where_it_points() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        let path = directory.path().join("lock");
+        fs::create_dir(&elsewhere).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&path)
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let refused = lock_private(&path, User::current());
+        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
+        let refused = try_lock_private(&path, User::current());
+        assert!(matches!(refused, Err(OpenError::Link)), "{refused:?}");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -466,29 +613,25 @@ mod tests {
         assert_eq!(mode(&elsewhere), 0o644);
     }
 
-    /// Linux refuses the link itself; elsewhere the open follows it, and only
-    /// the link gives up its name.
-    #[test]
-    fn a_symlink_to_a_file_others_can_open_never_changes_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let elsewhere = directory.path().join("elsewhere");
-        let path = directory.path().join("lock");
-        fs::write(&elsewhere, "").unwrap();
-        with_mode(&elsewhere, 0o644);
-        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
-        let locked = lock_private(&path, User::current());
-        if cfg!(target_os = "linux") {
-            assert!(matches!(locked, Err(OpenError::Link(_))), "{locked:?}");
-        } else {
-            assert!(is_named(&locked.unwrap(), &path));
-            assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
-        }
-        assert_eq!(mode(&elsewhere), 0o644);
-    }
-
     /// Whether `settle` takes `file` as the file to hold.
     fn kept(path: &Path, file: File) -> bool {
         matches!(settle(path, file), Ok(ControlFlow::Break(_)))
+    }
+
+    /// A symlink put at the name after the open, even one to the locked
+    /// file, is not kept: the retry's open refuses it, so no launch holds
+    /// the file through it.
+    #[test]
+    fn a_lock_whose_name_became_a_symlink_is_not_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        let moved = directory.path().join("moved");
+        fs::write(&path, "").unwrap();
+        with_mode(&path, 0o600);
+        let file = File::open(&path).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(!kept(&path, file));
     }
 
     #[test]
