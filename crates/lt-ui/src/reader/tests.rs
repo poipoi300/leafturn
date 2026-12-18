@@ -146,8 +146,15 @@ fn save_as_shortcut_captures_the_reader_and_can_be_cancelled() {
     let destination = directory.path().join("chosen..page.png");
     app.simulate_new_path_selection(|_| Some(destination.clone()));
     app.run_until_parked();
+    // The page is taken once the path is picked, and the one the dialog
+    // suggested a name for is no longer shown.
+    assert!(!destination.exists());
+    window.draw();
+    window.simulate_keystroke(save_key);
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
     let output = image::open(&destination).unwrap();
-    assert_eq!((output.width(), output.height()), (400, 560));
+    assert_eq!((output.width(), output.height()), (240, 560));
     let original = fs::read(&destination).unwrap();
     window.draw();
     window.simulate_keystroke(save_key);

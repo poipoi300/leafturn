@@ -179,8 +179,11 @@ impl ReaderView {
         }
         let frame = self
             .output
-            .clone()
+            .as_ref()
             .expect("an exportable frame is laid out");
+        let revision = self.frame_revision;
+        let index = frame.page.index;
+        let name = frame.page.name.clone();
         let (filename, directory) = match frame
             .filename(&self.title)
             .and_then(|name| Ok((name, std::env::current_dir()?)))
@@ -192,25 +195,49 @@ impl ReaderView {
             }
         };
         let picked = cx.prompt_for_new_path(&directory, Some(&filename));
+        // A slideshow turn while the dialog is open would make the save
+        // refuse the page it was opened for.
+        self.hold_slideshow();
         cx.spawn_in(window, async move |reader, cx| {
-            let result = match picked.await {
-                Ok(Ok(Some(path))) => {
-                    cx.background_spawn(
-                        async move { save(frame, path, id == CommandId::ExportViewAs) },
-                    )
-                    .await
-                }
-                Ok(Err(error)) => {
-                    let _ = reader.update_in(cx, |reader, _, cx| {
+            let picked = picked.await;
+            // The frame is taken only now: one held while the dialog is open
+            // would keep its pages, and the tiles they sample, in memory. A
+            // view zoomed or panned meanwhile is saved as it is now.
+            let taken = reader.update_in(cx, |reader, window, cx| {
+                reader.release_slideshow(window, cx);
+                let path = match picked {
+                    Ok(Ok(Some(path))) => path,
+                    Ok(Err(error)) => {
                         reader.post_notice(
                             format!("Could not choose an image destination — {error}"),
                             cx,
                         );
-                    });
-                    return;
-                }
-                _ => return,
+                        return None;
+                    }
+                    _ => return None,
+                };
+                let frame = reader.output.as_ref().filter(|_| reader.can_save_image(id));
+                // The dialog suggested a name for the page shown when it
+                // opened, so another page must not be saved under it. Leaving
+                // strip mode can show another page without a new revision.
+                let changed = "the page changed while the save dialog was open";
+                let reason = match frame {
+                    _ if reader.frame_revision != revision => changed,
+                    Some(frame) if frame.page.index != index || frame.page.name != name => changed,
+                    None => "the view can no longer be saved",
+                    Some(frame) => return Some((frame.clone(), path)),
+                };
+                reader.post_notice(format!("Could not save image — {reason}"), cx);
+                None
+            });
+            // Refusals are reported above; a closed reader has nowhere to
+            // report.
+            let Ok(Some((frame, path))) = taken else {
+                return;
             };
+            let result = cx
+                .background_spawn(async move { save(frame, path, id == CommandId::ExportViewAs) })
+                .await;
             let _ = reader.update_in(cx, |reader, _, cx| match result {
                 Ok(path) => reader.post_notice(format!("Saved {}", path.display()), cx),
                 Err(error) => reader.post_notice(format!("Could not save image — {error}"), cx),
@@ -223,13 +250,16 @@ impl ReaderView {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroUsize, sync::Arc};
+    use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
-    use gpui_kit::TestApp;
+    use gpui_kit::{TestApp, TestAppWindow};
+    use lt_command::Argument;
     use lt_core::{
         effect::{EffectChain, EffectType},
         geom::{Affine, Point},
         pyramid::{Pyramid, TileGrid, TileKey},
+        reading::PageEndAction,
+        slideshow::SlideshowDirection,
         spread::PagePortion,
         view_transform::{FlipAxis, ViewTransform},
     };
@@ -238,9 +268,10 @@ mod tests {
         image::Bgra8Image,
         source::{LevelSprites, RegionSprites, SpriteSource, TileRead},
     };
+    use lt_settings::native::SlideShowSettings;
 
     use super::*;
-    use crate::reader::LoadedPage;
+    use crate::reader::{LoadedPage, ReaderOptions};
 
     #[test]
     fn save_page_uses_document_layout_size_and_refuses_region_previews() {
@@ -389,6 +420,217 @@ mod tests {
             assert!(!reader.dispatch_registered(command, window, cx));
         });
         assert!(!app.did_prompt_for_new_path());
+    }
+
+    #[test]
+    fn save_as_takes_the_frame_once_a_path_is_picked_and_refuses_one_it_cannot_save() {
+        let first: Arc<dyn SpriteSource> = Arc::new(LevelSprites::from_rgba(
+            2,
+            1,
+            [[200, 100, 50, 255]; 2].concat(),
+            1,
+        ));
+        let first_page = first.clone();
+        let mut app = TestApp::new();
+        app.update(|cx| cx.set_reduce_motion(true));
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::new(
+                "Held".into(),
+                move || {
+                    Ok((3.try_into().unwrap(), move |index| {
+                        let sprites = if index == 0 {
+                            first_page.clone()
+                        } else {
+                            Arc::new(LevelSprites::from_rgba(
+                                2,
+                                1,
+                                [[10, 20, 30, 255]; 2].concat(),
+                                1,
+                            ))
+                        };
+                        Ok(LoadedPage {
+                            animation: None,
+                            video: None,
+                            vector: None,
+                            pixel_aspect: 1.0,
+                            name: "fixture".into(),
+                            sprites,
+                        })
+                    }))
+                },
+                window,
+                cx,
+            )
+        });
+        let command = CommandId::ExportViewAs.spec().invocation(None).unwrap();
+        let notice = |window: &TestAppWindow<ReaderView>| {
+            window.read(|reader, _| reader.notice.as_ref().map(|notice| notice.text.to_string()))
+        };
+        window.draw();
+        app.run_until_parked();
+        window.draw();
+        let on_screen = Arc::strong_count(&first);
+        window.update(|reader, window, cx| {
+            assert!(reader.dispatch_registered(command, window, cx));
+        });
+        app.run_until_parked();
+        assert!(app.did_prompt_for_new_path());
+        // Waiting on the dialog adds no reference to the page. A bitmap page
+        // composites from its own source, so its count stands in for the
+        // tile snapshots a document page's frame would pin.
+        assert_eq!(Arc::strong_count(&first), on_screen);
+        let directory = tempfile::tempdir().unwrap();
+        let saved = directory.path().join("view.png");
+        app.simulate_new_path_selection(|_| Some(saved.clone()));
+        app.run_until_parked();
+        assert_eq!(notice(&window), Some(format!("Saved {}", saved.display())));
+        assert!(image::open(&saved).is_ok());
+
+        // A page turned while the dialog is open is not the view it was
+        // opened for, so nothing is saved under that page's name.
+        window.update(|reader, window, cx| {
+            assert!(reader.dispatch_registered(command, window, cx));
+        });
+        app.run_until_parked();
+        window.simulate_keystroke("pagedown");
+        window.draw();
+        window.read(|reader, _| assert_eq!(reader.visible_page(0).unwrap().placement.index, 1));
+        let turned = directory.path().join("turned.png");
+        app.simulate_new_path_selection(|_| Some(turned.clone()));
+        app.run_until_parked();
+        assert!(!turned.exists());
+        assert_eq!(
+            notice(&window),
+            Some("Could not save image — the page changed while the save dialog was open".into())
+        );
+
+        // Leaving strip mode on another page keeps the revision, but it is
+        // still another page.
+        let revision = window.read(|reader, _| reader.frame_revision);
+        let strip = CommandId::ToggleStripMode.spec().invocation(None).unwrap();
+        window.update(|reader, window, cx| {
+            assert!(reader.dispatch_registered(command, window, cx));
+            assert!(reader.dispatch_registered(strip, window, cx));
+            let to_first = CommandId::JumpPage
+                .spec()
+                .invocation(Some(Argument::PageNumber(1)));
+            assert!(reader.dispatch_registered(to_first.unwrap(), window, cx));
+        });
+        app.run_until_parked();
+        window.update(|reader, window, cx| {
+            assert!(reader.dispatch_registered(strip, window, cx));
+        });
+        app.run_until_parked();
+        window.draw();
+        window.read(|reader, _| {
+            assert_eq!(reader.visible_page(0).unwrap().placement.index, 0);
+            assert_eq!(reader.frame_revision, revision);
+        });
+        let stripped = directory.path().join("stripped.png");
+        app.simulate_new_path_selection(|_| Some(stripped.clone()));
+        app.run_until_parked();
+        assert!(!stripped.exists());
+        assert_eq!(
+            notice(&window),
+            Some("Could not save image — the page changed while the save dialog was open".into())
+        );
+
+        // A view still loading when the path comes back is refused too.
+        window.update(|reader, window, cx| {
+            assert!(reader.dispatch_registered(command, window, cx));
+        });
+        app.run_until_parked();
+        window.update(|reader, _, _| reader.loading = true);
+        let loading = directory.path().join("loading.png");
+        app.simulate_new_path_selection(|_| Some(loading.clone()));
+        app.run_until_parked();
+        assert!(!loading.exists());
+        assert_eq!(
+            notice(&window),
+            Some("Could not save image — the view can no longer be saved".into())
+        );
+    }
+
+    #[test]
+    fn a_save_dialog_holds_the_slideshow_until_a_path_is_picked() {
+        let options = ReaderOptions {
+            slide_show: SlideShowSettings {
+                interval_secs: 0.5,
+                page_end_action: PageEndAction::Loop,
+                direction: SlideshowDirection::Forward,
+                pause_on_interaction: false,
+            },
+            ..ReaderOptions::default()
+        };
+        let mut app = TestApp::new();
+        app.update(|cx| cx.set_reduce_motion(true));
+        let mut window = app.open_window(move |window, cx| {
+            ReaderView::with_options(
+                "Slides".into(),
+                options,
+                || {
+                    Ok((3.try_into().unwrap(), |_| {
+                        Ok(LoadedPage {
+                            animation: None,
+                            video: None,
+                            vector: None,
+                            pixel_aspect: 1.0,
+                            name: "slide".into(),
+                            sprites: Arc::new(LevelSprites::from_rgba(
+                                1,
+                                1,
+                                vec![90, 60, 30, 255],
+                                1,
+                            )),
+                        })
+                    }))
+                },
+                window,
+                cx,
+            )
+        });
+        window.draw();
+        let shown = |window: &TestAppWindow<ReaderView>| {
+            window.read(|reader, _| reader.visible_page(0).unwrap().placement.index)
+        };
+        window.update(|reader, window, cx| {
+            let play = CommandId::PlaySlideshow.spec().invocation(None).unwrap();
+            assert!(reader.dispatch_registered(play, window, cx));
+        });
+        window.draw();
+        window.update(|reader, window, cx| {
+            let save = CommandId::ExportImageAs.spec().invocation(None).unwrap();
+            assert!(reader.dispatch_registered(save, window, cx));
+            assert!(reader.is_slideshow_playing());
+            assert!(!reader.has_active_slideshow_timer());
+        });
+        app.background_executor()
+            .advance_clock(Duration::from_secs(5));
+        window.draw();
+        assert_eq!(shown(&window), 0);
+
+        let directory = tempfile::tempdir().unwrap();
+        let saved = directory.path().join("slide.png");
+        app.simulate_new_path_selection(|_| Some(saved.clone()));
+        app.run_until_parked();
+        assert!(image::open(&saved).is_ok());
+        window.read(|reader, _| assert!(reader.has_active_slideshow_timer()));
+        app.background_executor()
+            .advance_clock(Duration::from_millis(550));
+        window.draw();
+        assert_eq!(shown(&window), 1);
+
+        // A cancelled dialog lets playback go on too.
+        window.update(|reader, window, cx| {
+            let save = CommandId::ExportImageAs.spec().invocation(None).unwrap();
+            assert!(reader.dispatch_registered(save, window, cx));
+        });
+        app.simulate_new_path_selection(|_| None);
+        app.run_until_parked();
+        app.background_executor()
+            .advance_clock(Duration::from_millis(550));
+        window.draw();
+        assert_eq!(shown(&window), 2);
     }
 
     #[test]

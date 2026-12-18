@@ -4,7 +4,8 @@
 //! single GPUI background timer task. The timer is armed ONLY while
 //! [`Slideshow::needs_timer`] is true and is dropped immediately on pause,
 //! stop, end-of-book stop, user interaction (when `pause_on_interaction` is
-//! enabled) or book close, ensuring zero idle wakeups.
+//! enabled), book close, or while a dialog holds the page
+//! ([`ReaderView::hold_slideshow`]), ensuring zero idle wakeups.
 
 use gpui_kit::{Context, Task, Window};
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
@@ -19,6 +20,9 @@ use super::{Command, ReaderView};
 pub(super) struct SlideshowController {
     model: Slideshow,
     timer: Option<Task<()>>,
+    /// How many open dialogs act on the shown page; the timer stays unarmed
+    /// while any is open.
+    holds: usize,
 }
 
 impl SlideshowController {
@@ -26,6 +30,7 @@ impl SlideshowController {
         Self {
             model: Slideshow::new(settings.to_config()),
             timer: None,
+            holds: 0,
         }
     }
 
@@ -66,7 +71,7 @@ impl ReaderView {
     }
 
     /// Whether a slideshow timer task is currently armed. Always `false` when
-    /// stopped or paused.
+    /// stopped, paused, or held by an open dialog.
     #[must_use]
     pub const fn has_active_slideshow_timer(&self) -> bool {
         self.slideshow.has_timer()
@@ -164,6 +169,7 @@ impl ReaderView {
     /// true; drops any existing timer otherwise.
     fn sync_slideshow_timer(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.slideshow.model.needs_timer()
+            || self.slideshow.holds > 0
             || (!self.strip.enabled && self.completed_intent != self.intent)
             || self.strip.navigation_pending
         {
@@ -182,6 +188,25 @@ impl ReaderView {
                 reader.on_slideshow_tick(generation, window, cx);
             });
         }));
+    }
+
+    /// Keeps playback from turning the page while a dialog acts on it,
+    /// whatever the pause-on-interaction setting says. Playback stays in its
+    /// state; only its timer waits for [`Self::release_slideshow`].
+    pub(super) fn hold_slideshow(&mut self) {
+        self.slideshow.holds += 1;
+        self.slideshow.timer = None;
+    }
+
+    /// Ends one [`Self::hold_slideshow`], restarting the interval once none
+    /// is left.
+    pub(super) fn release_slideshow(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.slideshow.holds = self
+            .slideshow
+            .holds
+            .checked_sub(1)
+            .expect("a slideshow hold is released once");
+        self.sync_slideshow_timer(window, cx);
     }
 
     pub(super) fn resume_slideshow_after_turn(&mut self, window: &Window, cx: &mut Context<Self>) {
