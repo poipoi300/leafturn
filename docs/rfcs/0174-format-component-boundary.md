@@ -82,7 +82,9 @@ does so when it finds `lt-wasm-worker` beside itself and
 `Loader::probe_wasm_worker` succeeds: the helper, started with
 `--probe <cap>` in the same kind of scope, checks that cap, confines itself
 and exits. Otherwise Wasm plugins run in the reader's process and its
-banner says so (RFC 176). `lt:stream` remains a separate contract for
+banner says so (RFC 176). The Linux tarball and the Flatpak ship the
+helper; the Flatpak's probe fails, since its manifest may not reach the
+systemd user manager. `lt:stream` remains a separate contract for
 long-running media.
 
 ## Conformance

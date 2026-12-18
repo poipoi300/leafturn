@@ -25,8 +25,9 @@ const KINDS: [&str; 3] = ["flatpak", "tarball", "appimage"];
 
 /// Permissions no Leafturn Flatpak may hold: the portals grant files and
 /// folders, warm activation uses the app runtime Unix socket, and nothing needs
-/// the host's network, buses or devices.
-const FORBIDDEN: [&str; 9] = [
+/// the host's network, buses or devices. The systemd user manager would start
+/// any host command, so the confined Wasm worker's scope stays out of reach.
+const FORBIDDEN: [&str; 10] = [
     "--filesystem=",
     "--share=network",
     "--socket=x11",
@@ -34,6 +35,7 @@ const FORBIDDEN: [&str; 9] = [
     "--socket=system-bus",
     "--device=all",
     "--talk-name=org.freedesktop.Flatpak",
+    "--talk-name=org.freedesktop.systemd1",
     "--allow=devel",
     "--persist=",
 ];
@@ -370,6 +372,11 @@ fn check_inventory(root: &Path, inventory: &Inventory, problems: &mut Vec<String
         (
             "bin/lt-svg-worker".to_owned(),
             "build:lt-svg-worker".to_owned(),
+            0o755,
+        ),
+        (
+            "bin/lt-wasm-worker".to_owned(),
+            "build:lt-wasm-worker".to_owned(),
             0o755,
         ),
         (

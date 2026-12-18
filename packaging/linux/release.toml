@@ -46,6 +46,13 @@ path = "bin/lt-svg-worker"
 from = "build:lt-svg-worker"
 mode = 0o755
 
+# The confined Wasm worker for plugins. It needs a systemd user manager, so
+# the Flatpak, which cannot reach one, runs Wasm plugins inside the reader.
+[[tarball.files]]
+path = "bin/lt-wasm-worker"
+from = "build:lt-wasm-worker"
+mode = 0o755
+
 [[tarball.files]]
 path = "share/applications/io.github.poipoi300.Leafturn.desktop"
 from = "packaging/linux/io.github.poipoi300.Leafturn.desktop"
