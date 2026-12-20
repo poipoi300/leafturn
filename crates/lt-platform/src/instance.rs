@@ -252,12 +252,13 @@ pub enum InstanceError {
         #[source]
         source: io::Error,
     },
-    /// A symbolic link stands where the guard goes. The launch refuses to
-    /// follow it, so a link planted in a shared profile directory cannot make
-    /// it create or lock a file elsewhere.
+    /// A symbolic link, or on Windows a junction or a hard link, stands
+    /// where the guard goes. The launch refuses it, so a link planted in a
+    /// shared profile directory cannot make it create or lock a file
+    /// elsewhere.
     #[error(
-        "Could not take the instance guard: {} is a symbolic link, which Leafturn does not \
-         follow. Remove the link (not the file it points to) and retry",
+        "Could not take the instance guard: {} is a symbolic link or a hard link, which \
+         Leafturn does not lock. Remove the link (not the file it leads to) and retry",
         path.display()
     )]
     GuardLink {
@@ -301,12 +302,13 @@ pub enum ProfileLockError {
         #[source]
         source: io::Error,
     },
-    /// A symbolic link stands where the lock file goes. The launch refuses
-    /// to follow it, so a link planted in a shared profile directory cannot
-    /// make it create or lock a file elsewhere.
+    /// A symbolic link, or on Windows a junction or a hard link, stands
+    /// where the lock file goes. The launch refuses it, so a link planted in
+    /// a shared profile directory cannot make it create or lock a file
+    /// elsewhere.
     #[error(
-        "Could not take the profile lock: {} is a symbolic link, which Leafturn does not \
-         follow. Remove the link (not the file it points to) and retry",
+        "Could not take the profile lock: {} is a symbolic link or a hard link, which Leafturn \
+         does not lock. Remove the link (not the file it leads to) and retry",
         path.display()
     )]
     Link {
@@ -317,8 +319,9 @@ pub enum ProfileLockError {
     /// liked.
     #[error(
         "Could not take the profile lock: {} belongs to another user, who could hold it and \
-         block every launch. If an elevated Leafturn launch left it, close all Leafturn \
-         instances using this profile. Remove the file, or ask an administrator to, and retry",
+         block every launch. If an elevated Leafturn launch, or another computer that used this \
+         profile, left it, close all Leafturn instances using this profile. Remove the file, or \
+         ask an administrator to, and retry",
         path.display()
     )]
     Foreign {
@@ -780,7 +783,8 @@ fn guard(directory: &Path, user: User) -> Result<File, InstanceError> {
             path,
             source: io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "it belongs to another user, who could hold it",
+                "it belongs to another user, who could hold it, or to an account of another \
+                 computer that used this profile",
             ),
         },
     })
@@ -1592,7 +1596,6 @@ mod tests {
 
     /// A user who owns the guard or the profile lock can hold it whenever
     /// they like, so a launch refuses both and says how to recover.
-    #[cfg(unix)]
     #[test]
     fn a_guard_and_profile_lock_another_user_owns_are_refused_with_how_to_recover() {
         let directory = tempfile::tempdir().unwrap();
@@ -1639,6 +1642,54 @@ mod tests {
         assert_eq!(mode(&elsewhere), 0o644);
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
         drop(running);
+    }
+
+    /// A hard link planted at either path shares a file with another name.
+    /// Windows locks stop other programs reading and writing what they
+    /// cover, so a launch refuses it, names it, and locks nothing; once the
+    /// name is removed, as the refusal says, a launch runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_hard_link_where_the_guard_or_profile_lock_goes_is_refused_with_how_to_recover() {
+        for name in [GUARD_NAME, PROFILE_LOCK_NAME] {
+            let directory = tempfile::tempdir().unwrap();
+            let elsewhere = directory.path().join("elsewhere");
+            let planted = directory.path().join(name);
+            fs::write(&elsewhere, "kept").unwrap();
+            fs::hard_link(&elsewhere, &planted).unwrap();
+            let says_how_to_recover = |message: String| {
+                assert!(
+                    message.contains(&planted.display().to_string()),
+                    "{message}"
+                );
+                assert!(message.contains("hard link"), "{message}");
+                assert!(message.contains("Remove the link"), "{message}");
+            };
+            says_how_to_recover(
+                claim_here(directory.path(), &handoff(&[]))
+                    .unwrap_err()
+                    .to_string(),
+            );
+            says_how_to_recover(claim_alone_here(directory.path()).unwrap_err().to_string());
+            if name == PROFILE_LOCK_NAME {
+                let refused = ProfileLock::take(directory.path()).unwrap_err();
+                assert!(
+                    matches!(refused, ProfileLockError::Link { .. }),
+                    "{refused:?}"
+                );
+                says_how_to_recover(refused.to_string());
+            }
+            assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
+            File::open(&elsewhere).unwrap().try_lock().unwrap();
+            if name == GUARD_NAME {
+                // Nothing was decided: the profile was not taken.
+                assert!(!directory.path().join(PROFILE_LOCK_NAME).exists());
+            }
+            assert!(!directory.path().join(LOCK_NAME).exists());
+            fs::remove_file(&planted).unwrap();
+            drop(primary(directory.path()));
+            assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
+        }
     }
 
     /// A command takes the profile without a launch's guard. A lock another
