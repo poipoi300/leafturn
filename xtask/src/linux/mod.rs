@@ -23,63 +23,22 @@ pub const INVENTORY_PATH: &str = "packaging/linux/release.toml";
 /// Every Linux artifact kind a release could offer.
 const KINDS: [&str; 3] = ["flatpak", "tarball", "appimage"];
 
-/// Permissions no Leafturn Flatpak may hold: the portals grant files and
-/// folders, warm activation uses the app runtime Unix socket, and nothing needs
-/// the host's network, buses or devices. `--metadata` writes any key of the
-/// app's metadata, permissions included.
-const FORBIDDEN: [&str; 9] = [
-    "--filesystem=",
-    "--share=network",
-    "--socket=x11",
-    "--socket=session-bus",
-    "--socket=system-bus",
-    "--device=all",
-    "--allow=devel",
-    "--persist=",
-    "--metadata=",
+/// Every `finish-args` entry a Leafturn Flatpak may hold, written exactly as
+/// the manifest writes it. The inventory grants a subset of these and gives
+/// each the reason the reader needs it. Anything else is refused, whatever its
+/// spelling: files and folders come through the portals, warm activation uses
+/// the app's runtime directory, and nothing needs the host's network, buses,
+/// devices, metadata or extensions. Flatpak has no playback-only sound socket,
+/// so `--socket=pulseaudio` also lets the app record, which Leafturn never
+/// does. Adding an entry widens the sandbox for every user: it is the change
+/// that needs a security review.
+const ALLOWED_PERMISSIONS: [&str; 5] = [
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--socket=pulseaudio",
 ];
-
-/// The options that grant D-Bus names. Flatpak reads a trailing `.*` as the
-/// name and every name under it, so `--talk-name=org.freedesktop.*` reaches
-/// the `HOST_BUS_NAMES`: a wildcard is refused outright.
-const BUS_NAME_OPTIONS: [&str; 4] = [
-    "--talk-name",
-    "--own-name",
-    "--system-talk-name",
-    "--system-own-name",
-];
-
-/// The options that reach a session-bus name: owning a name also lets the app
-/// talk to it.
-const SESSION_BUS_OPTIONS: [&str; 2] = ["--talk-name", "--own-name"];
-
-/// Session-bus names that reach outside the sandbox: Flatpak spawns host
-/// commands, and the systemd user manager would start any host command, so the
-/// confined Wasm worker's scope stays out of reach.
-const HOST_BUS_NAMES: [&str; 2] = ["org.freedesktop.Flatpak", "org.freedesktop.systemd1"];
-
-/// Why `arg` may not be a Leafturn Flatpak permission, if it may not.
-/// flatpak-builder passes each finish-arg to `flatpak build-finish` as its own
-/// argument, and build-finish reads `--share network` as `--share=network`:
-/// only the joined form can be held to these rules. A control character could
-/// cut the argument short, so none is allowed.
-fn forbidden_reason(arg: &str) -> Option<&'static str> {
-    let Some((option, value)) = arg
-        .split_once('=')
-        .filter(|(o, _)| o.strip_prefix("--").is_some_and(|name| !name.is_empty()))
-        .filter(|_| !arg.chars().any(char::is_control))
-    else {
-        return Some("not written `--option=value`");
-    };
-    if BUS_NAME_OPTIONS.contains(&option) && value.contains('*') {
-        return Some("a wildcard bus name");
-    }
-    if SESSION_BUS_OPTIONS.contains(&option) && HOST_BUS_NAMES.iter().any(|n| value.starts_with(n))
-    {
-        return Some("a host bus name");
-    }
-    FORBIDDEN.iter().copied().find(|f| arg.starts_with(f))
-}
 
 /// The Linux release inventory.
 #[derive(Debug, Deserialize)]
@@ -695,53 +654,91 @@ fn check_icon(text: &str, problems: &mut Vec<String>) {
     }
 }
 
+/// The parts of the Flatpak manifest `linux-check` holds, and the only keys it
+/// may have. flatpak-builder reads more keys than these, and several reach the
+/// app's metadata without a finish-arg: `metadata`, `add-extensions`, an
+/// `extra-data` source, and the `build-args` that open the build sandbox to the
+/// metadata file. Each object is typed, so an unknown or repeated key is
+/// refused rather than ignored or collapsed to its last copy. `finish_args` is
+/// refused too, since GLib reads it as `finish-args`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Manifest {
+    id: String,
+    runtime: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    runtime_version: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    sdk: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    sdk_extensions: Vec<String>,
+    command: String,
+    finish_args: Vec<String>,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    build_options: BuildOptions,
+    modules: Vec<Module>,
+}
+
+/// The build environment, without `build-args` or per-architecture options.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct BuildOptions {
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    append_path: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    env: BTreeMap<String, String>,
+}
+
+/// The one module: built by its commands alone, with no build options, nested
+/// modules or commands outside `build-commands`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Module {
+    name: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    buildsystem: String,
+    build_commands: Vec<String>,
+    sources: Vec<Source>,
+}
+
+/// A module source: the checkout, or the file of generated crate sources.
+/// Other source types are refused, `extra-data` among them, which makes
+/// every install download a file and run the app's `apply_extra` on it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Source {
+    Listed(String),
+    Checkout(
+        #[expect(dead_code, reason = "typed so only a dir checkout source is allowed")] Checkout,
+    ),
+}
+
+/// The workspace checkout, a `dir` source.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkout {
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    r#type: CheckoutType,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    path: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    skip: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CheckoutType {
+    Dir,
+}
+
 fn check_flatpak(text: &str, inventory: &Inventory, problems: &mut Vec<String>) {
-    let manifest: serde_json::Value = match serde_json::from_str(text) {
-        Ok(manifest) => manifest,
-        Err(error) => return problems.push(format!("Flatpak manifest is not JSON: {error}")),
-    };
-    let string = |key: &str| {
-        manifest
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-    };
-    for (key, expected) in [
-        ("id", inventory.app_id.as_str()),
-        ("command", inventory.command.as_str()),
-        ("runtime", inventory.flatpak.runtime.as_str()),
-    ] {
-        if string(key) != expected {
-            problems.push(format!(
-                "Flatpak manifest {key} must be `{expected}`, not `{}`",
-                string(key)
-            ));
-        }
-    }
-    let args: Vec<&str> = manifest
-        .get("finish-args")
-        .and_then(serde_json::Value::as_array)
-        .map(|args| args.iter().filter_map(serde_json::Value::as_str).collect())
-        .unwrap_or_default();
-    let allowed: Vec<&str> = inventory
-        .flatpak
-        .permissions
-        .iter()
-        .map(|p| p.arg.as_str())
-        .collect();
-    if args != allowed {
-        problems.push(format!(
-            "Flatpak finish-args {args:?} differ from the inventory permissions {allowed:?}"
-        ));
-    }
-    for arg in args.iter().chain(&allowed) {
-        if let Some(reason) = forbidden_reason(arg) {
-            problems.push(format!(
-                "Flatpak permission `{arg}` is forbidden ({reason})"
-            ));
-        }
-    }
     for permission in &inventory.flatpak.permissions {
+        if !ALLOWED_PERMISSIONS.contains(&permission.arg.as_str()) {
+            problems.push(format!(
+                "Flatpak permission `{}` is not allowed",
+                permission.arg.escape_debug()
+            ));
+        }
         if permission.reason.trim().is_empty() {
             problems.push(format!(
                 "Flatpak permission `{}` needs a reason",
@@ -749,21 +746,53 @@ fn check_flatpak(text: &str, inventory: &Inventory, problems: &mut Vec<String>) 
             ));
         }
     }
-    let modules = manifest
-        .get("modules")
-        .and_then(serde_json::Value::as_array);
-    let module = modules.and_then(|m| m.iter().find(|m| m["name"] == "leafturn"));
-    let commands: Vec<&str> = module
-        .and_then(|m| m["build-commands"].as_array())
-        .map(|c| c.iter().filter_map(serde_json::Value::as_str).collect())
-        .unwrap_or_default();
+    let manifest: Manifest = match serde_json::from_str(text) {
+        Ok(manifest) => manifest,
+        Err(error) => return problems.push(format!("Flatpak manifest is refused: {error}")),
+    };
+    for (key, found, expected) in [
+        ("id", &manifest.id, &inventory.app_id),
+        ("command", &manifest.command, &inventory.command),
+        ("runtime", &manifest.runtime, &inventory.flatpak.runtime),
+    ] {
+        if found != expected {
+            problems.push(format!(
+                "Flatpak manifest {key} must be `{expected}`, not `{found}`"
+            ));
+        }
+    }
+    let granted: Vec<&str> = inventory
+        .flatpak
+        .permissions
+        .iter()
+        .map(|p| p.arg.as_str())
+        .collect();
+    if manifest.finish_args != granted {
+        problems.push(format!(
+            "Flatpak finish-args {:?} differ from the inventory permissions {granted:?}",
+            manifest.finish_args
+        ));
+    }
+    let [module] = manifest.modules.as_slice() else {
+        return problems.push(format!(
+            "Flatpak manifest must build one module, not {}",
+            manifest.modules.len()
+        ));
+    };
+    if module.name != "leafturn" {
+        problems.push(format!(
+            "Flatpak module must be named `leafturn`, not `{}`",
+            module.name
+        ));
+    }
+    let commands = &module.build_commands;
     for file in &inventory.tarball.files {
         let destination = format!(" /app/{}", file.path);
         if !commands.iter().any(|c| c.ends_with(&destination)) {
             problems.push(format!("Flatpak build does not install /app/{}", file.path));
         }
     }
-    let cargo: Vec<&&str> = commands
+    let cargo: Vec<&String> = commands
         .iter()
         .filter(|c| c.starts_with("cargo "))
         .collect();
@@ -774,11 +803,18 @@ fn check_flatpak(text: &str, inventory: &Inventory, problems: &mut Vec<String>) 
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    let lists_sources = module
-        .and_then(|m| m["sources"].as_array())
-        .is_some_and(|s| s.iter().any(|s| s.as_str() == Some(sources_name)));
-    if !lists_sources {
-        problems.push(format!("Flatpak module must list {sources_name}"));
+    let listed: Vec<&str> = module
+        .sources
+        .iter()
+        .filter_map(|s| match s {
+            Source::Listed(name) => Some(name.as_str()),
+            Source::Checkout(_) => None,
+        })
+        .collect();
+    if listed != [sources_name] {
+        problems.push(format!(
+            "Flatpak module must list {sources_name} and no other source file, not {listed:?}"
+        ));
     }
 }
 

@@ -102,6 +102,8 @@ cargo_sources = "packaging/linux/cargo-sources.json"
 
 # The sandbox's whole reach. Files and folders arrive through the document
 # and file chooser portals, so the manifest grants no `--filesystem`.
+# `linux-check` refuses any permission not on ALLOWED_PERMISSIONS in
+# xtask/src/linux/mod.rs.
 [[flatpak.permissions]]
 arg = "--share=ipc"
 reason = "X11 shared memory, which Xwayland and X11 sessions need for a usable frame rate"
