@@ -13,7 +13,7 @@ use conformance::{STARTER_DIR, STARTER_GUEST};
 use lt_format_host::plugins::testing::{TestKey, index_json, wasm_manifest};
 use lt_format_host::plugins::{
     FetchPolicy, IndexSource, Isolation, KeyOrigin, LICENSE_FILE, MANIFEST_FILE, PayloadHash,
-    TrustStore, WorkerProbeError,
+    TrustStore, WorkerBound, WorkerProbeError,
 };
 use lt_platform::profile::{Environment, Os, Profile, ProfileMode};
 use lt_plugin_fetch::HttpsSource;
@@ -706,7 +706,7 @@ fn held_start(
     helper: PathBuf,
 ) -> (
     AppPlugins,
-    std::sync::mpsc::Sender<Result<(), WorkerProbeError>>,
+    std::sync::mpsc::Sender<Result<WorkerBound, WorkerProbeError>>,
 ) {
     let (answer, answered) = std::sync::mpsc::channel();
     let plugins = AppPlugins::discover(Some(&PluginPaths::new(&home.target(), false)), &[])
@@ -756,9 +756,9 @@ fn an_index_installed_plugin_starts_once_held_wasm_plugins_do() {
     server.publish(&key, 4, &[]);
 
     let worker = confined_worker();
-    let helper = worker
+    let (helper, bound) = worker
         .clone()
-        .unwrap_or_else(|| home.profile().join("lt-wasm-worker"));
+        .unwrap_or_else(|| (home.profile().join("lt-wasm-worker"), WorkerBound::Scope));
     let (plugins, answer) = held_start(&home, helper);
     assert!(isolation(&plugins).is_empty(), "held for the worker");
     // The fetch saves plugins.toml while the plugin waits.
@@ -766,7 +766,7 @@ fn an_index_installed_plugin_starts_once_held_wasm_plugins_do() {
     assert_eq!(fetched.join().unwrap(), Ok(()));
     assert!(home.state().contains("last-serial = 4"), "{}", home.state());
 
-    answer.send(Ok(())).unwrap();
+    answer.send(Ok(bound)).unwrap();
     let settled = plugins.settled().unwrap();
     assert!(settled.recv_blocking().is_err(), "settling only closes it");
     let late = plugins.current();

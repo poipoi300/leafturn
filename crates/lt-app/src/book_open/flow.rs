@@ -363,6 +363,7 @@ impl ReaderLaunch {
 mod tests {
     use std::{
         collections::VecDeque,
+        process::ExitCode,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -370,13 +371,16 @@ mod tests {
     use lt_format_host::book::FolderRecursion;
     use lt_platform::{
         ActivationQueue, OpenSource,
-        instance::{Claim, Handoff, claim},
+        instance::{Claim, Handoff, ProfileLock, claim},
         profile::{Environment, Os, ProfileMode},
     };
     use lt_ui::reader::PathsDropped;
 
     use super::*;
-    use crate::adjacent::Status;
+    use crate::{
+        adjacent::Status,
+        shell_launch::{Launch, file_uri},
+    };
 
     fn sample() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz")
@@ -856,25 +860,9 @@ mod tests {
     /// open event and Linux `%U` are `file://` URIs, and a Windows share is a
     /// UNC path.
     fn native_activation_smoke(app: &mut TestAppContext, launch: &ReaderLaunch, books: &Path) {
-        fn uri(path: &Path) -> String {
-            let text = path.to_string_lossy().replace('\\', "/");
-            let mut out = String::from(if text.starts_with('/') {
-                "file://"
-            } else {
-                "file:///"
-            });
-            for byte in text.bytes() {
-                if byte.is_ascii_alphanumeric() || b"/:._-~".contains(&byte) {
-                    out.push(char::from(byte));
-                } else {
-                    out.push_str(&format!("%{byte:02X}"));
-                }
-            }
-            out
-        }
         let spaced = books.join("vol 1 ü.cbz");
         std::fs::copy(sample(), &spaced).unwrap();
-        let queue = ActivationQueue::from_strings([uri(&spaced)], Path::new(""));
+        let queue = ActivationQueue::from_strings([file_uri(&spaced)], Path::new(""));
         let event = OpenRequest::new(OpenSource::Shell, queue, false);
         assert_eq!(event.paths(), std::slice::from_ref(&spaced));
         let window = windows(app)[0];
@@ -893,6 +881,104 @@ mod tests {
             open(app, launch, &share, Target::Selected);
             assert_eq!(status(app, window), Some(Status::Failed));
         }
+    }
+
+    /// The next request the reader's queue receives, which another thread
+    /// may still be sending.
+    fn next(incoming: &async_channel::Receiver<OpenRequest>) -> OpenRequest {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(request) = incoming.try_recv() {
+                return request;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the request did not arrive"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// A Finder launch has an empty command line and gets its books as open
+    /// events once the program runs, maybe in more than one. It waits for
+    /// them and then runs the profile with every book, hands every book to
+    /// the program that runs it, or fails when a session that takes no books
+    /// holds it, without taking the profile.
+    fn finder_opens_reach_the_program_that_runs_the_profile(
+        app: &mut TestAppContext,
+        launch: &ReaderLaunch,
+        books: &Path,
+    ) {
+        let target = crate::import::profile_target(launch.profile().unwrap());
+        let published = target.config_dir.join("instance.lock");
+        let args = crate::arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let finder = || {
+            let (reader, incoming) = async_channel::unbounded();
+            let empty = crate::command_line_request(&args, books);
+            let start = crate::launch_start(&args, empty, false, books, false, Some(&target), true)
+                .unwrap();
+            (Launch::new(start, reader), incoming)
+        };
+        let uris = |names: &[&str]| -> Vec<String> {
+            names
+                .iter()
+                .map(|name| file_uri(&books.join(name)))
+                .collect()
+        };
+        let paths = |names: &[&str]| -> Vec<PathBuf> {
+            names.iter().map(|name| books.join(name)).collect()
+        };
+
+        // Cold: nothing runs the profile, so this launch does, with every
+        // book. The first goes to the selected window and each other to a
+        // window of its own.
+        let (running, incoming) = finder();
+        running.receive(uris(&["a.cbz"]));
+        running.receive(uris(&["b.cbz", "pics"]));
+        let request = running.begin().unwrap();
+        assert_eq!(request.paths(), paths(&["a.cbz", "b.cbz", "pics"]));
+        assert!(published.exists());
+        let selected = app.update(|cx| selected_window(cx).unwrap());
+        let before = windows(app).len();
+        open(app, launch, &request, Target::Selected);
+        assert_eq!(windows(app).len(), before + 2);
+        assert!(title(app, selected).contains("a.cbz"));
+        // A later Finder open reaches the running reader.
+        running.receive(uris(&["d.cbz"]));
+        assert_eq!(next(&incoming).paths(), paths(&["d.cbz"]));
+
+        // Warm: another Finder launch hands every book to the one that runs
+        // the profile, and they open as the cold launch's did.
+        let (second, _) = finder();
+        second.receive(uris(&["c.cbz", "d.cbz"]));
+        assert_eq!(second.begin().unwrap_err(), ExitCode::SUCCESS);
+        let handed = next(&incoming);
+        assert_eq!(handed.paths(), paths(&["c.cbz", "d.cbz"]));
+        let selected = app.update(|cx| selected_window(cx).unwrap());
+        let before = windows(app).len();
+        open(app, launch, &handed, Target::Selected);
+        assert_eq!(windows(app).len(), before + 1);
+        assert!(title(app, selected).contains("c.cbz"));
+        assert!(title(app, windows(app).pop().unwrap()).contains("d.cbz"));
+        // Opening the app itself asks for an empty window.
+        let (third, _) = finder();
+        assert_eq!(third.begin().unwrap_err(), ExitCode::SUCCESS);
+        let empty = next(&incoming);
+        assert!(empty.is_empty() && empty.new_window());
+        drop(running);
+        assert!(!published.exists());
+
+        // A reader that runs alone holds the profile and takes no books. The
+        // launch fails, naming them, and neither takes the profile nor
+        // publishes itself.
+        let alone = ProfileLock::take(&target.config_dir).unwrap();
+        let (refused, nothing) = finder();
+        refused.receive(uris(&["a.cbz", "b.cbz"]));
+        assert_eq!(refused.begin().unwrap_err(), ExitCode::FAILURE);
+        assert!(!published.exists() && nothing.is_empty());
+        drop(alone);
+        drop(refused);
+        drop(ProfileLock::take(&target.config_dir).unwrap());
     }
 
     /// Answers the portal question from a script, and grants the folder the
@@ -1074,6 +1160,7 @@ mod tests {
         unload_reload_and_recovery(&mut app, &launch, &books);
         warm_handoff_reaches_the_selected_window(&mut app, &launch, &books);
         native_activation_smoke(&mut app, &launch, &books);
+        finder_opens_reach_the_program_that_runs_the_profile(&mut app, &launch, &books);
         profiles_choose_where_files_live(directory.path());
         // The portable profile put its library beside the program.
         assert!(program.join("library.sqlite").exists());

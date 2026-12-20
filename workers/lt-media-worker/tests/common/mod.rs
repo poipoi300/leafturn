@@ -123,13 +123,23 @@ pub fn counter(lease: &FrameLease) -> u32 {
     })
 }
 
-/// Polls like a presenter until `done` accepts a frame.
-pub fn present(session: &MediaSession, mut done: impl FnMut(&FrameLease) -> bool) {
+/// [`present_until`] for any frame `done` accepts.
+pub fn present(session: &MediaSession, done: impl FnMut(&FrameLease) -> bool) {
+    present_until(session, "a frame", done);
+}
+
+/// Polls like a presenter until `done` accepts a frame, failing after 15 s
+/// with `what` the frames never showed.
+pub fn present_until(
+    session: &MediaSession,
+    what: &str,
+    mut done: impl FnMut(&FrameLease) -> bool,
+) {
     let until = Instant::now() + Duration::from_secs(15);
     loop {
         assert!(
             Instant::now() < until,
-            "timed out waiting for a frame; error: {:?}",
+            "timed out waiting for {what}; error: {:?}",
             session.error()
         );
         assert!(session.error().is_none(), "{:?}", session.error());
@@ -381,9 +391,11 @@ pub fn a_seek_storm_never_shows_a_superseded_frame(under: Under) {
 }
 
 pub fn audio_tracks_switch(under: Under) {
+    const PCM_SECOND: usize = 48_000 * 4;
     let dir = tempfile::tempdir().unwrap();
+    // Long enough to outlast a stall at every step.
     let path = clip(dir.path(), Container::Mkv, |clip| {
-        clip.seconds = 10;
+        clip.seconds = 30;
         clip.audio_tracks = 2;
     });
     let (session, captured) = under.start_file(&path, 640, 360, true);
@@ -404,8 +416,10 @@ pub fn audio_tracks_switch(under: Under) {
         "{:?}",
         audio[1]
     );
+    // Each step waits on what the stream shows, not on wall time, so a busy
+    // machine only slows the test, up to 15 s a step.
     session.play().unwrap();
-    play_for(&session, Duration::from_millis(1500));
+    present_until(&session, "1.5 s of pictures", |lease| counter(lease) >= 45);
     if under.master == ClockMaster::Host {
         let pcm = captured.lock().unwrap().clone();
         assert!(
@@ -420,19 +434,35 @@ pub fn audio_tracks_switch(under: Under) {
             Some(track_of(&session, TrackKind::Audio, 1)),
         )
         .unwrap();
-    let seen = play_for(&session, Duration::from_millis(2000));
-    assert!(!seen.is_empty(), "video stopped after the track change");
+    let mut first = None;
+    present_until(&session, "1.5 s of video after the track change", |lease| {
+        let shown = counter(lease);
+        shown >= *first.get_or_insert(shown) + 45
+    });
+    if under.master == ClockMaster::Host {
+        // The first half second may still be the old track's.
+        present_until(&session, "2 s of audio after the track change", |_| {
+            captured_len(&captured) >= before + 2 * PCM_SECOND
+        });
+    }
     assert!(session.error().is_none(), "{:?}", session.error());
     assert!(generation >= 1);
     if under.master == ClockMaster::Host {
         let pcm = captured.lock().unwrap().clone();
-        let after = &pcm[(before + 48_000 * 4 / 2).min(pcm.len())..];
-        assert!(after.len() > 48_000 * 4 / 2, "no audio after the change");
+        let after = &pcm[before + PCM_SECOND / 2..];
         assert!(plays_tone(after, 880.0), "second track is not 880 Hz");
     }
     // Turning audio off keeps the picture going.
     session.select_track(TrackKind::Audio, None).unwrap();
-    assert!(!play_for(&session, Duration::from_millis(600)).is_empty());
+    let mut first = None;
+    present_until(
+        &session,
+        "pictures to keep coming with audio off",
+        |lease| {
+            let shown = counter(lease);
+            shown >= *first.get_or_insert(shown) + 10
+        },
+    );
 }
 
 pub fn subtitle_cues_follow_the_clock(under: Under) {

@@ -13,8 +13,8 @@
 //! part of the path is not followed: the profile directory is where its user
 //! put it.
 //!
-//! A file an earlier build or a loose umask left open to others is never
-//! changed. Its name may be a hard link planted there to a file of this
+//! On Unix, a file an earlier build or a loose umask left open to others is
+//! never changed. Its name may be a hard link planted there to a file of this
 //! user's elsewhere, and no look at the name rules that out: another user
 //! can take a link away and put it back between the look and the change.
 //! Instead, once that file is locked, so no other session holds it, a new
@@ -34,9 +34,17 @@
 //! Unix modes, such as FAT, every file has the mode its mount gives, usually
 //! one open to others, and a wait there is then bounded.
 //!
-//! Windows has no owner check and no mode to read (#413): its access lists
-//! decide who may open a file. A lock there refuses a link, never replaces
-//! the file, and waits as long as the lock is held.
+//! Windows has no mode to read: its access lists decide who may open a
+//! file. A lock there never replaces the file, and waits as long as the lock
+//! is held. It refuses a symlink or a junction, and a hard link too: a lock
+//! on Windows stops other programs reading and writing the file, so one
+//! planted at the name would lock a file elsewhere. The file is opened so
+//! that no name of it can be removed or renamed while it is open, so none
+//! can be taken away between the open and the count of its names. It also
+//! refuses a file whose owner, read from its security descriptor, is
+//! another user. Owners mean nothing on a volume without access lists, such
+//! as FAT, or on a network share, which names its own accounts, so neither
+//! is checked for one.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -49,6 +57,9 @@ use std::{
 
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt as _;
+
+#[cfg(windows)]
+mod windows;
 #[cfg(unix)]
 use std::{
     ffi::OsString,
@@ -57,7 +68,9 @@ use std::{
 };
 
 #[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 /// `O_NOFOLLOW`: the kernel's `asm-generic` value, with each architecture
 /// that differs named beside it (`uapi/asm/fcntl.h`). A test checks it
@@ -122,12 +135,14 @@ const FIRST_PAUSE: Duration = Duration::from_millis(10);
 const LAST_PAUSE: Duration = Duration::from_millis(250);
 
 /// The user a lock file must belong to: on Unix the effective user, who owns
-/// every file this process makes. Elsewhere the system's access lists decide
-/// who may open a file, and nothing checks the owner.
+/// every file this process makes, and on Windows the user or the default
+/// owner of this process's token.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct User {
     #[cfg(unix)]
     id: u32,
+    #[cfg(windows)]
+    owners: windows::Owners,
 }
 
 impl User {
@@ -136,6 +151,8 @@ impl User {
         Self {
             #[cfg(unix)]
             id: euid(),
+            #[cfg(windows)]
+            owners: windows::Owners::Token,
         }
     }
 
@@ -146,13 +163,16 @@ impl User {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 impl User {
     /// Another user, as far as the ownership checks can tell: making a file
-    /// another user owns takes root.
+    /// another user owns takes root, or on Windows a privilege.
     pub(crate) fn someone_else() -> Self {
         Self {
+            #[cfg(unix)]
             id: euid().wrapping_add(1),
+            #[cfg(windows)]
+            owners: windows::Owners::Nobody,
         }
     }
 }
@@ -193,10 +213,12 @@ pub enum LockFileError {
         source: io::Error,
     },
     /// A symlink, or on Windows another link such as a junction, stands at
-    /// the path, and the open refused to follow it.
+    /// the path, and the open refused to follow it. Or, on Windows, the file
+    /// has another name, a hard link, and locking it would lock the file
+    /// under that name too.
     #[error(
-        "{} is a symbolic link, which Leafturn does not follow. Remove the link (not the file \
-         it points to) and retry",
+        "{} is a symbolic link or a hard link, which Leafturn does not lock. Remove the link \
+         (not the file it leads to) and retry",
         path.display()
     )]
     Link {
@@ -204,11 +226,13 @@ pub enum LockFileError {
         path: PathBuf,
     },
     /// Another user owns the file, so they could hold it whenever they
-    /// liked. Only Unix checks the owner.
+    /// liked. Neither a Windows volume without access lists nor a network
+    /// share is checked.
     #[error(
         "{} belongs to another user, who could hold it and stall Leafturn. If an elevated \
-         Leafturn launch left it, close all Leafturn instances using this profile. Remove the \
-         file, or ask an administrator to, and retry",
+         Leafturn launch, or another computer that used this profile, left it, close all \
+         Leafturn instances using this profile. Remove the file, or ask an administrator to, \
+         and retry",
         path.display()
     )]
     Foreign {
@@ -246,7 +270,7 @@ impl From<LockFileError> for io::Error {
 /// Opens the lock file at `path`, or creates it so only this user may open
 /// it, and waits for its lock: until it is free on a private file, and up to
 /// [`PATIENCE`] on one others can open. The open refuses a symlink at
-/// `path`.
+/// `path`, and on Windows a junction or a hard link.
 ///
 /// # Errors
 ///
@@ -347,7 +371,8 @@ fn retry<T>(
 /// Whether only this user can have opened `file`, which it owns, so no one
 /// else can hold it however long a wait for it lasts. A file is never made
 /// more private, so no one else opened it earlier either. Windows decides
-/// with access lists, which are not read: a wait there blocks as before.
+/// with access lists, which are not read: a wait there blocks until the
+/// lock is free.
 #[cfg_attr(
     not(unix),
     expect(
@@ -368,25 +393,36 @@ fn only_this_user_opens(file: &File) -> io::Result<bool> {
 }
 
 /// Opens the lock file at `path`, or creates it private, refusing a symlink
-/// at `path` and a file that another user owns.
+/// at `path`, on Windows a hard link, and a file that another user owns.
 fn open(path: &Path, user: User) -> Result<File, LockFileError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     options.mode(0o600).custom_flags(O_NOFOLLOW);
-    // Opens a link itself, never what it points to, so it can be refused.
+    // Opens a link itself, never what it points to, so it can be refused,
+    // and keeps every name of the file while it is open, so a planted hard
+    // link cannot be taken away to hide it once the file is open.
     #[cfg(windows)]
-    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    options
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     let file = options
         .open(path)
         .map_err(|error| refusal(path, user, error))?;
     let metadata = file.metadata().map_err(io_error(path))?;
-    // A link to a name elsewhere: a symlink or a junction. A reparse point
-    // of another kind, such as a cloud file's placeholder, is the file
-    // itself, and only its lock is used.
+    // A link to a name elsewhere: a symlink or a junction, or a name the
+    // file shares with another. A reparse point of another kind, such as a
+    // cloud file's placeholder, is the file itself, and only its lock is
+    // used.
     #[cfg(windows)]
-    if metadata.is_symlink() {
+    if metadata.is_symlink() || windows::names(&file).map_err(io_error(path))? > 1 {
         return Err(LockFileError::Link {
+            path: path.to_owned(),
+        });
+    }
+    #[cfg(windows)]
+    if !windows::owned_by(&file, user.owners).map_err(io_error(path))? {
+        return Err(LockFileError::Foreign {
             path: path.to_owned(),
         });
     }
@@ -622,6 +658,36 @@ mod links {
         );
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
         assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    /// A hard link planted at the name shares a file with another name.
+    /// Locks on Windows stop other programs reading and writing what they
+    /// cover, so locking it would lock that file wherever it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_hard_link_is_refused_and_the_file_it_shares_left_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        let path = directory.path().join("lock");
+        fs::write(&elsewhere, "kept").unwrap();
+        fs::hard_link(&elsewhere, &path).unwrap();
+        let refused = lock_private(&path).unwrap_err();
+        assert!(matches!(refused, LockFileError::Link { .. }), "{refused:?}");
+        let message = refused.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("hard link"), "{message}");
+        let refused = try_lock_private(&path);
+        assert!(
+            matches!(refused, Err(LockFileError::Link { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
+        // No one holds it.
+        File::open(&elsewhere).unwrap().try_lock().unwrap();
+        // Removing the planted name, as the refusal says, clears it.
+        fs::remove_file(&path).unwrap();
+        drop(lock_private(&path).unwrap());
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
     }
 }
 
@@ -1067,5 +1133,52 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(is_named(&taken, &path));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// No name of a held file can be taken away meanwhile, so a planted
+    /// link cannot be removed after the open to make its file look like it
+    /// has only the one name.
+    #[test]
+    fn a_held_file_keeps_its_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        let held = lock_private(&path).unwrap();
+        assert!(fs::remove_file(&path).is_err());
+        assert!(fs::rename(&path, directory.path().join("moved")).is_err());
+        drop(held);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_file_another_user_owns_is_refused_and_this_users_own_is_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        fs::write(&path, "").unwrap();
+        let refused = lock_private_as(&path, User::someone_else(), PATIENCE).unwrap_err();
+        assert!(
+            matches!(refused, LockFileError::Foreign { .. }),
+            "{refused:?}"
+        );
+        let refused = try_lock_private_as(&path, User::someone_else()).unwrap_err();
+        assert!(
+            matches!(refused, LockFileError::Foreign { .. }),
+            "{refused:?}"
+        );
+        let message = refused.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("another user"), "{message}");
+        // This user's own file, new or not, is locked, and again once let go.
+        drop(lock_private(&path).unwrap());
+        let held = try_lock_private(&path).unwrap().unwrap();
+        assert!(try_lock_private(&path).unwrap().is_none());
+        drop(held);
+        let fresh = directory.path().join("fresh");
+        drop(lock_private(&fresh).unwrap());
+        drop(lock_private(&fresh).unwrap());
     }
 }
