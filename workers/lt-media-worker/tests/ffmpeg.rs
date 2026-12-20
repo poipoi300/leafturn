@@ -644,7 +644,8 @@ fn start_in_process_inner(
         ) -> Result<(), ProviderError> {
             if self.confine_thread {
                 let confinement =
-                    lt_codec_worker::confine_with(lt_codec_worker::Allowances { duplicate: true });
+                    lt_codec_worker::confine_with(lt_codec_worker::Allowances { duplicate: true })
+                        .report;
                 assert!(confinement.no_new_privs && confinement.seccomp);
             }
             let bound = self.inner.bind(caps, output);

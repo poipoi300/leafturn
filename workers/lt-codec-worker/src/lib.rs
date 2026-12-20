@@ -23,7 +23,7 @@ mod pre_exec;
 mod serve;
 
 #[cfg(target_os = "linux")]
-pub use confine::{Allowances, confine, confine_with};
+pub use confine::{Allowances, Confined, confine, confine_with};
 #[cfg(target_os = "linux")]
 pub use coverage::keep_profile;
 #[cfg(all(target_os = "linux", coverage))]

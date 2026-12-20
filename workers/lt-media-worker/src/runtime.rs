@@ -46,7 +46,7 @@ fn single_threaded() -> bool {
 /// for its threads, and nothing else beyond the codec workers' policy.
 fn confine(backend: &dyn Backend) -> Confinement {
     if backend.confinable() && single_threaded() {
-        lt_codec_worker::confine_with(lt_codec_worker::Allowances { duplicate: true })
+        lt_codec_worker::confine_with(lt_codec_worker::Allowances { duplicate: true }).report
     } else {
         Confinement::default()
     }

@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use lt_format_api::wire::Confinement;
+
 use crate::CallDeadlines;
 use crate::plugins::{MAX_PAYLOAD_BYTES, WorkerBound, WorkerProbeError};
 use crate::source::MemorySource;
@@ -591,11 +593,44 @@ fn confine_alone() -> Result<(), Box<dyn std::error::Error>> {
             io::Error::other("the helper must confine itself before starting threads").into(),
         );
     }
-    let report = lt_codec_worker::confine();
+    Ok(require_complete(lt_codec_worker::confine())?)
+}
+
+/// Accepts `confined` only with every mechanism in force.
+fn require_complete(confined: lt_codec_worker::Confined) -> Result<(), Incomplete> {
+    let report = confined.report;
     if report.no_new_privs && report.seccomp && report.landlock_abi >= 1 {
         Ok(())
     } else {
-        Err(io::Error::other(format!("confinement is incomplete: {report:?}")).into())
+        Err(Incomplete {
+            report,
+            failure: confined.failure,
+        })
+    }
+}
+
+/// Confinement that is not complete. The step that failed stays the
+/// source, so [`exit_code`] tells a system short of resources from one
+/// that refuses.
+#[derive(Debug)]
+struct Incomplete {
+    report: Confinement,
+    failure: Option<io::Error>,
+}
+
+impl std::fmt::Display for Incomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "confinement is incomplete: {:?}", self.report)?;
+        match &self.failure {
+            Some(failure) => write!(f, ": {failure}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for Incomplete {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.failure.as_ref().map(|failure| failure as _)
     }
 }
 
@@ -934,6 +969,42 @@ mod tests {
         }
         let parsed: Box<dyn std::error::Error> = "x".parse::<u64>().unwrap_err().into();
         assert_eq!(exit_code(parsed.as_ref()), 1);
+    }
+
+    #[test]
+    fn incomplete_confinement_exits_by_the_step_that_failed() {
+        let complete = Confinement {
+            no_new_privs: true,
+            landlock_abi: 1,
+            seccomp: true,
+        };
+        let partial = Confinement {
+            seccomp: false,
+            ..complete
+        };
+        let confined = |report, failure| lt_codec_worker::Confined { report, failure };
+        assert!(require_complete(confined(complete, None)).is_ok());
+        // A step that ran short of memory: the system did not answer.
+        let short = io::Error::other(io::Error::from_raw_os_error(libc::ENOMEM));
+        let error = require_complete(confined(partial, Some(short))).unwrap_err();
+        assert_eq!(exit_code(&error), SHORT_OF_RESOURCES);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "confinement is incomplete: {partial:?}: {}",
+                io::Error::from_raw_os_error(libc::ENOMEM)
+            )
+        );
+        // A step the kernel refused, or a mechanism it lacks, is an answer.
+        let refused = io::Error::other(io::Error::from_raw_os_error(libc::EPERM));
+        let error = require_complete(confined(partial, Some(refused))).unwrap_err();
+        assert_eq!(exit_code(&error), 1);
+        let error = require_complete(confined(partial, None)).unwrap_err();
+        assert_eq!(exit_code(&error), 1);
+        assert_eq!(
+            error.to_string(),
+            format!("confinement is incomplete: {partial:?}")
+        );
     }
 
     #[test]
