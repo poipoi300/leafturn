@@ -34,6 +34,7 @@ use lt_format_host::{
 use lt_platform::{
     ActivationQueue, OpenRequest, OpenSource,
     instance::{Claim, Handoff, InstanceError, Primary, ProfileLock, claim, claim_alone},
+    notice::{self, Urgency},
     profile::{Environment, Profile, ProfileMode},
 };
 use lt_provider_zip::{Encoding, NamePolicy};
@@ -452,7 +453,7 @@ fn selected_profile_in(
     match Profile::resolve(mode, environment) {
         Ok(profile) => Ok(import::uses_profile_files(args, &profile).then_some(profile)),
         Err(error) if portable => {
-            eprintln!("{error}");
+            notice::show(Urgency::Failure, &error.to_string());
             Err(ExitCode::from(2))
         }
         Err(error) => {
@@ -508,7 +509,8 @@ struct Session {
 /// one that is. `Err` carries the exit code of a launch with nothing to
 /// start: success when the running program has the request, failure when
 /// the profile cannot be taken or its program does not answer. A hand-off
-/// that could not be set up is reported, and the launch runs alone.
+/// that could not be set up is reported, and the launch runs alone. When
+/// the reason names a fix, the user is told it too.
 fn start_session(
     args: &clap::ArgMatches,
     request: &OpenRequest,
@@ -522,18 +524,27 @@ fn start_session(
     let Some(target) = target else {
         return Ok(Session::default());
     };
-    let alone = || match import::session_lock(target) {
-        Ok(profile) => Ok(Session {
-            primary: None,
-            profile: Some(profile),
-        }),
+    // `warning` says why the launch runs alone. If it cannot, both
+    // reasons go in one message.
+    let alone = |warning: Option<String>| match import::session_lock(target) {
+        Ok(profile) => {
+            if let Some(warning) = warning {
+                notice::show(Urgency::Recovery, &warning);
+            }
+            Ok(Session {
+                primary: None,
+                profile: Some(profile),
+            })
+        }
         Err(error) => {
-            eprintln!("{error}");
+            let text =
+                warning.map_or_else(|| error.clone(), |warning| format!("{warning}\n\n{error}"));
+            notice::show(Urgency::Failure, &text);
             Err(ExitCode::FAILURE)
         }
     };
     if probing {
-        return alone();
+        return alone(None);
     }
     let directory = &target.config_dir;
     let claimed = if never_hands_off(args) {
@@ -562,12 +573,18 @@ fn start_session(
         // The profile belongs to another session, so the launch cannot run
         // alone either.
         Err(error @ (InstanceError::Profile(_) | InstanceError::Unresponsive(_))) => {
-            eprintln!("{error}");
+            notice::show(Urgency::Failure, &error.to_string());
             Err(ExitCode::FAILURE)
+        }
+        // A link or a file of someone else's at the guard: the user removes it.
+        Err(error @ (InstanceError::GuardLink { .. } | InstanceError::GuardAccess { .. })) => {
+            alone(Some(format!(
+                "Starting without the single-instance hand-off — {error}"
+            )))
         }
         Err(error) => {
             eprintln!("Starting without the single-instance hand-off — {error}");
-            alone()
+            alone(None)
         }
     }
 }
@@ -606,14 +623,17 @@ fn main() -> ExitCode {
     let launch = match ReaderLaunch::from_args_with(&args, profile.as_ref()) {
         Ok(launch) => launch,
         Err(error) => {
-            eprintln!("{error}");
+            notice::show(Urgency::Failure, &error.to_string());
             return ExitCode::from(2);
         }
     };
     let base = match std::env::current_dir() {
         Ok(base) => base,
         Err(error) => {
-            eprintln!("Could not read the working directory — {error}");
+            notice::show(
+                Urgency::Failure,
+                &format!("Could not read the working directory — {error}"),
+            );
             return ExitCode::from(2);
         }
     };
@@ -633,21 +653,22 @@ fn main() -> ExitCode {
     let explicit_import = args.get_flag("import-wizard");
     let target = profile.as_ref().map(import::profile_target);
     if explicit_import && target.is_none() {
-        eprintln!("The import wizard needs a Leafturn profile.");
+        notice::show(
+            Urgency::Failure,
+            "The import wizard needs a Leafturn profile.",
+        );
         return ExitCode::from(2);
     }
     if let Some(reasons) =
         launch_refusal(&request, &launch, blank || explicit_import, probe.is_some())
     {
         eprintln!("{reasons}\n{}", arguments().render_usage());
+        notice::alert(Urgency::Failure, &reasons);
         return ExitCode::from(2);
     }
     // The running program holds the profile for as long as it listens; a
     // launch that runs alone holds it until it ends.
-    let Session {
-        primary,
-        profile: _profile,
-    } = match start_session(
+    let session = match start_session(
         &args,
         &request,
         blank,
@@ -675,7 +696,7 @@ fn main() -> ExitCode {
             Ok(launch)
         }
     };
-    run(request, load, wizard, probe, primary)
+    run(request, load, wizard, probe, session)
 }
 
 /// Whether a launch never hands its books to a running program: it fails
@@ -708,17 +729,23 @@ fn run(
     load: impl FnOnce() -> Result<ReaderLaunch, book_open::LaunchError> + 'static,
     wizard: Option<lt_settings::neeview::apply::ProfileTarget>,
     probe: Option<Probing>,
-    primary: Option<Primary>,
+    session: Session,
 ) -> ExitCode {
+    let Session { primary, profile } = session;
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
     let wizard_failed = Arc::clone(&failed);
+    // Why the reader did not start. Its alert waits until the event loop has
+    // returned and the profile is let go, so a second launch meanwhile runs.
+    let failure = std::rc::Rc::new(std::cell::Cell::new(None::<String>));
+    let (window_failure, wizard_failure) =
+        (std::rc::Rc::clone(&failure), std::rc::Rc::clone(&failure));
     // Requests that arrive while the program runs: a second launch's
     // hand-off, and the open events a macOS shell sends.
     let (outgoing, incoming) = async_channel::unbounded::<OpenRequest>();
     // The program holds the profile until it ends. Its address stays
     // published while it listens.
-    let _instance = primary.map(|Primary { server, lock }| {
+    let instance = primary.map(|Primary { server, lock }| {
         if let Err(error) = session::listen(server, outgoing.clone()) {
             eprintln!("Could not listen for a second launch — {error}");
         }
@@ -734,14 +761,18 @@ fn run(
                     start_reader(launch, &request, incoming, probe, &window_failed, cx)
                 });
             if let Err(error) = result {
-                eprintln!("Could not start the reader: {error}");
+                let message = format!("Could not start the reader: {error}");
+                eprintln!("{message}");
+                window_failure.set(Some(message));
                 window_failed.store(true, Ordering::Relaxed);
                 cx.quit();
             }
         };
         if let Some(target) = wizard {
             if let Err(error) = start_import_wizard(target, start, cx) {
-                eprintln!("Could not open the import wizard: {error}");
+                let message = format!("Could not open the import wizard: {error}");
+                eprintln!("{message}");
+                wizard_failure.set(Some(message));
                 wizard_failed.store(true, Ordering::Relaxed);
                 cx.quit();
             }
@@ -749,6 +780,11 @@ fn run(
             start(cx);
         }
     });
+    drop(instance);
+    drop(profile);
+    if let Some(message) = failure.take() {
+        notice::alert(Urgency::Failure, &message);
+    }
     if failed.load(Ordering::Relaxed) {
         ExitCode::FAILURE
     } else {
@@ -4176,6 +4212,34 @@ mod tests {
         );
         assert!(import::session_lock(&target).is_err());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_link_runs_alone_when_the_profile_is_free_and_fails_when_held() {
+        let directory = tempfile::tempdir().unwrap();
+        let (target, args) = portable_launch(directory.path(), &[]);
+        std::fs::create_dir_all(&target.config_dir).unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, target.config_dir.join("instance.guard")).unwrap();
+        // When the profile is free, the launch runs alone with the recovery notice.
+        let alone = start(&target, &args, directory.path(), false);
+        assert!(
+            matches!(
+                alone,
+                Ok(Session {
+                    primary: None,
+                    profile: Some(_),
+                })
+            ),
+            "{alone:?}"
+        );
+        // While the profile is held, both the guard refusal and lock failure stop the launch.
+        assert_eq!(
+            start(&target, &args, directory.path(), false).unwrap_err(),
+            ExitCode::FAILURE
+        );
+        assert!(!elsewhere.exists());
+    }
 }
 
 #[cfg(test)]
@@ -4232,6 +4296,17 @@ mod profile_routing_tests {
         assert_eq!(
             select(&["--import-wizard"], None, None),
             Some(native.clone())
+        );
+        let no_exe = Environment {
+            executable_directory: None,
+            ..environment.clone()
+        };
+        let portable_args = arguments()
+            .try_get_matches_from(["lt-app", "--portable", "--blank"])
+            .unwrap();
+        assert_eq!(
+            selected_profile_in(&portable_args, &no_exe),
+            Err(ExitCode::from(2))
         );
 
         #[cfg(unix)]
