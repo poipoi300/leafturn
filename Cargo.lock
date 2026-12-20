@@ -5477,6 +5477,7 @@ dependencies = [
  "png 0.18.1",
  "regex",
  "rustix",
+ "seccompiler",
  "serde",
  "serde_json",
  "sha2 0.11.1",

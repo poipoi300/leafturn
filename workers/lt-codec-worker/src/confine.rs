@@ -7,6 +7,7 @@
 //! keep working; opening anything new does not.
 
 use std::collections::BTreeMap;
+use std::io;
 
 #[cfg(coverage)]
 use std::os::fd::{BorrowedFd, RawFd};
@@ -215,10 +216,25 @@ pub(crate) fn no_clone3() -> Result<BpfProgram, seccompiler::Error> {
     Ok(filter.try_into()?)
 }
 
+/// What confining achieved, and the step that failed if one did.
+#[derive(Debug)]
+#[must_use]
+pub struct Confined {
+    /// What is in force.
+    pub report: Confinement,
+    /// The first error from the Landlock or seccomp step. The OS error,
+    /// such as `ENOMEM`, stays in its source chain, so a caller can tell a
+    /// system short of resources from one that refuses. A kernel without
+    /// Landlock is no failure: it shows as `landlock_abi` 0. Neither is an
+    /// error from Landlock's ABI version query, which the `landlock` crate
+    /// takes as "unsupported"; the kernel answers that query without
+    /// allocating.
+    pub failure: Option<io::Error>,
+}
+
 /// Confines the calling thread and its future threads; returns what is in
 /// force. A mechanism the kernel lacks is reported, not faked.
-#[must_use]
-pub fn confine() -> Confinement {
+pub fn confine() -> Confined {
     confine_with(Allowances::default())
 }
 
@@ -246,8 +262,7 @@ fn restrict_landlock(
 }
 
 /// [`confine`] with the extra `allowances` a worker needs.
-#[must_use]
-pub fn confine_with(allowances: Allowances) -> Confinement {
+pub fn confine_with(allowances: Allowances) -> Confined {
     crate::coverage::keep_profile();
     #[cfg(coverage)]
     let profile_dir = crate::coverage::profile_dir_fd();
@@ -256,11 +271,15 @@ pub fn confine_with(allowances: Allowances) -> Confinement {
         #[cfg(coverage)]
         profile_dir,
     );
-    if let Ok(status) = ruleset {
-        achieved.no_new_privs = status.no_new_privs;
-        if let LandlockStatus::Available { effective_abi, .. } = status.landlock {
-            achieved.landlock_abi = effective_abi as u8;
+    let mut failure = None;
+    match ruleset {
+        Ok(status) => {
+            achieved.no_new_privs = status.no_new_privs;
+            if let LandlockStatus::Available { effective_abi, .. } = status.landlock {
+                achieved.landlock_abi = effective_abi as u8;
+            }
         }
+        Err(error) => failure = Some(io::Error::other(error)),
     }
     if achieved.no_new_privs {
         let installed = no_clone3()
@@ -275,9 +294,15 @@ pub fn confine_with(allowances: Allowances) -> Confinement {
                 )
             })
             .and_then(|program| seccompiler::apply_filter(&program));
-        achieved.seccomp = installed.is_ok();
+        match installed {
+            Ok(()) => achieved.seccomp = true,
+            Err(error) => failure = Some(io::Error::other(error)),
+        }
     }
-    achieved
+    Confined {
+        report: achieved,
+        failure,
+    }
 }
 
 #[cfg(test)]
@@ -297,7 +322,9 @@ mod tests {
     fn in_confined_thread<T: Send + 'static>(
         probe: impl FnOnce(Confinement) -> T + Send + 'static,
     ) -> T {
-        std::thread::spawn(move || probe(confine())).join().unwrap()
+        std::thread::spawn(move || probe(confine().report))
+            .join()
+            .unwrap()
     }
 
     #[test]
@@ -322,7 +349,7 @@ mod tests {
             };
             // Match the host's setting before a bundled worker confines itself.
             assert_eq!(set_signal(libc::SIGKILL as libc::c_ulong), Ok(()));
-            let confinement = confine();
+            let confinement = confine().report;
             assert!(confinement.seccomp, "{confinement:?}");
 
             let before = get_signal();
@@ -488,12 +515,75 @@ mod tests {
         );
     }
 
+    /// The OS error at the end of `error`'s source chain.
+    fn os_error(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            if let Some(code) = error.raw_os_error() {
+                return Some(code);
+            }
+            if let Some(inner) = error.get_ref() {
+                return os_error(inner);
+            }
+        }
+        error.source().and_then(os_error)
+    }
+
+    /// Confines a fresh thread on which `call` fails with `ENOMEM` when
+    /// `rule` matches (always, without one); reports what is in force and
+    /// the failure's OS error.
+    fn confine_short_of_memory(call: i64, rule: Option<SeccompRule>) -> (Confinement, Option<i32>) {
+        std::thread::spawn(move || {
+            let failing = SeccompFilter::new(
+                BTreeMap::from([(call, rule.into_iter().collect())]),
+                SeccompAction::Allow,
+                SeccompAction::Errno(libc::ENOMEM.cast_unsigned()),
+                arch(),
+            )
+            .unwrap();
+            seccompiler::apply_filter(&BpfProgram::try_from(failing).unwrap()).unwrap();
+            let confined = confine();
+            let errno = confined
+                .failure
+                .as_ref()
+                .and_then(|failure| os_error(failure));
+            (confined.report, errno)
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[test]
+    fn the_first_step_that_fails_is_kept_with_its_os_error() {
+        let clean = std::thread::spawn(|| confine().failure.map(|failure| failure.to_string()))
+            .join()
+            .unwrap();
+        assert_eq!(clean, None);
+        // Creating the ruleset passes no flags; the ABI version query passes one.
+        let creating_ruleset = SeccompRule::new(vec![
+            SeccompCondition::new(2, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, 0).unwrap(),
+        ])
+        .unwrap();
+        for call in [
+            confine_short_of_memory(libc::SYS_landlock_create_ruleset, Some(creating_ruleset)),
+            confine_short_of_memory(libc::SYS_landlock_restrict_self, None),
+        ] {
+            assert_eq!(call, (Confinement::default(), Some(libc::ENOMEM)));
+        }
+        let (report, errno) = confine_short_of_memory(libc::SYS_seccomp, None);
+        assert!(
+            report.no_new_privs && report.landlock_abi >= 1,
+            "{report:?}"
+        );
+        assert!(!report.seccomp, "{report:?}");
+        assert_eq!(errno, Some(libc::ENOMEM));
+    }
+
     #[test]
     fn duplicating_held_descriptors_is_allowed_only_when_granted() {
         let file = tempfile();
         let held = std::fs::File::open(file.path()).unwrap();
         let (granted, other_command) = std::thread::spawn(move || {
-            let confinement = confine_with(Allowances { duplicate: true });
+            let confinement = confine_with(Allowances { duplicate: true }).report;
             assert!(confinement.seccomp, "{confinement:?}");
             let granted = held
                 .try_clone()

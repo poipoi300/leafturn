@@ -184,7 +184,7 @@ pub fn handshake(
     let (arena, confine, _) = receive_hello(channel, false)?;
     #[cfg(target_os = "linux")]
     let confinement = if confine && single_threaded()? {
-        crate::confine()
+        crate::confine().report
     } else {
         Confinement::default()
     };
@@ -268,7 +268,7 @@ pub fn run_confined_payload<P: FormatProvider>(
     if !confine || !single_threaded()? {
         return Err(WireError::Protocol("payload requires worker-side confinement").into());
     }
-    let report = crate::confine();
+    let report = crate::confine().report;
     if !report.no_new_privs || !report.seccomp || report.landlock_abi < 1 {
         return Err(WireError::Protocol("payload confinement failed").into());
     }

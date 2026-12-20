@@ -84,5 +84,9 @@ png = "0.18.1"
 tempfile = "3.27.0"
 wasmtime = { version = "50.0.5", default-features = false, features = ["wat"] }
 
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
+# Fail one confinement step of the Wasm helper in its end-to-end test.
+seccompiler = "0.5.0"
+
 [lints]
 workspace = true

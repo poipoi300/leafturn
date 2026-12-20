@@ -9,6 +9,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+use std::collections::BTreeMap;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -19,6 +20,10 @@ use lt_format_host::plugins::{Loader, WorkerBound};
 use lt_format_host::source::MemorySource;
 use lt_format_host::wasm::worker::{MemoryLimits, probe, start};
 use lt_format_host::worker::StartError;
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule,
+};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_lt-wasm-worker");
 
@@ -192,9 +197,15 @@ fn the_probe_refuses_to_pass_outside_a_scope_with_its_memory_cap() {
 /// Runs the helper with `args` and its address space limited to `limit`
 /// bytes, soft and hard.
 fn helper_within(limit: u64, args: &[&str]) -> Output {
+    helper_within_failing(limit, None, args)
+}
+
+/// [`helper_within`], with `filter` installed on the helper before it runs.
+fn helper_within_failing(limit: u64, filter: Option<BpfProgram>, args: &[&str]) -> Output {
     let mut command = Command::new(HELPER);
     command.args(args).stdin(Stdio::null());
-    // SAFETY: the hook makes one async-signal-safe syscall.
+    // SAFETY: the hook makes async-signal-safe syscalls only; the filter
+    // was compiled before the fork.
     unsafe {
         command.pre_exec(move || {
             let limit = libc::rlimit {
@@ -204,10 +215,112 @@ fn helper_within(limit: u64, args: &[&str]) -> Output {
             if libc::setrlimit(libc::RLIMIT_AS, &raw const limit) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
+            if let Some(filter) = &filter {
+                seccompiler::apply_filter(filter).map_err(|error| match error {
+                    seccompiler::Error::Prctl(error) | seccompiler::Error::Seccomp(error) => error,
+                    _ => std::io::Error::from_raw_os_error(libc::EINVAL),
+                })?;
+            }
             Ok(())
         });
     }
     command.output().unwrap()
+}
+
+/// A seccomp filter that answers `call` with `errno` when `rule` matches
+/// (always, without one) and lets every other call through.
+fn failing(call: i64, rule: Option<SeccompRule>, errno: i32) -> BpfProgram {
+    let filter = SeccompFilter::new(
+        BTreeMap::from([(call, rule.into_iter().collect())]),
+        SeccompAction::Allow,
+        SeccompAction::Errno(errno.cast_unsigned()),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap();
+    filter.try_into().unwrap()
+}
+
+/// #408: a probe that runs short of memory or descriptors while it confines
+/// itself gets no answer (exit 75), so the reader holds Wasm plugins and asks
+/// again; any other error from the kernel is still a refusal.
+#[test]
+fn a_probe_short_of_memory_while_confining_gives_no_answer() {
+    // Creating the ruleset passes no flags; the ABI version query passes one.
+    let creating_ruleset = SeccompRule::new(vec![
+        SeccompCondition::new(2, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, 0).unwrap(),
+    ])
+    .unwrap();
+    let cases = [
+        (
+            "landlock_create_ruleset",
+            failing(
+                libc::SYS_landlock_create_ruleset,
+                Some(creating_ruleset.clone()),
+                libc::ENOMEM,
+            ),
+            libc::ENOMEM,
+            Some(75),
+        ),
+        (
+            "landlock_create_ruleset descriptors",
+            failing(
+                libc::SYS_landlock_create_ruleset,
+                Some(creating_ruleset.clone()),
+                libc::EMFILE,
+            ),
+            libc::EMFILE,
+            Some(75),
+        ),
+        (
+            "landlock_restrict_self",
+            failing(libc::SYS_landlock_restrict_self, None, libc::ENOMEM),
+            libc::ENOMEM,
+            Some(75),
+        ),
+        (
+            "seccomp",
+            failing(libc::SYS_seccomp, None, libc::ENOMEM),
+            libc::ENOMEM,
+            Some(75),
+        ),
+        (
+            "landlock_create_ruleset refused",
+            failing(
+                libc::SYS_landlock_create_ruleset,
+                Some(creating_ruleset),
+                libc::EPERM,
+            ),
+            libc::EPERM,
+            Some(1),
+        ),
+        (
+            "landlock_restrict_self refused",
+            failing(libc::SYS_landlock_restrict_self, None, libc::EPERM),
+            libc::EPERM,
+            Some(1),
+        ),
+        (
+            "seccomp refused",
+            failing(libc::SYS_seccomp, None, libc::EINVAL),
+            libc::EINVAL,
+            Some(1),
+        ),
+    ];
+    let worker = MEMORY.worker.to_string();
+    for (step, filter, errno, code) in cases {
+        let output = helper_within_failing(
+            MEMORY.worker.get(),
+            Some(filter),
+            &["--address-space", "--probe", &worker],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected_error = std::io::Error::from_raw_os_error(errno).to_string();
+        assert_eq!(output.status.code(), code, "{step}: {output:?}");
+        assert!(
+            stderr.contains("confinement is incomplete:") && stderr.contains(&expected_error),
+            "{step}: unexpected stderr: {stderr:?}"
+        );
+    }
 }
 
 #[test]

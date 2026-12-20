@@ -122,7 +122,7 @@ mod child {
                 0
             );
         }
-        let confinement = lt_codec_worker::confine();
+        let confinement = lt_codec_worker::confine().report;
         assert!(
             confinement.no_new_privs && confinement.seccomp && confinement.landlock_abi >= 1,
             "{confinement:?}"

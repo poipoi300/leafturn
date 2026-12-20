@@ -65,7 +65,7 @@ pub(crate) fn confine() -> Result<Confinement, WireError> {
             "scene worker must be single-threaded before confinement",
         ));
     }
-    Ok(lt_codec_worker::confine())
+    Ok(lt_codec_worker::confine().report)
 }
 
 pub(crate) fn confinement_complete(report: Confinement) -> bool {
