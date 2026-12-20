@@ -29,13 +29,14 @@ tarball.
 - **Flatpak manifest.** The `id`, `command` and `runtime` must match. `finish-args` must be exactly the
   inventory's permissions, each with a reason. Every permission must also be on the allow-list in
   `xtask/src/linux/mod.rs` (`ALLOWED_PERMISSIONS`), written there exactly as the manifest writes it.
-  Everything else is refused, however it is spelled, so a new permission needs its own reviewed
-  reason in the code as well as the inventory. Each manifest object `linux-check` reads is typed:
-  the top level, `build-options` and the module may hold only the keys this manifest uses. So
-  `metadata`, `metadata-platform`, `add-extensions`, `build-args`, per-architecture options, nested
-  or file-name modules, a repeated key, and a `finish-args` entry that isn't a string are refused.
-  Every tarball file must be installed to `/app/<same path>`, every cargo
-  command must use `--locked`, and the module must list the generated `cargo-sources.json`.
+  Everything else is refused, however it is spelled, so a new permission needs its reason in the
+  inventory and a reviewed change to the allow-list. Each manifest object `linux-check` reads is
+  typed: the top level, `build-options`, the single `leafturn` module and its `dir` checkout source
+  may hold only the keys this manifest uses. So `metadata`, `metadata-platform`, `add-extensions`,
+  `build-args`, per-architecture options, extra, nested or file-name modules, `extra-data` or other
+  source types, extra source files, a repeated key, and a `finish-args` entry that isn't a string
+  are refused. Every tarball file must be installed to `/app/<same path>`, every cargo
+  command must use `--locked`, and the module must list only the generated `cargo-sources.json`.
 - **Formats.** The `still` extensions must equal the PNG and image providers' own lists, the `zip`
   extensions must equal `ZipOptions::default()`, and `cbr` goes to `lt-archive-worker`. A new decoder
   therefore cannot ship without a MIME type.
