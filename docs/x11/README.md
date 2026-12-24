@@ -6,11 +6,11 @@ were not measured. This note gives the platform disposition for the first, the
 result for the second, and the GPUI 0.3.12 (`gpui-pre-linux`, under GPUI Kit
 0.10.0) source behind both.
 
-`crates/lt-app/tests/x11.rs` measures everything below against the real
+`crates/lt-app/tests/integration/x11.rs` measures everything below against the real
 `lt-app` binary:
 
 ```sh
-cargo nextest run --locked -p lt-app --test x11 --no-capture
+cargo nextest run --locked -p lt-app --test integration -E 'test(/^x11::/)' --no-capture
 ```
 
 Each test starts a headless sway with Xwayland in a fresh runtime directory

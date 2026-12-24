@@ -57,11 +57,11 @@ when `VmHWM` is read. Two programs measured it, and the table takes the larger.
   `./peak image.heic rgb16`. Each reading is the largest of 3 to 5 runs. Runs
   spread by under 0.3 bytes a pixel.
 - **Provider**: the child mode of
-  `providers/lt-heif/tests/working_set.rs`. It decodes the two small
+  `providers/lt-heif/tests/integration/working_set.rs`. It decodes the two small
   fixtures first, then decodes the named file through `HeifSession::decode`
   on the test thread, into a sink that keeps nothing, and prints the declared
   and measured bytes:
-  `LT_HEIF_MEASURE=/abs/image.heic <working_set test binary> --exact twelve_megapixel_decodes_hold_no_more_than_declared --nocapture --test-threads=1`.
+  `LT_HEIF_MEASURE=/abs/image.heic <integration test binary> --exact working_set::twelve_megapixel_decodes_hold_no_more_than_declared --nocapture --test-threads=1`.
   Each reading is the largest of 3 runs.
 
 The two disagree by over 6 bytes a pixel on the same file, in either

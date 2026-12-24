@@ -55,9 +55,9 @@ def test_quick_open_latency_tests_run_alone_in_nextest():
         assert re.search(rf"\bfn\s+{re.escape(name)}\s*\(", source)
 
 
-SYNTHETIC_CLOCK_TEST_NAME = "frames_arrive_in_order_and_the_audio_clock_paces_them"
+SYNTHETIC_CLOCK_TEST_NAME = "stream::frames_arrive_in_order_and_the_audio_clock_paces_them"
 SYNTHETIC_CLOCK_FILTER = (
-    f"package(lt-media-worker) & binary(=stream) & test(={SYNTHETIC_CLOCK_TEST_NAME})"
+    f"package(lt-media-worker) & binary(=integration) & test(={SYNTHETIC_CLOCK_TEST_NAME})"
 )
 
 
@@ -75,5 +75,6 @@ def test_synthetic_playback_clock_test_runs_alone_in_nextest():
 
     # Keep the exact-name filter pinned to the test definition so a rename
     # cannot silently drop isolation.
-    source = (ROOT / "workers/lt-media-worker/tests/stream.rs").read_text()
-    assert re.search(rf"\bfn\s+{re.escape(SYNTHETIC_CLOCK_TEST_NAME)}\s*\(", source)
+    source = (ROOT / "workers/lt-media-worker/tests/integration/stream.rs").read_text()
+    leaf_name = SYNTHETIC_CLOCK_TEST_NAME.rsplit("::", 1)[1]
+    assert re.search(rf"\bfn\s+{re.escape(leaf_name)}\s*\(", source)

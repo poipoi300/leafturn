@@ -14,7 +14,7 @@
 #[cfg(target_os = "linux")]
 mod document;
 #[cfg(all(target_os = "linux", test))]
-#[path = "../tests/support/mod.rs"]
+#[path = "../tests/integration/support/mod.rs"]
 mod fixture;
 #[cfg(target_os = "linux")]
 mod format;

@@ -1314,7 +1314,7 @@ rendered in 0.07 s and was priced at 15 s.
 | `cfg.Image.Svg.SupportFileTypes` | P1, pending: `.svg` works by default; user-edited `FileTypeCollection` lists wait on #6 |
 
 The evidence backing them is `lt-image` `animated::tests::*` and
-`svg::tests::*`, `lt-format-host` `tests/animation.rs`, `lt-settings`
+`svg::tests::*`, `lt-format-host` `tests/integration/animation.rs`, `lt-settings`
 `animation_switches_are_native_and_import_as_neeview_wrote_them`,
 `native_animation_switches_are_sparse_and_nest_under_image` and
 `image_svg_is_enabled_round_trips_and_imports_from_neeview`, `lt-ui`

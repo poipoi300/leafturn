@@ -277,7 +277,7 @@ fn this_build_names_no_index_and_bundles_no_key_until_both_are_chosen() {
     let official = Catalog::official();
     assert!(official.keys().keys().is_empty());
 
-    // tests/plugins_cli.rs drives `fetch` and `install` through the binary.
+    // tests/integration/plugins_cli.rs drives `fetch` and `install` through the binary.
     let home = Home::new();
     assert_eq!(
         home.cli(&official, &["interval", "7"]).unwrap(),

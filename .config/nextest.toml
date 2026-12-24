@@ -1,8 +1,20 @@
-# Wall-clock latency budget and playback-pacing tests run alone so parallel
-# workspace tests (archive fixtures, media workers) cannot skew their timing.
+# Default bounded timeouts, GPU adapter serialization, and exclusive wall-clock
+# slots so parallel workspace tests cannot exhaust VRAM or skew timing budgets.
+
+[profile.default]
+slow-timeout = { period = "120s", terminate-after = 5 }
+leak-timeout = "500ms"
 
 [test-groups.wall-clock-budget]
 max-threads = 1
+
+[test-groups.gpu]
+max-threads = 1
+
+# Serialize GPU adapter-opening tests so concurrent wgpu/GPUI devices do not contend for VRAM.
+[[profile.default.overrides]]
+filter = '(package(lt-fx) & (binary(=integration) | test(/^gpu::/))) | (package(lt-ui) & binary(=integration) & test(/^seams::/))'
+test-group = "gpu"
 
 [[profile.default.overrides]]
 filter = 'package(lt-ui) & test(=reader::palette::tests::palette_restores_focus_without_dispatching_viewer_bindings_while_typing)'
@@ -23,13 +35,13 @@ test-group = "wall-clock-budget"
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-filter = 'package(lt-media-worker) & binary(=stream) & test(=frames_arrive_in_order_and_the_audio_clock_paces_them)'
+filter = 'package(lt-media-worker) & binary(=integration) & test(=stream::frames_arrive_in_order_and_the_audio_clock_paces_them)'
 priority = 100
 test-group = "wall-clock-budget"
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-filter = 'package(lt-scene-worker) & binary(=pages) & test(=hostile_scene_pages_fail_alone_and_quickly)'
+filter = 'package(lt-scene-worker) & binary(=integration) & test(=pages::hostile_scene_pages_fail_alone_and_quickly)'
 priority = 100
 test-group = "wall-clock-budget"
 threads-required = "num-test-threads"

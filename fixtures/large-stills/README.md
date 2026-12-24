@@ -32,7 +32,7 @@ scratch directory and run:
 
 ```sh
 cargo test --release --locked -p lt-format-host --no-default-features \
-  --test stills large_jpeg_preview_is_readable_before_full_refinement -- --nocapture
+  --test integration stills::large_jpeg_preview_is_readable_before_full_refinement -- --nocapture
 ```
 
 The TIFF provider uses direct sampled rows for raw 8-bit and 16-bit tiled

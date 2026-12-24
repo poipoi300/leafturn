@@ -37,7 +37,7 @@ tempfile = "3.27.0"
 # blocking 1.7.0 keeps idle pool threads alive, each waking every 500 ms
 # forever (smol-rs/blocking#83). zbus starts the pool at startup for GPUI's
 # D-Bus connections, and oo7 and async-fs can too, so this pins the whole
-# graph to 1.6, whose idle threads exit. tests/idle_threads.rs holds the
+# graph to 1.6, whose idle threads exit. tests/integration/idle_threads.rs holds the
 # reader to it.
 blocking = "~1.6.2"
 # The SDK starter plugin and Netpbm fixtures, built by its build script.
