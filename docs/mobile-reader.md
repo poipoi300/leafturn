@@ -43,13 +43,13 @@ default features disabled.
 
 ```sh
 cargo nextest run --locked -p lt-format-host --no-default-features \
-  --test book --test stills --test zip_books \
-  -E 'test(=folder_book_excludes_junk_and_keeps_occurrence_identity) |
-      test(=cbz_follows_central_directory_order_and_decodes_each_duplicate) |
-      test(=zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity) |
-      test(=baseline_stills_open_with_bounded_correct_orientation_and_aspect)'
-cargo nextest run --locked -p lt-catalog --test reader_resume
-cargo nextest run --locked -p lt-settings --test reader_compat
+  --test integration \
+  -E 'test(=book::folder_book_excludes_junk_and_keeps_occurrence_identity) |
+      test(=zip_books::cbz_follows_central_directory_order_and_decodes_each_duplicate) |
+      test(=zip_books::zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity) |
+      test(=stills::baseline_stills_open_with_bounded_correct_orientation_and_aspect)'
+cargo nextest run --locked -p lt-catalog --test integration -E 'test(/^reader_resume::/)'
+cargo nextest run --locked -p lt-settings --test integration -E 'test(/^reader_compat::/)'
 ```
 
 The host fixtures operate on local paths. File access through the iOS document

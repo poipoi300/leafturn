@@ -20,7 +20,7 @@ That figure includes the registry, archive reader and Rust test harness.
 Each native 16 × 8 RGBA page occupies 512 output bytes.
 
 To reproduce, run `cargo test --locked -p lt-format-host --no-default-features
---test stills --no-run`, then run the printed test executable under
+--test integration --no-run`, then run the printed test executable under
 `valgrind --tool=dhat` with `--exact
-baseline_stills_open_with_bounded_correct_orientation_and_aspect`. DHAT
+stills::baseline_stills_open_with_bounded_correct_orientation_and_aspect`. DHAT
 reports the peak under `At t-gmax`.

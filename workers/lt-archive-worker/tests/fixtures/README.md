@@ -93,7 +93,7 @@ TMPDIR="$LEAFTURN_SOLID_FIXTURES/scratch" cargo run --locked \
   -p lt-spike-c-archives --bin fixtures -- \
   "$LEAFTURN_SOLID_FIXTURES" full solid-1g solid-1g-blocks
 CARGO_PROFILE_DEV_OPT_LEVEL=2 cargo test --locked -p lt-archive-worker \
-  --bin lt-archive-worker --test sevenz full_solid -- --ignored --nocapture
+  --bin lt-archive-worker --test integration sevenz::full_solid -- --ignored --nocapture
 ```
 
 The worker integration test checks ordered names and member CRCs across

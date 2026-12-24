@@ -147,8 +147,8 @@ The worker must link against FFmpeg with H.264 VA-API support, and the fixture g
 
 ```sh
 LEAFTURN_TEST_VAAPI_DEVICE=/dev/dri/renderD129 \
-  cargo test --locked -p lt-media-worker --no-default-features --features ffmpeg --test ffmpeg \
-  hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames -- --exact
+  cargo test --locked -p lt-media-worker --no-default-features --features ffmpeg --test integration \
+  ffmpeg::hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames -- --exact
 ```
 
 This mode uses the selected node for an exact seek to the last frame of a synthetic, silent H.264 clip.

@@ -90,7 +90,7 @@ decode whole on libheif 1.17: the same script with 2560 and 1920 for 4032
 and 3024, encoded the same way.
 
 The `flat-4032x3024-*` images are 12-megapixel images of one colour for the
-working-set test (`tests/working_set.rs`): 8-bit gray 128 opaque, the same
+working-set test (`tests/integration/working_set.rs`): 8-bit gray 128 opaque, the same
 with alpha 192, and 10-bit gray 512 with alpha 768. Their sources are PNGs
 of that one pixel:
 

@@ -202,7 +202,7 @@ install prefixes. Headless sway and the reader run with a private runtime direct
 smoke creates the same dismissal marker as **Skip for Now** in its temporary XDG data directory so
 the installed reader can open the supplied folder. It disables audio and verifies that the Xwayland
 server serves the private runtime. The separate
-[`first_run_dismissal_opens_the_book_and_is_remembered`](../../crates/lt-app/tests/x11.rs#L927) test
+[`first_run_dismissal_opens_the_book_and_is_remembered`](../../crates/lt-app/tests/integration/x11.rs#L925) test
 starts with an empty profile, dismisses the wizard, and checks that the reader remembers the choice.
 
 On `37e15422`, the original smoke verified and installed the signed tarball, then timed out while the

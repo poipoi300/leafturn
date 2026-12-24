@@ -70,7 +70,7 @@ shuffled one-million-entry ZIP64 book through the reader, run the release test.
 It checks the resulting order and enforces the ten-second sort budget.
 
 ```sh
-cargo test --locked --release -p lt-format-host --no-default-features --test zip_books million_zip64_pages -- --nocapture
+cargo test --locked --release -p lt-format-host --no-default-features --test integration zip_books::million_zip64_pages -- --nocapture
 ```
 
 To capture the single and facing modes and check the navigation keys, use sway,

@@ -87,13 +87,13 @@ impl Scene {
 }
 
 /// The largest difference, in 8-bit codes, that a seam or interior pixel may
-/// show and still pass: the bound `crates/lt-ui/tests/seams.rs` holds the
+/// show and still pass: the bound `crates/lt-ui/tests/integration/seams.rs` holds the
 /// shipped tiling to on GPUI's headless renderer.
 pub const TOLERANCE: u8 = 3;
 
 /// The least contrast, in 8-bit codes, the reference must show across the
 /// seams for a capture to prove anything: the bound
-/// `crates/lt-ui/tests/seams.rs` asks of its level-1 cases (measured 143 at
+/// `crates/lt-ui/tests/integration/seams.rs` asks of its level-1 cases (measured 143 at
 /// zoom 0.4).
 pub const MIN_SEAM_CONTRAST: u8 = 100;
 

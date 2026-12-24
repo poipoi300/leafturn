@@ -38,8 +38,8 @@ file access, which the worker tests prove on the pinned build.
 
 ## What the two backends do
 
-Both pass the same test suites (`tests/render.rs`, `tests/hostile.rs`,
-`tests/worker.rs`), run once per backend that is present.
+Both pass the same test suites (`tests/integration/render.rs`, `tests/integration/hostile.rs`,
+`tests/integration/worker.rs`), run once per backend that is present.
 
 | | PDFium (`pdfium-render`) | hayro |
 | --- | --- | --- |
@@ -75,7 +75,7 @@ A `16 000 × 16 000` RGB image that is all zeros, 744 KB in the file and 768 MB
 inflated (`hostile::inflate_bomb`): PDFium returned the page in 0.11 s;
 hayro decoded the image into memory and took 11 s with no cap, so under the
 worker's 3 s decode deadline and address-space cap it is stopped. That is
-the case the worker boundary exists for, and `tests/worker.rs` checks that
+the case the worker boundary exists for, and `tests/integration/worker.rs` checks that
 the host stays whole and the next document renders.
 
 Pick PDFium for fidelity, annotations and files larger than memory; the
