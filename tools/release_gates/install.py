@@ -112,7 +112,7 @@ def run_command(argv: list[str], env: Mapping[str, str], timeout: float = 60) ->
         argv,
         env=dict(env),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=timeout,
         check=False,
     )
@@ -407,7 +407,7 @@ def run_rust_upgrade(
 
 
 def _cargo_runner(argv: list[str], root: Path | None = None) -> CommandResult:
-    completed = subprocess.run(argv, cwd=root, capture_output=True, text=True, check=False)
+    completed = subprocess.run(argv, cwd=root, capture_output=True, encoding="utf-8", check=False)
     return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 
 

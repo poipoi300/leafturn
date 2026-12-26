@@ -167,7 +167,7 @@ def release_paths_to(metadata, packages, target="conformance"):
 
 def cargo_metadata(root, *extra):
     command = ["cargo", "metadata", "--format-version", "1", "--all-features", *extra]
-    result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
+    result = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8", check=False)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
