@@ -1526,24 +1526,6 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
     assert "harness_hash_ms" not in saved[0]
     assert "first_preview_ms" in saved[0]
 
-    opened: list[str] = []
-    real_open = os.open
-
-    def spy(path: object, flags: int, *args: object, **kwargs: object) -> int:
-        opened.append(os.fspath(path))
-        return real_open(path, flags, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", spy)
-    snap = tmp_path / "snap.jsonl"
-    snap.write_text("{}\n", encoding="utf-8")
-    write_snapshot(snap, tmp_path / "snap.jsonl.checkpoint", True)
-    assert os.fspath(tmp_path) in opened
-    opened.clear()
-    monkeypatch.setattr(os, "name", "nt")
-    write_snapshot(snap, tmp_path / "snap.jsonl.checkpoint", False)
-    assert os.fspath(tmp_path) not in opened
-    monkeypatch.setattr(os, "name", "posix")
-
     spaced = tmp_path / "My Books" / "lt-app"
     spaced.parent.mkdir()
     spaced.write_bytes(b"x")
@@ -1648,6 +1630,26 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
         )
     planned = json.loads(_capture(main, ["plan", "--channel", "windows-msi-msix"])[1])
     assert planned["windows-msi-msix"][0]["alternate"][0] == "Add-AppxPackage"
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_snapshot_syncs_the_directory_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, final: bool
+):
+    opened: list[str] = []
+    real_open = os.open
+
+    def spy(path: str | os.PathLike[str], flags: int, *args: object, **kwargs: object) -> int:
+        opened.append(os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    trace = tmp_path / "trace.jsonl"
+    checkpoint = tmp_path / "trace.jsonl.checkpoint"
+    trace.write_bytes(b"{}\n")
+    write_snapshot(trace, checkpoint, final)
+    assert checkpoint.read_bytes() == trace.read_bytes()
+    assert opened == ([os.fspath(tmp_path)] if os.name == "posix" else [])
 
 
 @pytest.mark.parametrize(
