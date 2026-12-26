@@ -132,7 +132,8 @@ appearance with no transitions.
 
 ## Setup
 
-Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace build also
+Install rustup, uv and Bash (Git Bash works on Windows). Install the `ffmpeg` executable
+for the media fixture tests on every platform. On Linux, the workspace build also
 requires the libarchive development package (`libarchive-dev` on Debian and Ubuntu) for the
 separate archive worker and FFmpeg 8.0 or newer development headers for the media worker.
 The Linux CI job uses Ubuntu 26.04 to get those headers from the distribution.

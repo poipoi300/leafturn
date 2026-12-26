@@ -101,6 +101,10 @@ def check_ci(workflow):
     assert {"pipewire", "wireplumber", "pulseaudio-utils"} <= apt_packages
     # The truncated media probe must exercise the decoder even on runners without AV1 hardware.
     assert "gstreamer1.0-plugins-bad" in apt_packages
+    # Media fixtures invoke the FFmpeg executable on every platform.
+    assert "ffmpeg" in apt_packages
+    assert "ffmpeg" in inputs["brew-packages"].split()
+    assert "ffmpeg" in inputs["choco-packages"].split()
     assert inputs["rust"] == "true"
     # Every gate runs in forge's workflow; this file adds no gate steps of its own.
     for name, job in workflow["jobs"].items():
@@ -125,10 +129,10 @@ def drop_vulkan(workflow):
     inputs["apt-packages"] = inputs["apt-packages"].replace("mesa-vulkan-drivers", "")
 
 
-def dropping(package):
+def dropping(package, package_input="apt-packages"):
     def bypass(workflow):
         inputs = workflow["jobs"]["gates"]["with"]
-        inputs["apt-packages"] = " ".join(name for name in inputs["apt-packages"].split() if name != package)
+        inputs[package_input] = " ".join(name for name in inputs[package_input].split() if name != package)
 
     return bypass
 
@@ -166,6 +170,9 @@ def cancel_main(workflow):
         dropping("wireplumber"),
         dropping("pulseaudio-utils"),
         dropping("gstreamer1.0-plugins-bad"),
+        dropping("ffmpeg"),
+        dropping("ffmpeg", "brew-packages"),
+        dropping("ffmpeg", "choco-packages"),
         pass_secret,
         cancel_main,
     ],
@@ -188,6 +195,9 @@ def cancel_main(workflow):
         "no-wireplumber",
         "no-pactl",
         "no-gstreamer-av1",
+        "no-ubuntu-ffmpeg",
+        "no-macos-ffmpeg",
+        "no-windows-ffmpeg",
         "pass-secret",
         "cancel-main",
     ],
