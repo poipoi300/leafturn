@@ -291,8 +291,6 @@ def test_portable_install_upgrades_offline_and_leaves_nothing(
     assert child["PIPEWIRE_REMOTE"].endswith("no-pipewire")
     runtime = Path(child["XDG_RUNTIME_DIR"])
     assert runtime == work / "runtime"
-    if os.name == "posix":
-        assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
 
 
 def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(
@@ -459,18 +457,33 @@ def test_desktop_offline_and_uninstall_checks(tmp_path: Path, monkeypatch: pytes
     assert "WAYLAND_DISPLAY" not in isolated
     assert "NIRI_SOCKET" not in isolated
     assert isolated["HOME"] == str(home)
-    assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
 
     prefix = tmp_path / "gone"
     assert uninstall_prefix(prefix) == []
     prefix.mkdir()
     (prefix / "lt-app").write_bytes(b"x")
-    (prefix / "alias").symlink_to(prefix / "lt-app")
-    assert any(path.name == "alias" for path in unexpected_leftovers(prefix))
     monkeypatch.setattr("tools.release_gates.install.shutil.rmtree", lambda *_args, **_kwargs: None)
     with pytest.raises(GateError, match="uninstall left"):
         uninstall_prefix(prefix)
     assert prefix.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows uses ACLs instead of POSIX mode bits")
+def test_isolated_runtime_is_owner_only(tmp_path: Path):
+    runtime = tmp_path / "runtime"
+    isolated_env(tmp_path / "home", runtime)
+    assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
+
+
+def test_uninstall_detects_dangling_symlinks(tmp_path: Path):
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(tmp_path / "missing")
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows account lacks the privilege to create a symbolic link")
+        raise
+    assert unexpected_leftovers(tmp_path) == [alias]
 
 
 def test_rust_upgrade_report_is_parsed_and_rejected(tmp_path: Path):

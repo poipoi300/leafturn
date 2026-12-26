@@ -44,7 +44,7 @@ Runner = Callable[[list[str], Mapping[str, str]], CommandResult]
 def isolated_env(home: Path, runtime: Path, base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Environment for a headless launch that cannot see the user's session.
 
-    `XDG_RUNTIME_DIR` is mode `0700`. Display, niri, Pulse and PipeWire point
+    On POSIX, `XDG_RUNTIME_DIR` is mode `0700`. Display, niri, Pulse and PipeWire point
     nowhere. The caller still has to avoid opening a window.
     """
 
@@ -52,7 +52,8 @@ def isolated_env(home: Path, runtime: Path, base: Mapping[str, str] | None = Non
     for name in LEAKED_ENV:
         env.pop(name, None)
     runtime.mkdir(parents=True, exist_ok=True)
-    runtime.chmod(0o700)
+    if os.name == "posix":
+        runtime.chmod(0o700)
     home.mkdir(parents=True, exist_ok=True)
     env["XDG_RUNTIME_DIR"] = str(runtime)
     env["HOME"] = str(home)
