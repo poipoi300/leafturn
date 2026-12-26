@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -55,56 +56,56 @@ def tree(tmp_path: Path):
     pin = tmp_path / "packaging" / "pdfium" / "pin.txt"
     pin.write_text(
         "release chromium/1\nversion 1.2.3.4\n"
-        f"linux-x64 pdfium-linux-x64.tgz {hashlib.sha256(payload).hexdigest()}\n"
+        f"linux-x64 pdfium-linux-x64.tgz {hashlib.sha256(payload).hexdigest()}\n",
+        encoding="utf-8",
+        newline="\n",
     )
     return tmp_path
 
 
-def run(tree: Path, **environment: str) -> subprocess.CompletedProcess[str]:
-    import os
-
+def run(tree: Path, bash: str, **environment: str) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ,
-        "PDFIUM_BASE_URL": f"file://{tree / 'mirror'}",
+        "PDFIUM_BASE_URL": (tree / "mirror").as_uri(),
         "PDFIUM_PLATFORM": "linux-x64",
         **environment,
     }
     return subprocess.run(
-        ["bash", str(tree / "scripts" / "fetch-pdfium.sh")],
+        [bash, (tree / "scripts" / "fetch-pdfium.sh").as_posix()],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         env=env,
         check=False,
     )
 
 
-def test_a_matching_download_is_unpacked_once(tree: Path):
-    first = run(tree)
+def test_a_matching_download_is_unpacked_once(tree: Path, bash: str):
+    first = run(tree, bash)
     assert first.returncode == 0, first.stderr
     out = tree / "packaging" / "pdfium" / "out"
     assert (out / "lib" / "libpdfium.so").read_bytes() == b"not really a library"
     assert "unpacked" in first.stdout
-    second = run(tree)
+    second = run(tree, bash)
     assert second.returncode == 0
     assert "already present" in second.stdout
 
 
-def test_a_download_that_does_not_match_the_pin_is_refused_and_leaves_nothing(tree: Path):
+def test_a_download_that_does_not_match_the_pin_is_refused_and_leaves_nothing(tree: Path, bash: str):
     (tree / "mirror" / "chromium" / "1" / "pdfium-linux-x64.tgz").write_bytes(archive({"lib/x": b"tampered"}))
-    result = run(tree)
+    result = run(tree, bash)
     assert result.returncode == 1
     assert "checksum mismatch" in result.stderr
     assert not (tree / "packaging" / "pdfium" / "out").exists()
 
 
-def test_a_platform_without_a_pin_entry_is_refused(tree: Path):
-    result = run(tree, PDFIUM_PLATFORM="linux-riscv")
+def test_a_platform_without_a_pin_entry_is_refused(tree: Path, bash: str):
+    result = run(tree, bash, PDFIUM_PLATFORM="linux-riscv")
     assert result.returncode == 2
     assert "no entry for linux-riscv" in result.stderr
 
 
-def test_a_missing_asset_fails_instead_of_unpacking_an_error_page(tree: Path):
+def test_a_missing_asset_fails_instead_of_unpacking_an_error_page(tree: Path, bash: str):
     (tree / "mirror" / "chromium" / "1" / "pdfium-linux-x64.tgz").unlink()
-    result = run(tree)
+    result = run(tree, bash)
     assert result.returncode != 0
     assert not (tree / "packaging" / "pdfium" / "out").exists()
