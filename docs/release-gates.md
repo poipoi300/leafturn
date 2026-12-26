@@ -106,9 +106,9 @@ that is not a Leafturn library is an error.
 
 `verify-linux --upgrader rust` seeds with `cargo run -p xtask -- gates seed`
 and migrates with `gates upgrade`. Both run with `cargo`'s working directory
-set to `--root`, including on macOS and Windows, so those hosts never call
-the POSIX-only Python seeder. `--upgrader python` applies the same SQL
-in-process and is what the unit tests use for the portable ZIP. The seeded
+set to `--root` on every platform. `--upgrader python` applies the same SQL
+in-process and is what the unit tests use for the portable ZIP. With that
+option Python seeds on POSIX and xtask seeds on Windows. The seeded
 `mapped_path` is the catalog's native path key: absolute, `.` and `..`
 collapsed, then `serde_json` of that `OsStr`. On Unix that is
 `{"Unix":[<path bytes>]}`, not a JSON string. After the migration, xtask

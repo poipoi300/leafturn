@@ -3,12 +3,14 @@
 import builtins
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
 import types
 import zipfile
-from pathlib import Path
+from contextlib import closing
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -96,6 +98,7 @@ from tools.release_gates.soak import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SQL = catalog_sql(ROOT)
+SQL_BOOK = PurePosixPath("/test books/café.cbz")
 PINS = (
     "d23441a48e516b6c34aea4fa41551a30e30af803",
     "d1527c8f67ef9af357290475d4af4b0fab8f12e0",
@@ -176,16 +179,15 @@ def test_every_channel_plans_the_five_release_steps():
 
 def test_version_one_library_keeps_history_and_gains_a_bookmark(tmp_path: Path):
     library = tmp_path / "nested" / "library.sqlite"
-    book = tmp_path / "book.cbz"
-    book.write_bytes(b"cbz")
-    seed_v1(library, book, SQL)
+    seed_v1(library, SQL_BOOK, SQL)
     before = read_membership(library)
     assert before["schema"] == 1
     assert before["application_id"] == APPLICATION_ID
     assert before["history"] == [(1, HISTORY_ACCESS)]
     assert before["bookmarks"] == []
-    stored = __import__("sqlite3").connect(library).execute("SELECT mapped_path FROM book").fetchone()[0]
-    assert json.loads(stored) == {"Unix": list(os.fsencode(os.fspath(book)))}
+    with closing(sqlite3.connect(library)) as connection:
+        stored = connection.execute("SELECT mapped_path FROM book").fetchone()[0]
+    assert json.loads(stored) == {"Unix": list(os.fsencode(SQL_BOOK))}
 
     upgraded = upgrade_v1(library, SQL)
     assert upgraded["preserved"] is True
@@ -199,11 +201,9 @@ def test_version_one_library_keeps_history_and_gains_a_bookmark(tmp_path: Path):
 def test_seed_and_upgrade_reject_a_library_with_nothing_to_carry(tmp_path: Path):
     library = tmp_path / "library.sqlite"
     with pytest.raises(GateError, match="absolute"):
-        seed_v1(library, Path("book.cbz"), SQL)
-    book = tmp_path / "book.cbz"
-    book.write_bytes(b"cbz")
-    seed_v1(library, book, SQL)
-    connection = __import__("sqlite3").connect(library)
+        seed_v1(library, PurePosixPath("book.cbz"), SQL)
+    seed_v1(library, SQL_BOOK, SQL)
+    connection = sqlite3.connect(library)
     connection.execute("DELETE FROM history")
     connection.commit()
     connection.close()
@@ -213,9 +213,7 @@ def test_seed_and_upgrade_reject_a_library_with_nothing_to_carry(tmp_path: Path)
 
 def test_sql_upgrade_fails_when_history_does_not_survive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     library = tmp_path / "library.sqlite"
-    book = tmp_path / "book.cbz"
-    book.write_bytes(b"cbz")
-    seed_v1(library, book, SQL)
+    seed_v1(library, SQL_BOOK, SQL)
     real = read_membership
 
     def hide_history(path: Path) -> dict[str, object]:
@@ -325,7 +323,7 @@ def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(tmp_path: P
             binary=binary,
             prefix=prefix,
             work=tmp_path / "rewrite",
-            prepare=lambda library, book: seed_v1(library, book, SQL),
+            prepare=lambda library, _book: seed_v1(library, SQL_BOOK, SQL),
             upgrader=lambda library, book: upgrade_v1(library, SQL),
             offline_mode="proxy",
         )
@@ -1264,20 +1262,18 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
     assert run_rust_upgrade(Path("library"), Path("book"), root=root)["preserved"] is True
     assert seen["cwd"] == root
 
-    assert json.loads(native_path_key(Path("/tmp/a/../b/./c"))) == {
+    assert json.loads(native_path_key(PurePosixPath("/tmp/a/../b/./c"))) == {
         "Unix": list(os.fsencode("/tmp/b/c"))
     }
-    assert json.loads(native_path_key(Path("/../leafturn.cbz"))) == {
+    assert json.loads(native_path_key(PurePosixPath("/../leafturn.cbz"))) == {
         "Unix": list(os.fsencode("/leafturn.cbz"))
     }
     assert exec_token('Exec="unterminated') == "unterminated"
-    encoded = native_path_key(Path("/tmp/café.cbz"))
+    encoded = native_path_key(PurePosixPath("/tmp/café.cbz"))
     assert "\\u" not in encoded
     assert json.loads(encoded) == {"Unix": list(os.fsencode("/tmp/café.cbz"))}
-    monkeypatch.setattr(os, "name", "nt")
     with pytest.raises(GateError, match="xtask"):
-        native_path_key(Path("/tmp/book.cbz"))
-    monkeypatch.setattr(os, "name", "posix")
+        native_path_key(PureWindowsPath("C:/book.cbz"))
 
     for value in (float("nan"), float("inf"), True, "12"):
         with pytest.raises(GateError, match="finite"):
@@ -1626,23 +1622,30 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
     assert planned["windows-msi-msix"][0]["alternate"][0] == "Add-AppxPackage"
 
 
-def test_python_and_xtask_seeds_both_upgrade_through_the_catalog(tmp_path: Path):
-    """Unmocked: a Python seed and `xtask gates seed` both survive `gates upgrade`."""
-
-    book = tmp_path / "book.cbz"
+@pytest.mark.parametrize(
+    "seeder",
+    [
+        "rust",
+        pytest.param(
+            "python",
+            marks=pytest.mark.skipif(
+                os.name != "posix",
+                reason="The Windows catalog cannot resolve the Python seeder's Unix path key",
+            ),
+        ),
+    ],
+)
+def test_seed_upgrades_through_the_catalog(tmp_path: Path, seeder: str):
+    book = tmp_path / "café.cbz"
     book.write_bytes(b"cbz")
-
-    python_library = tmp_path / "python" / "library.sqlite"
-    seed_v1(python_library, book, SQL)
-    python_report = run_rust_upgrade(python_library, book, root=ROOT)
-    assert python_report["preserved"] is True
-    assert python_report["resolved_book"] == 1
-
-    rust_library = tmp_path / "rust" / "library.sqlite"
-    run_rust_seed(rust_library, book, root=ROOT)
-    rust_report = run_rust_upgrade(rust_library, book, root=ROOT)
-    assert rust_report["preserved"] is True
-    assert rust_report["resolved_book"] == 1
+    library = tmp_path / seeder / "library.sqlite"
+    if seeder == "python":
+        seed_v1(library, book, SQL)
+    else:
+        run_rust_seed(library, book, root=ROOT)
+    report = run_rust_upgrade(library, book, root=ROOT)
+    assert report["preserved"] is True
+    assert report["resolved_book"] == 1
 
 
 def _job_level_ifs(text: str) -> list[str]:
