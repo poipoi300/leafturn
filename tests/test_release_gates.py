@@ -358,16 +358,15 @@ def test_upgrade_rejection_and_archive_edges(tmp_path: Path, portable_script: Pa
         )
     assert not prefix.exists()
 
+    invalid_members = ["../evil", "/tmp/evil"]
+    if os.name == "nt":
+        invalid_members.append("C:evil")
     hostile = tmp_path / "hostile.zip"
-    with zipfile.ZipFile(hostile, "w") as archive:
-        archive.writestr("../evil", b"x")
-    with pytest.raises(GateError, match="escapes"):
-        extract_portable_zip(hostile, tmp_path / "out")
-    absolute = tmp_path / "absolute.zip"
-    with zipfile.ZipFile(absolute, "w") as archive:
-        archive.writestr("/tmp/evil", b"x")
-    with pytest.raises(GateError, match="escapes"):
-        extract_portable_zip(absolute, tmp_path / "out2")
+    for member in invalid_members:
+        with zipfile.ZipFile(hostile, "w") as archive:
+            archive.writestr(member, b"x")
+        with pytest.raises(GateError, match="escapes"):
+            extract_portable_zip(hostile, tmp_path / "out")
     empty = tmp_path / "empty.zip"
     with zipfile.ZipFile(empty, "w") as archive:
         archive.writestr("readme.txt", b"x")
