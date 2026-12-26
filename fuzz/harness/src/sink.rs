@@ -11,7 +11,7 @@
 
 use lt_format_api::{
     AlphaMode, Blend, DecodeModes, DecodeTarget, Description, Disposal, ExpectedSize, FrameBuf,
-    FrameShape, FrameSink, FrameTiming, OutputContract, PixelFormat, Region,
+    FrameShape, FrameSink, FrameTiming, OutputContract, PixelFormat, Region, vector_size,
 };
 
 use crate::Verdict;
@@ -154,6 +154,11 @@ fn check_contract(contract: &OutputContract, description: &Description, target: 
     let (width, height) = (description.width, description.height);
     let expected = match target {
         DecodeTarget::Full => ExpectedSize::Exact { width, height },
+        DecodeTarget::Scaled(edge) if description.vector => {
+            assert!(edge > 0, "a zero edge was admitted");
+            let (width, height) = vector_size(width, height, edge);
+            ExpectedSize::Exact { width, height }
+        }
         DecodeTarget::Scaled(max_edge) => {
             assert!(max_edge > 0, "a zero edge was admitted");
             ExpectedSize::Within {
@@ -461,6 +466,25 @@ mod tests {
             &[0, 5],
             &[1, 1, 0, 0, 1],
             &[1, 1, 1, 0, 1],
+            &[2],
+        ]);
+        assert_eq!(run(&data), Verdict::Accepted);
+    }
+
+    #[test]
+    fn a_scaled_vector_frame_commits_at_the_requested_edge() {
+        // A 3 × 4 vector page scales to 5 × 6 with a requested edge of 6.
+        let data = bytes(&[
+            &[0b1010],
+            &3u32.to_le_bytes(),
+            &4u32.to_le_bytes(),
+            &[0, 0, 0, 0, 0, 0, 1],
+            &6u32.to_le_bytes(),
+            &1024u32.to_le_bytes(),
+            &[0],
+            &[0, 5],
+            &[1, 1, 0, 2, 1],
+            &[1, 1, 3, 2, 1],
             &[2],
         ]);
         assert_eq!(run(&data), Verdict::Accepted);
