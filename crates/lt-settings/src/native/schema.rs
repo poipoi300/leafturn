@@ -108,7 +108,7 @@ const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
 pub enum DecodeError {
     /// The text is not valid TOML.
     #[error("invalid TOML: {0}")]
-    Syntax(#[source] toml::de::Error),
+    Syntax(#[source] Box<toml::de::Error>),
     /// The schema version is absent, has the wrong type or is unsupported.
     #[error("expected settings schema_version {SCHEMA_VERSION}, found {0:?}")]
     Version(Option<Value>),
@@ -156,7 +156,8 @@ pub enum EncodeError {
 }
 
 pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
-    let mut document: Table = toml::from_str(text).map_err(DecodeError::Syntax)?;
+    let mut document: Table =
+        toml::from_str(text).map_err(|error| DecodeError::Syntax(Box::new(error)))?;
     let version = document.remove(VERSION_KEY);
     if version.as_ref().and_then(Value::as_integer) != Some(SCHEMA_VERSION) {
         return Err(DecodeError::Version(version));
