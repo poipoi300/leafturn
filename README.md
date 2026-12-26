@@ -139,8 +139,8 @@ The Linux CI job uses Ubuntu 26.04 to get those headers from the distribution.
 The GStreamer probe tests also need a software AV1 decoder on machines without AV1
 hardware decoding. On Ubuntu, install `gstreamer1.0-plugins-bad`.
 The isolated audio tests in `lt-format-host` start a private
-PipeWire graph, so install `pipewire` and `wireplumber` as well (the same names on
-Debian and Ubuntu). The Wayland clipboard tests start a private headless sway and read the
+PipeWire graph, so install `pipewire` and `wireplumber` as well. The audio probe tests
+use `pactl`, available in `pulseaudio-utils` on Debian and Ubuntu. The Wayland clipboard tests start a private headless sway and read the
 clipboard back with `wl-paste`, so they need `sway` and `wl-clipboard` installed. The X11
 tests in `crates/lt-app/tests/integration/x11.rs` run the reader under a private headless sway with
 Xwayland (`sway` and `xwayland` on Debian and Ubuntu); without them they skip, except under

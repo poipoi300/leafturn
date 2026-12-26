@@ -98,7 +98,7 @@ def check_ci(workflow):
     # The Wayland clipboard tests copy into a headless sway and read back with wl-paste.
     assert {"sway", "wl-clipboard"} <= apt_packages
     # Isolated audio tests in lt-format-host run against a private PipeWire and WirePlumber.
-    assert {"pipewire", "wireplumber"} <= apt_packages
+    assert {"pipewire", "wireplumber", "pulseaudio-utils"} <= apt_packages
     # The truncated media probe must exercise the decoder even on runners without AV1 hardware.
     assert "gstreamer1.0-plugins-bad" in apt_packages
     assert inputs["rust"] == "true"
@@ -164,6 +164,7 @@ def cancel_main(workflow):
         dropping("wl-clipboard"),
         dropping("pipewire"),
         dropping("wireplumber"),
+        dropping("pulseaudio-utils"),
         dropping("gstreamer1.0-plugins-bad"),
         pass_secret,
         cancel_main,
@@ -185,6 +186,7 @@ def cancel_main(workflow):
         "no-wl-clipboard",
         "no-pipewire",
         "no-wireplumber",
+        "no-pactl",
         "no-gstreamer-av1",
         "pass-secret",
         "cancel-main",
