@@ -258,7 +258,7 @@ def _reject_member(info: zipfile.ZipInfo) -> None:
     mode = info.external_attr >> 16
     if (
         "\\" in name
-        or path.is_absolute()
+        or path.root
         or ".." in path.parts
         or stat.S_ISLNK(mode)
     ):
