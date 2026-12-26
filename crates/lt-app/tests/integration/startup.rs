@@ -73,16 +73,18 @@ fn help_prints_the_invocation_and_controls() {
 
 #[test]
 fn missing_extra_and_unsupported_arguments_exit_with_usage() {
-    for args in [
-        &[][..],
-        &["a.cbz", "book.txt"],
+    // Finder opens lt-app with no arguments, then delivers the books to
+    // the running application. An empty invocation is valid on macOS.
+    let empty_invocation = (!cfg!(target_os = "macos")).then_some(&[][..]);
+    for args in empty_invocation.into_iter().chain([
+        &["a.cbz", "book.txt"][..],
         &["book.txt"],
         &["--no-zip", "book.cbz"],
         &["--zip-extension", "book", "book.zip"],
         &["--recursive"],
         &["--no-recursive"],
         &["--recursive", "--no-recursive", "book"],
-    ] {
+    ]) {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2));
         assert!(
