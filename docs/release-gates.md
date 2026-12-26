@@ -120,6 +120,7 @@ requires `Catalog::find_native` of `--book` to return the history book's id.
 `workflow_dispatch`. A prepare job writes the matrix. A schedule always
 includes `kit-main` and `gpui-fast`. A dispatch includes `gpui-fast` only when
 `include_gpui_fast` is true. The canary job reads that matrix with `fromJSON`.
+It uses `ubuntu-26.04` for the same FFmpeg packages as the workspace gates.
 It has no job-level `if` that mentions `matrix`, which `actionlint` rejects.
 Inputs `kit_ref` and `fast_ref` default to `main` and are passed through the
 environment, not interpolated into the shell script.
