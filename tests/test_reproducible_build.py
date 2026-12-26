@@ -128,7 +128,7 @@ def test_cargo_config_seeds_build_time_randomness_and_names_no_path_or_flag():
 def test_workspace_has_one_build_script_and_it_builds_test_guests_only():
     # Audit pin: a new build.rs must be reviewed for paths, timestamps and iteration order.
     scripts = sorted(
-        str(path.relative_to(ROOT))
+        path.relative_to(ROOT).as_posix()
         for path in ROOT.rglob("build.rs")
         if not set(path.relative_to(ROOT).parts).intersection({"target", ".git", ".claude"})
     )

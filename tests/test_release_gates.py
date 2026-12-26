@@ -460,16 +460,18 @@ def test_desktop_offline_and_uninstall_checks(tmp_path: Path, monkeypatch: pytes
     assert prefix.exists()
 
 
-def test_rust_upgrade_report_is_parsed_and_rejected():
-    seed = rust_seed_command(Path("/library.sqlite"), Path("/book.cbz"))
+def test_rust_upgrade_report_is_parsed_and_rejected(tmp_path: Path):
+    library = tmp_path / "library.sqlite"
+    book = tmp_path / "book.cbz"
+    seed = rust_seed_command(library, book)
     assert seed[seed.index("--") :] == [
         "--",
         "gates",
         "seed",
         "--library",
-        "/library.sqlite",
+        os.fspath(library),
         "--book",
-        "/book.cbz",
+        os.fspath(book),
     ]
 
     def accept_seed(_argv: list[str]) -> CommandResult:
@@ -481,15 +483,15 @@ def test_rust_upgrade_report_is_parsed_and_rejected():
     with pytest.raises(GateError, match="xtask gates seed failed"):
         run_rust_seed(Path("library"), Path("book"), lambda _argv: CommandResult(2, "", "  "))
 
-    command = rust_upgrade_command(Path("/library.sqlite"), Path("/book.cbz"))
+    command = rust_upgrade_command(library, book)
     assert command[command.index("--"):] == [
         "--",
         "gates",
         "upgrade",
         "--library",
-        "/library.sqlite",
+        os.fspath(library),
         "--book",
-        "/book.cbz",
+        os.fspath(book),
     ]
 
     def accept(_argv: list[str]) -> CommandResult:
