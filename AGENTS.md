@@ -49,7 +49,7 @@ both lockfiles. See the README setup section for dependencies and hook installat
 | --- | --- |
 | Build | `cargo build --locked --workspace` |
 | Format | `cargo fmt --all` |
-| Lint | `cargo clippy --locked --workspace --all-targets -- -D warnings` |
+| Lint | `cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings` |
 | Check crate boundaries | `uv run --locked pytest -q tests/test_dependencies.py` |
 | Run Rust tests | `cargo nextest run --locked --workspace` |
 | Audit dependencies | `uv run --locked python tools/cargo_deny_gate.py` |
