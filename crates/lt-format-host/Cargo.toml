@@ -35,7 +35,6 @@ lt-i18n = { path = "../lt-i18n", version = "0.1.0" }
 lt-source.workspace = true
 lt-provider-zip.workspace = true
 encoding_rs = "0.8"
-lt-sched = { path = "../lt-sched", version = "0.1.0" }
 # Verifies minisign signatures of plugin manifests and the plugin index; it
 # has no dependencies of its own.
 minisign-verify = "0.3.0"
@@ -50,6 +49,7 @@ wasmtime = { version = "50.0.5", optional = true, default-features = false, feat
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
 lt-command = { path = "../lt-command", version = "0.1.0" }
+lt-sched = { path = "../lt-sched", version = "0.1.0" }
 libpulse-binding = { version = "2.29.0", optional = true }
 libpulse-simple-binding = { version = "2.29.0", optional = true }
 memmap2 = "0.9.12"
