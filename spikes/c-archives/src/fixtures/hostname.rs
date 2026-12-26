@@ -183,6 +183,7 @@ pub fn invalid_paths_under(root: &Path) -> io::Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::super::manifest::testing::ScratchDir;
     use super::*;
 
