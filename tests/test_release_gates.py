@@ -853,7 +853,7 @@ def test_host_counters_fall_back_when_proc_is_missing(tmp_path: Path, monkeypatc
     status_path = tmp_path / "status"
     statm.write_text("7 8 9\n", encoding="utf-8")
     status_path.write_text(status, encoding="utf-8")
-    monkeypatch.setattr(os, "sysconf", lambda name: 4096)
+    monkeypatch.setattr(os, "sysconf", lambda _name: 4096, raising=False)
     assert counters_from(statm, status_path) == (8 * 4096, 42)
     missing = counters_from(tmp_path / "absent-statm", tmp_path / "absent-status")
     assert missing[1] is None
