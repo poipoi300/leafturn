@@ -5,7 +5,7 @@ repos:
   # forge's gates at a pinned forge commit. Move this rev and the `uses:` pin
   # in .github/workflows/ci.yml together; tests/test_registry.py checks they match.
   - repo: https://github.com/poipoi300/forge
-    rev: a47512d3105319c5521e6a657ec31c1db6cbd80d
+    rev: 89bb7eb881b1f8d0321f7a1b0ac2649f4b1006b0
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer

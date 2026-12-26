@@ -54,6 +54,13 @@ def test_workflow_pins_every_action_to_a_commit_ci_already_trusts():
             assert step["uses"] in ci, step["uses"]
 
 
+def test_repro_workflow_uses_the_same_linux_image_as_the_workspace_gates():
+    ci = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+    images = yaml.safe_load(ci["jobs"]["gates"]["with"]["os"])
+    (linux_image,) = (image for image in images if image.startswith("ubuntu-"))
+    assert load_workflow()["jobs"]["repro-check"]["runs-on"] == linux_image
+
+
 def test_workflow_runs_on_main_and_on_changes_that_can_alter_the_bytes():
     on = load_workflow()["on"]
     assert on["push"]["branches"] == ["main"]

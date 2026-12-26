@@ -100,7 +100,7 @@ the script API requires a lightweight RFC under `docs/rfcs/`.
 
 Leafturn follows forge's working rules, at the forge commit the gates pin:
 
-- [A note from the maintainer](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#a-note-from-the-maintainer)
-- [Verifying](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#verifying)
-- [Commits](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#commits)
-- [Taste](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#taste)
+- [A note from the maintainer](https://github.com/poipoi300/forge/blob/89bb7eb881b1f8d0321f7a1b0ac2649f4b1006b0/AGENTS.md#a-note-from-the-maintainer)
+- [Verifying](https://github.com/poipoi300/forge/blob/89bb7eb881b1f8d0321f7a1b0ac2649f4b1006b0/AGENTS.md#verifying)
+- [Commits](https://github.com/poipoi300/forge/blob/89bb7eb881b1f8d0321f7a1b0ac2649f4b1006b0/AGENTS.md#commits)
+- [Taste](https://github.com/poipoi300/forge/blob/89bb7eb881b1f8d0321f7a1b0ac2649f4b1006b0/AGENTS.md#taste)

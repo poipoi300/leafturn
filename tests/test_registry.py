@@ -72,7 +72,8 @@ GATE_COMMANDS = (
 
 
 def check_ci(workflow):
-    assert set(workflow["on"]) == {"push", "pull_request"} and isinstance(workflow["on"], list)
+    assert workflow["on"] == {"push": {"branches": ["main"]}, "pull_request": ""}
+    assert workflow["permissions"] == {"contents": "read"}
     # Pull requests cancel their superseded runs; every push to main keeps its own run.
     assert workflow["concurrency"] == {
         "group": "ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}",
@@ -83,8 +84,8 @@ def check_ci(workflow):
     # forge is public, so the call passes no secret.
     assert set(gates) == {"uses", "with"}
     inputs = gates["with"]
-    # forge's default lanes are Linux, macOS and Windows; Leafturn ships on all three.
-    assert "os" not in inputs
+    # Leafturn ships on all three platforms. The Linux media worker needs FFmpeg 8 or newer.
+    assert yaml.safe_load(inputs["os"]) == ["ubuntu-26.04", "macos-15", "windows-2025"]
     # The pixel tests draw through Mesa's software Vulkan driver.
     assert {"mesa-vulkan-drivers", "libvulkan1"} <= set(inputs["apt-packages"].split())
     # lt-app's X11 tests run the reader under a private headless sway with Xwayland.
@@ -108,7 +109,7 @@ def test_ci_runs_every_registered_gate_through_forge():
 
 
 def linux_only(workflow):
-    workflow["jobs"]["gates"]["with"]["os"] = '["ubuntu-24.04"]'
+    workflow["jobs"]["gates"]["with"]["os"] = '["ubuntu-26.04"]'
 
 
 def drop_vulkan(workflow):
@@ -135,7 +136,9 @@ def cancel_main(workflow):
 @pytest.mark.parametrize(
     "bypass",
     [
-        lambda workflow: workflow["on"].remove("pull_request"),
+        lambda workflow: workflow["on"].pop("pull_request"),
+        lambda workflow: workflow["on"]["push"].pop("branches"),
+        lambda workflow: workflow["permissions"].__setitem__("contents", "write"),
         lambda workflow: workflow["jobs"]["gates"].__setitem__("if", "false"),
         lambda workflow: workflow["jobs"]["spike-a"]["steps"].append(
             {"run": "uv run --locked pre-commit run --hook-stage pre-push --all-files || true"}
@@ -156,6 +159,8 @@ def cancel_main(workflow):
     ],
     ids=[
         "missing-pr",
+        "all-branch-pushes",
+        "write-permissions",
         "skip-job",
         "local-gate",
         "local-deny",

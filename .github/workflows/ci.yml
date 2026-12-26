@@ -1,6 +1,9 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
@@ -13,8 +16,9 @@ jobs:
   # Every gate comes from forge at the commit .pre-commit-config.yaml pins;
   # this file passes only Leafturn's inputs.
   gates:
-    uses: poipoi300/forge/.github/workflows/gates.yml@a47512d3105319c5521e6a657ec31c1db6cbd80d
+    uses: poipoi300/forge/.github/workflows/gates.yml@89bb7eb881b1f8d0321f7a1b0ac2649f4b1006b0
     with:
+      os: '["ubuntu-26.04", "macos-15", "windows-2025"]'
       apt-packages: >-
         libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev
         libwayland-dev libfontconfig-dev libfreetype-dev mesa-vulkan-drivers libvulkan1
