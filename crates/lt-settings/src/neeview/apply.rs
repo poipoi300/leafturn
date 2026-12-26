@@ -177,7 +177,7 @@ impl fmt::Display for CommitStep {
 pub enum ProfileApplyError {
     /// Existing `settings.toml` is unreadable or corrupt; refused before any write.
     #[error("existing settings.toml could not be read safely: {0}")]
-    SettingsLoad(#[from] LoadError),
+    SettingsLoad(#[source] Box<LoadError>),
     /// Existing `settings.toml` primary is corrupt even though a `.previous` copy exists.
     #[error("existing settings.toml is corrupt and must be repaired before importing: {0}")]
     CorruptSettings(String),
@@ -229,6 +229,12 @@ pub enum ProfileApplyError {
         /// Whether every previously committed file was cleanly restored.
         rolled_back: bool,
     },
+}
+
+impl From<LoadError> for ProfileApplyError {
+    fn from(error: LoadError) -> Self {
+        Self::SettingsLoad(Box::new(error))
+    }
 }
 
 /// Summary of how NeeView command bindings mapped onto Leafturn's native keymap.
