@@ -10,6 +10,7 @@ fn probe(args: &[&str]) -> std::process::Output {
         .expect("launch lt-media-probe")
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_probe_needs_an_output_path_and_says_how_to_call_it() {
     let output = probe(&[]);
@@ -17,6 +18,7 @@ fn the_probe_needs_an_output_path_and_says_how_to_call_it() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("usage: lt-media-probe"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_probe_names_a_bad_flag_before_opening_anything() {
     let output = probe(&["unused.jsonl", "--backend", "nope"]);
@@ -24,6 +26,7 @@ fn the_probe_names_a_bad_flag_before_opening_anything() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown backend nope"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_unnamed_audio_sink_cannot_be_the_default_device() {
     let output = probe(&[
@@ -39,4 +42,12 @@ fn an_unnamed_audio_sink_cannot_be_the_default_device() {
     ]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("explicit sink"));
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn the_probe_explains_its_platform_requirement() {
+    let output = probe(&[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("The media probe runs on Linux only"));
 }
