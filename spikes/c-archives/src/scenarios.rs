@@ -911,6 +911,7 @@ mod tests {
         (dir, store)
     }
 
+    #[cfg(target_os = "linux")]
     fn go(store: &Store, args: &[&str]) -> Value {
         let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         run(&args, store).unwrap_or_else(|error| panic!("{args:?}: {error}"))

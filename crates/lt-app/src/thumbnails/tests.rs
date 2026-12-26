@@ -413,10 +413,7 @@ fn a_kept_thumbnail_is_made_again_after_a_built_in_provider_version_changes() {
 #[test]
 fn a_kept_thumbnail_is_made_again_when_a_page_worker_comes_or_goes() {
     let page = KeptPage::new();
-    for worker in [
-        lt_format_host::scene::SCENE_PROVIDER_ID,
-        "org.leafturn.media.ffmpeg",
-    ] {
+    for worker in ["org.leafturn.scene", "org.leafturn.media.ffmpeg"] {
         let without = still_version_of(&built_ins(), "");
         let with = still_version_of(&with_provider(built_ins(), worker, "0.1.0+r1"), "");
         assert!(
