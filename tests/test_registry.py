@@ -85,7 +85,11 @@ def check_ci(workflow):
     assert set(gates) == {"uses", "with"}
     inputs = gates["with"]
     # Leafturn ships on all three platforms. The Linux media worker needs FFmpeg 8 or newer.
-    assert yaml.safe_load(inputs["os"]) == ["ubuntu-26.04", "macos-15", "windows-2025"]
+    images = yaml.safe_load(inputs["os"])
+    assert images == ["ubuntu-26.04", "macos-15", "windows-2025"]
+    spike = workflow["jobs"]["spike-a"]
+    assert spike["strategy"]["matrix"]["os"] == images
+    assert spike["runs-on"] == "${{ matrix.os }}"
     # The pixel tests draw through Mesa's software Vulkan driver.
     assert {"mesa-vulkan-drivers", "libvulkan1"} <= set(inputs["apt-packages"].split())
     # lt-app's X11 tests run the reader under a private headless sway with Xwayland.
