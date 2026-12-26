@@ -90,14 +90,17 @@ def check_ci(workflow):
     spike = workflow["jobs"]["spike-a"]
     assert spike["strategy"]["matrix"]["os"] == images
     assert spike["runs-on"] == "${{ matrix.os }}"
+    apt_packages = set(inputs["apt-packages"].split())
     # The pixel tests draw through Mesa's software Vulkan driver.
-    assert {"mesa-vulkan-drivers", "libvulkan1"} <= set(inputs["apt-packages"].split())
+    assert {"mesa-vulkan-drivers", "libvulkan1"} <= apt_packages
     # lt-app's X11 tests run the reader under a private headless sway with Xwayland.
-    assert {"sway", "xwayland"} <= set(inputs["apt-packages"].split())
+    assert {"sway", "xwayland"} <= apt_packages
     # The Wayland clipboard tests copy into a headless sway and read back with wl-paste.
-    assert {"sway", "wl-clipboard"} <= set(inputs["apt-packages"].split())
+    assert {"sway", "wl-clipboard"} <= apt_packages
     # Isolated audio tests in lt-format-host run against a private PipeWire and WirePlumber.
-    assert {"pipewire", "wireplumber"} <= set(inputs["apt-packages"].split())
+    assert {"pipewire", "wireplumber"} <= apt_packages
+    # The truncated media probe must exercise the decoder even on runners without AV1 hardware.
+    assert "gstreamer1.0-plugins-bad" in apt_packages
     assert inputs["rust"] == "true"
     # Every gate runs in forge's workflow; this file adds no gate steps of its own.
     for name, job in workflow["jobs"].items():
@@ -161,6 +164,7 @@ def cancel_main(workflow):
         dropping("wl-clipboard"),
         dropping("pipewire"),
         dropping("wireplumber"),
+        dropping("gstreamer1.0-plugins-bad"),
         pass_secret,
         cancel_main,
     ],
@@ -181,6 +185,7 @@ def cancel_main(workflow):
         "no-wl-clipboard",
         "no-pipewire",
         "no-wireplumber",
+        "no-gstreamer-av1",
         "pass-secret",
         "cancel-main",
     ],

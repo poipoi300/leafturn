@@ -136,6 +136,8 @@ Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace
 requires the libarchive development package (`libarchive-dev` on Debian and Ubuntu) for the
 separate archive worker and FFmpeg 8.0 or newer development headers for the media worker.
 The Linux CI job uses Ubuntu 26.04 to get those headers from the distribution.
+The GStreamer probe tests also need a software AV1 decoder on machines without AV1
+hardware decoding. On Ubuntu, install `gstreamer1.0-plugins-bad`.
 The isolated audio tests in `lt-format-host` start a private
 PipeWire graph, so install `pipewire` and `wireplumber` as well (the same names on
 Debian and Ubuntu). The Wayland clipboard tests start a private headless sway and read the
