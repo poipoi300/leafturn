@@ -145,10 +145,14 @@ fn clear_download(path: &Path) -> Result<(), ManagerError> {
 
 /// Creates the new directory `dir`, private to the user on Unix.
 fn create_private_dir(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(dir)
 }
 
 /// A file that takes at most `left` more bytes. A write past that fails and
