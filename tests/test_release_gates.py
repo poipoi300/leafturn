@@ -9,6 +9,7 @@ import subprocess
 import sys
 import types
 import zipfile
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -106,9 +107,21 @@ PINS = (
 )
 
 
-def _script(path: Path, body: str) -> None:
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+@pytest.fixture
+def portable_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Run the staged test payload through Python on every host."""
+
+    payload = tmp_path / ("lt-app.exe" if os.name == "nt" else "lt-app")
+
+    def launch(argv: list[str], env: Mapping[str, str]) -> CommandResult:
+        if argv[-1] == "--help":
+            *wrapper, staged, flag = argv
+            assert Path(staged).name == payload.name
+            return run_command([*wrapper, sys.executable, staged, flag], env)
+        return run_command(argv, env)
+
+    monkeypatch.setattr("tools.release_gates.install.run_command", launch)
+    return payload
 
 
 def _row(**overrides: object) -> dict[str, object]:
@@ -227,15 +240,16 @@ def test_sql_upgrade_fails_when_history_does_not_survive(tmp_path: Path, monkeyp
         upgrade_v1(library, SQL)
 
 
-def test_portable_install_upgrades_offline_and_leaves_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    binary = tmp_path / "lt-app"
+def test_portable_install_upgrades_offline_and_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, portable_script: Path
+):
     out = tmp_path / "child-env.json"
-    _script(
-        binary,
+    portable_script.write_text(
         "import json, os, sys\n"
-        f"from pathlib import Path\n"
+        "from pathlib import Path\n"
         f"Path({str(out)!r}).write_text(json.dumps(dict(os.environ)))\n"
         "raise SystemExit(0)\n",
+        encoding="utf-8",
     )
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-user")
     monkeypatch.setenv("DISPLAY", ":9")
@@ -246,7 +260,7 @@ def test_portable_install_upgrades_offline_and_leaves_nothing(tmp_path: Path, mo
         [
             "verify-linux",
             "--binary",
-            str(binary),
+            str(portable_script),
             "--prefix",
             str(prefix),
             "--work",
@@ -268,7 +282,7 @@ def test_portable_install_upgrades_offline_and_leaves_nothing(tmp_path: Path, mo
     assert report["leftovers"] == []
     assert not prefix.exists()
     child = json.loads(out.read_text(encoding="utf-8"))
-    assert child["http_proxy"] == "http://127.0.0.1:9"
+    assert child["HTTP_PROXY" if os.name == "nt" else "http_proxy"] == "http://127.0.0.1:9"
     assert child["HTTPS_PROXY"] == "http://127.0.0.1:9"
     assert "WAYLAND_DISPLAY" not in child
     assert "DISPLAY" not in child
@@ -277,19 +291,21 @@ def test_portable_install_upgrades_offline_and_leaves_nothing(tmp_path: Path, mo
     assert child["PIPEWIRE_REMOTE"].endswith("no-pipewire")
     runtime = Path(child["XDG_RUNTIME_DIR"])
     assert runtime == work / "runtime"
-    assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
+    if os.name == "posix":
+        assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
 
 
-def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    binary = tmp_path / "lt-app"
-    _script(binary, "raise SystemExit(1)\n")
+def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, portable_script: Path
+):
+    portable_script.write_text("raise SystemExit(1)\n", encoding="utf-8")
     prefix = tmp_path / "prefix"
     code, _stdout, stderr = _capture(
         main,
         [
             "verify-linux",
             "--binary",
-            str(binary),
+            str(portable_script),
             "--prefix",
             str(prefix),
             "--work",
@@ -306,7 +322,7 @@ def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(tmp_path: P
     assert "offline open failed" in stderr
     assert not prefix.exists()
 
-    _script(binary, "raise SystemExit(0)\n")
+    portable_script.write_text("raise SystemExit(0)\n", encoding="utf-8")
     real_extract = extract_portable_zip
     calls = {"n": 0}
 
@@ -320,7 +336,7 @@ def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(tmp_path: P
     monkeypatch.setattr("tools.release_gates.install.extract_portable_zip", clobber)
     with pytest.raises(GateError, match="rewrote library.sqlite"):
         verify_portable(
-            binary=binary,
+            binary=portable_script,
             prefix=prefix,
             work=tmp_path / "rewrite",
             prepare=lambda library, _book: seed_v1(library, SQL_BOOK, SQL),
@@ -330,13 +346,12 @@ def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(tmp_path: P
     assert not prefix.exists()
 
 
-def test_upgrade_rejection_and_archive_edges(tmp_path: Path):
-    binary = tmp_path / "lt-app"
-    _script(binary, "raise SystemExit(0)\n")
+def test_upgrade_rejection_and_archive_edges(tmp_path: Path, portable_script: Path):
+    portable_script.write_text("raise SystemExit(0)\n", encoding="utf-8")
     prefix = tmp_path / "prefix"
     with pytest.raises(GateError, match="did not preserve"):
         verify_portable(
-            binary=binary,
+            binary=portable_script,
             prefix=prefix,
             work=tmp_path / "work",
             prepare=lambda library, _book: library.write_bytes(b"v1"),
@@ -364,7 +379,7 @@ def test_upgrade_rejection_and_archive_edges(tmp_path: Path):
 
 def test_auto_offline_uses_the_selected_mode(tmp_path: Path):
     binary = tmp_path / "lt-app"
-    _script(binary, "raise SystemExit(0)\n")
+    binary.write_bytes(b"test binary")
 
     def runner(argv: list[str], env: dict[str, str]) -> CommandResult:
         if "1.1.1.1" in " ".join(argv):
@@ -999,9 +1014,10 @@ def test_cli_plans_soaks_and_judges(tmp_path: Path, capsys: pytest.CaptureFixtur
     )
 
 
-def test_rust_upgrader_is_selected_from_the_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    binary = tmp_path / "lt-app"
-    _script(binary, "raise SystemExit(0)\n")
+def test_rust_upgrader_is_selected_from_the_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, portable_script: Path
+):
+    portable_script.write_text("raise SystemExit(0)\n", encoding="utf-8")
 
     def upgrade(library: Path, book: Path, *, root: Path | None = None) -> dict[str, object]:
         assert library.is_file()
@@ -1026,7 +1042,7 @@ def test_rust_upgrader_is_selected_from_the_cli(tmp_path: Path, monkeypatch: pyt
         [
             "verify-linux",
             "--binary",
-            str(binary),
+            str(portable_script),
             "--prefix",
             str(tmp_path / "prefix"),
             "--work",
