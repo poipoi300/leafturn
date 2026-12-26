@@ -1574,7 +1574,9 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
         extract_portable_zip(linked, tmp_path / "link-out")
     slashed = tmp_path / "slash.zip"
     with zipfile.ZipFile(slashed, "w") as archive:
-        archive.writestr("sub\\lt-app", b"x")
+        archive.writestr("sub/lt-app", b"x")
+    # Write the original member spelling into both ZIP headers on every host.
+    slashed.write_bytes(slashed.read_bytes().replace(b"sub/lt-app", b"sub\\lt-app"))
     with pytest.raises(GateError, match="escapes"):
         extract_portable_zip(slashed, tmp_path / "slash-out")
 

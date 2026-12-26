@@ -254,7 +254,8 @@ def require_activation(path: Path, binary: Path, system: str) -> None:
 
 
 def _reject_member(info: zipfile.ZipInfo) -> None:
-    name = info.filename
+    # zipfile normalizes backslashes on Windows before storing filename.
+    name = info.orig_filename
     path = Path(name)
     mode = info.external_attr >> 16
     if (
