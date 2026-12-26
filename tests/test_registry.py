@@ -103,6 +103,7 @@ def check_ci(workflow):
     for name, job in workflow["jobs"].items():
         if name == "gates":
             continue
+        assert {"permissions", "secrets"}.isdisjoint(job), name
         for step in job["steps"]:
             for command in GATE_COMMANDS:
                 assert command not in step.get("run", ""), (name, command)
@@ -143,6 +144,8 @@ def cancel_main(workflow):
         lambda workflow: workflow["on"].pop("pull_request"),
         lambda workflow: workflow["on"]["push"].pop("branches"),
         lambda workflow: workflow["permissions"].__setitem__("contents", "write"),
+        lambda workflow: workflow["jobs"]["spike-a"].__setitem__("permissions", {"contents": "write"}),
+        lambda workflow: workflow["jobs"]["spike-a"].__setitem__("secrets", "inherit"),
         lambda workflow: workflow["jobs"]["gates"].__setitem__("if", "false"),
         lambda workflow: workflow["jobs"]["spike-a"]["steps"].append(
             {"run": "uv run --locked pre-commit run --hook-stage pre-push --all-files || true"}
@@ -165,6 +168,8 @@ def cancel_main(workflow):
         "missing-pr",
         "all-branch-pushes",
         "write-permissions",
+        "job-permissions",
+        "job-secrets",
         "skip-job",
         "local-gate",
         "local-deny",
