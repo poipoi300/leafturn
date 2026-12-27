@@ -185,6 +185,19 @@ pub struct QuickOpenRow {
 }
 
 impl QuickOpenRow {
+    /// The row of the entry `hit` found, and why it cannot be opened, if it
+    /// cannot.
+    fn new(corpus: &Corpus, query: &Query, hit: Hit, unreachable: Option<Unreachable>) -> Self {
+        let entry = &corpus.entries()[hit.index];
+        Self {
+            category: entry.category,
+            label: entry.label.clone(),
+            detail: entry.detail.clone(),
+            highlights: corpus.highlights(query, hit.index),
+            unreachable,
+        }
+    }
+
     /// What assistive technology reads for the row.
     fn spoken(&self) -> String {
         let mut spoken = format!("{}, {}", self.label, self.category.badge());
@@ -202,7 +215,7 @@ struct Session {
     /// What had the keyboard when quick-open opened.
     previous: Option<FocusHandle>,
     query: String,
-    corpus: Corpus,
+    corpus: Rc<Corpus>,
     /// What each corpus entry opens, by the same index.
     targets: Vec<Target>,
     hits: Vec<Hit>,
@@ -216,19 +229,6 @@ struct Session {
     /// Dropping the session cancels delivery of its unfinished work.
     listing: Option<Task<()>>,
     opening: Option<Task<()>>,
-}
-
-impl Session {
-    fn row(&self, hit: &Hit) -> QuickOpenRow {
-        let entry = &self.corpus.entries()[hit.index];
-        QuickOpenRow {
-            category: entry.category,
-            label: entry.label.clone(),
-            detail: entry.detail.clone(),
-            highlights: hit.highlights.clone(),
-            unreachable: self.targets[hit.index].unreachable(),
-        }
-    }
 }
 
 /// Quick-open's field, its subscriptions and the open session, if any.
@@ -300,7 +300,15 @@ impl ReaderView {
             .session
             .as_ref()
             .map_or((Vec::new(), 0), |session| {
-                let rows = session.hits.iter().map(|hit| session.row(hit)).collect();
+                let query = Query::parse(&session.query);
+                let rows = session
+                    .hits
+                    .iter()
+                    .map(|&hit| {
+                        let unreachable = session.targets[hit.index].unreachable();
+                        QuickOpenRow::new(&session.corpus, &query, hit, unreachable)
+                    })
+                    .collect();
                 (rows, session.cursor)
             })
     }
@@ -370,7 +378,7 @@ impl ReaderView {
         self.quick_open.session = Some(Session {
             previous,
             query: String::new(),
-            corpus: Corpus::new(entries),
+            corpus: Rc::new(Corpus::new(entries)),
             targets,
             hits: Vec::new(),
             cursor: 0,
@@ -462,7 +470,7 @@ impl ReaderView {
         };
         sources.entries.extend_from_slice(session.corpus.entries());
         sources.targets.append(&mut session.targets);
-        session.corpus = Corpus::new(sources.entries);
+        session.corpus = Rc::new(Corpus::new(sources.entries));
         session.targets = sources.targets;
         session.problems = sources.problems;
         self.rank_quick_open(selected);
@@ -939,20 +947,27 @@ fn entry_list(
     ink: Hsla,
     colors: RowColors,
 ) -> impl IntoElement {
-    let rows: Rc<[(RowKey, QuickOpenRow)]> = session
+    // Only the rows on screen are built, so a query that finds the whole
+    // library costs no more to draw than one that finds a screenful.
+    let rows: Vec<(RowKey, Hit, Option<Unreachable>)> = session
         .hits
         .iter()
-        .map(|hit| (session.targets[hit.index].key(), session.row(hit)))
+        .map(|&hit| {
+            let target = &session.targets[hit.index];
+            (target.key(), hit, target.unreachable())
+        })
         .collect();
+    let corpus = Rc::clone(&session.corpus);
+    let query = Query::parse(&session.query);
     let count = rows.len();
     let cursor = session.cursor;
     let shown = VISIBLE_ROWS.min(count.max(1));
     let list = uniform_list("quick-open-rows", count, move |range, _, _| {
         range
             .map(|index| {
-                let (key, row) = &rows[index];
-                let key = *key;
-                let row = entry_row(row, key, index, count, index == cursor, ink, colors);
+                let (key, hit, unreachable) = rows[index];
+                let row = QuickOpenRow::new(&corpus, &query, hit, unreachable);
+                let row = entry_row(&row, key, index, count, index == cursor, ink, colors);
                 let reader = reader.clone();
                 let run = move |window: &mut Window, cx: &mut App| {
                     // A reader that has closed has nothing to open.

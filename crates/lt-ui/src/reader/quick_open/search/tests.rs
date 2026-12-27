@@ -132,18 +132,46 @@ fn highlights_are_the_label_characters_that_matched() {
         entry(Category::Bookmark, "İstanbul", ""),
         entry(Category::Page, "img_00042.jpg", "Page 42"),
     ]);
-    let hit = |query: &str| corpus.search(&Query::parse(query))[0].clone();
+    let lit = |query: &str| {
+        let query = Query::parse(query);
+        let best = corpus.search(&query)[0];
+        (best.index, corpus.highlights(&query, best.index))
+    };
     // A prefix lights up its run, scattered letters each letter.
-    assert_eq!(hit("dun").highlights, [0, 1, 2]);
-    assert_eq!(hit("meshi").highlights, [8, 9, 10, 11, 12]);
-    assert_eq!(hit("dms").highlights, [0, 8, 10]);
-    assert_eq!(hit("dungeon meshi").highlights.len(), 12);
+    assert_eq!(lit("dun").1, [0, 1, 2]);
+    assert_eq!(lit("meshi").1, [8, 9, 10, 11, 12]);
+    assert_eq!(lit("dms").1, [0, 8, 10]);
+    assert_eq!(lit("dungeon meshi").1.len(), 12);
     // A capital that lower-cases to two letters lights up once.
-    assert_eq!(hit("istan").highlights, [0, 1, 2, 3, 4]);
+    assert_eq!(lit("istan").1, [0, 1, 2, 3, 4]);
     // A match in the detail line lights up nothing in the label.
-    let detail = hit("page");
-    assert_eq!(corpus.entries()[detail.index].label, "img_00042.jpg");
-    assert!(detail.highlights.is_empty());
+    let (detail, letters) = lit("page");
+    assert_eq!(corpus.entries()[detail].label, "img_00042.jpg");
+    assert!(letters.is_empty());
+    // Not even when the label matches too, but worse.
+    let spread = Corpus::new(vec![entry(Category::History, "a x b", "ab")]);
+    assert!(spread.highlights(&Query::parse("ab"), 0).is_empty());
+    // Nor does an entry the query does not find.
+    assert!(corpus.highlights(&Query::parse("page"), 0).is_empty());
+}
+
+#[test]
+fn a_run_that_starts_a_word_beats_an_earlier_one_inside_a_word() {
+    for (name, query, letters) in [
+        ("Cab ab", "ab", [4, 5]),
+        // The runs overlap.
+        ("Ba aa", "aa", [3, 4]),
+        ("Éé éa", "éa", [3, 4]),
+        // No run starts a word, so the first one counts.
+        ("Cabab", "ab", [1, 2]),
+    ] {
+        let corpus = Corpus::new(vec![entry(Category::History, name, "")]);
+        assert_eq!(
+            corpus.highlights(&Query::parse(query), 0),
+            letters,
+            "{name}"
+        );
+    }
 }
 
 #[test]
