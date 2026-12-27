@@ -48,6 +48,7 @@ pub(super) fn page(index: usize) -> LoadedPage {
 pub(crate) fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
     LoadedPage {
         animation: None,
+        video: None,
         vector: None,
         pixel_aspect: 1.0,
         name: format!("page {index}"),
@@ -106,6 +107,169 @@ pub(super) fn listed(count: u32) -> impl PageLoader {
 fn without_slider(mut view: ReaderView) -> ReaderView {
     view.page_slider.visible = false;
     view
+}
+
+#[test]
+fn save_as_shortcut_captures_the_reader_and_can_be_cancelled() {
+    let mut app = TestApp::new();
+    app.update(|cx| cx.set_reduce_motion(true));
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || {
+                Ok((2.try_into().unwrap(), |index| {
+                    Ok(picture(index, if index == 0 { 400 } else { 240 }, 560))
+                }))
+            },
+            window,
+            cx,
+        )
+    });
+    window.draw();
+    let save_key = if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    };
+    let directory = tempfile::tempdir().unwrap();
+    window.simulate_keystroke(save_key);
+    assert!(app.did_prompt_for_new_path());
+    app.simulate_new_path_selection(|_| None);
+    app.run_until_parked();
+    assert!(!app.did_prompt_for_new_path());
+    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+
+    window.simulate_keystroke(save_key);
+    assert!(app.did_prompt_for_new_path());
+    window.simulate_keystroke("pagedown");
+    window.read(|view, _| assert_eq!(indices(view), [1]));
+    let destination = directory.path().join("chosen..page.png");
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
+    // The page is taken once the path is picked, and the one the dialog
+    // suggested a name for is no longer shown.
+    assert!(!destination.exists());
+    window.draw();
+    window.simulate_keystroke(save_key);
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
+    let output = image::open(&destination).unwrap();
+    assert_eq!((output.width(), output.height()), (240, 560));
+    let original = fs::read(&destination).unwrap();
+    window.draw();
+    window.simulate_keystroke(save_key);
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
+    assert_eq!(fs::read(destination).unwrap(), original);
+
+    window.draw();
+    window.simulate_keystroke("ctrl-shift-p");
+    window.draw();
+    window.simulate_input("save view as");
+    window.simulate_keystroke("enter");
+    assert!(app.did_prompt_for_new_path());
+    let destination = directory.path().join("chosen-view.webp");
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
+    let output = image::open(destination).unwrap();
+    assert!(output.width() > 0 && output.height() > 0);
+
+    window.simulate_keystroke(save_key);
+    let destination = directory.path().join("page.JPEG");
+    app.simulate_new_path_selection(|_| Some(destination.clone()));
+    app.run_until_parked();
+    let saved = fs::read(destination).unwrap();
+    assert_eq!(
+        image::guess_format(&saved).unwrap(),
+        image::ImageFormat::Jpeg
+    );
+    let output = image::load_from_memory(&saved).unwrap();
+    assert_eq!((output.width(), output.height()), (240, 560));
+
+    window.simulate_keystroke(save_key);
+    let unsupported = directory.path().join("page.gif");
+    app.simulate_new_path_selection(|_| Some(unsupported.clone()));
+    app.run_until_parked();
+    assert!(!unsupported.exists());
+    assert_eq!(directory.path().read_dir().unwrap().count(), 3);
+}
+
+#[test]
+fn save_page_declines_previews_but_does_not_require_an_on_screen_view() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Preview".into(),
+            ReaderOptions {
+                transforms: TransformPreferences {
+                    movement: lt_core::pan_zoom::MovementConstraint::None,
+                    ..TransformPreferences::default()
+                },
+                ..ReaderOptions::default()
+            },
+            || Ok((NonZeroUsize::MIN, |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    struct Vector;
+    impl crate::reader::vector::PageVector for Vector {
+        fn intrinsic_size(&self) -> (u32, u32) {
+            (800, 1120)
+        }
+        fn job(
+            &self,
+            _: u32,
+            _: Option<crate::reader::DecodeCredit>,
+            _: lt_sched::still::Limits,
+        ) -> Result<crate::reader::decode::DecodeJob, String> {
+            Err("the preview stays".into())
+        }
+    }
+    window.update(|view, _, _| {
+        let page = view.visible[0].as_mut().unwrap();
+        // An SVG preview: its sprites are smaller than its intrinsic size.
+        page.detail_size = Some((800, 1120));
+        page.vector_source = Some(Arc::new(Vector));
+    });
+    window.draw();
+    let page = CommandId::ExportImageAs;
+    let view = CommandId::ExportViewAs;
+    window.read(|reader, _| {
+        assert!(!reader.can_save_image(page));
+        assert!(reader.can_save_image(view));
+    });
+    window.update(|reader, window, cx| {
+        let invocation = page.spec().invocation(None).unwrap();
+        assert!(!reader.dispatch_registered(invocation, window, cx));
+        // A vector raster re-rendered above its intrinsic size.
+        reader.visible[0].as_mut().unwrap().detail_size = Some((200, 280));
+    });
+    window.draw();
+    window.update(|reader, _, _| {
+        assert!(reader.can_save_image(page));
+        reader.visible[0].as_mut().unwrap().detail_size = None;
+        reader.transforms.pan_zoom.detach();
+        reader.transforms.manual = reader
+            .transforms
+            .manual
+            .with_offset(Point::new(10_000.0, 0.0));
+    });
+    assert!(!app.did_prompt_for_new_path());
+    window.draw();
+    window.read(|reader, _| {
+        assert!(reader.can_save_image(page));
+        assert!(!reader.can_save_image(view));
+    });
+
+    // A command waits for the next paint before a save captures its result.
+    window.update(|reader, window, cx| {
+        let rotate = CommandId::RotateRight.spec().invocation(None).unwrap();
+        assert!(reader.dispatch_registered(rotate, window, cx));
+        assert!(!reader.can_save_image(page));
+    });
+    window.draw();
+    window.read(|reader, _| assert!(reader.can_save_image(page)));
 }
 
 #[test]
@@ -253,6 +417,35 @@ fn a_rejected_theme_exposes_its_diagnostic_to_assistive_technology() {
         node.label(),
         Some("Theme reader.json5: unexpected end of input · Kept the last valid theme")
     );
+}
+
+#[test]
+fn the_plugin_banner_stays_until_cleared_and_is_announced_as_status() {
+    use gpui_kit::Element as _;
+
+    let text = "Unsigned plugins are running: Netpbm (org.example.netpbm, Unsigned Wasm)";
+    let strip =
+        plugin_banner(text.into(), gpui_kit::white(), gpui_kit::black(), 40.0).into_element();
+    assert_eq!(strip.a11y_role(), Some(Role::Status));
+    let mut node = Default::default();
+    strip.write_a11y_info(&mut node);
+    assert_eq!(node.label(), Some(text));
+
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Missing".into(),
+            || Err::<(NonZeroUsize, fn(usize) -> PageResult), _>("could not open".into()),
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| assert_eq!(view.plugin_banner(), None));
+    window.update(|view, _, cx| view.set_plugin_banner(Some(text.into()), cx));
+    window.simulate_keystroke("pagedown");
+    window.read(|view, _| assert_eq!(view.plugin_banner(), Some(text)));
+    window.update(|view, _, cx| view.set_plugin_banner(None, cx));
+    window.read(|view, _| assert_eq!(view.plugin_banner(), None));
 }
 
 fn activate_focused(window: &mut TestAppWindow<ReaderView>) {
@@ -861,7 +1054,7 @@ fn queued_turns_use_the_latest_frame_and_the_configured_step() {
             ("pagedown", false),
             ("pagedown", true),
             ("pageup", false),
-            ("ctrl-s", false),
+            ("ctrl-j", false),
             ("s", true),
             ("shift-s", false),
         ] {
@@ -2148,28 +2341,28 @@ fn stretch_frame_work_on_a_32k_tiled_page() {
         gpui_kit::init(cx);
         assert!(set_trace_enabled(true));
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(2560.0), px(1440.0)));
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Fullscreen(bounds)),
-                    ..WindowOptions::default()
-                },
-                |window, cx| {
-                    cx.new(|cx| {
-                        ReaderView::new(
-                            "Stretch timing".into(),
-                            || {
-                                Ok((NonZeroUsize::MIN, |index| {
-                                    Ok(picture(index, 32_768, 32_768))
-                                }))
-                            },
-                            window,
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("headless Wayland reader opens");
+        let window = crate::window::open(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                ..WindowOptions::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    ReaderView::new(
+                        "Stretch timing".into(),
+                        || {
+                            Ok((NonZeroUsize::MIN, |index| {
+                                Ok(picture(index, 32_768, 32_768))
+                            }))
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            },
+        )
+        .expect("headless Wayland reader opens");
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let mut collector = FrameTimingCollector::new();
@@ -2250,6 +2443,7 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
                         Ok((NonZeroUsize::MIN, move |_| {
                             Ok(LoadedPage {
                                 animation: None,
+                                video: None,
                                 vector: None,
                                 pixel_aspect: 1.3,
                                 name: "Grid".into(),
@@ -2355,6 +2549,19 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
     }
 }
 
+/// A mount that always answers. Work behind its guard runs on a thread of
+/// its own, so it can wait for a test without holding up the executor.
+#[derive(Debug)]
+pub(super) struct AnsweringMount;
+
+impl lt_core::read_guard::ReadGuard for AnsweringMount {
+    fn stalled_for(&self, _: std::time::Instant) -> Option<Duration> {
+        None
+    }
+
+    fn abandon(&self) {}
+}
+
 type PreviewAttempts = Arc<Mutex<Vec<(usize, DecodeUrgency, u64)>>>;
 
 #[derive(Default)]
@@ -2372,6 +2579,12 @@ pub(super) struct ScheduledTestBook {
     listing_update: Option<(NonZeroUsize, usize)>,
     preview_credit: Option<(u64, PreviewAttempts)>,
     missing_page: Option<usize>,
+    /// Page 1's preview seeks a solid archive: it reports each sample, then
+    /// the seek's end, and then decodes, each after the test sends a step.
+    solid_seek: Option<(
+        Vec<lt_format_api::MemberProgress>,
+        async_channel::Receiver<()>,
+    )>,
 }
 
 impl ScheduledTestBook {
@@ -2407,6 +2620,10 @@ impl ScheduledBook for ScheduledTestBook {
         }
         let requests = Arc::clone(&self.requests);
         let bad_page = self.bad_page;
+        let solid_seek = self
+            .solid_seek
+            .clone()
+            .filter(|_| index == 1 && quality == Quality::Preview);
         let preview_credit = self
             .preview_credit
             .clone()
@@ -2431,8 +2648,12 @@ impl ScheduledBook for ScheduledTestBook {
         };
         let detail =
             (index > 0 || self.listing_error || self.refuse_detail) && quality == Quality::Preview;
+        // A seek waits for the test on a thread of its own, as a guarded read
+        // does, and not on the executor the test runs.
+        let seeks = solid_seek.is_some();
         Ok(DecodeJob {
-            guard: None,
+            guard: seeks
+                .then(|| Arc::new(AnsweringMount) as Arc<dyn lt_core::read_guard::ReadGuard>),
             key: DecodeKey {
                 source: lt_core::locator::RootLocator {
                     path: "virtual book".into(),
@@ -2450,8 +2671,20 @@ impl ScheduledBook for ScheduledTestBook {
                 quality,
             },
             work: Work {
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, progress: decode::ArchiveProgress| {
                     requests.lock().unwrap().push((index, quality));
+                    if let Some((samples, steps)) = &solid_seek {
+                        let samples = samples.iter().copied().map(Some);
+                        for sample in samples.chain([None]) {
+                            if steps.recv_blocking().is_err() {
+                                return Err(DecodeFailure::Page("seek abandoned".into()));
+                            }
+                            progress.report(sample);
+                        }
+                        if steps.recv_blocking().is_err() {
+                            return Err(DecodeFailure::Page("decode abandoned".into()));
+                        }
+                    }
                     if let Some((required, attempts)) = &preview_credit {
                         attempts.lock().unwrap().push((index, urgency, input));
                         if *required > input {
@@ -2475,12 +2708,18 @@ impl ScheduledBook for ScheduledTestBook {
                             input: 1,
                             oriented_size: (48, 64),
                             frame_bytes: 4,
+                            frame_limit: u64::MAX,
                             peak_output: 4,
                             scratch: 0,
+                            narrowed: None,
                         }),
                     })
                 }),
-                device: Device::Local(0),
+                device: if seeks {
+                    Device::Serial(9)
+                } else {
+                    Device::Local(0)
+                },
                 service: 0,
                 cpu: 1,
                 bytes: Bytes {
@@ -3179,6 +3418,7 @@ fn reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi() {
                                 .collect();
                             Ok(LoadedPage {
                                 animation: None,
+                                video: None,
                                 vector: None,
                                 pixel_aspect: 1.0,
                                 name: "Orientation chart".into(),
@@ -4491,10 +4731,11 @@ impl ScheduledBook for TiledBook {
                 quality,
             },
             work: Work {
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, _| {
                     Ok(DecodeOutput {
                         page: LoadedPage {
                             animation: None,
+                            video: None,
                             vector: None,
                             pixel_aspect: 1.0,
                             name: format!("tiled {index}"),
@@ -5459,6 +5700,143 @@ mod loading_placeholder {
         assert!(!timer(&held.window), "a retained page started a timer");
         app.advance_clock(GRACE * 4);
         assert_eq!(appearances(&held.window), 0);
+        assert!(!shown(&held.window));
+    }
+
+    #[test]
+    fn only_current_solid_seek_progress_uses_the_short_delay_over_retained_pixels() {
+        let mut app = TestApp::new();
+        let mut held = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook::default(),
+            false,
+        );
+        let sample = lt_format_api::MemberProgress {
+            packed: 3,
+            total: 4,
+        };
+        held.window.update(|view, _, cx| {
+            view.loading = true;
+            view.intent = 2;
+            view.report_archive_progress(1, sample, cx);
+        });
+        assert!(!timer(&held.window));
+        held.window.update(|view, _, cx| {
+            view.report_archive_progress(2, sample, cx);
+            view.finish_archive_progress(2, cx);
+        });
+        app.advance_clock(Duration::from_millis(100));
+        assert!(!shown(&held.window) && !timer(&held.window));
+
+        held.window
+            .update(|view, _, cx| view.report_archive_progress(2, sample, cx));
+        app.advance_clock(Duration::from_millis(50));
+        // The same share again keeps the delay already running.
+        held.window
+            .update(|view, _, cx| view.report_archive_progress(2, sample, cx));
+        app.advance_clock(Duration::from_millis(49));
+        assert!(!shown(&held.window));
+        app.advance_clock(Duration::from_millis(1));
+        held.window.read(|view, _| {
+            assert_eq!(indices(view), [0]);
+            assert_eq!(view.placeholder_text(), Some("Loading archive page…"));
+            assert_eq!(view.archive_progress, Some(75));
+        });
+
+        held.window.update(|view, _, cx| {
+            view.finish_archive_progress(1, cx);
+            assert_eq!(view.archive_progress, Some(75));
+            view.finish_archive_progress(2, cx);
+            view.loading = false;
+            view.sync_placeholder(cx);
+            view.report_archive_progress(2, sample, cx);
+        });
+        assert!(!shown(&held.window) && !timer(&held.window));
+
+        held.window.update(|view, _, cx| {
+            view.strip.enabled = true;
+            view.report_archive_progress(2, sample, cx);
+            assert_eq!(view.archive_progress, Some(75));
+            view.finish_archive_progress(2, cx);
+            view.strip.enabled = false;
+            view.show_loading = false;
+            view.loading = true;
+            view.intent = 3;
+            view.report_archive_progress(3, sample, cx);
+        });
+        app.advance_clock(Duration::from_millis(250));
+        assert!(!shown(&held.window) && !timer(&held.window));
+    }
+
+    /// Runs the reader until `done`, while decode workers run on their own
+    /// threads, without moving the test clock.
+    fn until(
+        app: &mut TestApp,
+        window: &TestAppWindow<ReaderView>,
+        done: impl Fn(&ReaderView) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !window.read(|view, _| done(view)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader did not settle"
+            );
+            app.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_solid_seek_reports_progress_over_the_retained_page_until_it_ends() {
+        let mut app = TestApp::new();
+        let (step, steps) = async_channel::unbounded();
+        let sample = |packed| lt_format_api::MemberProgress { packed, total: 8 };
+        let book = ScheduledTestBook {
+            solid_seek: Some((vec![sample(2), sample(6)], steps)),
+            ..ScheduledTestBook::default()
+        };
+        let mut held = open(&mut app, ReaderOptions::default(), book, false);
+        assert_eq!(held.window.read(|view, _| indices(view)), [0]);
+
+        held.window.simulate_keystroke("pagedown");
+        step.try_send(()).unwrap();
+        until(&mut app, &held.window, |view| {
+            view.archive_progress == Some(25)
+        });
+        assert_eq!(held.window.read(|view, _| indices(view)), [0], "page kept");
+        assert!(!shown(&held.window));
+        app.advance_clock(Duration::from_millis(100));
+        assert!(
+            shown(&held.window),
+            "seek progress shows after its short delay"
+        );
+        assert_eq!(
+            held.window.read(|view, _| view.placeholder_text()),
+            Some("Loading archive page…")
+        );
+        let serial = appearances(&held.window);
+
+        step.try_send(()).unwrap();
+        until(&mut app, &held.window, |view| {
+            view.archive_progress == Some(75)
+        });
+        assert!(shown(&held.window));
+        assert_eq!(appearances(&held.window), serial, "progress kept its place");
+
+        // The seek's end takes the notice down while the page still decodes,
+        // and the retained page stays without a placeholder over it.
+        step.try_send(()).unwrap();
+        until(&mut app, &held.window, |view| {
+            view.archive_progress.is_none()
+        });
+        assert_eq!(held.window.read(|view, _| indices(view)), [0]);
+        assert!(!shown(&held.window), "the ended seek left its notice up");
+        app.advance_clock(GRACE * 2);
+        assert!(!shown(&held.window));
+
+        step.try_send(()).unwrap();
+        until(&mut app, &held.window, |view| indices(view) == [1]);
         assert!(!shown(&held.window));
     }
 
@@ -6485,6 +6863,7 @@ mod auto_canvas {
     fn bordered_page(index: usize, margin: [u8; 4]) -> LoadedPage {
         LoadedPage {
             animation: None,
+            video: None,
             vector: None,
             pixel_aspect: 1.0,
             name: format!("page {index}"),
@@ -6723,11 +7102,12 @@ mod auto_canvas {
                     quality,
                 },
                 work: Work {
-                    data: Arc::new(move |_| {
+                    data: Arc::new(move |_, _| {
                         requests.lock().unwrap().push((index, quality));
                         Ok(DecodeOutput {
                             page: LoadedPage {
                                 animation: None,
+                                video: None,
                                 vector: None,
                                 pixel_aspect: 1.0,
                                 name: format!("page {index}"),
@@ -6739,8 +7119,10 @@ mod auto_canvas {
                                 input: 1,
                                 oriented_size: (48, 64),
                                 frame_bytes: 4,
+                                frame_limit: u64::MAX,
                                 peak_output: 4,
                                 scratch: 0,
+                                narrowed: None,
                             }),
                         })
                     }),
@@ -6862,6 +7244,7 @@ mod auto_canvas {
                     Ok((pages.len().try_into().unwrap(), move |index: usize| {
                         Ok(LoadedPage {
                             animation: None,
+                            video: None,
                             vector: None,
                             pixel_aspect: 1.0,
                             name: format!("page {index}"),

@@ -23,7 +23,7 @@ mod pre_exec;
 mod serve;
 
 #[cfg(target_os = "linux")]
-pub use confine::{Allowances, confine, confine_with};
+pub use confine::{Allowances, Confined, confine, confine_with};
 #[cfg(target_os = "linux")]
 pub use coverage::keep_profile;
 #[cfg(all(target_os = "linux", coverage))]
@@ -37,7 +37,7 @@ pub use coverage::profile_dir_fd;
 pub use pre_exec::{ExecConfinement, SEALED_EXEC_FLAGS};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use serve::run;
-#[cfg(target_os = "linux")]
-pub use serve::single_threaded;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use serve::{handshake, serve};
+#[cfg(target_os = "linux")]
+pub use serve::{run_confined_payload, single_threaded};

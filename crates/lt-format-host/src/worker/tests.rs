@@ -224,3 +224,207 @@ fn workers_that_never_say_hello_fail_to_start_with_their_stderr() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A worker that hangs up before its hello and then says why on stderr, as
+/// a helper whose payload fails to load does, is given the time to say it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worker_that_hangs_up_before_its_hello_has_its_reason_kept() {
+    let mut spec = WorkerSpec::new("/bin/sh".into());
+    spec.memory_bytes = None;
+    spec.args = vec![
+        "-c".into(),
+        format!("exec {WORKER_FD}>&-; sleep 0.1; echo 'compile failed' >&2").into(),
+    ];
+    match WorkerProvider::start(spec) {
+        Err(StartError::Hello(WireError::Closed, stderr)) => assert_eq!(stderr, "compile failed\n"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A supervisor with no worker, as it is while a replacement starts.
+fn idle_supervisor() -> Arc<Mutex<Supervisor>> {
+    Arc::new_cyclic(|owner| {
+        Mutex::new(Supervisor {
+            owner: owner.clone(),
+            cancel_recovery: None,
+            spec: WorkerSpec::new("worker".into()),
+            #[cfg(target_os = "linux")]
+            launch: WorkerLaunch::Bundled,
+            process: None,
+            id: "worker".into(),
+            expected_info: None,
+            generation: 0,
+            next_session: 0,
+            stats: WorkerStats::default(),
+        })
+    })
+}
+
+/// Polls `restart_pending` the way callers do, failing the test if it never settles.
+fn settled_restart(shared: &Mutex<Supervisor>) -> Result<bool, ProviderError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match lock(shared).restart_pending() {
+            Ok(true) => {}
+            settled => return settled,
+        }
+        assert!(Instant::now() < deadline, "restart_pending never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits for the recovery thread to finish, which drops its handle on the supervisor.
+fn join_recovery(shared: &Arc<Mutex<Supervisor>>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Arc::weak_count(shared) > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the recovery thread never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_panicking_recovery_disables_the_worker() {
+    let shared = idle_supervisor();
+    lock(&shared).spawn_recovery(|_| panic!("injected recovery panic {}", 339));
+    assert_eq!(settled_restart(&shared), Err(ProviderError::WorkerGone));
+    let supervisor = lock(&shared);
+    assert!(supervisor.stats.disabled);
+    assert!(supervisor.cancel_recovery.is_none());
+    assert_eq!(
+        supervisor.stats.stderr_tail,
+        "worker recovery panicked: injected recovery panic 339"
+    );
+}
+
+#[test]
+fn a_recovery_that_panics_holding_the_lock_disables_the_worker() {
+    let shared = idle_supervisor();
+    let owner = Arc::downgrade(&shared);
+    lock(&shared).spawn_recovery(move |_| {
+        let shared = owner.upgrade().expect("the test holds the supervisor");
+        let _held = lock(&shared);
+        panic!("injected while locked");
+    });
+    assert_eq!(settled_restart(&shared), Err(ProviderError::WorkerGone));
+    assert_eq!(
+        lock(&shared).stats.stderr_tail,
+        "worker recovery panicked: injected while locked"
+    );
+}
+
+#[test]
+fn a_recovery_that_returns_leaves_the_worker_enabled() {
+    let shared = idle_supervisor();
+    lock(&shared).spawn_recovery(|_| {});
+    join_recovery(&shared);
+    assert_eq!(lock(&shared).restart_pending(), Ok(true));
+    assert!(!lock(&shared).stats.disabled);
+}
+
+#[test]
+fn a_panic_after_a_worker_was_installed_leaves_it_enabled() {
+    let shared = idle_supervisor();
+    let owner = Arc::downgrade(&shared);
+    lock(&shared).spawn_recovery(move |_| {
+        let shared = owner.upgrade().expect("the test holds the supervisor");
+        // What `replace_worker` does when it installs a worker.
+        lock(&shared).generation += 1;
+        panic!("injected after the install");
+    });
+    join_recovery(&shared);
+    let supervisor = lock(&shared);
+    assert!(!supervisor.stats.disabled);
+    assert!(supervisor.cancel_recovery.is_some());
+}
+
+#[test]
+fn panic_messages_read_text_payloads() {
+    assert_eq!(panic_message(&"static"), "static");
+    assert_eq!(panic_message(&String::from("formatted")), "formatted");
+    assert_eq!(panic_message(&339_u32), "non-text panic payload");
+}
+
+/// Every Linux worker launch, the confined Wasm worker's included (#383),
+/// starts with stdio and its channel and none of the descriptors the host
+/// left open without close-on-exec.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worker_inherits_only_stdio_and_its_channel() {
+    use std::io::Write as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
+
+    const NAME: &str = "worker::tests::a_worker_inherits_only_stdio_and_its_channel";
+    const CHILD: &str = "LEAFTURN_TEST_INHERITED_DESCRIPTORS";
+    if std::env::var_os(CHILD).is_some() {
+        // The worker side: say it is ready, then hold still until the host
+        // closes the channel, so the host lists a settled descriptor table.
+        // SAFETY: the host placed the channel on WORKER_FD; this adopts it once.
+        let mut channel = UnixStream::from(unsafe { OwnedFd::from_raw_fd(WORKER_FD) });
+        channel.write_all(b"r").unwrap();
+        let _ = channel.read(&mut [0]);
+        return;
+    }
+
+    // As a C library linked into the reader would leave it.
+    let leaked = fcntl_dupfd_cloexec(File::open("/dev/null").unwrap(), 100).unwrap();
+    fcntl_setfd(&leaked, FdFlags::empty()).unwrap();
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    let child = ChildProcess::spawn_with(
+        &std::env::current_exe().unwrap(),
+        &["--exact".into(), NAME.into()],
+        &theirs,
+        None,
+        &[],
+        &[(CHILD.into(), "1".into())],
+    )
+    .unwrap();
+    drop(theirs);
+    ours.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut ready = [0];
+    if let Err(error) = ours.read_exact(&mut ready) {
+        panic!(
+            "the worker never said it was ready: {error}\n{}",
+            child.stop()
+        );
+    }
+
+    let mut held: Vec<i32> = std::fs::read_dir(format!("/proc/{}/fd", child.child.id()))
+        .unwrap()
+        .map(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    held.sort_unstable();
+    drop(ours);
+    let stderr = child.retire();
+    assert_eq!(held, [0, 1, 2, WORKER_FD], "{stderr}");
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn a_spawner_thread_that_fails_to_start_is_an_error_and_the_next_spawn_retries() {
+    let spawner = Spawner::new();
+    // No address space holds a 4 EiB stack, so the thread cannot start.
+    let failed = spawner.spawn(
+        Command::new("true"),
+        std::thread::Builder::new().stack_size(1 << 62),
+    );
+    assert!(failed.is_err());
+    let mut child = spawner
+        .spawn(Command::new("true"), std::thread::Builder::new())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}

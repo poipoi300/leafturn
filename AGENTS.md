@@ -22,6 +22,10 @@ workflow parity. Roadmap, milestones and open work live in GitHub issues and the
   LGPL FFmpeg build recipe and SBOM template, and `docs/media/` the media design.
   `xtask` holds developer tooling. Their executable interfaces arrive with the
   first users.
+- `workers/lt-scene-worker` renders `.glb` and `.gltf` scenes offscreen. Its
+  `lt-scene-worker` executable serves scene pages over `lt:format`, and
+  `lt-scene-stream` serves tick-driven camera views over `lt:stream@1`. See
+  [RFC 0190](docs/rfcs/0190-3d-scene-worker.md).
 - `ledger/` defines the parity row contract. `ledger/neeview-46.3.toml` and
   `crates/lt-settings/data/neeview-46.3-schema.json` are generated from the
   NeeView source; edit `ledger/seed-46.3.toml` or the generator in `xtask`,
@@ -45,7 +49,7 @@ both lockfiles. See the README setup section for dependencies and hook installat
 | --- | --- |
 | Build | `cargo build --locked --workspace` |
 | Format | `cargo fmt --all` |
-| Lint | `cargo clippy --locked --workspace --all-targets -- -D warnings` |
+| Lint | `cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings` |
 | Check crate boundaries | `uv run --locked pytest -q tests/test_dependencies.py` |
 | Run Rust tests | `cargo nextest run --locked --workspace` |
 | Audit dependencies | `uv run --locked python tools/cargo_deny_gate.py` |
@@ -67,7 +71,7 @@ both lockfiles. See the README setup section for dependencies and hook installat
 
 The dashboard's `forge.project.toml` checks are the gate registry. Each entry
 invokes a named hook at its declared stage. The hook owns the command. The
-generic gates (repo hygiene, the TODO gate, tests under coverage) are forge's,
+generic gates (repo hygiene, the TODO gate, Gitleaks, Semgrep, tests under coverage) are forge's,
 referenced at the forge commit `.pre-commit-config.yaml` pins; the Rust lint,
 crate boundaries, dependency audit and ledger checks are Leafturn's own hooks.
 CI calls forge's reusable workflow at the same commit: every lane (Linux, macOS,
@@ -96,7 +100,7 @@ the script API requires a lightweight RFC under `docs/rfcs/`.
 
 Leafturn follows forge's working rules, at the forge commit the gates pin:
 
-- [A note from the maintainer](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#a-note-from-the-maintainer)
-- [Verifying](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#verifying)
-- [Commits](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#commits)
-- [Taste](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#taste)
+- [A note from the maintainer](https://github.com/poipoi300/forge/blob/86ab166cd359485d1e31c41ec09e243cd0685ffe/AGENTS.md#a-note-from-the-maintainer)
+- [Verifying](https://github.com/poipoi300/forge/blob/86ab166cd359485d1e31c41ec09e243cd0685ffe/AGENTS.md#verifying)
+- [Commits](https://github.com/poipoi300/forge/blob/86ab166cd359485d1e31c41ec09e243cd0685ffe/AGENTS.md#commits)
+- [Taste](https://github.com/poipoi300/forge/blob/86ab166cd359485d1e31c41ec09e243cd0685ffe/AGENTS.md#taste)

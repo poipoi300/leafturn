@@ -11,12 +11,19 @@
 //! written in order on GPUI's background executor a moment after the last
 //! change, and before the workspace or the window state changes.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::BTreeMap,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use gpui_kit::{
-    AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
+    AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, EntityId, FocusHandle,
     Focusable as _, PlatformDisplay, SharedString, Subscription, Task, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    WindowBounds, WindowKind, WindowOptions,
     component::dock::{DockArea, DockEvent, DockLayout, DockSkin, PanelId as KitPanelId},
     point, px, size,
 };
@@ -35,9 +42,6 @@ use super::{
     panels::DockPanel,
     windows::{DockWindow, FloatWindow, SAVE_DELAY, Snapshot, window_state},
 };
-
-/// The application id the host's windows carry.
-pub const APP_ID: &str = "leafturn";
 
 /// Told whether the window is in auto-hide mode (`Window.IsAutoHideIn*`),
 /// whenever the layout changes; a host hands it to the page view.
@@ -58,6 +62,11 @@ struct OpenWindow {
     area: Entity<DockArea>,
     root: Root,
     _changes: Subscription,
+}
+
+struct EditedLayout {
+    layout: StateLayout,
+    write_failed: Arc<AtomicBool>,
 }
 
 /// What a window's dock area is built from.
@@ -228,14 +237,18 @@ pub struct DockHost {
     /// The layout as the store last had it, so an unchanged layout is not
     /// written again.
     saved: Option<StateLayout>,
+    /// Layouts changed during this session, including writes still queued.
+    edited: BTreeMap<(Preset, WindowState), Option<EditedLayout>>,
     main_focus: FocusHandle,
     pool: BTreeMap<PanelId, Entity<DockPanel>>,
     windows: BTreeMap<WindowId, OpenWindow>,
+    primary: Option<WindowId>,
+    viewer_can_float: bool,
     floats: u32,
     /// Saves a moment after the last change.
     debounce: Option<Task<()>>,
-    /// The store's writes, one after the other.
-    writes: Option<Task<()>>,
+    /// Closed when the tail of the serialized write queue finishes.
+    writes: Option<async_channel::Receiver<()>>,
     auto_hide_hook: Option<AutoHideHook>,
     enter_hook: Option<EnterHook>,
     notice: Option<String>,
@@ -252,15 +265,41 @@ impl DockHost {
         main_focus: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_view(store, monitor, Some((main, main_focus)), cx)
+    }
+
+    /// Opens the profile's workspace before the application creates its
+    /// window-bound reader. The caller installs it with `set_main_view`.
+    pub fn for_reader(store: LayoutStore, cx: &mut Context<Self>) -> Self {
+        let monitor = cx
+            .primary_display()
+            .and_then(|display| monitor_id(display.as_ref()))
+            .unwrap_or_else(|| MonitorId::new("primary").expect("valid monitor id"));
+        Self::with_view(store, monitor, None, cx)
+    }
+
+    fn with_view(
+        store: LayoutStore,
+        monitor: MonitorId,
+        main: Option<(AnyView, FocusHandle)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let active = store.active();
         let host = cx.weak_entity();
+        let main_focus = main
+            .as_ref()
+            .map_or_else(|| cx.focus_handle(), |(_, focus)| focus.clone());
+        let viewer_can_float = main.is_some();
         let pool = PanelKind::ALL
             .into_iter()
             .map(|kind| {
-                let main = (kind == PanelKind::Viewer).then(|| (main.clone(), main_focus.clone()));
+                let is_viewer = kind == PanelKind::Viewer;
+                let view = main.clone().filter(|_| is_viewer);
                 (
                     kind.id(),
-                    cx.new(|cx| DockPanel::new(kind, host.clone(), main, cx)),
+                    cx.new(|cx| {
+                        DockPanel::new(kind, host.clone(), view, !is_viewer || viewer_can_float, cx)
+                    }),
                 )
             })
             .collect();
@@ -277,9 +316,12 @@ impl DockHost {
             },
             origin: Origin::Preset,
             saved: None,
+            edited: BTreeMap::new(),
             main_focus,
             pool,
             windows: BTreeMap::new(),
+            primary: None,
+            viewer_can_float,
             floats: 0,
             debounce: None,
             writes: None,
@@ -334,6 +376,12 @@ impl DockHost {
 
     /// The reader window whose state chooses the layout.
     pub fn main_window(&self) -> Option<&WindowId> {
+        if !self.viewer_can_float
+            && let Some((window, Place::Region(_))) =
+                self.current.layout.locate(&PanelKind::Viewer.id())
+        {
+            return Some(window);
+        }
         self.current.layout.first_reader()
     }
 
@@ -353,6 +401,17 @@ impl DockHost {
     /// An open window's handle.
     pub fn window_handle(&self, id: &WindowId) -> Option<AnyWindowHandle> {
         self.windows.get(id).map(|open| open.handle)
+    }
+
+    /// Whether a native window belongs to this workspace.
+    pub fn owns_window(&self, handle: AnyWindowHandle) -> bool {
+        self.native_id(handle).is_some()
+    }
+
+    fn native_id(&self, handle: AnyWindowHandle) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .find_map(|(id, open)| (open.handle == handle).then(|| id.clone()))
     }
 
     /// An open window's dock area.
@@ -392,6 +451,13 @@ impl DockHost {
         cx.notify();
     }
 
+    /// Whether `view` is the page view the workspace shows now.
+    pub fn shows_main(&self, view: EntityId, cx: &App) -> bool {
+        self.pool
+            .get(&PanelKind::Viewer.id())
+            .is_some_and(|viewer| viewer.read(cx).shows_main(view))
+    }
+
     /// Lets `hook` give the page view the keyboard when `F6` or `Shift+F6`
     /// enters it, instead of focusing its handle.
     pub fn on_enter_main_view(&mut self, hook: EnterHook) {
@@ -407,9 +473,28 @@ impl DockHost {
     /// or the preset's.
     fn load(&mut self) {
         let (preset, state, monitor) = (self.preset, self.state, self.monitor.clone());
-        let restored = self
-            .store
-            .load(preset, state, || preset.layout(state, monitor));
+        let mut restored = match self.edited.get(&(preset, state)) {
+            Some(Some(edited)) => lt_layout::persist::Restored {
+                value: edited.layout.clone(),
+                origin: Origin::Saved,
+            },
+            Some(None) => lt_layout::persist::Restored {
+                value: preset.layout(state, monitor),
+                origin: Origin::Preset,
+            },
+            None => self
+                .store
+                .load(preset, state, || preset.layout(state, monitor)),
+        };
+        // A window-bound reader cannot move its loader and rendering
+        // resources into another OS window while it is live.
+        if !self.viewer_can_float
+            && let Some((window, Place::Floating)) =
+                restored.value.layout.locate(&PanelKind::Viewer.id())
+        {
+            let window = window.clone();
+            let _ = restored.value.layout.attach_panel(&window);
+        }
         if let Some(notice) = describe(&restored.origin, "the saved layout") {
             self.notice = Some(notice);
         }
@@ -428,6 +513,17 @@ impl DockHost {
         for open in self.windows.values() {
             clear(open, cx);
         }
+        let main = self.main_window().cloned();
+        if let (Some(previous), Some(next)) = (&self.primary, &main)
+            && previous != next
+            && let Some(open) = self.windows.remove(previous)
+            && let Some(replaced) = self.windows.insert(next.clone(), open)
+        {
+            let _ = replaced
+                .handle
+                .update(cx, |_, window, _| window.remove_window());
+        }
+        self.primary = main;
         let wanted: Vec<WindowId> = self
             .current
             .layout
@@ -448,12 +544,19 @@ impl DockHost {
                     .update(cx, |_, window, _| window.remove_window());
             }
         }
-        for window in self.current.layout.windows.clone() {
+        let mut windows = self.current.layout.windows.clone();
+        windows.sort_by_key(|window| Some(&window.id) != self.primary.as_ref());
+        for window in windows {
             if let Err(error) = self.realise(&window, cx) {
                 self.notice = Some(format!(
                     "Could not show the {} window: {error}",
                     window.id.as_str()
                 ));
+            }
+            // A workspace without its primary window has nowhere to dock
+            // its panels and cannot be handed to the application.
+            if Some(&window.id) == self.primary.as_ref() && !self.windows.contains_key(&window.id) {
+                break;
             }
         }
         self.publish(cx);
@@ -488,7 +591,7 @@ impl DockHost {
     fn publish(&self, cx: &mut Context<Self>) {
         for (id, open) in &self.windows {
             if let (Root::Reader(root), Some(snapshot)) = (&open.root, self.snapshot(id)) {
-                root.update(cx, |root, cx| root.show(snapshot, cx));
+                root.update(cx, |root, cx| root.show(id.clone(), snapshot, cx));
             }
         }
         for (id, panel) in &self.pool {
@@ -504,15 +607,36 @@ impl DockHost {
         cx: &mut Context<Self>,
     ) -> Result<(), BridgeError> {
         let built = build(&layout.content, &self.pool, cx)?;
-        if let Some(open) = self.windows.get(&layout.id) {
+        if let Some(open) = self.windows.get(&layout.id)
+            && matches!(
+                (&open.root, &layout.content),
+                (Root::Reader(_), WindowContent::Reader(_))
+                    | (Root::Float, WindowContent::Panel(_))
+            )
+        {
             let area = open.area.clone();
             let _ = open.handle.update(cx, |_, window, cx| {
                 area.update(cx, |area, cx| install(area, built, window, cx));
             });
             return Ok(());
         }
+        if let Some(open) = self.windows.remove(&layout.id) {
+            let _ = open
+                .handle
+                .update(cx, |_, window, _| window.remove_window());
+        }
         let options = WindowOptions {
             window_bounds: Some(window_bounds(&layout.placement, cx)),
+            kind: match layout.content {
+                WindowContent::Reader(_) => WindowKind::Normal,
+                WindowContent::Panel(_) => WindowKind::Floating,
+            },
+            window_min_size: matches!(layout.content, WindowContent::Reader(_))
+                .then(|| size(px(570.0), px(240.0))),
+            inactive_frame_interval: crate::pacing::inactive_frame_interval(match layout.content {
+                WindowContent::Reader(_) => crate::pacing::WindowRole::Reader,
+                WindowContent::Panel(_) => crate::pacing::WindowRole::Companion,
+            }),
             titlebar: Some(TitlebarOptions {
                 title: Some(SharedString::from(match &layout.content {
                     WindowContent::Reader(_) => "Leafturn".to_owned(),
@@ -523,7 +647,6 @@ impl DockHost {
                 })),
                 ..TitlebarOptions::default()
             }),
-            app_id: Some(APP_ID.to_owned()),
             ..WindowOptions::default()
         };
         let (host, id) = (cx.weak_entity(), layout.id.clone());
@@ -532,16 +655,20 @@ impl DockHost {
         let snapshot = self.snapshot(&layout.id);
         let opened = match (&layout.content, snapshot) {
             (WindowContent::Reader(_), Some(snapshot)) => {
-                gpui_kit::open_window(options, cx, |window, cx| {
+                crate::window::open_in_root(options, cx, |window, cx| {
                     let (area, _) = DockSkin::dock_area(label, Some(1), window, cx);
                     area.update(cx, |area, cx| install(area, built, window, cx));
                     // Closing a reader window saves the layout first; the
                     // host closes it.
-                    let (closing, reader_window) = (host.clone(), id.clone());
-                    window.on_window_should_close(cx, move |_, cx| {
-                        let (host, window) = (closing.clone(), reader_window.clone());
+                    let closing = host.clone();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        let (host, handle) = (closing.clone(), window.window_handle());
                         close_later(cx, move |cx| {
-                            let _ = host.update(cx, |host, cx| host.close_reader(&window, cx));
+                            let _ = host.update(cx, |host, cx| {
+                                if let Some(id) = host.native_id(handle) {
+                                    host.close_reader(&id, cx);
+                                }
+                            });
                         });
                         false
                     });
@@ -557,7 +684,7 @@ impl DockHost {
                     (handle, area, Root::Reader(root))
                 })
             }
-            (_, _) => gpui_kit::open_window(options, cx, |window, cx| {
+            (_, _) => crate::window::open_in_root(options, cx, |window, cx| {
                 let (area, _) = DockSkin::dock_area(label, Some(1), window, cx);
                 area.update(cx, |area, cx| install(area, built, window, cx));
                 // Closing a floating window docks its panel back.
@@ -668,14 +795,41 @@ impl DockHost {
     pub fn flush(&mut self, cx: &mut Context<Self>) {
         self.debounce = None;
         self.sync(cx);
-        if self.saved.as_ref() == Some(&self.current) {
+        let (preset, state) = (self.preset, self.state);
+        let write_failed = self
+            .edited
+            .get(&(preset, state))
+            .and_then(Option::as_ref)
+            .is_some_and(|edited| edited.write_failed.load(Ordering::Relaxed));
+        if !write_failed && self.saved.as_ref() == Some(&self.current) {
             return;
         }
         self.saved = Some(self.current.clone());
-        let (preset, state, layout) = (self.preset, self.state, self.current.clone());
+        let layout = self.current.clone();
+        let write_failed = Arc::new(AtomicBool::new(false));
+        self.edited.insert(
+            (preset, state),
+            Some(EditedLayout {
+                layout: layout.clone(),
+                write_failed: write_failed.clone(),
+            }),
+        );
         self.enqueue("save the layout", cx, move |store| {
-            store.save(preset, state, &layout)
+            store.save(preset, state, &layout).inspect_err(|_| {
+                write_failed.store(true, Ordering::Relaxed);
+            })
         });
+    }
+
+    /// Captures the live layout and returns its pending writes for shutdown.
+    pub fn finish_saving(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        self.flush(cx);
+        let writes = self.writes.clone();
+        async move {
+            if let Some(writes) = writes {
+                let _ = writes.recv().await;
+            }
+        }
     }
 
     /// Runs `job` on the store once the writes before it are done, on the
@@ -687,21 +841,26 @@ impl DockHost {
         job: impl FnOnce(LayoutStore) -> Result<(), StoreError> + Send + 'static,
     ) {
         let store = self.store.clone();
-        let previous = self.writes.take();
-        self.writes = Some(cx.spawn(async move |host, cx| {
+        let (done, waiting) = async_channel::bounded(1);
+        let previous = self.writes.replace(waiting);
+        // GPUI waits for shutdown observers on the foreground thread.
+        let write = cx.background_spawn(async move {
             if let Some(previous) = previous {
-                previous.await;
+                let _ = previous.recv().await;
             }
-            let result = cx.background_spawn(async move { job(store) }).await;
-            if let Err(error) = result {
+            let result = job(store);
+            drop(done);
+            result
+        });
+        cx.spawn(async move |host, cx| {
+            if let Err(error) = write.await {
                 let _ = host.update(cx, |host, cx| {
-                    // Whatever the store has now, the next change writes.
-                    host.saved = None;
                     host.notice = Some(format!("Could not {what}: {error}"));
                     cx.notify();
                 });
             }
-        }));
+        })
+        .detach();
     }
 
     /// Switches to the layout of `state`, saving the one in use first. The
@@ -737,6 +896,9 @@ impl DockHost {
         let preset = self.preset;
         self.enqueue("reset the workspace", cx, move |store| store.reset(preset));
         self.current = preset.layout(self.state, self.monitor.clone());
+        for state in WindowState::ALL {
+            self.edited.insert((preset, state), None);
+        }
         self.saved = Some(self.current.clone());
         self.origin = Origin::Preset;
         self.apply(cx);
@@ -756,6 +918,9 @@ impl DockHost {
     /// Moves a docked panel, or the page view, into a floating window at
     /// `bounds`, or beside its window.
     pub fn detach_panel(&mut self, panel: &PanelId, bounds: Option<Rect>, cx: &mut Context<Self>) {
+        if !self.viewer_can_float && *panel == PanelKind::Viewer.id() {
+            return;
+        }
         self.sync(cx);
         let Some(home) = self
             .current
@@ -823,12 +988,38 @@ impl DockHost {
     /// first, floating windows included, and the window closes. When it was
     /// the last reader window, its floating windows close with it.
     pub fn close_reader(&mut self, window: &WindowId, cx: &mut Context<Self>) {
+        let Some(handle) = self.window_handle(window) else {
+            return;
+        };
         self.flush(cx);
+        self.close_after_saving(handle, cx);
+    }
+
+    fn close_after_saving(&mut self, handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        let Some(id) = self.native_id(handle) else {
+            return;
+        };
+        if self.debounce.is_some() {
+            self.flush(cx);
+        }
+        if let Some(writes) = self.writes.clone().filter(|writes| !writes.is_closed()) {
+            cx.spawn(async move |host, cx| {
+                let _ = writes.recv().await;
+                let _ = host.update(cx, |host, cx| host.close_after_saving(handle, cx));
+            })
+            .detach();
+        } else {
+            self.remove_reader(&id, cx);
+        }
+    }
+
+    fn remove_reader(&mut self, window: &WindowId, cx: &mut Context<Self>) {
+        let closes_workspace = !self.viewer_can_float && self.primary.as_ref() == Some(window);
         let others = self
             .windows
             .iter()
             .any(|(id, open)| id != window && matches!(open.root, Root::Reader(_)));
-        let closing: Vec<WindowId> = if others {
+        let closing: Vec<WindowId> = if others && !closes_workspace {
             vec![window.clone()]
         } else {
             self.windows.keys().cloned().collect()

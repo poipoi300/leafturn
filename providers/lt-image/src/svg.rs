@@ -51,6 +51,10 @@ use resvg::usvg::{self, ImageHrefResolver, ImageKind, Tree, fontdb, roxmltree};
 
 /// The largest SVG document read into memory.
 pub const MAX_SVG_BYTES: u64 = 32 << 20;
+/// Largest decoded SVG frame in bytes.
+pub const MAX_SVG_FRAME_BYTES: u64 = super::MAX_DECODE_BYTES;
+/// Largest chunk of pixels the SVG worker publishes before the host takes it.
+pub const MAX_SVG_TRANSFER_BYTES: u64 = 16 << 20;
 
 /// The longest edge any render may have.
 const MAX_EDGE: u32 = 16_384;
@@ -104,6 +108,7 @@ impl SvgFonts {
 pub struct SvgProvider {
     info: ProviderInfo,
     fonts: SvgFonts,
+    worker_fonts: Option<Arc<fontdb::Database>>,
 }
 
 impl Default for SvgProvider {
@@ -116,17 +121,36 @@ impl SvgProvider {
     /// Stable registry identifier.
     pub const ID: &'static str = "org.leafturn.image.svg";
 
+    /// What this provider reports as its version. Kept thumbnails and
+    /// cached decodes are keyed by it, so bump the `+rN` decoder revision in
+    /// any change that can alter the pixels or colour metadata it renders
+    /// for the same bytes, including moving a codec dependency's pin.
+    pub const VERSION: &'static str = concat!(env!("CARGO_PKG_VERSION"), "+r1");
+
     /// A renderer whose text uses `fonts`.
     #[must_use]
     pub fn new(fonts: SvgFonts) -> Self {
         Self {
             info: ProviderInfo {
                 id: Self::ID.into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: Self::VERSION.into(),
                 media: vec![MediaClass::Still],
                 extensions: vec!["svg".into()],
             },
             fonts,
+            worker_fonts: None,
+        }
+    }
+
+    /// Prepares the font bytes the worker will need after filesystem access
+    /// is removed. Construct this before the worker handshake, while there
+    /// is no document to parse. A renderer panic exits the worker so its
+    /// supervisor can discard its sessions and restart it.
+    #[must_use]
+    pub fn for_worker() -> Self {
+        Self {
+            worker_fonts: Some(Arc::new(fonts::snapshot(&fonts::system()))),
+            ..Self::default()
         }
     }
 
@@ -179,9 +203,13 @@ impl FormatProvider for SvgProvider {
         if !root_is_svg(text.as_bytes()) {
             return Err(ProviderError::Unsupported);
         }
-        let fonts = self.fonts;
-        let (tree, peak_working_set) = deep(|| {
-            let tree = parse(&text, fonts)?;
+        let in_worker = self.worker_fonts.is_some();
+        let (tree, peak_working_set) = deep(in_worker, || {
+            let tree = parse(&text, || {
+                self.worker_fonts
+                    .clone()
+                    .unwrap_or_else(|| self.fonts.database())
+            })?;
             let full = Render::plan(&tree, intrinsic(&tree))
                 .map_or(BAND_BYTES + FIXED_BYTES, |render| render.bytes);
             Ok((tree, full))
@@ -206,13 +234,18 @@ impl FormatProvider for SvgProvider {
             vector: true,
             peak_working_set,
         };
-        Ok(Box::new(SvgSession { tree, description }))
+        Ok(Box::new(SvgSession {
+            tree,
+            description,
+            in_worker,
+        }))
     }
 }
 
 struct SvgSession {
     tree: Tree,
     description: Description,
+    in_worker: bool,
 }
 
 impl SvgSession {
@@ -226,7 +259,7 @@ impl SvgSession {
         };
         if width > MAX_EDGE
             || height > MAX_EDGE
-            || u64::from(width) * u64::from(height) * 4 > super::MAX_DECODE_BYTES
+            || u64::from(width) * u64::from(height) * 4 > MAX_SVG_FRAME_BYTES
         {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
         }
@@ -243,7 +276,7 @@ impl Session for SvgSession {
         let size = self.size(target).ok()?;
         let tree = &self.tree;
         Some(
-            deep(|| Render::plan(tree, size))
+            deep(self.in_worker, || Render::plan(tree, size))
                 .map_or(BAND_BYTES + FIXED_BYTES, |render| render.bytes),
         )
     }
@@ -291,17 +324,38 @@ impl Session for SvgSession {
             })?;
             let mut written = Ok(());
             for (top, pixels) in &received {
-                written = sink.write_rows(top, &pixels);
+                written = if self.in_worker {
+                    write_worker_rows(sink, width, top, &pixels)
+                } else {
+                    sink.write_rows(top, &pixels)
+                };
                 if written.is_err() {
                     break;
                 }
             }
             drop(received);
-            let rendered = join(renderer);
+            let rendered = join(renderer, self.in_worker);
             written.and(rendered)
         })?;
         sink.commit()
     }
+}
+
+/// Publish complete rows in chunks so a zoomed frame can use a bounded
+/// share of the arena's resident pages. The host acknowledges each chunk.
+fn write_worker_rows(
+    sink: &mut dyn FrameSink,
+    width: u32,
+    mut first_row: u32,
+    pixels: &[u8],
+) -> Result<(), ProviderError> {
+    let row_bytes = width as usize * 4;
+    let rows = usize::try_from(MAX_SVG_TRANSFER_BYTES).expect("16 MiB fits usize") / row_bytes;
+    for chunk in pixels.chunks(rows * row_bytes) {
+        sink.write_rows(first_row, chunk)?;
+        first_row += u32::try_from(chunk.len() / row_bytes).expect("rows fit u32");
+    }
+    Ok(())
 }
 
 /// How one target renders: rows per band and the bytes it holds at worst,
@@ -402,11 +456,13 @@ fn intrinsic(tree: &Tree) -> (u32, u32) {
 }
 
 /// Runs `work` on a thread whose stack holds usvg's and resvg's deepest
-/// recursion. A panic in either becomes an error.
+/// recursion. Workers exit on a renderer panic. In-process callers get a
+/// typed error.
 fn deep<T: Send>(
+    in_worker: bool,
     work: impl FnOnce() -> Result<T, ProviderError> + Send,
 ) -> Result<T, ProviderError> {
-    std::thread::scope(|scope| join(spawn_deep(scope, work)?))
+    std::thread::scope(|scope| join(spawn_deep(scope, work)?, in_worker))
 }
 
 fn spawn_deep<'scope, T: Send + 'scope>(
@@ -420,15 +476,20 @@ fn spawn_deep<'scope, T: Send + 'scope>(
         .map_err(|_| ProviderError::LimitExceeded(Limit::Memory))
 }
 
-fn join<T>(handle: ScopedJoinHandle<'_, Result<T, ProviderError>>) -> Result<T, ProviderError> {
-    handle
-        .join()
-        .unwrap_or_else(|_| Err(ProviderError::Corrupt("the SVG renderer failed".into())))
+fn join<T>(
+    handle: ScopedJoinHandle<'_, Result<T, ProviderError>>,
+    in_worker: bool,
+) -> Result<T, ProviderError> {
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) if in_worker => std::panic::resume_unwind(panic),
+        Err(_) => Err(ProviderError::Corrupt("the SVG renderer failed".into())),
+    }
 }
 
 /// Parses a document under the resource policy, refusing one whose opening
 /// would hold more than [`SvgProvider::input_credit`] of its size.
-fn parse(text: &str, fonts: SvgFonts) -> Result<Tree, ProviderError> {
+fn parse(text: &str, fonts: impl FnOnce() -> Arc<fontdb::Database>) -> Result<Tree, ProviderError> {
     let budget = SvgProvider::input_credit(text.len() as u64);
     let namespaces = survey::parse_time(text.as_bytes())?;
     let expansion = entity_expansion(text.as_bytes());
@@ -452,7 +513,7 @@ fn parse(text: &str, fonts: SvgFonts) -> Result<Tree, ProviderError> {
     let held = (text.len() as u64)
         .saturating_add(survey::xml_bytes(&document))
         .saturating_add(namespaces);
-    let fontdb = fonts.database();
+    let fontdb = fonts();
     survey::price(&document, &fontdb, budget.saturating_sub(held))?;
     let seen = Mutex::new(Seen::new());
     let options = usvg::Options {

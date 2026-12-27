@@ -23,19 +23,21 @@ pub const INVENTORY_PATH: &str = "packaging/linux/release.toml";
 /// Every Linux artifact kind a release could offer.
 const KINDS: [&str; 3] = ["flatpak", "tarball", "appimage"];
 
-/// Permissions no Leafturn Flatpak may hold: the portals grant files and
-/// folders, warm activation uses the app runtime Unix socket, and nothing needs
-/// the host's network, buses or devices.
-const FORBIDDEN: [&str; 9] = [
-    "--filesystem=",
-    "--share=network",
-    "--socket=x11",
-    "--socket=session-bus",
-    "--socket=system-bus",
-    "--device=all",
-    "--talk-name=org.freedesktop.Flatpak",
-    "--allow=devel",
-    "--persist=",
+/// Every `finish-args` entry a Leafturn Flatpak may hold, written exactly as
+/// the manifest writes it. The inventory grants a subset of these and gives
+/// each the reason the reader needs it. Anything else is refused, whatever its
+/// spelling: files and folders come through the portals, warm activation uses
+/// the app's runtime directory, and nothing needs the host's network, buses,
+/// devices, metadata or extensions. Flatpak has no playback-only sound socket,
+/// so `--socket=pulseaudio` also lets the app record, which Leafturn never
+/// does. Adding an entry widens the sandbox for every user: it is the change
+/// that needs a security review.
+const ALLOWED_PERMISSIONS: [&str; 5] = [
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--socket=pulseaudio",
 ];
 
 /// The Linux release inventory.
@@ -368,6 +370,16 @@ fn check_inventory(root: &Path, inventory: &Inventory, problems: &mut Vec<String
             0o755,
         ),
         (
+            "bin/lt-svg-worker".to_owned(),
+            "build:lt-svg-worker".to_owned(),
+            0o755,
+        ),
+        (
+            "bin/lt-wasm-worker".to_owned(),
+            "build:lt-wasm-worker".to_owned(),
+            0o755,
+        ),
+        (
             format!("share/applications/{id}.desktop"),
             inventory.desktop.entry.clone(),
             0o644,
@@ -642,53 +654,91 @@ fn check_icon(text: &str, problems: &mut Vec<String>) {
     }
 }
 
+/// The parts of the Flatpak manifest `linux-check` holds, and the only keys it
+/// may have. flatpak-builder reads more keys than these, and several reach the
+/// app's metadata without a finish-arg: `metadata`, `add-extensions`, an
+/// `extra-data` source, and the `build-args` that open the build sandbox to the
+/// metadata file. Each object is typed, so an unknown or repeated key is
+/// refused rather than ignored or collapsed to its last copy. `finish_args` is
+/// refused too, since GLib reads it as `finish-args`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Manifest {
+    id: String,
+    runtime: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    runtime_version: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    sdk: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    sdk_extensions: Vec<String>,
+    command: String,
+    finish_args: Vec<String>,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    build_options: BuildOptions,
+    modules: Vec<Module>,
+}
+
+/// The build environment, without `build-args` or per-architecture options.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct BuildOptions {
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    append_path: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    env: BTreeMap<String, String>,
+}
+
+/// The one module: built by its commands alone, with no build options, nested
+/// modules or commands outside `build-commands`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Module {
+    name: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    buildsystem: String,
+    build_commands: Vec<String>,
+    sources: Vec<Source>,
+}
+
+/// A module source: the checkout, or the file of generated crate sources.
+/// Other source types are refused, `extra-data` among them, which makes
+/// every install download a file and run the app's `apply_extra` on it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Source {
+    Listed(String),
+    Checkout(
+        #[expect(dead_code, reason = "typed so only a dir checkout source is allowed")] Checkout,
+    ),
+}
+
+/// The workspace checkout, a `dir` source.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkout {
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    r#type: CheckoutType,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    path: String,
+    #[expect(dead_code, reason = "named so that the key is allowed")]
+    skip: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CheckoutType {
+    Dir,
+}
+
 fn check_flatpak(text: &str, inventory: &Inventory, problems: &mut Vec<String>) {
-    let manifest: serde_json::Value = match serde_json::from_str(text) {
-        Ok(manifest) => manifest,
-        Err(error) => return problems.push(format!("Flatpak manifest is not JSON: {error}")),
-    };
-    let string = |key: &str| {
-        manifest
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-    };
-    for (key, expected) in [
-        ("id", inventory.app_id.as_str()),
-        ("command", inventory.command.as_str()),
-        ("runtime", inventory.flatpak.runtime.as_str()),
-    ] {
-        if string(key) != expected {
-            problems.push(format!(
-                "Flatpak manifest {key} must be `{expected}`, not `{}`",
-                string(key)
-            ));
-        }
-    }
-    let args: Vec<&str> = manifest
-        .get("finish-args")
-        .and_then(serde_json::Value::as_array)
-        .map(|args| args.iter().filter_map(serde_json::Value::as_str).collect())
-        .unwrap_or_default();
-    let allowed: Vec<&str> = inventory
-        .flatpak
-        .permissions
-        .iter()
-        .map(|p| p.arg.as_str())
-        .collect();
-    if args != allowed {
-        problems.push(format!(
-            "Flatpak finish-args {args:?} differ from the inventory permissions {allowed:?}"
-        ));
-    }
-    for arg in args.iter().chain(&allowed) {
-        if let Some(forbidden) = FORBIDDEN.iter().find(|f| arg.starts_with(*f)) {
-            problems.push(format!(
-                "Flatpak permission `{arg}` is forbidden ({forbidden})"
-            ));
-        }
-    }
     for permission in &inventory.flatpak.permissions {
+        if !ALLOWED_PERMISSIONS.contains(&permission.arg.as_str()) {
+            problems.push(format!(
+                "Flatpak permission `{}` is not allowed",
+                permission.arg.escape_debug()
+            ));
+        }
         if permission.reason.trim().is_empty() {
             problems.push(format!(
                 "Flatpak permission `{}` needs a reason",
@@ -696,21 +746,53 @@ fn check_flatpak(text: &str, inventory: &Inventory, problems: &mut Vec<String>) 
             ));
         }
     }
-    let modules = manifest
-        .get("modules")
-        .and_then(serde_json::Value::as_array);
-    let module = modules.and_then(|m| m.iter().find(|m| m["name"] == "leafturn"));
-    let commands: Vec<&str> = module
-        .and_then(|m| m["build-commands"].as_array())
-        .map(|c| c.iter().filter_map(serde_json::Value::as_str).collect())
-        .unwrap_or_default();
+    let manifest: Manifest = match serde_json::from_str(text) {
+        Ok(manifest) => manifest,
+        Err(error) => return problems.push(format!("Flatpak manifest is refused: {error}")),
+    };
+    for (key, found, expected) in [
+        ("id", &manifest.id, &inventory.app_id),
+        ("command", &manifest.command, &inventory.command),
+        ("runtime", &manifest.runtime, &inventory.flatpak.runtime),
+    ] {
+        if found != expected {
+            problems.push(format!(
+                "Flatpak manifest {key} must be `{expected}`, not `{found}`"
+            ));
+        }
+    }
+    let granted: Vec<&str> = inventory
+        .flatpak
+        .permissions
+        .iter()
+        .map(|p| p.arg.as_str())
+        .collect();
+    if manifest.finish_args != granted {
+        problems.push(format!(
+            "Flatpak finish-args {:?} differ from the inventory permissions {granted:?}",
+            manifest.finish_args
+        ));
+    }
+    let [module] = manifest.modules.as_slice() else {
+        return problems.push(format!(
+            "Flatpak manifest must build one module, not {}",
+            manifest.modules.len()
+        ));
+    };
+    if module.name != "leafturn" {
+        problems.push(format!(
+            "Flatpak module must be named `leafturn`, not `{}`",
+            module.name
+        ));
+    }
+    let commands = &module.build_commands;
     for file in &inventory.tarball.files {
         let destination = format!(" /app/{}", file.path);
         if !commands.iter().any(|c| c.ends_with(&destination)) {
             problems.push(format!("Flatpak build does not install /app/{}", file.path));
         }
     }
-    let cargo: Vec<&&str> = commands
+    let cargo: Vec<&String> = commands
         .iter()
         .filter(|c| c.starts_with("cargo "))
         .collect();
@@ -721,11 +803,18 @@ fn check_flatpak(text: &str, inventory: &Inventory, problems: &mut Vec<String>) 
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    let lists_sources = module
-        .and_then(|m| m["sources"].as_array())
-        .is_some_and(|s| s.iter().any(|s| s.as_str() == Some(sources_name)));
-    if !lists_sources {
-        problems.push(format!("Flatpak module must list {sources_name}"));
+    let listed: Vec<&str> = module
+        .sources
+        .iter()
+        .filter_map(|s| match s {
+            Source::Listed(name) => Some(name.as_str()),
+            Source::Checkout(_) => None,
+        })
+        .collect();
+    if listed != [sources_name] {
+        problems.push(format!(
+            "Flatpak module must list {sources_name} and no other source file, not {listed:?}"
+        ));
     }
 }
 
@@ -752,7 +841,7 @@ pub fn run(
             let bin = options.required("--bin-dir")?;
             let out_dir = options.required("--out")?;
             let mtime = options.mtime()?;
-            let notices = notices::render(&notices::metadata(root)?, &release::SHIPPED)?;
+            let notices = notices::render(&notices::metadata(root)?, &release::NOTICE_PACKAGES)?;
             let written = release::package(
                 root,
                 &inventory,
@@ -784,7 +873,7 @@ pub fn run(
             ))
         }
         ("linux-notices", [path]) => {
-            let text = notices::render(&notices::metadata(root)?, &release::SHIPPED)?;
+            let text = notices::render(&notices::metadata(root)?, &release::NOTICE_PACKAGES)?;
             crate::write_file(Path::new(path), text.as_bytes()).map_err(io(Path::new(path)))?;
             Ok(format!("wrote {path}"))
         }

@@ -6,13 +6,20 @@ use std::{
 
 use lt_catalog::thumbnails::ThumbnailId;
 use lt_core::page_order::PageHandle;
-use lt_format_host::{book::BookError, still::StillPolicy};
+use lt_format_host::{
+    book::BookError,
+    registry::{Executor, Registration, Registry},
+    still::StillPolicy,
+};
 use lt_raster::{image::Bgra8Image, thumbnail::ThumbnailPolicy};
 use lt_sched::{still::Limits, thumbnail::ThumbnailBudget};
 use lt_ui::reader::{DecodeCredit, DecodeFailure, Quality, ThumbnailSource as _};
 
 use super::{BookThumbnails, Reserved, open_cache};
-use crate::{MIB, OpenOptions, open, still_version, stills};
+use crate::{
+    MIB, OpenOptions, StillProviders, open, still_version, still_version_of, still_version_with,
+    stills, stills_with,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -45,7 +52,7 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
     let source = BookThumbnails {
         reader: book.page_reader(),
         policy,
-        svg_enabled: true,
+        providers: StillProviders::builtin(true),
         provider: still_version(&StillPolicy::default()),
         cache: Some(Arc::clone(&cache)),
     };
@@ -117,7 +124,11 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
 
     // A kept thumbnail is served before the page is read again.
     let locator = book.locator(pages[0]).unwrap();
-    let id = ThumbnailId::of(&locator, ThumbnailPolicy::default().generation());
+    let id = ThumbnailId::of(
+        &locator,
+        ThumbnailPolicy::default().generation(),
+        &still_version(&StillPolicy::default()),
+    );
     let kept = lt_raster::thumbnail::render(
         &Bgra8Image::from_raw(3, 2, vec![0x40; 3 * 2 * 4]),
         ThumbnailPolicy::default(),
@@ -156,24 +167,27 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
 
 #[test]
 fn disabling_svg_also_disables_its_cached_thumbnail() {
+    use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
+
     let temp = tempfile::tempdir().unwrap();
-    let folder = temp.path().join("book");
-    std::fs::create_dir(&folder).unwrap();
+    let path = temp.path().join("book.cbz");
+    let mut zip = ZipBuilder::new(std::fs::File::create(&path).unwrap());
     // The name passes the still-image listing with SVG off. Only the SVG
     // provider can decode the contents.
-    std::fs::write(
-        folder.join("page.png"),
+    zip.add(
+        MemberSpec::stored(b"page.png"),
         br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
              <rect width="8" height="8" fill="#ff0000"/></svg>"##,
     )
     .unwrap();
+    zip.finish(b"", Zip64::Auto).unwrap();
     let policy = StillPolicy::default();
-    let book = open(&folder, &OpenOptions::default(), stills(policy.clone())).unwrap();
+    let book = open(&path, &OpenOptions::default(), stills(policy.clone())).unwrap();
     let source = BookThumbnails {
         reader: book.page_reader(),
         provider: still_version(&policy),
         policy,
-        svg_enabled: true,
+        providers: StillProviders::builtin(true),
         cache: open_cache(&temp.path().join("cache"), Limits::default()),
     };
     let page = book.order().request(0).unwrap().handle();
@@ -191,7 +205,7 @@ fn disabling_svg_also_disables_its_cached_thumbnail() {
     (admitted.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
     assert_eq!(source.cache.as_ref().unwrap().stats().unwrap().entries, 1);
     let disabled = BookThumbnails {
-        svg_enabled: false,
+        providers: StillProviders::builtin(false),
         ..source
     };
     assert!(matches!(run(&disabled, page), Err(DecodeFailure::Page(_))));
@@ -244,4 +258,206 @@ fn a_shortfall_carries_only_what_the_page_asked_for() {
         guessed.shortfall(BookError::Changed),
         DecodeFailure::Page(_)
     ));
+}
+
+#[test]
+fn a_16_bit_png_has_a_thumbnail() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("page.png");
+    crate::tests::deep_png(&path, 2048, 1536);
+    let policy = StillPolicy::default();
+    let book = open(&path, &OpenOptions::default(), stills(policy.clone())).unwrap();
+    let source = BookThumbnails {
+        reader: book.page_reader(),
+        policy,
+        providers: StillProviders::builtin(true),
+        provider: still_version(&StillPolicy::default()),
+        cache: None,
+    };
+    let page = book.order().request(0).unwrap().handle();
+    let thumbnail = run(&source, page).unwrap();
+    // 0x00ff of 0xffff rounds to 1 of 255.
+    assert_eq!(&thumbnail.as_bytes()[..4], &[1, 1, 1, 255]);
+}
+
+/// Reports `info` and recognises nothing: a provider a cache key can name.
+struct Reports(lt_format_api::ProviderInfo);
+
+impl lt_format_api::FormatProvider for Reports {
+    fn info(&self) -> &lt_format_api::ProviderInfo {
+        &self.0
+    }
+
+    fn probe(
+        &mut self,
+        _: &[u8],
+        _: Option<&str>,
+    ) -> Result<lt_format_api::ProbeResult, lt_format_api::ProviderError> {
+        Ok(lt_format_api::ProbeResult::NOT_MINE)
+    }
+
+    fn open(
+        &mut self,
+        _: Box<dyn lt_format_api::ByteSource>,
+    ) -> Result<Box<dyn lt_format_api::Session>, lt_format_api::ProviderError> {
+        Err(lt_format_api::ProviderError::Unsupported)
+    }
+}
+
+/// `stills` with one more provider, reporting `id` at `version`.
+fn with_provider(mut stills: Registry, id: &str, version: &str) -> Registry {
+    stills
+        .register(Registration {
+            provider: Box::new(Reports(lt_format_api::ProviderInfo {
+                id: id.into(),
+                version: version.into(),
+                media: vec![lt_format_api::MediaClass::Still],
+                extensions: Vec::new(),
+            })),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+    stills
+}
+
+/// The first page of a copy of the sample book, thumbnailed into one cache.
+struct KeptPage {
+    _temp: tempfile::TempDir,
+    book: lt_format_host::book::Book,
+    cache: Arc<lt_catalog::thumbnails::ThumbnailCache>,
+}
+
+impl KeptPage {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("book.cbz");
+        std::fs::copy(fixture("sample.cbz"), &path).unwrap();
+        let book = open(
+            &path,
+            &OpenOptions::default(),
+            stills(StillPolicy::default()),
+        )
+        .unwrap();
+        let cache = open_cache(&temp.path().join("thumbnails"), Limits::default()).unwrap();
+        Self {
+            _temp: temp,
+            book,
+            cache,
+        }
+    }
+
+    /// The page's thumbnail when its decodes are cached under `version`. A
+    /// cancelled job cannot make a thumbnail, so it succeeds only by
+    /// recalling a kept one.
+    fn thumbnail(&self, version: &Arc<str>, cancelled: bool) -> Result<u32, String> {
+        let source = BookThumbnails {
+            reader: self.book.page_reader(),
+            policy: StillPolicy::default(),
+            providers: StillProviders::builtin(true),
+            provider: Arc::clone(version),
+            cache: Some(Arc::clone(&self.cache)),
+        };
+        let page = self.book.order().request(0).unwrap().handle();
+        let job = source
+            .job(page, ThumbnailPolicy::default(), None, Limits::default())
+            .unwrap();
+        (job.work.data)(Arc::new(AtomicBool::new(cancelled)))
+            .map(|image| image.width())
+            .map_err(|failure| format!("{failure:?}"))
+    }
+
+    /// Whether a thumbnail made under `before` is served under `after`.
+    fn served_across(&self, before: &Arc<str>, after: &Arc<str>) -> bool {
+        self.thumbnail(before, false).unwrap();
+        self.thumbnail(before, true)
+            .expect("the kept thumbnail is served under its own version");
+        self.thumbnail(after, true).is_ok()
+    }
+}
+
+/// A registry of the built-in decoders alone, as fakes, whatever workers this
+/// machine has.
+fn built_ins() -> Registry {
+    with_provider(
+        with_provider(
+            Registry::default(),
+            lt_png::PngProvider::ID,
+            lt_png::PngProvider::VERSION,
+        ),
+        lt_image::ImageProvider::ID,
+        lt_image::ImageProvider::VERSION,
+    )
+}
+
+#[test]
+fn a_kept_thumbnail_is_made_again_after_a_built_in_provider_version_changes() {
+    let page = KeptPage::new();
+    let version = |png| {
+        still_version_of(
+            &with_provider(Registry::default(), lt_png::PngProvider::ID, png),
+            "",
+        )
+    };
+    let (released, fixed) = (version("0.1.0+r1"), version("0.1.0+r2"));
+    assert!(
+        !page.served_across(&released, &fixed),
+        "a thumbnail the earlier decoder made was served"
+    );
+    let made = page.thumbnail(&fixed, false).unwrap();
+    assert_eq!(page.thumbnail(&fixed, true), Ok(made));
+    // The fixed decoder's thumbnail replaced the earlier one.
+    assert_eq!(page.cache.stats().unwrap().entries, 1);
+}
+
+#[test]
+fn a_kept_thumbnail_is_made_again_when_a_page_worker_comes_or_goes() {
+    let page = KeptPage::new();
+    for worker in ["org.leafturn.scene", "org.leafturn.media.ffmpeg"] {
+        let without = still_version_of(&built_ins(), "");
+        let with = still_version_of(&with_provider(built_ins(), worker, "0.1.0+r1"), "");
+        assert!(
+            !page.served_across(&without, &with),
+            "a thumbnail made before {worker} started was served"
+        );
+        assert!(
+            !page.served_across(&with, &without),
+            "a thumbnail {worker} may have made was served after it left"
+        );
+    }
+}
+
+#[test]
+fn the_still_version_names_every_registered_still_provider() {
+    for svg in [true, false] {
+        let providers = StillProviders::builtin(svg);
+        let policy = StillPolicy::default();
+        let version = still_version_with(&policy, &providers);
+        for info in stills_with(policy, &providers).providers() {
+            assert!(
+                version.contains(&format!("{:?}@{:?};", info.id, info.version)),
+                "{} is missing from {version}",
+                info.id
+            );
+        }
+        // Each built-in names itself by the version it reports.
+        for (id, reported) in [
+            (lt_png::PngProvider::ID, lt_png::PngProvider::VERSION),
+            (
+                lt_image::ImageProvider::ID,
+                lt_image::ImageProvider::VERSION,
+            ),
+        ] {
+            assert!(
+                version.contains(&format!("{id:?}@{reported:?};")),
+                "{version}"
+            );
+        }
+        let svg_named = format!(
+            "{:?}@{:?};",
+            lt_image::SvgProvider::ID,
+            lt_image::SvgProvider::VERSION
+        );
+        assert_eq!(version.contains(&svg_named), svg, "{version}");
+    }
 }

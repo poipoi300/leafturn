@@ -953,6 +953,8 @@ fn every_reason_reads_as_its_own_sentence() {
         NoAdjacentBook,
         NoParent,
         CannotBookmark,
+        NoLibrary,
+        NoPlaylistMarks,
         AlreadyInFullscreenState,
         NoFilmstrip,
         LoupeInactive,
@@ -1148,8 +1150,9 @@ fn a_shortcut_the_reader_does_not_own_reaches_the_application_host() {
         }
     }
     settle(&mut app, &mut window);
-    // Closing the application is the one hosted command with no shortcut.
-    // macOS gives open and bookmark a second trigger each.
+    // Closing the application and the in-book playlist moves are the hosted
+    // commands with no shortcut. macOS gives open and bookmark a second
+    // trigger each.
     let mut ids: Vec<_> = expected.iter().map(|invocation| invocation.id()).collect();
     ids.dedup();
     assert_eq!(
@@ -1162,6 +1165,7 @@ fn a_shortcut_the_reader_does_not_own_reaches_the_application_host() {
             CommandId::NextBook,
             CommandId::ParentBook,
             CommandId::BookmarkToggle,
+            CommandId::PlaylistPageToggle,
         ]
     );
     assert_eq!(*ran.borrow(), expected);

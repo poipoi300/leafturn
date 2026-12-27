@@ -12,7 +12,7 @@ mod vp8l;
 pub use animated::AnimatedProvider;
 #[cfg(feature = "fixtures")]
 pub use animated::fixtures;
-pub use svg::{MAX_SVG_BYTES, SvgFonts, SvgProvider};
+pub use svg::{MAX_SVG_BYTES, MAX_SVG_FRAME_BYTES, MAX_SVG_TRANSFER_BYTES, SvgFonts, SvgProvider};
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -32,6 +32,10 @@ use lt_format_api::{
 const CHUNK: u32 = 64 << 10;
 const MAX_DECODE_BYTES: u64 = 64 << 20;
 const MAX_METADATA_BYTES: usize = 1 << 20;
+/// What the tiff crate holds while it decodes a whole image besides the
+/// image: up to 16,384 stored samples per row, 64 channels and eight bytes
+/// per sample.
+const TIFF_DECODER_BYTES: u64 = 8 << 20;
 
 /// The built-in raster decoder. PNG has its own streaming provider.
 pub struct ImageProvider {
@@ -45,7 +49,7 @@ impl Default for ImageProvider {
             reader: false,
             info: ProviderInfo {
                 id: Self::ID.into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: Self::VERSION.into(),
                 media: vec![MediaClass::Still],
                 extensions: [
                     "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "ico", "dds", "qoi",
@@ -60,6 +64,12 @@ impl Default for ImageProvider {
 impl ImageProvider {
     /// Stable registry identifier.
     pub const ID: &'static str = "org.leafturn.image";
+
+    /// What this provider reports as its version. Kept thumbnails and
+    /// cached decodes are keyed by it, so bump the `+rN` decoder revision in
+    /// any change that can alter the pixels or colour metadata it returns
+    /// for the same bytes, including moving a codec dependency's pin.
+    pub const VERSION: &'static str = concat!(env!("CARGO_PKG_VERSION"), "+r2");
 
     /// Upper bound for retained metadata and descriptor growth during open.
     #[must_use]
@@ -155,6 +165,19 @@ impl FormatProvider for ImageProvider {
         } else {
             MAX_ICC_PROFILE_BYTES
         };
+        if format == ImageFormat::Tiff
+            && let Some((description, channels)) = deep_tiff(&*source, icc_cap)?
+        {
+            return Ok(Box::new(ImageSession {
+                source,
+                format,
+                description,
+                jpeg,
+                jpeg_full_workspace,
+                gif_aspect: None,
+                deep_tiff: Some(channels),
+            }));
+        }
         let description = match format {
             ImageFormat::Jpeg => {
                 // The full adapter checks dimensions at decode time. Obtain
@@ -336,9 +359,7 @@ impl FormatProvider for ImageProvider {
                     )
                 };
                 let working = match format {
-                    // Up to 16,384 stored samples per row, 64 channels and
-                    // eight bytes per sample in the TIFF fallback.
-                    ImageFormat::Tiff => bytes * 2 + (8 << 20),
+                    ImageFormat::Tiff => bytes * 2 + TIFF_DECODER_BYTES,
                     ImageFormat::Ico => {
                         bytes * 2
                             + source
@@ -375,8 +396,47 @@ impl FormatProvider for ImageProvider {
             gif_aspect: (format == ImageFormat::Gif)
                 .then_some(head[12])
                 .filter(|&aspect| aspect != 0),
+            deep_tiff: None,
         }))
     }
+}
+
+/// Describes a TIFF of 16-bit samples as `Rgba16` with its channel count, or
+/// nothing for one the 8-bit paths decode. The tiff crate decodes it into
+/// one buffer of native samples, which then reaches the sink a strip at a
+/// time.
+fn deep_tiff(
+    source: &dyn ByteSource,
+    icc_cap: usize,
+) -> Result<Option<(Description, usize)>, ProviderError> {
+    let mut decoder = tiled_tiff::decoder(source)?;
+    let Some(channels) = tiled_tiff::deep_channels(&mut decoder)? else {
+        return Ok(None);
+    };
+    let size = decoder.dimensions().map_err(tiled_tiff::error)?;
+    let native = rgba_bytes(size)? / 4 * 2 * channels as u64;
+    let orientation = tiled_tiff::orientation(&mut decoder)?;
+    let (profile, icc_oversized) = tiled_tiff::profile(&mut decoder, icc_cap)?;
+    let description = describe(
+        size,
+        native + STRIP_BYTES as u64 + TIFF_DECODER_BYTES,
+        PixelFormat::Rgba16,
+        channels == 4,
+        orientation,
+        profile,
+        ColorInfo {
+            model: if channels == 1 {
+                ColorModel::Gray
+            } else {
+                ColorModel::Rgb
+            },
+            bit_depth: 16,
+            cicp: None,
+            icc_oversized,
+            icc_cap_bytes: Some(u32::try_from(icc_cap).expect("ICC cap fits u32")),
+        },
+    );
+    Ok(Some((description, channels)))
 }
 
 /// What image's BMP, QOI and DDS decoders hold besides the image and a row
@@ -918,6 +978,8 @@ struct ImageSession {
     jpeg: Option<scaled_jpeg::ScaledJpeg>,
     jpeg_full_workspace: u64,
     gif_aspect: Option<u8>,
+    /// The channels of a 16-bit TIFF that decodes to `Rgba16`.
+    deep_tiff: Option<usize>,
 }
 
 impl Session for ImageSession {
@@ -975,6 +1037,9 @@ impl Session for ImageSession {
                 .jpeg
                 .ok_or(ProviderError::Unsupported)?
                 .decode_full_cmyk(&*self.source, sink);
+        }
+        if let Some(channels) = self.deep_tiff {
+            return tiled_tiff::decode_deep(&*self.source, channels, shape, sink);
         }
         if self.format == ImageFormat::Tiff && format == PixelFormat::Cmyk8 {
             let pixels = tiled_tiff::decode_cmyk(&*self.source, expected)?;
@@ -1650,5 +1715,266 @@ mod tests {
         // A payload whose sizes run past its end allocates none of them.
         let cut = declaring(16, 16, &[0xff_ffff; 7], 0);
         assert_eq!(unbacked(&cut[..cut.len() - 2]), 0);
+    }
+
+    /// A little-endian TIFF of one uncompressed strip of `samples` 16-bit
+    /// channels, all zero past its directory, which alone is resident.
+    struct ZeroStrip {
+        head: Vec<u8>,
+        len: u64,
+    }
+
+    impl ZeroStrip {
+        fn new(width: u32, height: u32, samples: u16) -> Self {
+            Self::with_tags(width, height, samples, &[])
+        }
+
+        /// With these one-value SHORT tags added or replacing its own.
+        fn with_tags(width: u32, height: u32, samples: u16, tags: &[(u16, u32)]) -> Self {
+            let bytes = u64::from(width) * u64::from(height) * u64::from(samples) * 2;
+            let mut entries = vec![
+                (256_u16, 4_u16, 1, width),
+                (257, 4, 1, height),
+                (258, 3, u32::from(samples), 16),
+                (259, 3, 1, 1),
+                (262, 3, 1, if samples < 3 { 1 } else { 2 }),
+                (273, 4, 1, 0),
+                (277, 3, 1, u32::from(samples)),
+                (278, 4, 1, height),
+                (279, 4, 1, u32::try_from(bytes).unwrap()),
+            ];
+            if samples == 4 {
+                entries.push((338, 3, 1, 2));
+            }
+            for &(tag, value) in tags {
+                entries.retain(|entry| entry.0 != tag);
+                entries.push((tag, 3, 1, value));
+            }
+            entries.sort_by_key(|entry| entry.0);
+            let bits = 8 + 2 + 12 * u32::try_from(entries.len()).unwrap() + 4;
+            let data = bits + 2 * u32::from(samples);
+            for entry in &mut entries {
+                match entry.0 {
+                    273 => entry.3 = data,
+                    258 if samples > 2 => entry.3 = bits,
+                    _ => {}
+                }
+            }
+            let mut head = b"II\x2a\0\x08\0\0\0".to_vec();
+            head.extend(u16::try_from(entries.len()).unwrap().to_le_bytes());
+            for (tag, kind, count, value) in entries {
+                head.extend(tag.to_le_bytes());
+                head.extend(kind.to_le_bytes());
+                head.extend(count.to_le_bytes());
+                head.extend(value.to_le_bytes());
+            }
+            head.extend([0; 4]);
+            for _ in 0..samples {
+                head.extend(16_u16.to_le_bytes());
+            }
+            Self {
+                len: u64::from(data) + bytes,
+                head,
+            }
+        }
+    }
+
+    impl ByteSource for ZeroStrip {
+        fn len(&self) -> Option<u64> {
+            Some(self.len)
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+            let read = usize::try_from(self.len.saturating_sub(offset))
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            buf[..read].fill(0);
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if let Some(head) = self.head.get(start..) {
+                let count = head.len().min(read);
+                buf[..count].copy_from_slice(&head[..count]);
+            }
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn a_16_bit_tiff_counts_its_native_samples_not_rgba8() {
+        // 128 MiB of native RGBA16, twice the 8-bit frame of the same size.
+        let mut session = ImageProvider::reader()
+            .open(Box::new(ZeroStrip::new(4096, 4096, 4)))
+            .unwrap();
+        let description = session.describe().unwrap();
+        assert_eq!(description.format, PixelFormat::Rgba16);
+        assert_eq!(description.alpha, AlphaMode::Straight);
+        assert_eq!(
+            description.peak_working_set,
+            (128 << 20) + STRIP_BYTES as u64 + TIFF_DECODER_BYTES
+        );
+        // 16 Mi pixels is the frame limit in any format.
+        assert!(matches!(
+            ImageProvider::reader().open(Box::new(ZeroStrip::new(4097, 4096, 4))),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        ));
+        // A zero gray strip, read through the whole decode.
+        let mut session = ImageProvider::reader()
+            .open(Box::new(ZeroStrip::new(300, 2, 1)))
+            .unwrap();
+        let description = session.describe().unwrap();
+        assert_eq!(
+            (description.color.model, description.alpha),
+            (ColorModel::Gray, AlphaMode::Opaque)
+        );
+        let target = DecodeTarget::Full;
+        let contract = OutputContract::for_request(&description, 0, target, 300 * 2 * 8).unwrap();
+        let mut sink = FrameBuf::new(contract);
+        session
+            .decode(&DecodeRequest { index: 0, target }, &mut sink)
+            .unwrap();
+        assert_eq!(
+            sink.finish().unwrap().pixels,
+            [0, 0, 0, 0, 0, 0, 255, 255].repeat(600)
+        );
+    }
+
+    #[test]
+    fn sixteen_bit_strip_tiffs_decode_to_rgba16_with_every_level() {
+        use tiff::encoder::{Compression, Predictor, TiffEncoder, colortype};
+
+        let (width, height) = (61_u32, 37_u32);
+        // Neighbours differ below the top byte, so 8 bits would merge them.
+        let level = |x: u32, y: u32, channel: u32| {
+            u16::try_from((x * 1031 + y * 257 + channel * 4099) % 65_536).unwrap()
+        };
+        let samples = |channels: u32| -> Vec<u16> {
+            (0..height)
+                .flat_map(|y| (0..width).flat_map(move |x| (0..channels).map(move |c| (x, y, c))))
+                .map(|(x, y, c)| level(x, y, c))
+                .collect()
+        };
+        for (channels, packed) in [(1, false), (3, false), (4, false), (3, true)] {
+            let mut file = Cursor::new(Vec::new());
+            let mut encoder = TiffEncoder::new(&mut file).unwrap();
+            if packed {
+                encoder = encoder
+                    .with_compression(Compression::Packbits)
+                    .with_predictor(Predictor::Horizontal);
+            }
+            let data = samples(channels);
+            match channels {
+                1 => encoder.write_image::<colortype::Gray16>(width, height, &data),
+                3 => encoder.write_image::<colortype::RGB16>(width, height, &data),
+                _ => encoder.write_image::<colortype::RGBA16>(width, height, &data),
+            }
+            .unwrap();
+            let mut session = ImageProvider::reader()
+                .open(Box::new(Bytes(file.into_inner())))
+                .unwrap();
+            let description = session.describe().unwrap();
+            assert_eq!(description.format, PixelFormat::Rgba16, "{channels}");
+            assert_eq!(description.color.bit_depth, 16);
+            assert_eq!(
+                description.alpha,
+                if channels == 4 {
+                    AlphaMode::Straight
+                } else {
+                    AlphaMode::Opaque
+                }
+            );
+            let target = DecodeTarget::Full;
+            let contract = OutputContract::for_request(&description, 0, target, 1 << 20).unwrap();
+            let mut sink = FrameBuf::new(contract);
+            session
+                .decode(&DecodeRequest { index: 0, target }, &mut sink)
+                .unwrap();
+            let frame = sink.finish().unwrap();
+            assert_eq!(frame.shape.format, PixelFormat::Rgba16);
+            let expected: Vec<u8> = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .flat_map(|(x, y)| match channels {
+                    1 => [level(x, y, 0); 3]
+                        .into_iter()
+                        .chain([u16::MAX])
+                        .collect::<Vec<_>>(),
+                    3 => vec![level(x, y, 0), level(x, y, 1), level(x, y, 2), u16::MAX],
+                    _ => (0..4).map(|c| level(x, y, c)).collect(),
+                })
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert!(
+                frame.pixels == expected,
+                "{channels} channels, packed {packed}"
+            );
+        }
+    }
+
+    /// A source whose bytes a test replaces after the provider opened it.
+    pub(super) struct Replaced(pub(super) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl ByteSource for Replaced {
+        fn len(&self) -> Option<u64> {
+            Bytes(self.0.lock().unwrap().clone()).len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+            Bytes(self.0.lock().unwrap().clone()).read_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn only_unsigned_16_bit_tiffs_in_streaming_codecs_take_rgba16() {
+        // Signed samples, and JPEG strips, whose decoder sizes its output
+        // from its own header, keep the 8-bit paths.
+        for tags in [[(339, 2)], [(259, 7)]] {
+            let opened = ImageProvider::reader()
+                .open(Box::new(ZeroStrip::with_tags(16, 16, 3, &tags)))
+                .and_then(|mut session| session.describe());
+            assert!(
+                !matches!(
+                    opened,
+                    Ok(Description {
+                        format: PixelFormat::Rgba16,
+                        ..
+                    })
+                ),
+                "{tags:?}"
+            );
+        }
+        // LZW is decoded a strip at a time like the rest.
+        let mut session = ImageProvider::reader()
+            .open(Box::new(ZeroStrip::with_tags(16, 16, 3, &[(259, 5)])))
+            .unwrap();
+        assert_eq!(session.describe().unwrap().format, PixelFormat::Rgba16);
+    }
+
+    #[test]
+    fn a_16_bit_tiff_whose_channels_changed_after_open_is_refused() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let encode = |alpha: bool| {
+            let mut file = Cursor::new(Vec::new());
+            let mut encoder = TiffEncoder::new(&mut file).unwrap();
+            if alpha {
+                encoder.write_image::<colortype::RGBA16>(4, 3, &[7; 48])
+            } else {
+                encoder.write_image::<colortype::RGB16>(4, 3, &[7; 36])
+            }
+            .unwrap();
+            file.into_inner()
+        };
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(encode(false)));
+        let mut session = ImageProvider::reader()
+            .open(Box::new(Replaced(std::sync::Arc::clone(&shared))))
+            .unwrap();
+        let description = session.describe().unwrap();
+        // An opaque page would gain the alpha of the file that replaced it.
+        *shared.lock().unwrap() = encode(true);
+        let target = DecodeTarget::Full;
+        let contract = OutputContract::for_request(&description, 0, target, 1 << 10).unwrap();
+        let mut sink = FrameBuf::new(contract);
+        assert!(matches!(
+            session.decode(&DecodeRequest { index: 0, target }, &mut sink),
+            Err(ProviderError::Corrupt(_))
+        ));
     }
 }

@@ -11,8 +11,9 @@ licence notices, the Flatpak permissions and the formats the desktop entry adver
 | AppImage | Not offered for the MVP | A third format would need its own signing and update path. |
 
 The app ID `io.github.poipoi300.Leafturn` is `lt_platform::APP_ID`. The desktop entry, the AppStream
-`<id>`, the Flatpak `id`, the reader’s Wayland `app_id` and the reader’s X11 `WM_CLASS` all use it, so
-shells match reader windows to the launcher.
+`<id>`, the Flatpak `id`, and every window’s Wayland `app_id` and X11 `WM_CLASS` use it, so shells
+match Leafturn’s windows to the launcher. Windows open through `lt_ui::window`, which sets it; the
+workspace `clippy.toml` refuses GPUI’s own openers elsewhere.
 
 ## What the checks hold
 
@@ -26,10 +27,16 @@ tarball.
   the workspace `Cargo.toml`) must match. So must the `lt-app` binary, the media types, and a newest
   `<release>` equal to the workspace version.
 - **Flatpak manifest.** The `id`, `command` and `runtime` must match. `finish-args` must be exactly the
-  inventory's permissions, each with a reason. No `--filesystem=`, `--share=network`, `--socket=x11`,
-  session or system bus, `--device=all`, `--talk-name=org.freedesktop.Flatpak`, `--allow=devel` or
-  `--persist=` is allowed. Every tarball file must be installed to `/app/<same path>`, every cargo
-  command must use `--locked`, and the module must list the generated `cargo-sources.json`.
+  inventory's permissions, each with a reason. Every permission must also be on the allow-list in
+  `xtask/src/linux/mod.rs` (`ALLOWED_PERMISSIONS`), written there exactly as the manifest writes it.
+  Everything else is refused, however it is spelled, so a new permission needs its reason in the
+  inventory and a reviewed change to the allow-list. Each manifest object `linux-check` reads is
+  typed: the top level, `build-options`, the single `leafturn` module and its `dir` checkout source
+  may hold only the keys this manifest uses. So `metadata`, `metadata-platform`, `add-extensions`,
+  `build-args`, per-architecture options, extra, nested or file-name modules, `extra-data` or other
+  source types, extra source files, a repeated key, and a `finish-args` entry that isn't a string
+  are refused. Every tarball file must be installed to `/app/<same path>`, every cargo
+  command must use `--locked`, and the module must list only the generated `cargo-sources.json`.
 - **Formats.** The `still` extensions must equal the PNG and image providers' own lists, the `zip`
   extensions must equal `ZipOptions::default()`, and `cbr` goes to `lt-archive-worker`. A new decoder
   therefore cannot ship without a MIME type.
@@ -88,6 +95,8 @@ The tarball's top directory `leafturn-<version>-x86_64-linux/` is an install pre
 ```text
 bin/lt-app                                           0755
 bin/lt-archive-worker                                0755  (beside lt-app for RAR/CBR, 7z/CB7, TAR/CBT, and LHA/LZH)
+bin/lt-svg-worker                                    0755  (beside lt-app for SVG)
+bin/lt-wasm-worker                                   0755  (beside lt-app for Wasm plugins)
 share/applications/io.github.poipoi300.Leafturn.desktop
 share/metainfo/io.github.poipoi300.Leafturn.metainfo.xml
 share/icons/hicolor/scalable/apps/io.github.poipoi300.Leafturn.svg
@@ -95,7 +104,9 @@ share/licenses/io.github.poipoi300.Leafturn/{NOTICE,LICENSE-MIT,LICENSE-APACHE,T
 ```
 
 `THIRD-PARTY-NOTICES.txt` is generated from `cargo metadata` for the Linux target. It lists every
-crate linked into `lt-app` and `lt-archive-worker` (normal dependencies, excluding workspace crates and
+crate from the `lt-app` package (which also builds `lt-svg-worker`, and holds every crate
+`lt-wasm-worker` uses) and `lt-archive-worker`
+(normal dependencies, excluding workspace crates and
 procedural macros) with its licence expression, followed by each licence text the crates ship,
 printed once. The measured build lists 645 crates and the file is about 1 MB. It covers Rust crates
 only. System libraries are linked dynamically and not shipped.
@@ -131,6 +142,22 @@ symbols such as `cosh`. `lt-archive-worker` needs `GLIBC_2.34`.
 `libvulkan.so.1`, `libwayland-client.so.0` and `libEGL.so.1` at run time. `lt-archive-worker` links
 `libarchive.so.13`. A release tarball with a useful floor must therefore be built on the oldest
 distribution it promises to support. That build host is not chosen yet (see below).
+
+The tarball and Flatpak render SVG through `lt-svg-worker` beside `lt-app`.
+SVG rendering requires a kernel that permits the worker's Landlock and
+seccomp setup.
+
+Wasm plugins run in `lt-wasm-worker` beside `lt-app`, a separate process
+under Landlock and seccomp. Its memory is capped by a systemd user scope
+when the user's systemd manager grants one, and otherwise by an
+address-space limit the reader sets as it starts the helper as its own
+child. The Flatpak always takes the second way: the sandbox cannot reach the
+user manager, and `linux-check` refuses
+`--talk-name=org.freedesktop.systemd1`, which would let the app start any
+host command. Only where the helper cannot confine itself either way, as on
+a kernel without Landlock, do Wasm plugins run inside the reader, which
+says so in its plugin banner and on standard error. The release smoke runs
+the installed helper and checks that it refuses a malformed launch.
 
 ### Signing identity
 
@@ -175,7 +202,7 @@ install prefixes. Headless sway and the reader run with a private runtime direct
 smoke creates the same dismissal marker as **Skip for Now** in its temporary XDG data directory so
 the installed reader can open the supplied folder. It disables audio and verifies that the Xwayland
 server serves the private runtime. The separate
-[`first_run_dismissal_opens_the_book_and_is_remembered`](../../crates/lt-app/tests/x11.rs#L927) test
+[`first_run_dismissal_opens_the_book_and_is_remembered`](../../crates/lt-app/tests/integration/x11.rs#L925) test
 starts with an empty profile, dismisses the wizard, and checks that the reader remembers the choice.
 
 On `37e15422`, the original smoke verified and installed the signed tarball, then timed out while the

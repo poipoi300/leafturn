@@ -181,6 +181,18 @@ stage = "commit"
 argv = ["uv", "run", "--locked", "pre-commit", "run", "gate-registry", "--hook-stage", "pre-commit", "--all-files"]
 
 [[checks]]
+id = "gitleaks"
+label = "Gitleaks (committed secrets)"
+stage = "push"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "gitleaks", "--hook-stage", "pre-push", "--all-files"]
+
+[[checks]]
+id = "semgrep"
+label = "Semgrep (static analysis)"
+stage = "push"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "semgrep", "--hook-stage", "pre-push", "--all-files"]
+
+[[checks]]
 id = "cargo-deny"
 label = "Audit dependency policy"
 stage = "push"
@@ -203,3 +215,16 @@ id = "tests-and-diff-coverage"
 label = "tests under coverage + diff-cover (>=90% on changed lines)"
 stage = "push"
 argv = ["uv", "run", "--locked", "pre-commit", "run", "tests-and-diff-coverage", "--hook-stage", "pre-push", "--all-files"]
+
+# Search metadata lives in forge.seo.toml; these follow whether it works.
+[[metrics]]
+id = "searches-found"
+label = "Searches that find this repo"
+interval_s = 43200
+source = { kind = "command", timeout_s = 300, argv = ["uvx", "--from", "git+https://github.com/poipoi300/forge@86ab166cd359485d1e31c41ec09e243cd0685ffe", "forge", "seo", "metric", "searches-found"] }
+
+[[metrics]]
+id = "visitors"
+label = "Visitors"
+interval_s = 43200
+source = { kind = "command", timeout_s = 300, argv = ["uvx", "--from", "git+https://github.com/poipoi300/forge@86ab166cd359485d1e31c41ec09e243cd0685ffe", "forge", "seo", "metric", "visitors"] }

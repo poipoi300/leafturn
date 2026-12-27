@@ -127,7 +127,7 @@ repeatable but **not bit-reproducible** by default. Untested remedies, for the p
 `-C codegen-units=1`, `lto = "fat"`, and `--remap-path-prefix` for cross-directory builds.
 Those and a fixed seed for ahash's compile-time keys later made the builds identical across
 checkouts; [reproducible-builds.md](../reproducible-builds.md) records the result. CI runs
-a `spike-a` job on `ubuntu-latest`, `macos-latest` and `windows-latest` and uploads each binary with
+a `spike-a` job on `ubuntu-26.04`, `macos-15` and `windows-2025` and uploads each binary with
 its SHA-256.
 
 **C2 windows and docks.**

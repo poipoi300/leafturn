@@ -1825,3 +1825,106 @@ fn a_forecast_detail_yields_before_its_preview() {
     assert!(!table.is_resident(&2));
     assert!(table.is_resident(&1));
 }
+
+#[test]
+fn visible_previews_name_only_preview_subscribers_of_a_live_execution() {
+    let mut clock = Clock::default();
+    let mut table = Table::new(Limits::default());
+    let viewer = subscriber(1, 3);
+    let neighbour = subscriber(2, 7);
+    table.advance(viewer);
+    table.advance(neighbour);
+    request(&mut table, viewer, 10, Group::VisiblePreview, vec![]);
+    request(&mut table, neighbour, 10, Group::Imminent, vec![]);
+    let work = table.dispatch(clock.0).unwrap();
+    assert_eq!(work.key, 10);
+
+    let (key, previews) = table.visible_previews(work.attempt).unwrap();
+    assert_eq!(*key, 10);
+    assert_eq!(previews.collect::<Vec<_>>(), [viewer]);
+
+    let attempt = work.attempt;
+    finish(&mut table, &mut clock, work);
+    assert!(
+        table.visible_previews(attempt).is_none(),
+        "finished execution"
+    );
+
+    request(&mut table, viewer, 20, Group::VisiblePreview, vec![]);
+    let stuck = table.dispatch(clock.0).unwrap();
+    assert_eq!(stuck.key, 20);
+    assert!(table.visible_previews(stuck.attempt).is_some());
+    table.quarantine(stuck.attempt).unwrap();
+    assert!(
+        table.visible_previews(stuck.attempt).is_none(),
+        "a quarantined execution is detached from its job"
+    );
+}
+
+#[test]
+fn limits_admit_exactly_the_work_the_scheduler_accepts() {
+    let limits = Limits::low_memory();
+    let bytes = |input, scratch, output| Bytes {
+        input,
+        scratch,
+        output,
+    };
+    let (visible, refine) = (Group::VisiblePreview, Group::VisibleRefinement);
+    let cases = [
+        // Foreground work has the decoded cache, and no more.
+        (bytes(MIB, MIB, limits.decoded), 1, refine, true),
+        (bytes(MIB, MIB, limits.decoded + 1), 1, refine, false),
+        (bytes(0, 0, limits.prefetch + 1), 1, refine, true),
+        (bytes(limits.input + 1, 0, 0), 1, visible, false),
+        (bytes(0, limits.scratch + 1, 0), 1, visible, false),
+        (bytes(u64::MAX, 1, 0), 1, visible, false),
+        (bytes(MIB, MIB, MIB), 0, visible, false),
+        (bytes(MIB, MIB, MIB), limits.workers, visible, true),
+        (bytes(MIB, MIB, MIB), limits.workers + 1, visible, false),
+        // Speculation keeps a worker free and fits the prefetch credit.
+        (bytes(MIB, MIB, MIB), limits.workers, Group::Imminent, false),
+        (bytes(0, 0, limits.prefetch), 1, Group::Imminent, true),
+        (bytes(0, 0, limits.prefetch + 1), 1, Group::Imminent, false),
+        // Thumbnails also fit their own pool.
+        (bytes(0, 0, limits.background), 1, Group::Background, true),
+        (
+            bytes(0, 0, limits.background + 1),
+            1,
+            Group::Background,
+            false,
+        ),
+    ];
+    for (key, (bytes, cpu, group, expected)) in (0..).zip(cases) {
+        assert_eq!(
+            limits.admits(bytes, cpu, group),
+            expected,
+            "{bytes:?} on {cpu} workers as {group:?}"
+        );
+        let mut table = Table::new(limits);
+        let reader = subscriber(1, 0);
+        table.advance(reader);
+        let subscription = table.subscribe(
+            reader,
+            key,
+            Demand {
+                group,
+                deadline: Duration::ZERO,
+                earliest: Duration::ZERO,
+                after: vec![],
+                distance: 0,
+            },
+            Work {
+                data: key,
+                device: Device::Local(1),
+                service: 0,
+                cpu,
+                bytes,
+            },
+        );
+        assert_eq!(
+            !matches!(subscription, Subscription::TooLarge),
+            expected,
+            "the scheduler disagrees on {bytes:?} as {group:?}"
+        );
+    }
+}

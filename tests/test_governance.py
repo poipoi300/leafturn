@@ -1,5 +1,6 @@
 """Governance, security policy, NOTICE attribution, and issue template checks."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,59 @@ def test_attribution_audit_covers_assets_licenses_checklist_and_outreach():
         for p in (ROOT / "crates").rglob(ext)
     ]
     assert bundled_fonts == []
+
+
+def _neeview_section(notice: str) -> str:
+    start = notice.index("Material derived from NeeView")
+    return notice[start : notice.index("NeeView is distributed under the following licence")]
+
+
+def _section(text: str, heading: str) -> str:
+    start = text.index(heading)
+    end = text.find("\n## ", start + len(heading))
+    return text[start : end if end != -1 else len(text)]
+
+
+def test_attribution_audit_agrees_with_notice_on_neeview_material():
+    derived = _neeview_section((ROOT / "NOTICE").read_text(encoding="utf-8"))
+    audit = (ROOT / "docs/governance/attribution-audit.md").read_text(encoding="utf-8")
+    notice_audit = _section(audit, "## 1. `NOTICE` Audit")
+
+    # The audit quotes NOTICE's clean-room boundary as NOTICE states it.
+    boundary = " ".join(derived[derived.index("Apart from those translations") :].split())
+    assert boundary in " ".join(notice_audit.split())
+
+    # Every crate NOTICE credits with NeeView material is named in the audit.
+    crates = set(re.findall(r"`crates/(lt-[a-z0-9-]+)/", derived))
+    assert crates
+    assert sorted(name for name in crates if name not in notice_audit) == []
+
+    # NeeView files the application ships are listed with the bundled assets,
+    # and the directories exist.
+    assets = _section(audit, "## 2. Bundled Assets Audit")
+    for shipped in ("crates/lt-i18n/locales/", "crates/lt-theme/data/neeview/"):
+        assert f"`{shipped}" in derived
+        assert shipped in assets
+        assert any((ROOT / shipped).iterdir())
+
+
+def test_outreach_email_names_the_neeview_material_leafturn_ships():
+    audit = (ROOT / "docs/governance/attribution-audit.md").read_text(encoding="utf-8")
+    outreach = _section(audit, "## 6. Upstream NeeView Author Outreach Template")
+    body = outreach[outreach.index("```text") + len("```text") :]
+    email = " ".join(body[: body.index("```")].split())
+    assert "interface text" in email and "translators" in email
+    assert "five built-in themes" in email
+    assert "NOTICE" in email
+
+
+def test_attribution_audit_checklist_matches_the_root_licence_files():
+    audit = (ROOT / "docs/governance/attribution-audit.md").read_text(encoding="utf-8")
+    checklist = _section(audit, "## 5. Pre-Launch Checklist")
+    pending = checklist[checklist.index("### Requires Human Action Before Public Launch") :]
+    for licence in ("LICENSE-MIT", "LICENSE-APACHE"):
+        assert (ROOT / licence).is_file()
+        assert licence not in pending, f"{licence} is checked in, not pending"
 
 
 @pytest.mark.parametrize(

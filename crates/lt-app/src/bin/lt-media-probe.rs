@@ -2,17 +2,33 @@
 //! the window saw: `lt-media-probe OUT.jsonl --worker W --backend B --clip C`.
 //! See `lt_ui::media_probe` for the arguments and the per-second record.
 
+#[cfg(target_os = "linux")]
 use std::fs::File;
+#[cfg(target_os = "linux")]
 use std::io::BufWriter;
+#[cfg(target_os = "linux")]
 use std::process::ExitCode;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use lt_format_host::stream::PcmSink;
+#[cfg(target_os = "linux")]
 use lt_format_host::stream::pulse::PulseSink;
+#[cfg(target_os = "linux")]
 use lt_ui::media_probe::{AUDIO, Args, MediaProbe};
 
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("The media probe runs on Linux only");
+    std::process::exit(2);
+}
+
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let args = match Args::parse(std::env::args().skip(1)) {
         Ok(args) => args,

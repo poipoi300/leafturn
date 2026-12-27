@@ -422,7 +422,10 @@ fn read<T>(
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
-            let origin = if error.kind() == io::ErrorKind::NotFound {
+            // Windows also reports NotFound when the parent is a regular file.
+            let missing = error.kind() == io::ErrorKind::NotFound
+                && !path.parent().is_some_and(Path::is_file);
+            let origin = if missing {
                 Origin::Preset
             } else {
                 Origin::Unreadable { error }

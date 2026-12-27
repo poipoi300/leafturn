@@ -21,7 +21,7 @@ use lt_format_host::{
     still::StillPolicy,
 };
 use lt_raster::{
-    color::{ColorMetadata, ColorPipeline},
+    color::{CONVERSION_CHUNK_BYTES, ColorMetadata, ColorPipeline},
     thumbnail::{Thumbnail, ThumbnailPolicy, render_color_managed},
 };
 use lt_sched::{
@@ -33,12 +33,11 @@ use lt_ui::reader::{
     ThumbnailWork,
 };
 
-use crate::{MIB, STAGING_BYTES, codec_input_credit, input_credit, stills_with_svg};
+use crate::{
+    MIB, PREVIEW_OUTPUT, STAGING_BYTES, StillProviders, codec_input_credit, input_credit,
+    stills_with,
+};
 
-/// Decoded preview bytes a thumbnail's decode may hold, as a visible preview's.
-const PREVIEW_OUTPUT: u64 = 8 * MIB;
-/// The preview frame the provider may produce.
-const PREVIEW_FRAME: u64 = 4 * MIB;
 /// Provider workspace for a first attempt, as a visible preview's.
 const PREVIEW_SCRATCH: u64 = 24 * MIB;
 /// Separate cache entries when the SVG provider is unavailable to the reader.
@@ -66,7 +65,7 @@ pub(super) fn open_cache(directory: &Path, decode: Limits) -> Option<Arc<Thumbna
 pub(super) struct BookThumbnails {
     pub reader: PageReader,
     pub policy: StillPolicy,
-    pub svg_enabled: bool,
+    pub providers: StillProviders,
     pub provider: Arc<str>,
     pub cache: Option<Arc<ThumbnailCache>>,
 }
@@ -100,9 +99,10 @@ impl ThumbnailSource for BookThumbnails {
             scratch: policy.max_scratch_bytes(),
             output: policy.max_output_bytes(),
         };
-        // The scheduler charges the decoded preview and the scaler to scratch
-        // beside the decoder's workspace, and a credit names that total.
-        let beyond = PREVIEW_OUTPUT + scale.scratch;
+        // The scheduler charges the decoded preview, the scaler and the colour
+        // conversion's chunk to scratch beside the decoder's workspace, and a
+        // credit names that total.
+        let beyond = PREVIEW_OUTPUT + scale.scratch + CONVERSION_CHUNK_BYTES;
         let learned = DecodeCredit {
             input,
             scratch: credit.and_then(|credit| credit.scratch),
@@ -130,7 +130,7 @@ impl ThumbnailSource for BookThumbnails {
         } else {
             Device::Local(volume)
         };
-        let generation = policy.generation() | if self.svg_enabled { 0 } else { SVG_DISABLED };
+        let generation = policy.generation() | if self.providers.svg { 0 } else { SVG_DISABLED };
         let key = ThumbnailKey {
             page: DecodeKey {
                 source: root.clone(),
@@ -148,23 +148,27 @@ impl ThumbnailSource for BookThumbnails {
                 required: codec_input_credit,
             }),
             scratch: reserved.workspace,
-            frame: PREVIEW_FRAME,
+            frame: lt_format_host::book::PREVIEW_FRAME_BYTES,
+            narrow: false,
         };
         // A stored thumbnail is found only by reading the cache, which is the
         // job's first step, so the job reserves what a decode needs.
         let source = Source::<()>::Decode(DecodeCost {
             input,
-            scratch,
+            scratch: scratch + CONVERSION_CHUNK_BYTES,
             output: PREVIEW_OUTPUT,
         });
-        let stored = self.cache.clone().map(|cache| (cache, self.reader.clone()));
+        let stored = self
+            .cache
+            .clone()
+            .map(|cache| (cache, self.reader.clone(), Arc::clone(&self.provider)));
         let still = self.policy.clone();
-        let svg_enabled = self.svg_enabled;
+        let providers = self.providers.clone();
         let guard = decode.read_guard();
         let data: ThumbnailWork = Arc::new(move |cancelled: Arc<AtomicBool>| {
-            let stored = stored.as_ref().and_then(|(cache, reader)| {
+            let stored = stored.as_ref().and_then(|(cache, reader, provider)| {
                 let locator = reader.locator(page)?;
-                Some((cache, ThumbnailId::of(&locator, generation)))
+                Some((cache, ThumbnailId::of(&locator, generation, provider)))
             });
             if let Some((cache, id)) = &stored
                 && let Some(image) = recall(cache, id)
@@ -172,13 +176,7 @@ impl ThumbnailSource for BookThumbnails {
                 return Ok(image);
             }
             let thumbnail = make(
-                &decode,
-                &still,
-                svg_enabled,
-                budget,
-                reserved,
-                policy,
-                cancelled,
+                &decode, &still, &providers, budget, reserved, policy, cancelled,
             )?;
             if let Some((cache, id)) = &stored
                 && let Err(error) = cache.put(id, &thumbnail.jpeg)
@@ -258,7 +256,7 @@ impl Reserved {
 fn make(
     decode: &lt_format_host::book::PageDecode,
     still: &StillPolicy,
-    svg_enabled: bool,
+    providers: &StillProviders,
     budget: DecodeBudget,
     reserved: Reserved,
     policy: ThumbnailPolicy,
@@ -266,7 +264,7 @@ fn make(
 ) -> Result<Thumbnail, DecodeFailure> {
     let page = decode
         .decode(
-            &mut stills_with_svg(still.clone(), svg_enabled),
+            &mut stills_with(still.clone(), providers),
             DecodeQuality::Preview,
             budget,
             cancelled,

@@ -315,6 +315,7 @@ mod tests {
         );
         let page = LoadedPage {
             animation: None,
+            video: None,
             vector: None,
             name: name.to_owned(),
             pixel_aspect: 1.0,
@@ -625,7 +626,7 @@ mod tests {
                         quality,
                     },
                     work: Work {
-                        data: Arc::new(move |_| {
+                        data: Arc::new(move |_, _| {
                             Ok(DecodeOutput {
                                 page: page.clone(),
                                 bytes: 0,
@@ -664,6 +665,7 @@ mod tests {
         );
         let page = LoadedPage {
             animation: None,
+            video: None,
             vector: None,
             name: "scheduled-p3.avif".into(),
             pixel_aspect: 1.0,

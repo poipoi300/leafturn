@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn member_reads_are_bounded_and_cover_the_entire_advertised_length() {
+    let size = MAX_READ_BYTES + 2;
+    let bytes = collect_member(u64::from(size), size, |offset, len| {
+        let byte = match offset {
+            0 => {
+                assert_eq!(len, MAX_READ_BYTES);
+                7
+            }
+            offset if offset == u64::from(MAX_READ_BYTES) => {
+                assert_eq!(len, 2);
+                9
+            }
+            offset => panic!("unexpected read at {offset}"),
+        };
+        Ok(Ok(vec![byte; len as usize]))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(bytes.len(), size as usize);
+    assert_eq!(&bytes[MAX_READ_BYTES as usize..], &[9, 9]);
+    assert_eq!(
+        collect_member(0, 0, |_, _| unreachable!()).unwrap(),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        collect_member(1, 0, |_, _| unreachable!()).unwrap(),
+        Err(ProviderError::LimitExceeded(
+            lt_format_api::Limit::OutputBytes
+        ))
+    );
+}
+
+#[test]
+fn member_reads_reject_short_and_oversized_chunks_and_preserve_read_failures() {
+    for chunk in [vec![0], vec![0; 3]] {
+        assert!(matches!(
+            collect_member(2, 2, |_, _| Ok(Ok(chunk.clone()))).unwrap(),
+            Err(ProviderError::OutputRejected(_))
+        ));
+    }
+    assert_eq!(
+        collect_member(2, 2, |_, _| Ok(Err(wit::ReadError::Cancelled))).unwrap(),
+        Err(ProviderError::Cancelled)
+    );
+}
+
+#[test]
 fn versions_parse_only_as_interface_at_semver() {
     assert_eq!(
         parse_version("lt:format/log@1.2.3"),

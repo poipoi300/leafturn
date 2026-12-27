@@ -153,6 +153,26 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Whether a job needing `bytes` and `cpu` slots can ever run in
+    /// `group`. A scheduler refuses one that cannot as too large.
+    #[must_use]
+    pub fn admits(&self, bytes: Bytes, cpu: usize, group: Group) -> bool {
+        let Some(total) = bytes.total() else {
+            return false;
+        };
+        cpu > 0
+            && cpu <= self.workers
+            && total <= self.bytes
+            && bytes.input <= self.input
+            && bytes.scratch <= self.scratch
+            && bytes.output <= self.decoded
+            && (group.foreground()
+                || (cpu < self.workers
+                    && total <= self.prefetch
+                    && (group != Group::Background
+                        || (bytes.output <= self.background && self.background_entries > 0))))
+    }
+
     /// Decode allocation under the 192 MiB host profile.
     #[must_use]
     pub const fn low_memory() -> Self {
@@ -465,6 +485,27 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         self.epochs.get(&subscriber.owner) == Some(&subscriber.epoch)
     }
 
+    /// The visible previews still waiting for progress from this execution.
+    pub fn visible_previews(
+        &self,
+        attempt: Attempt,
+    ) -> Option<(&K, impl Iterator<Item = Subscriber> + '_)> {
+        let running = self
+            .active
+            .get(&attempt)
+            .filter(|running| !running.blocked)?;
+        let job = &self.jobs[*self.job_index.get(&running.key)?];
+        (job.attempt == Some(attempt)).then(|| {
+            (
+                &running.key,
+                job.subscribers
+                    .iter()
+                    .filter(|interest| interest.demand.group == Group::VisiblePreview)
+                    .map(|interest| interest.id),
+            )
+        })
+    }
+
     /// Whether this content can satisfy demand without a new execution.
     pub fn is_resident(&self, key: &K) -> bool {
         self.cache_index
@@ -725,7 +766,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             self.balance_protected();
             return Subscription::Resident(value);
         }
-        if !self.fits(work.bytes, work.cpu, demand.group) {
+        if !self.limits.admits(work.bytes, work.cpu, demand.group) {
             self.cancel(subscriber, &key);
             return Subscription::TooLarge;
         }
@@ -822,24 +863,6 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 .cancelled
                 .store(true, Ordering::Release);
         }
-    }
-
-    fn fits(&self, bytes: Bytes, cpu: usize, group: Group) -> bool {
-        let Some(total) = bytes.total() else {
-            return false;
-        };
-        cpu > 0
-            && cpu <= self.limits.workers
-            && total <= self.limits.bytes
-            && bytes.input <= self.limits.input
-            && bytes.scratch <= self.limits.scratch
-            && bytes.output <= self.limits.decoded
-            && (group.foreground()
-                || (cpu < self.limits.workers
-                    && total <= self.limits.prefetch
-                    && (group != Group::Background
-                        || (bytes.output <= self.limits.background
-                            && self.limits.background_entries > 0))))
     }
 
     /// Earliest time eligibility may change after a failed dispatch. Pass the

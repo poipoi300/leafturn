@@ -19,6 +19,6 @@ jobs:
   screenshots:
     permissions:
       contents: write
-    uses: poipoi300/forge/.github/workflows/screenshots.yml@9d2f74623e71274c4047b53cbe32b8d3a0621895
+    uses: poipoi300/forge/.github/workflows/screenshots.yml@86ab166cd359485d1e31c41ec09e243cd0685ffe
     with:
-      forge-ref: 9d2f74623e71274c4047b53cbe32b8d3a0621895
+      forge-ref: 86ab166cd359485d1e31c41ec09e243cd0685ffe

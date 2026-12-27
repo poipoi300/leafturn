@@ -639,7 +639,12 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn set_strip_enabled(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_strip_enabled(
+        &mut self,
+        enable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.strip.enabled == enable {
             return;
         }
@@ -1215,9 +1220,11 @@ impl ReaderView {
                 }
             } else {
                 #[allow(clippy::cast_possible_truncation)]
-                let left = (clipped.min.x / scale) as f32;
+                let left =
+                    (clipped.min.x / scale) as f32 - f32::from(self.reader_bounds(window).left());
                 #[allow(clippy::cast_possible_truncation)]
-                let top = (clipped.min.y / scale) as f32;
+                let top =
+                    (clipped.min.y / scale) as f32 - f32::from(self.reader_bounds(window).top());
                 #[allow(clippy::cast_possible_truncation)]
                 let width = (clipped.width() / scale) as f32;
                 #[allow(clippy::cast_possible_truncation)]

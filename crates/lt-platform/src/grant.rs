@@ -991,13 +991,14 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let directory = tempfile::tempdir().unwrap();
-        let runtime_real = directory.path().join("runtime-real");
-        let runtime_link = directory.path().join("runtime-link");
+        let root = directory.path().canonicalize().unwrap();
+        let runtime_real = root.join("runtime-real");
+        let runtime_link = root.join("runtime-link");
         let portal_a = runtime_real.join("doc/doc-a");
         let portal_b = runtime_real.join("doc/doc-b");
-        let native_a = directory.path().join("native-a");
-        let native_b = directory.path().join("native-b");
-        let locked = directory.path().join("locked");
+        let native_a = root.join("native-a");
+        let native_b = root.join("native-b");
+        let locked = root.join("locked");
         for path in [&portal_a, &portal_b, &native_a, &native_b, &locked] {
             std::fs::create_dir_all(path).unwrap();
         }
@@ -1161,8 +1162,8 @@ mod tests {
         // When `$XDG_RUNTIME_DIR` traverses a symlink and `<runtime>/doc` does
         // not exist yet on disk, granting the canonical runtime dir itself is
         // still rejected so it cannot later cover `<runtime>/doc/*`.
-        let future_runtime_real = directory.path().join("future-runtime-real");
-        let future_runtime_link = directory.path().join("future-runtime-link");
+        let future_runtime_real = root.join("future-runtime-real");
+        let future_runtime_link = root.join("future-runtime-link");
         std::fs::create_dir_all(future_runtime_real.join("sub")).unwrap();
         symlink(&future_runtime_real, &future_runtime_link).unwrap();
         let mut future_grants = Grants::with_runtime_dir(&future_runtime_link);
@@ -1177,7 +1178,7 @@ mod tests {
 
         // Post-grant symlink hijacking: replacing a granted folder with a
         // symlink to a portal doc does not transfer the grant.
-        let movable = directory.path().join("movable");
+        let movable = root.join("movable");
         std::fs::create_dir(&movable).unwrap();
         let mut isolated = Grants::default();
         isolated

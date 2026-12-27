@@ -29,7 +29,7 @@ pub mod windows;
 pub use chrome::EdgeChrome;
 pub use host::{AutoHideHook, DockHost};
 pub use panels::DockPanel;
-pub use windows::{DockWindow, DraggedBar, FloatWindow};
+pub use windows::{DockWindow, DraggedBar, FloatWindow, shows_page_view};
 
 #[cfg(test)]
 mod tests;

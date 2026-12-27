@@ -47,9 +47,11 @@ mod zip;
 
 pub use solid_spool::DEFAULT_SOLID_SPOOL_BYTES;
 
+#[cfg(target_os = "linux")]
+pub use decode::VideoStartError;
 pub use decode::{
-    AnimationSession, CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES, PageDecode,
-    RegionDecode,
+    AnimationSession, CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES,
+    PREVIEW_FRAME_BYTES, PageDecode, RegionDecode, frame_limit,
 };
 
 use crate::{
@@ -269,6 +271,8 @@ pub struct DecodedPage {
     /// Set when the page's first bytes indicate a possible animation; `frame` is then
     /// what a still provider shows of it.
     pub animation: Option<PageAnimation>,
+    /// The selected provider decoded this page as a video poster.
+    pub video: bool,
     /// Whether the page is drawn from vectors, so a larger target renders
     /// sharper rather than upscaled.
     pub vector: bool,
@@ -1459,8 +1463,9 @@ fn pages_from_snapshot(snapshot: &FolderSnapshot, stills: &Registry) -> Vec<Page
 }
 
 /// Whether the file opens as a page: a still image an enabled provider and
-/// the still policy accept, or a video an enabled provider shows by its
-/// poster.
+/// the still policy accept, or a video or 3D scene an enabled provider shows
+/// by its poster or preview. The same check lists folder files, ZIP and other
+/// archive members and nested-archive pages.
 #[must_use]
 pub fn is_page(stills: &Registry, path: &Path) -> bool {
     path.extension()
@@ -1471,6 +1476,7 @@ pub fn is_page(stills: &Registry, path: &Path) -> bool {
 fn page_extension(stills: &Registry, ext: &str) -> bool {
     stills.supports_extension(MediaClass::Still, ext)
         || stills.supports_extension(MediaClass::Video, ext)
+        || stills.supports_extension(MediaClass::Model3d, ext)
 }
 
 fn handle(generation: PageGeneration, slot: usize) -> PageHandle {
@@ -1901,5 +1907,67 @@ impl lt_format_api::ByteSource for ArcFile {
     #[cfg(windows)]
     fn handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
         self.0.handle()
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use lt_format_api::{
+        ByteSource, FormatProvider, ProbeResult, ProviderError, ProviderInfo, Session,
+    };
+
+    use super::*;
+    use crate::registry::Registration;
+
+    struct Shows(ProviderInfo);
+
+    impl FormatProvider for Shows {
+        fn info(&self) -> &ProviderInfo {
+            &self.0
+        }
+
+        fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+            Ok(ProbeResult::NOT_MINE)
+        }
+
+        fn open(&mut self, _: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+    }
+
+    fn showing(media: MediaClass, extension: &str) -> Registry {
+        let mut registry = Registry::default();
+        registry
+            .register(Registration {
+                provider: Box::new(Shows(ProviderInfo {
+                    id: format!("test.{extension}"),
+                    version: "1".into(),
+                    media: vec![media],
+                    extensions: vec![extension.into()],
+                })),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+        registry
+    }
+
+    #[test]
+    fn stills_videos_and_scenes_are_pages_and_archives_are_not() {
+        for (media, extension) in [
+            (MediaClass::Still, "png"),
+            (MediaClass::Video, "mp4"),
+            (MediaClass::Model3d, "glb"),
+        ] {
+            let registry = showing(media, extension);
+            let page = format!("dir/page.{extension}");
+            assert!(is_page(&registry, Path::new(&page)), "{media:?}");
+            assert!(page_extension(&registry, &extension.to_ascii_uppercase()));
+            assert!(!is_page(&registry, Path::new("dir/page.txt")));
+            assert!(!is_page(&registry, Path::new("dir/page")));
+        }
+        let archives = showing(MediaClass::Archive, "zip");
+        assert!(!is_page(&archives, Path::new("book.zip")));
+        assert!(!is_page(&Registry::default(), Path::new("scene.glb")));
     }
 }

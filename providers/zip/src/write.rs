@@ -334,6 +334,18 @@ impl SourceRevision {
     }
 }
 
+fn classify_open_error(path: &Path, error: io::Error) -> ZipWriteError {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return ZipWriteError::SymlinkNotAllowed(path.to_path_buf());
+        }
+        if !meta.is_file() {
+            return ZipWriteError::NotRegularFile(path.to_path_buf());
+        }
+    }
+    ZipWriteError::Io(error)
+}
+
 /// Opens `path` without following symlinks on Unix (`O_NOFOLLOW`) and requires
 /// that the resulting file descriptor refers to a regular file.
 fn open_nofollow_regular(path: &Path) -> Result<File, ZipWriteError> {
@@ -344,15 +356,9 @@ fn open_nofollow_regular(path: &Path) -> Result<File, ZipWriteError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(O_NOFOLLOW);
     }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(err) => {
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
-            }
-            return Err(ZipWriteError::Io(err));
-        }
-    };
+    let file = options
+        .open(path)
+        .map_err(|err| classify_open_error(path, err))?;
     #[cfg(not(unix))]
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
@@ -384,17 +390,10 @@ fn open_nofollow_for_lock(path: &Path) -> Result<File, ZipWriteError> {
             }
             Ok(file)
         }
-        Err(err) => {
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
-            }
-            // On Unix, flock(LOCK_EX) works on read-only descriptors too.
-            #[cfg(unix)]
-            if err.kind() == io::ErrorKind::PermissionDenied {
-                return open_nofollow_regular(path);
-            }
-            Err(ZipWriteError::Io(err))
-        }
+        // On Unix, flock(LOCK_EX) works on read-only descriptors too.
+        #[cfg(unix)]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => open_nofollow_regular(path),
+        Err(err) => Err(classify_open_error(path, err)),
     }
 }
 
@@ -1727,6 +1726,38 @@ mod tests {
             .filter(|e| e.file_name() != "manga.cbz")
             .collect();
         assert!(leftovers.is_empty(), "leftover files: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_archive_is_edited_and_stays_read_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new("read-only");
+        let archive = dir.path().join("book.cbz");
+        make_archive(
+            &archive,
+            &[
+                (b"001.png", Storage::Stored, b"one"),
+                (b"002.png", Storage::Stored, b"two"),
+            ],
+            b"",
+        );
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o444)).unwrap();
+
+        apply_edits(
+            &archive,
+            &[ZipEdit::Delete { ordinal: 0 }],
+            ZipWritePolicy::enabled(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_all_members(&archive),
+            [("002.png".to_owned(), b"two".to_vec())]
+        );
+        let mode = fs::metadata(&archive).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o444);
     }
 
     #[test]

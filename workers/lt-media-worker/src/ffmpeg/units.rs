@@ -54,6 +54,20 @@ pub fn stream_end_us(start: i64, duration: i64, num: i32, den: i32) -> Option<i6
     to_us(start.checked_add(duration)?, num, den)
 }
 
+/// Where playback starts on the container's timeline, in microseconds. Audio
+/// priming can put the container's start before zero, but only a picture that
+/// starts there moves the playback clock. A missing start counts as zero.
+#[must_use]
+pub fn playback_start_us(container: i64, pictures: impl IntoIterator<Item = i64>) -> i64 {
+    if container == NO_PTS {
+        0
+    } else if container < 0 {
+        pictures.into_iter().fold(0, i64::min)
+    } else {
+        container
+    }
+}
+
 /// A frame rate as thousandths of a frame per second; 0 when unknown.
 #[must_use]
 pub fn rate_milli(num: i32, den: i32) -> u32 {
@@ -140,6 +154,16 @@ mod tests {
         assert_eq!(stream_end_us(0, 0, 1, 1000), None);
         assert_eq!(stream_end_us(0, 4_000, 1, 0), None);
         assert_eq!(stream_end_us(i64::MAX, 1, 1, 1000), None);
+    }
+
+    #[test]
+    fn audio_priming_does_not_move_the_playback_start_but_an_early_picture_does() {
+        assert_eq!(playback_start_us(-21_333, [0]), 0);
+        assert_eq!(playback_start_us(-2_000_000, [-2_000_000]), -2_000_000);
+        assert_eq!(playback_start_us(-2_021_333, [0, -2_000_000]), -2_000_000);
+        assert_eq!(playback_start_us(-6_500, []), 0);
+        assert_eq!(playback_start_us(1_400_000, [1_480_000]), 1_400_000);
+        assert_eq!(playback_start_us(NO_PTS, []), 0);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 # Large still fixtures
 
-`tiled_tiff.rs` generates an 8-bit RGB tiled TIFF from coordinates. The test
+`tiled_tiff.rs` generates an 8-bit or 16-bit RGB tiled TIFF from
+coordinates. The test
 source materializes only bytes that a decoder requests, so a 24,000 × 16,000
 test requires neither a large checked-in image nor a full in-memory plane.
 
@@ -31,11 +32,11 @@ scratch directory and run:
 
 ```sh
 cargo test --release --locked -p lt-format-host --no-default-features \
-  --test stills large_jpeg_preview_is_readable_before_full_refinement -- --nocapture
+  --test integration stills::large_jpeg_preview_is_readable_before_full_refinement -- --nocapture
 ```
 
-The TIFF provider uses direct sampled rows for raw 8-bit tiled RGB and
-grayscale. For supported compressed tiles, the preview reduces its sample grid
+The TIFF provider uses direct sampled rows for raw 8-bit and 16-bit tiled
+RGB and grayscale. For supported compressed tiles, the preview reduces its sample grid
 when the chunks would exceed the source-work cap. At intermediate zoom,
 expensive tiles keep exact edge and gutter samples and thin the interior
 until the required chunks fit the same cap.

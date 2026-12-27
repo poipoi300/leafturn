@@ -474,19 +474,14 @@ fn history_needs_a_library_and_reports_one_that_cannot_list() {
         }
     }
 
+    let directory = tempfile::tempdir().unwrap();
+    let journal = Journal::start(
+        Catalog::open(&directory.path().join("db")).unwrap(),
+        JournalConfig::default(),
+    );
+    let path = directory.path().join("book.cbz");
     let mut app = TestApp::new();
-    let mut window = app.open_window(|window, cx| {
-        let journal = Journal::start(
-            Catalog::open(&tempfile::tempdir().unwrap().path().join("db")).unwrap(),
-            JournalConfig::default(),
-        );
-        reader(
-            Path::new("/nowhere/book.cbz"),
-            &journal.handle(),
-            window,
-            cx,
-        )
-    });
+    let mut window = app.open_window(|window, cx| reader(&path, &journal.handle(), window, cx));
     // No library: the command does not run and the palette says why.
     window.update(|view, window, cx| {
         assert!(!view.dispatch_registered(toggle(ToggleMode::On), window, cx));
@@ -576,12 +571,12 @@ impl HistoryHost for Fixed {
     }
 }
 
-fn fixed_rows() -> Vec<RecentBook> {
+fn fixed_rows(directory: &Path) -> Vec<RecentBook> {
     (1..=4)
         .map(|key| RecentBook {
             key,
             name: format!("Book {key}.cbz"),
-            path: Some(PathBuf::from(format!("/books/Book {key}.cbz"))),
+            path: Some(directory.join(format!("Book {key}.cbz"))),
             page: Some("002.png".into()),
             unreachable: (key == 4).then_some(Unreachable::Missing),
         })
@@ -603,14 +598,14 @@ fn fixed_reader(
     );
     let reopened = Rc::new(std::cell::Cell::new(0));
     let host = Fixed {
-        books: fixed_rows(),
+        books: fixed_rows(directory),
         journal: journal.handle(),
         reopened: Rc::clone(&reopened),
     };
     app.update(|cx| install_history_host(host, cx));
     let handle = journal.handle();
-    let window =
-        app.open_window(|window, cx| reader(Path::new("/books/Open.cbz"), &handle, window, cx));
+    let path = directory.join("Open.cbz");
+    let window = app.open_window(|window, cx| reader(&path, &handle, window, cx));
     (window, journal, reopened)
 }
 
@@ -625,7 +620,7 @@ fn a_row_activated_twice_reopens_its_book_once() {
         view.reopen_from_history(1, window, cx);
     });
     window.read(|view, _| {
-        assert_eq!(view.title, "/books/Book 2.cbz");
+        assert_eq!(Path::new(&view.title), directory.path().join("Book 2.cbz"));
         assert!(!view.history.open);
     });
     assert_eq!(reopened.get(), 1);

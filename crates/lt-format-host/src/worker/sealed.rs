@@ -109,6 +109,9 @@ impl SealedLaunch {
         Err(io::Error::last_os_error())
     }
 
+    /// Caps the worker's descriptor numbers below the reserved executable
+    /// descriptor. The spawn has already marked every inherited descriptor
+    /// above the channel close-on-exec.
     fn limit_descriptors(&self) -> io::Result<()> {
         let executable = self.executable.as_raw_fd();
         let bound = u64::from(executable.cast_unsigned());
@@ -116,18 +119,8 @@ impl SealedLaunch {
             rlim_cur: bound,
             rlim_max: bound,
         };
-        // Keep Command's CLOEXEC failure pipe open until the exec succeeds.
-        // SAFETY: close_range marks descriptors CLOEXEC, and nofile lives through setrlimit.
-        if unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                WORKER_FD.cast_unsigned() + 1,
-                u32::MAX,
-                libc::CLOSE_RANGE_CLOEXEC,
-            )
-        } != 0
-            || unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const nofile) } != 0
-        {
+        // SAFETY: nofile lives through setrlimit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const nofile) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -431,6 +424,8 @@ mod tests {
             rustix::io::fcntl_dupfd_cloexec(File::open(&payload).unwrap(), WORKER_FD + 1).unwrap();
         rustix::io::fcntl_setfd(&sentinel, FdFlags::empty()).unwrap();
 
+        // What the spawn and then the sealed launch do in the child.
+        crate::worker::close_on_exec_from(WORKER_FD + 1).unwrap();
         launch.limit_descriptors().unwrap();
         assert_eq!(fcntl_getfd(&sentinel).unwrap(), FdFlags::CLOEXEC);
         assert_eq!(

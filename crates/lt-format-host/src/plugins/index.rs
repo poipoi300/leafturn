@@ -3,11 +3,14 @@
 //!
 //! The index is fetched only when the user asks or on an interval the user
 //! opted into, from a source that sends nothing about the user. Its
-//! signature is checked offline against the trust store before a byte of it
-//! is parsed, and its serial may never go backwards, so an old signed index
-//! cannot be replayed. An entry pins the payload's hash and grant; a staged
-//! download is installed only when it matches.
+//! signature is checked offline against the bundled index keys before a
+//! byte of it is parsed. Its serial may never go backwards, nor fall below
+//! the floor the release was cut with, so an old signed index cannot be
+//! replayed, even to a profile that never fetched one. An entry pins the
+//! payload's hash and grant; a staged download is installed only when it
+//! matches.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -16,7 +19,10 @@ use serde::Deserialize;
 
 use super::PayloadHash;
 use super::capability::{Grant, parse_request};
-use super::discovery::{Discovered, MAX_PAYLOAD_BYTES, MAX_SIGNATURE_BYTES, read_optional};
+use super::discovery::{
+    Discovered, MAX_LICENSE_BYTES, MAX_MANIFEST_BYTES, MAX_PAYLOAD_BYTES, MAX_SIGNATURE_BYTES,
+    read_optional,
+};
 use super::manifest::{PluginKind, parse_api, text, valid_id, valid_version};
 use super::trust::{TrustStore, Verdict};
 
@@ -25,9 +31,13 @@ pub const INDEX_SCHEMA: u32 = 1;
 /// The largest index read.
 pub const MAX_INDEX_BYTES: usize = 4 << 20;
 /// The largest serial: JSON numbers stay exact up to 2^53 - 1.
-const MAX_SERIAL: u64 = (1 << 53) - 1;
+pub(crate) const MAX_SERIAL: u64 = (1 << 53) - 1;
 const MAX_URL: usize = 2048;
 const MAX_INTERVAL_DAYS: u32 = 90;
+/// What a package download may hold beyond its payload: the other package
+/// files at their caps, and room for the archive's own headers.
+pub(crate) const PACKAGE_OVERHEAD: u64 =
+    MAX_MANIFEST_BYTES + MAX_LICENSE_BYTES + MAX_SIGNATURE_BYTES + (64 << 10);
 
 /// When the index is fetched. Leafturn never fetches it unless the user asks
 /// or opted into an interval.
@@ -100,6 +110,14 @@ impl IndexEntry {
     #[must_use]
     pub fn loads_here(&self) -> bool {
         self.api.loads_on(API_VERSION)
+    }
+
+    /// The most bytes a download of this entry's package may take: the
+    /// payload, with room for compression that does not shrink it, the
+    /// other package files at their caps and 64 KiB of archive headers.
+    #[must_use]
+    pub const fn package_limit(&self) -> u64 {
+        self.size + self.size / 1024 + PACKAGE_OVERHEAD
     }
 
     /// Checks a staged download against the entry: same provider, version,
@@ -177,6 +195,17 @@ pub enum IndexError {
         /// The newest serial accepted.
         last: u64,
     },
+    /// Older than the newest index published when this release was cut.
+    #[error(
+        "index serial {serial} is older than serial {minimum}, the oldest this release \
+         accepts; the source may be replaying an old index"
+    )]
+    Stale {
+        /// This index's serial.
+        serial: u64,
+        /// The highest floor among the bundled index keys.
+        minimum: u64,
+    },
     /// An entry breaks the rules.
     #[error("index entry {id}: {problem}")]
     Entry {
@@ -235,14 +264,11 @@ impl RawEntry {
         }
         let api =
             parse_api(&self.api).ok_or_else(|| problem("api must be `major.minor`".into()))?;
-        let https = self.url.starts_with("https://")
-            && self.url.len() <= MAX_URL
-            && !self
-                .url
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control());
-        if !https {
-            return Err(problem("url must be an https URL".into()));
+        if !plain_https_url(&self.url) {
+            return Err(problem(
+                "url must be an https URL with a host and no user name, password or fragment"
+                    .into(),
+            ));
         }
         let sha256 = PayloadHash::parse(&self.sha256)
             .ok_or_else(|| problem("sha256 must be 64 hexadecimal digits".into()))?;
@@ -275,8 +301,25 @@ impl RawEntry {
     }
 }
 
-/// Verifies and reads an index: the signature first, against `trust`, then
-/// the JSON, then that its serial is not older than `last_serial`.
+/// Whether `url` is an `https` URL a fetch can request as it stands: it
+/// names a host, and carries no user name or password, which would be sent
+/// as a header, and no fragment.
+#[must_use]
+pub fn plain_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    url.len() <= MAX_URL
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !url.contains('#')
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Verifies and reads an index: the signature first, by one of the index
+/// keys in `trust`, then the JSON, then that its serial is no older than
+/// `last_serial` or the highest floor among those keys.
 ///
 /// # Errors
 ///
@@ -291,8 +334,8 @@ pub fn verify_index(
         return Err(IndexError::TooLarge);
     }
     let signer = match trust.verify(bytes, signature) {
-        Verdict::Trusted { name, .. } => name,
-        Verdict::UnknownKey => return Err(IndexError::Untrusted),
+        Verdict::Trusted { name, encoded, .. } if is_index_key(trust, &encoded) => name,
+        Verdict::Trusted { .. } | Verdict::UnknownKey => return Err(IndexError::Untrusted),
         Verdict::Invalid(reason) => return Err(IndexError::BadSignature(reason)),
     };
     let raw: RawIndex =
@@ -303,13 +346,23 @@ pub fn verify_index(
     if raw.serial > MAX_SERIAL {
         return Err(IndexError::Serial(raw.serial));
     }
-    if let Some(last) = last_serial
-        && raw.serial < last
-    {
-        return Err(IndexError::Rollback {
-            serial: raw.serial,
-            last,
-        });
+    let minimum = trust
+        .index_floor()
+        .expect("an index key signed, so the store has a floor");
+    match last_serial {
+        Some(last) if last >= minimum && raw.serial < last => {
+            return Err(IndexError::Rollback {
+                serial: raw.serial,
+                last,
+            });
+        }
+        _ if raw.serial < minimum => {
+            return Err(IndexError::Stale {
+                serial: raw.serial,
+                minimum,
+            });
+        }
+        _ => {}
     }
     let mut entries: Vec<IndexEntry> = Vec::with_capacity(raw.plugins.len());
     for entry in raw.plugins {
@@ -326,6 +379,14 @@ pub fn verify_index(
     })
 }
 
+/// Whether the trusted key `encoded` was bundled to sign the index.
+fn is_index_key(trust: &TrustStore, encoded: &str) -> bool {
+    trust
+        .keys()
+        .iter()
+        .any(|key| key.encoded == encoded && key.index_floor().is_some())
+}
+
 /// Where the index comes from. A source sends no identifier, cookie or
 /// usage data; it fetches the index and its signature and nothing else.
 pub trait IndexSource {
@@ -335,6 +396,19 @@ pub trait IndexSource {
     ///
     /// Why they could not be fetched.
     fn fetch(&self) -> Result<(Vec<u8>, String), String>;
+}
+
+/// Where plugin packages come from. A source requests the entry's `url` and
+/// sends nothing else.
+pub trait PackageSource {
+    /// Writes the package `entry` lists into `out`. A source should stop
+    /// past [`IndexEntry::package_limit`]; the plugin manager refuses more
+    /// whatever the source does.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be downloaded.
+    fn download(&self, entry: &IndexEntry, out: &mut dyn Write) -> Result<(), String>;
 }
 
 /// An index already on disk, such as one the user downloaded: verified
@@ -372,6 +446,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::plugins::discovery::{RootKind, inspect, tests::wasm_plugin};
     use crate::plugins::testing::TestKey;
+    pub(crate) use crate::plugins::testing::index_json;
     use crate::plugins::trust::KeyOrigin;
 
     pub(crate) fn entry_json(id: &str, sha256: PayloadHash) -> String {
@@ -383,19 +458,96 @@ pub(crate) mod tests {
         )
     }
 
-    pub(crate) fn index_json(serial: u64, entries: &[String]) -> String {
-        format!(
-            r#"{{"schema": 1, "serial": {serial}, "plugins": [{}]}}"#,
-            entries.join(", ")
-        )
-    }
-
     fn trusted(key: &TestKey) -> TrustStore {
         let mut trust = TrustStore::default();
+        trust.add_index_key("Index", &key.public(), 0).unwrap();
         trust
-            .add("Index", &key.public(), KeyOrigin::Bundled)
+    }
+
+    #[test]
+    fn a_first_fetch_refuses_an_index_older_than_the_release_floor() {
+        let key = TestKey::new(7);
+        let mut trust = TrustStore::default();
+        trust.add_index_key("Index", &key.public(), 5).unwrap();
+        let check = |serial, last| {
+            let json = index_json(serial, &[]);
+            verify_index(json.as_bytes(), &key.sign(json.as_bytes()), &trust, last)
+                .map(|index| index.serial)
+        };
+        let stale = |serial| Err(IndexError::Stale { serial, minimum: 5 });
+        assert_eq!(check(4, None), stale(4), "a first fetch");
+        assert_eq!(check(5, None), Ok(5));
+        assert_eq!(
+            check(4, Some(3)),
+            stale(4),
+            "a profile an older release fetched with"
+        );
+        assert_eq!(check(5, Some(3)), Ok(5));
+        assert_eq!(
+            check(6, Some(7)),
+            Err(IndexError::Rollback { serial: 6, last: 7 }),
+            "the accepted serial binds once past the floor"
+        );
+        assert_eq!(check(7, Some(7)), Ok(7));
+        assert_eq!(
+            stale(4).unwrap_err().to_string(),
+            "index serial 4 is older than serial 5, the oldest this release accepts; \
+             the source may be replaying an old index"
+        );
+    }
+
+    #[test]
+    fn the_highest_floor_holds_whichever_index_key_signed() {
+        let (old, new) = (TestKey::new(7), TestKey::new(8));
+        let mut trust = TrustStore::default();
+        trust.add_index_key("Retiring", &old.public(), 2).unwrap();
+        trust.add_index_key("Current", &new.public(), 9).unwrap();
+        let json = index_json(5, &[]);
+        assert_eq!(
+            verify_index(json.as_bytes(), &old.sign(json.as_bytes()), &trust, None),
+            Err(IndexError::Stale {
+                serial: 5,
+                minimum: 9
+            })
+        );
+        let json = index_json(9, &[]);
+        let index =
+            verify_index(json.as_bytes(), &old.sign(json.as_bytes()), &trust, None).unwrap();
+        assert_eq!((index.serial, index.signer.as_str()), (9, "Retiring"));
+    }
+
+    #[test]
+    fn only_a_bundled_index_key_signs_the_index() {
+        let (index_key, plugin_key, pinned) = (TestKey::new(7), TestKey::new(8), TestKey::new(9));
+        let mut trust = TrustStore::default();
+        let json = index_json(1, &[]);
+        let bytes = json.as_bytes();
+        trust
+            .add("Plugins", &plugin_key.public(), KeyOrigin::Bundled)
             .unwrap();
         trust
+            .add("Publisher", &pinned.public(), KeyOrigin::Pinned)
+            .unwrap();
+        for key in [&plugin_key, &pinned, &index_key] {
+            assert_eq!(
+                verify_index(bytes, &key.sign(bytes), &trust, None),
+                Err(IndexError::Untrusted)
+            );
+        }
+        trust
+            .add_index_key("Index", &index_key.public(), 0)
+            .unwrap();
+        assert_eq!(
+            verify_index(bytes, &index_key.sign(bytes), &trust, None).map(|index| index.signer),
+            Ok("Index".into())
+        );
+        for key in [&plugin_key, &pinned] {
+            assert_eq!(
+                verify_index(bytes, &key.sign(bytes), &trust, None),
+                Err(IndexError::Untrusted),
+                "a key that signs plugins does not sign the index"
+            );
+        }
     }
 
     #[test]
@@ -495,6 +647,19 @@ pub(crate) mod tests {
                 entry.replace("https://plugins", "http://plugins"),
                 "url must be an https URL",
             ),
+            (
+                entry.replace("https://plugins", "https://user:secret@plugins"),
+                "no user name, password",
+            ),
+            (entry.replace(".zip\"", ".zip#part\""), "or fragment"),
+            (
+                entry.replace("https://plugins.example.org", "https://"),
+                "with a host",
+            ),
+            (
+                entry.replace("https://plugins.example.org", "https://?q"),
+                "with a host",
+            ),
             (entry.replace(&hash.to_string(), "abc"), "sha256 must be 64"),
             (
                 entry.replace("\"size\": 7", "\"size\": 99999999999"),
@@ -520,6 +685,12 @@ pub(crate) mod tests {
             assert!(error.starts_with("index entry "), "{error}");
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
+        let query = entry.replace(".zip\"", ".zip?mirror=2\"");
+        let index = check(&index_json(1, &[query]), None).unwrap();
+        assert!(
+            index.entries[0].url.ends_with("?mirror=2"),
+            "a query is kept"
+        );
         let newer = entry.replace("\"api\": \"1.0\"", "\"api\": \"2.0\"");
         let index = check(&index_json(1, &[newer]), None).unwrap();
         assert!(
@@ -570,6 +741,26 @@ pub(crate) mod tests {
         assert_eq!(
             entry.matches(&wider),
             Err("the download's requested grant differs from the index".into())
+        );
+    }
+
+    #[test]
+    fn a_package_may_exceed_its_payload_only_by_the_other_files_and_headers() {
+        let key = TestKey::new(7);
+        let json = index_json(1, &[entry_json("org.example.a", PayloadHash::of(b"x"))]);
+        let index = verify_index(
+            json.as_bytes(),
+            &key.sign(json.as_bytes()),
+            &trusted(&key),
+            None,
+        )
+        .unwrap();
+        let mut entry = index.entries[0].clone();
+        assert_eq!(entry.package_limit(), 7 + PACKAGE_OVERHEAD);
+        entry.size = MAX_PAYLOAD_BYTES;
+        assert_eq!(
+            entry.package_limit(),
+            MAX_PAYLOAD_BYTES + (512 << 10) + PACKAGE_OVERHEAD
         );
     }
 

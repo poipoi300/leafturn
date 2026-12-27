@@ -8,11 +8,15 @@ use std::ops::Range;
 
 use bzip2::{Decompress, Status};
 use crc32fast::Hasher;
+use lt_format_api::ProviderError;
 use ppmd_rust::Ppmd7Decoder;
 use sevenz_rust2::{Archive, ArchiveEntry, Block, EncoderMethod, Error};
 
 use super::cursor::check_memory;
-use super::{ArchiveSource, DECODER_MEMORY_KIB, MAX_SOURCE_BYTES, read_member_bytes};
+use super::{
+    ArchiveSource, CheckedOutput, DECODE_CHUNK, DECODER_MEMORY_KIB, MAX_SOURCE_BYTES,
+    read_member_bytes,
+};
 
 pub(super) const SIGNATURE_HEADER_BYTES: u64 = 32;
 const BUFFER_BYTES: usize = 8 << 10;
@@ -41,6 +45,7 @@ impl<'a> Codec<'a> {
         block: usize,
         index: usize,
         size: usize,
+        poll: &mut dyn FnMut() -> Result<(), ProviderError>,
     ) -> Result<Vec<u8>, Error> {
         let map = &archive.stream_map;
         let packs = pack_streams(archive, block);
@@ -53,16 +58,20 @@ impl<'a> Codec<'a> {
         let start = map.block_first_file_index[block];
         let last = map.file_block_index.get(index + 1) != Some(&Some(block));
         let output_size = folder.get_unpack_size();
-        let mut decoder: Box<dyn Read> = match self {
+        let mut decoder: Box<dyn Read + '_> = match self {
             Self::Ppmd(properties) => {
                 // 7z PPMd streams can omit the end marker. The folder size frames
                 // the range decoder and has already passed the work limit.
-                Box::new(ppmd_decoder(packed, properties)?.take(output_size))
+                Box::new(CheckedOutput {
+                    data: ppmd_decoder(packed, properties)?.take(output_size),
+                    poll,
+                })
             }
             Self::Bzip2 => Box::new(Bzip2Reader {
                 input: BufReader::with_capacity(BUFFER_BYTES, packed),
                 decoder: Decompress::new(false),
                 finished: false,
+                poll,
             }),
         };
 
@@ -169,20 +178,24 @@ fn ppmd_decoder<R: Read>(input: R, properties: &[u8]) -> Result<Ppmd7Decoder<R>,
     })
 }
 
-struct Bzip2Reader<R> {
+struct Bzip2Reader<'a, R> {
     input: R,
     decoder: Decompress,
     finished: bool,
+    poll: &'a mut dyn FnMut() -> Result<(), ProviderError>,
 }
 
-impl<R: BufRead> Read for Bzip2Reader<R> {
+impl<R: BufRead> Read for Bzip2Reader<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.finished || out.is_empty() {
             return Ok(0);
         }
+        let count = out.len().min(DECODE_CHUNK);
+        let out = &mut out[..count];
         // libbz2-rs-sys uses one transform table of at most 900,000 u32s
         // and fixed state. Bubble up MemNeeded to avoid retrying allocation.
         loop {
+            (self.poll)().map_err(io::Error::other)?;
             let input = self.input.fill_buf()?;
             let input_len = input.len();
             let before_in = self.decoder.total_in();
@@ -252,9 +265,33 @@ mod tests {
                 input,
                 decoder: Decompress::new(false),
                 finished: false,
+                poll: &mut || Ok(()),
             };
             assert_eq!(reader.read(&mut [0; 8]).unwrap_err().kind(), kind);
         }
+    }
+
+    #[test]
+    fn bzip2_polls_between_packed_refills_without_output() {
+        let mut checks = 0;
+        let mut reader = Bzip2Reader {
+            input: BufReader::with_capacity(1, b"BZh9".as_slice()),
+            decoder: Decompress::new(false),
+            finished: false,
+            poll: &mut || {
+                checks += 1;
+                if checks == 2 {
+                    return Err(ProviderError::Cancelled);
+                }
+                Ok(())
+            },
+        };
+        assert_eq!(
+            map_error(reader.read(&mut [0; 8]).unwrap_err().into()),
+            ProviderError::Cancelled
+        );
+        assert_eq!(reader.decoder.total_in(), 1);
+        assert_eq!(reader.decoder.total_out(), 0);
     }
 
     #[test]

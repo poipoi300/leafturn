@@ -776,7 +776,7 @@ case; the 1 px checkerboard spike B used is flat there.
     level-0 pixel, and at 150% the background bleeds a pixel into the clip. Either can
     show contrast at the clip's edge when the level is flat across every seam.
   - **When a capture passes.** It needs seam pixels, a seam contrast of at least
-    100 codes (the bound `crates/lt-ui/tests/seams.rs` asks of its level-1 cases), no
+    100 codes (the bound `crates/lt-ui/tests/integration/seams.rs` asks of its level-1 cases), no
     crack, and no difference above 3 codes (that test's tolerance).
   - **Failure and usage errors.** The binary exits with failure when any capture does
     not pass, and with a usage error when it is given no run.
@@ -819,7 +819,7 @@ case; the 1 px checkerboard spike B used is flat there.
 **What the live runs cannot reach.** The probe's first frame selects its level without
 hysteresis, so live level 1 is always drawn at or below 1 device pixel per texel.
 Level 1 magnified (up to 1.15× under the 0.15 hysteresis) remains covered by the
-headless `crates/lt-ui/tests/seams.rs`.
+headless `crates/lt-ui/tests/integration/seams.rs`.
 
 ### 4. Inactive windows and compositor-frame uploads
 

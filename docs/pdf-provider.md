@@ -38,8 +38,8 @@ file access, which the worker tests prove on the pinned build.
 
 ## What the two backends do
 
-Both pass the same test suites (`tests/render.rs`, `tests/hostile.rs`,
-`tests/worker.rs`), run once per backend that is present.
+Both pass the same test suites (`tests/integration/render.rs`, `tests/integration/hostile.rs`,
+`tests/integration/worker.rs`), run once per backend that is present.
 
 | | PDFium (`pdfium-render`) | hayro |
 | --- | --- | --- |
@@ -75,7 +75,7 @@ A `16 000 × 16 000` RGB image that is all zeros, 744 KB in the file and 768 MB
 inflated (`hostile::inflate_bomb`): PDFium returned the page in 0.11 s;
 hayro decoded the image into memory and took 11 s with no cap, so under the
 worker's 3 s decode deadline and address-space cap it is stopped. That is
-the case the worker boundary exists for, and `tests/worker.rs` checks that
+the case the worker boundary exists for, and `tests/integration/worker.rs` checks that
 the host stays whole and the next document renders.
 
 Pick PDFium for fidelity, annotations and files larger than memory; the
@@ -93,6 +93,15 @@ runs.
   `max_pixels`.
 * `PageView { index, edge, window }` renders one window of the page scaled to
   `edge`, so a zoomed page stays sharp without being drawn whole.
+* The reader draws those windows as tiles through the GPU atlas, or through
+  the CPU compositor when the view is rotated or flipped, uses
+  nearest-neighbour sampling or runs effects. Once a composited view rests,
+  it asks the worker for the tiles shown at the displayed level, through the
+  same scheduler as the atlas, and sharpens as they arrive. Elsewhere,
+  including where a tile fails, it samples the finest level in memory: at
+  worst the resident whole-page raster. One view's tiles stay under half of
+  the page's sprite cache and of the decode pool; a view too large for that
+  is drawn a level coarser.
 * NeeView renders a PDF page raised uniformly to fill
   `Config.Archive.Pdf.RenderSize` (1920 × 1080) when it fits inside, and cuts
   to `Config.Performance.MaximumSize` (4096 × 4096). `DocumentOptions` keeps
@@ -171,9 +180,6 @@ it first. `LT_PDFIUM_LIBRARY` points the tests at another copy.
   unsupported-platform message until their native worker sandboxes land.
 * Nested PDFs inside folders or archives are not expanded automatically; open
   the PDF file directly.
-* Zoom requests sharper tiles in the default viewport. The CPU compositor
-  used for rotated pages, effects, and nearest-neighbour sampling uses the
-  resident whole-page raster.
 * `Archive.Pdf.SupportFileTypes` and `Archive.Pdf.RenderSize` are configured in
   `settings.toml` or imported from NeeView's `UserSetting.json`; the settings
   window exposes `Archive.Pdf.IsEnabled` and has no list/size widget yet.

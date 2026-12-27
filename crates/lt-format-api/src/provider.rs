@@ -18,6 +18,20 @@ pub const MAX_READ_BYTES: u32 = 1 << 20;
 /// The largest head passed to `probe`.
 pub const MAX_PROBE_HEAD: usize = 64 << 10;
 
+/// Packed input consumed in the restart group of an active member read.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemberProgress {
+    /// Bytes fetched by the decoder, including buffered input.
+    pub packed: u64,
+    /// Packed size of the group, or zero when the decoder cannot report it.
+    pub total: u64,
+}
+
+/// Called during a native archive read. An error tells the reader to stop.
+/// Return promptly. The callback runs inside the active request and must not
+/// call back into the same worker, including through another handle to it.
+pub type MemberCheckpoint<'a> = dyn FnMut(MemberProgress) -> Result<(), ProviderError> + 'a;
+
 /// Host-provided input with bounded positional reads.
 ///
 /// `lt-source` owns the host's real sources behind its own IO-level trait;
@@ -87,6 +101,11 @@ pub trait FrameSink {
 pub trait FormatProvider: Send {
     /// Static identity.
     fn info(&self) -> &ProviderInfo;
+
+    /// Whether native sessions can observe checkpoints during archive reads.
+    fn member_checkpoints(&self) -> bool {
+        false
+    }
 
     /// Classifies at most [`MAX_PROBE_HEAD`] bytes. Pure: performs no IO;
     /// only logging may happen.
@@ -259,8 +278,8 @@ pub trait Session: Send {
 
     /// Reads a listed member by token, with a strict cap on unpacked bytes.
     ///
-    /// This is a native host operation. The component interface currently
-    /// exposes listings but has no member byte stream.
+    /// The component executor collects the child source returned by WIT
+    /// `open-member` into this bounded result.
     ///
     /// # Errors
     ///
@@ -268,5 +287,21 @@ pub trait Session: Send {
     fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
         let _ = (token, max_bytes);
         Err(ProviderError::Unsupported)
+    }
+
+    /// Reads a member with request-scoped progress and cancellation.
+    /// Legacy sessions check before calling their ordinary member reader.
+    ///
+    /// # Errors
+    ///
+    /// The member-read error or an error from `checkpoint`.
+    fn read_member_with(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        checkpoint: &mut MemberCheckpoint<'_>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        checkpoint(MemberProgress::default())?;
+        self.read_member(token, max_bytes)
     }
 }

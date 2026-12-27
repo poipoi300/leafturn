@@ -47,8 +47,36 @@ the stream (worker started, confined, container opened and described, colour agr
 binds it on play. Its tests count live streams and ticks after every transition and join the scripted
 workers after `close`.
 
-The reader's canvas does not drive this machine yet: painting the stream's pictures over the poster, the
-transport controls and the command bindings belong to `reader/canvas.rs`, which this change leaves alone.
+## Playback on the reader's canvas
+
+[`reader/video/playback.rs`](../../crates/lt-ui/src/reader/video/playback.rs) drives the machine from the
+reader on Linux. The app gives every video page whose poster is final a `PageVideo`
+([`lt-app`](../../crates/lt-app/src/main.rs)): `prepare` runs `PageDecode::prepare_video`, which opens the
+poster's own revision as the stream's source (a loose or folder file in place, a stored ZIP member as a span
+of the archive, a deflated one spooled into a sealed memfd up to the 32 MiB member cap) and starts
+`lt-media-worker`, found beside `lt-media-format`, with `StreamSpec::player`: FFmpeg, confined, no per-frame
+records, at most 64 MiB of subtitles queued. `sink` opens the default PulseAudio output.
+
+- **Controls.** While a video page is visible, a transport bar along the bottom of the reader drives the
+  first one: play and pause, the position and length, a seek bar (a press seeks exactly to that point) and
+  mute. Tab reaches each control; Enter or Space presses a button, and Left or Right moves the seek bar five
+  seconds. Pressing play while the stream starts gives the start up.
+- **Starting.** The press charges the stream's shared slots and one picture copy to the decode service as a
+  motion lease, like an animation, then prepares and binds the stream on a background thread, opening the
+  audio output only for media with sound. Pictures fit the poster's size, at most 2048 pixels on the longer
+  side.
+- **Pictures.** While a stream exists a loop copies the due picture off the UI thread and offers it to the
+  page's atlas, which draws it over the poster as it draws an animation's frames, and forgets the picture
+  before. A paused seek keeps the loop running until the seek's own picture shows or the stream ends or
+  fails; a pause with nothing to show stops it. A playback left without a stream drops its last picture.
+- **Back to the still.** Every session lives in a `Player` whose drop interrupts the worker and stops the
+  session on a thread of its own (stopping joins threads and reaps the worker). A page turn retires the
+  playback and the next preview waits for its charge, as for animations; the strip, a rotated, flipped or
+  nearest-neighbour view, a page move, a failure and closing the window drop it. The poster shows again, and
+  play starts a fresh stream. The end of the media holds the last picture; play replays it.
+
+No command plays a video yet: `ToggleMediaPlay`, `PrevMediaPosition` and `NextMediaPosition` stay deferred
+until their command IDs and script facade change (an RFC).
 
 ## `lt:stream@1` revision 4
 
@@ -119,8 +147,8 @@ The worker must link against FFmpeg with H.264 VA-API support, and the fixture g
 
 ```sh
 LEAFTURN_TEST_VAAPI_DEVICE=/dev/dri/renderD129 \
-  cargo test --locked -p lt-media-worker --no-default-features --features ffmpeg --test ffmpeg \
-  hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames -- --exact
+  cargo test --locked -p lt-media-worker --no-default-features --features ffmpeg --test integration \
+  ffmpeg::hw_policy_auto_and_vaapi_decode_or_fall_back_cleanly_matching_software_frames -- --exact
 ```
 
 This mode uses the selected node for an exact seek to the last frame of a synthetic, silent H.264 clip.
@@ -179,8 +207,13 @@ fixture's 440 Hz tone keeps its pitch.
 
 ## Limits and follow-ups
 
-- The reader's canvas does not yet show playback; it needs the state machine wired to the stream's pictures,
-  controls and commands.
+- The reader plays videos on Linux only, to the default audio output (no output setting yet), and only from
+  its transport bar: no reader command or shortcut drives playback, and a video in a nested archive or a
+  non-ZIP archive keeps its poster and shows why it does not play. A stored member or loose file rewritten in
+  place during play is not checked again; the worker reads the live bytes. A deflated member's memfd copy
+  (at most 32 MiB) lives as long as its stream but is not part of the stream's charge.
+- Playback in the reader has not been measured on the §12 reference machines (1080p30 drops, A/V offset,
+  seek latency); the numbers above are the spike harness's.
 - A ZIP member larger than 32 MiB cannot be a page: books stage members in memory. Playback of any member
   size works through `media::zip_member`.
 - A 2160p HDR poster reports a 166 MiB working set, above the 128 MiB a book allows one decode, so books

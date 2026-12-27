@@ -24,6 +24,7 @@ use lt_layout::{
     Preset as WorkspacePreset,
     persist::{ACTIVE_FILE, dump_active},
 };
+use lt_platform::lock_file::try_lock_private;
 use lt_theme::{BackgroundMode, ThemeType};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1433,16 +1434,12 @@ fn import_catalog(
 
 fn profile_lock(path: &Path) -> Result<File, ProfileApplyError> {
     let lock_path = sibling(path, ".lock");
-    let operation = || {
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        file.try_lock().map_err(io::Error::from)?;
-        Ok(file)
-    };
-    operation().map_err(|source| stage_error(&lock_path, source))
+    match try_lock_private(&lock_path) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Err(stage_error(&lock_path, io::ErrorKind::WouldBlock.into())),
+        // The error names the lock file.
+        Err(error) => Err(stage_error(path, error.into())),
+    }
 }
 
 fn commit_error(step: CommitStep, source: io::Error) -> ProfileApplyError {

@@ -195,9 +195,9 @@ page shown, as NeeView's page dialog does. `reading.order.set`,
 `view.background.set` and `view.pan` take a named value: a label, or a
 NeeView name that supplies it. A value the command cannot take is refused
 with a reason, and the prompt stays open. Commands the reader window does not
-dispatch itself (`book.*` and `bookmark.toggle`) are run by the application
-through the same entry points as their shortcuts. Commands that nothing runs
-yet are listed as unavailable. The prompts add no `ArgumentKind` and change
+dispatch itself (`book.*`, `bookmark.toggle` and `playlist.*`) are run by the
+application through the same entry points as their shortcuts. Commands that
+nothing runs yet are listed as unavailable. The prompts add no `ArgumentKind` and change
 no parameter.
 
 [#46](https://github.com/poipoi300/leafturn/issues/46) gives
@@ -372,15 +372,24 @@ It is available on sortable books and has no preset shortcut. Filename
 descending is also a default page-order choice. The quick toggle switches
 between Entry and ascending Filename and switches from descending to Entry.
 
+[#165](https://github.com/poipoi300/leafturn/issues/165) adds the playlist
+page toggle and the in-book moves between playlist pages, with the
+`Playlist` and `PlaylistMark` availabilities. RFC 0165 records them.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
+| `file.export-image-as` | `ExportImageAs` |
+| `file.export-view-as` | Leafturn |
 | `book.reload` | `ReLoad` |
 | `book.close` | `Unload` |
 | `book.previous` | `PrevBook` |
 | `book.next` | `NextBook` |
 | `book.parent` | `MoveToParentBook` |
 | `bookmark.toggle` | `ToggleBookmark` |
+| `playlist.page.toggle` | `TogglePlaylistItem` |
+| `playlist.mark.previous` | `PrevPlaylistItemInBook` |
+| `playlist.mark.next` | `NextPlaylistItemInBook` |
 | `page.previous` | `PrevPage` |
 | `page.next` | `NextPage` |
 | `page.left` | Leafturn |

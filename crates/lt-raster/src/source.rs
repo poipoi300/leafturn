@@ -31,6 +31,12 @@ pub trait SpriteSource: Send + Sync {
     /// in-memory preview here, including the coarse tile used at first paint.
     fn sprite(&self, key: TileKey) -> Bgra8Image;
 
+    /// Whether synchronous bitmap sprites are enlarged from a lower-resolution
+    /// preview. The display can use these while asking for decoded regions.
+    fn uses_bitmap_preview(&self) -> bool {
+        false
+    }
+
     /// Read and scratch reservations for a source-backed tile.
     fn tile_read(&self, _key: TileKey) -> Option<TileRead> {
         None
@@ -261,6 +267,10 @@ impl SpriteSource for RegionSprites {
                 centre_sample(u64::from(y), size.height, self.preview.height()),
             )
         })
+    }
+
+    fn uses_bitmap_preview(&self) -> bool {
+        self.preview.width() < self.pyramid.width() || self.preview.height() < self.pyramid.height()
     }
 
     fn tile_read(&self, key: TileKey) -> Option<TileRead> {

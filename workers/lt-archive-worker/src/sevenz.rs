@@ -3,13 +3,14 @@
 //! with a method or filter chain the native decoders reject fall back to
 //! libarchive after the worker checks their work, memory and encryption.
 
+use std::cell::Cell;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 
 use lt_format_api::{
     AccessClass, ByteSource, DecodeRequest, Description, Entry, EntryKind, FormatProvider,
-    FrameSink, Limit, ListPage, MediaClass, ProbeResult, ProviderError, ProviderInfo, ReadError,
-    Session, SourceReader,
+    FrameSink, Limit, ListPage, MediaClass, MemberCheckpoint, MemberProgress, ProbeResult,
+    ProviderError, ProviderInfo, ReadError, Session, SourceReader,
 };
 use sevenz_rust2::{Archive, Block, BlockDecoder, EncoderMethod, Error, Password};
 
@@ -19,6 +20,8 @@ mod cursor;
 mod envelope;
 mod fallback;
 mod member_codec;
+#[cfg(test)]
+mod solid_tests;
 #[cfg(test)]
 mod test_archive;
 
@@ -34,8 +37,12 @@ const DECODER_MEMORY_KIB: usize = 96 << 10;
 // lzma-rust2 0.25 uses four 256 KiB buffers plus fixed decoder state.
 const BCJ2_MEMORY_KIB: usize = 2 << 10;
 const MAX_MEMBER_BYTES: u64 = 32 << 20;
+// A cursor streams an entire restart group with one dictionary and input
+// buffer. Allow 1 GiB plus one member for an archive cut just over 1 GiB.
+const MAX_CURSOR_BYTES: u64 = (1 << 30) + MAX_MEMBER_BYTES;
 // Charge the entire block conservatively, including predecessors that have to
-// be decoded before reaching the target.
+// be decoded before reaching the target. Other paths may need intermediate
+// streams or a packed snapshot, so they have the smaller work and read caps.
 const MAX_BLOCK_WORK_BYTES: u64 = 64 << 20;
 const MAX_NAME_BYTES: usize = u16::MAX as usize;
 const MAX_PAGE_NAMES_BYTES: usize = 2 << 20;
@@ -59,6 +66,10 @@ impl FormatProvider for SevenzProvider {
         &self.0
     }
 
+    fn member_checkpoints(&self) -> bool {
+        true
+    }
+
     fn probe(&mut self, head: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
         Ok(if head.starts_with(SIGNATURE) {
             ProbeResult {
@@ -80,6 +91,7 @@ impl FormatProvider for SevenzProvider {
 struct ArchiveSource<'a> {
     reader: SourceReader<'a>,
     first_error: Option<ReadError>,
+    decoder_input: Option<&'a Cell<u64>>,
     /// Where the next read starts, mirrored from the reader.
     position: u64,
     /// The start header exactly as the parser was served it.
@@ -91,6 +103,7 @@ impl<'a> ArchiveSource<'a> {
         Self {
             reader: SourceReader::new(source, READ_CHUNK).with_read_budget(read_budget),
             first_error: None,
+            decoder_input: None,
             position: 0,
             start: [0; START_HEADER_LEN],
         }
@@ -137,6 +150,9 @@ impl Read for ArchiveSource<'_> {
             self.start[start..start + copied].copy_from_slice(&buf[..copied]);
         }
         self.position += count as u64;
+        if let Some(input) = self.decoder_input {
+            input.set(input.get() + count as u64);
+        }
         Ok(count)
     }
 }
@@ -155,6 +171,8 @@ struct SevenzSession {
     /// streams end before it.
     header_start: Option<u64>,
     cursor: Option<cursor::BlockCursor>,
+    #[cfg(test)]
+    decoded_for_tests: u64,
 }
 
 type SharedSource = Arc<Mutex<Box<dyn ByteSource>>>;
@@ -185,6 +203,8 @@ impl SevenzSession {
             archive,
             header_start: header_start?,
             cursor: None,
+            #[cfg(test)]
+            decoded_for_tests: 0,
         })
     }
 }
@@ -244,7 +264,17 @@ impl Session for SevenzSession {
     }
 
     fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
-        let result = self.read_indexed_member(token, max_bytes);
+        self.read_member_with(token, max_bytes, &mut |_| Ok(()))
+    }
+
+    fn read_member_with(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        checkpoint: &mut MemberCheckpoint<'_>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let result = checkpoint(MemberProgress::default())
+            .and_then(|()| self.read_indexed_member(token, max_bytes, checkpoint));
         if result.is_err() {
             self.cursor = None;
         }
@@ -257,6 +287,7 @@ impl SevenzSession {
         &mut self,
         token: u64,
         max_bytes: u32,
+        checkpoint: &mut MemberCheckpoint<'_>,
     ) -> Result<Vec<u8>, ProviderError> {
         let index = usize::try_from(token).map_err(|_| unknown_member())?;
         let file = self
@@ -279,14 +310,15 @@ impl SevenzSession {
         let size = usize::try_from(file.size()).expect("member size is bounded");
         let block = block
             .ok_or_else(|| ProviderError::Corrupt("member has no compression block".into()))?;
-        self.read_block_member(
-            block,
-            index,
-            size,
-            MAX_BLOCK_WORK_BYTES,
-            MAX_MEMBER_READ_BYTES,
-        )
+        let (work_bytes, read_bytes) = if cursor::Codec::for_block(&self.archive, block).is_some() {
+            (MAX_CURSOR_BYTES, MAX_CURSOR_BYTES)
+        } else {
+            (MAX_BLOCK_WORK_BYTES, MAX_MEMBER_READ_BYTES)
+        };
+        self.read_block_member_with(block, index, size, work_bytes, read_bytes, checkpoint)
     }
+
+    #[cfg(test)]
     fn read_block_member(
         &mut self,
         block: usize,
@@ -295,15 +327,24 @@ impl SevenzSession {
         work_bytes: u64,
         read_bytes: u64,
     ) -> Result<Vec<u8>, ProviderError> {
+        self.read_block_member_with(block, index, size, work_bytes, read_bytes, &mut |_| Ok(()))
+    }
+
+    fn read_block_member_with(
+        &mut self,
+        block: usize,
+        index: usize,
+        size: usize,
+        work_bytes: u64,
+        read_bytes: u64,
+        checkpoint: &mut MemberCheckpoint<'_>,
+    ) -> Result<Vec<u8>, ProviderError> {
         let cursor = self.cursor.take();
         let folder = &self.archive.blocks[block];
         if let Some(codec) = cursor::Codec::for_block(&self.archive, block) {
             let memory_kib = block_decoder_limit(folder, work_bytes)?;
             let mut cursor = match cursor.filter(|cursor| cursor.can_read(Some(block), index)) {
-                Some(cursor) => {
-                    cursor.check_source()?;
-                    cursor
-                }
+                Some(cursor) => cursor,
                 None => cursor::BlockCursor::new(
                     Arc::clone(&self.source),
                     &self.archive,
@@ -313,7 +354,13 @@ impl SevenzSession {
                     read_bytes,
                 )?,
             };
-            let output = cursor.read_member(&self.archive, index, size)?;
+            #[cfg(test)]
+            let before = cursor.remaining();
+            let output = cursor.read_member(&self.archive, index, size, checkpoint)?;
+            #[cfg(test)]
+            {
+                self.decoded_for_tests += before - cursor.remaining();
+            }
             if self.archive.stream_map.file_block_index.get(index + 1) == Some(&Some(block)) {
                 self.cursor = Some(cursor);
             }
@@ -322,12 +369,26 @@ impl SevenzSession {
         // Release a cursor before starting any other decoder for this session.
         drop(cursor);
         let source = self.source.lock().expect("archive source lock poisoned");
+        let input = Cell::new(0);
+        let packed = member_codec::pack_streams(&self.archive, block);
+        let total = self.archive.pack_sizes()[packed]
+            .iter()
+            .copied()
+            .fold(0, u64::saturating_add);
+        let mut poll = || {
+            checkpoint(MemberProgress {
+                packed: input.get().min(total),
+                total,
+            })
+        };
         if let Some(codec) = member_codec::Codec::for_block(folder) {
             if folder.get_unpack_size() > work_bytes {
                 return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
             }
             let mut reader = ArchiveSource::new(&**source, read_bytes);
-            let decoded = codec.read_member(&mut reader, &self.archive, block, index, size);
+            reader.decoder_input = Some(&input);
+            let decoded =
+                codec.read_member(&mut reader, &self.archive, block, index, size, &mut poll);
             return reader.finish(decoded);
         }
 
@@ -348,11 +409,13 @@ impl SevenzSession {
                     size,
                     work_bytes,
                     read_bytes,
+                    checkpoint,
                 );
             }
             Err(error) => return Err(error),
         };
         let mut reader = ArchiveSource::new(&**source, read_bytes);
+        reader.decoder_input = Some(&input);
         let password = Password::empty();
         let decoder = BlockDecoder::new_with_memory_limit(
             1,
@@ -368,11 +431,17 @@ impl SevenzSession {
         let decoded = decoder.for_each_entries(&mut |_, data| {
             let current = ordinal;
             ordinal += 1;
+            let mut data = CheckedOutput {
+                data,
+                poll: &mut poll,
+            };
             if current != index {
-                // The decoder drains and verifies preceding entries before it advances.
+                // This reader already verifies each entry. Drain it here so
+                // the library has no unpolled predecessor output left to read.
+                io::copy(&mut data, &mut io::sink())?;
                 return Ok(true);
             }
-            let bytes = read_member_bytes(data, size)?;
+            let bytes = read_member_bytes(&mut data, size)?;
             // Finish the member so trailing stream and checksum errors reach the caller.
             if data.read(&mut [0])? != 0 {
                 return Err(Error::Other("member exceeds its declared size".into()));
@@ -382,6 +451,21 @@ impl SevenzSession {
         });
         reader.finish(decoded)?;
         output.ok_or_else(|| ProviderError::Corrupt("compression block omitted its member".into()))
+    }
+}
+
+const DECODE_CHUNK: usize = 64 << 10;
+
+struct CheckedOutput<'a, R> {
+    data: R,
+    poll: &'a mut dyn FnMut() -> Result<(), ProviderError>,
+}
+
+impl<R: Read> Read for CheckedOutput<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.poll)().map_err(io::Error::other)?;
+        let count = buffer.len().min(DECODE_CHUNK);
+        self.data.read(&mut buffer[..count])
     }
 }
 
@@ -480,6 +564,12 @@ fn map_error(error: Error) -> ProviderError {
         }
         Error::MaxMemLimited { .. } => ProviderError::LimitExceeded(Limit::Memory),
         Error::Io(io, _) | Error::FileOpen(io, _) => {
+            if let Some(error) = io
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<ProviderError>())
+            {
+                return error.clone();
+            }
             if let Some(error) = source_error(&io) {
                 return error.clone().into();
             }
@@ -1818,7 +1908,7 @@ mod tests {
             crate::libarchive::Reader::new(Box::new(source), crate::libarchive::Format::SevenZip);
         reader.restart()?;
         reader.next()?.expect("one member");
-        reader.member(u32::try_from(size).unwrap())
+        reader.member(u32::try_from(size).unwrap(), &mut || Ok(()))
     }
 
     #[test]
@@ -2203,7 +2293,7 @@ mod tests {
         let source: SharedSource = Arc::new(Mutex::new(Box::new(owned(bytes))));
         let budget = AtomicU64::new(u64::MAX);
         alloc_probe::reset();
-        let snapshot = envelope::fetch(&source, &budget, 0, 1 << 20).unwrap();
+        let snapshot = envelope::fetch(&source, &budget, 0, 1 << 20, || Ok(())).unwrap();
         let (_, total) = alloc_probe::seen();
         assert_eq!(snapshot.len(), 1 << 20);
         // One reservation of the snapshot, plus the fetch's buffer and bookkeeping.

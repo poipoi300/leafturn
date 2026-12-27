@@ -67,6 +67,15 @@ limits (native worker wire `PROTOCOL_VERSION` bumped from `2` to `3`):
    Resampling (mipmap pyramid generation, thumbnails) and EXIF orientation run
    in premultiplied linear light so transparent neighbours never introduce dark
    fringing and no intermediate 8-bit sRGB quantization occurs.
+   Frames go through linear light a chunk at a time (#381), so no whole
+   frame is ever held as `f32`. Each chunk is encoded as it arrives, and rows
+   of linear light feed the pyramid's box filter. Orientation only moves
+   pixels, so it is applied to whichever is smaller, the 8-bit output or the
+   source frame, except that a pyramid's frame is turned upright before it is
+   filtered. The thumbnail scaler averages in the frame's own orientation and
+   turns its small result. `ColorPipeline::level_sprites_workspace` and its
+   siblings give what a conversion holds beside the frame, and the reader
+   reserves it.
 3. **Single encode & double-conversion guard**: `LinearRgbaImage::encode_to_presentation`
    encodes **once** to `PresentationSurface::CompositorManagedSrgb` (straight
    sRGB BGRA8 for GPUI's `RenderImage` atlas). On compositor-managed SDR

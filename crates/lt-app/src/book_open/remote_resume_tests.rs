@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{AppContext, TestAppContext, VisualTestContext, WindowHandle};
+use gpui_kit::{AppContext, TestAppContext, VisualTestContext};
 use image::{ImageBuffer, ImageFormat, Luma};
 use lt_catalog::{
     library::Timestamp,
@@ -35,6 +35,7 @@ use lt_source::{ByteSource, FileSource, Link, LinkProfile, MountBlocked, SeekCla
 use lt_ui::reader::{MOUNT_BLOCKED_NOTICE, MountPolicy, ReaderView};
 
 use super::ReaderLaunch;
+use crate::reader_window::ReaderWindow;
 
 const FIRST_WINDOW_BYTES: u64 = 65_536;
 
@@ -322,7 +323,7 @@ fn start_service(app: &mut TestAppContext, launch: &ReaderLaunch) {
 #[track_caller]
 fn pump_until(
     app: &mut TestAppContext,
-    window: WindowHandle<ReaderView>,
+    window: ReaderWindow,
     mut done: impl FnMut(&mut TestAppContext) -> bool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -346,7 +347,7 @@ fn pump_until(
     }
 }
 
-fn status(app: &mut TestAppContext, window: WindowHandle<ReaderView>) -> Option<String> {
+fn status(app: &mut TestAppContext, window: ReaderWindow) -> Option<String> {
     app.update(|cx| {
         window
             .update(cx, |view, _, _| view.status_message().map(str::to_owned))
@@ -354,7 +355,7 @@ fn status(app: &mut TestAppContext, window: WindowHandle<ReaderView>) -> Option<
     })
 }
 
-fn title(app: &mut TestAppContext, window: WindowHandle<ReaderView>) -> String {
+fn title(app: &mut TestAppContext, window: ReaderWindow) -> String {
     VisualTestContext::from_window(window.into(), app)
         .window_title()
         .unwrap()

@@ -551,7 +551,7 @@ mod tests {
     }
 
     /// Hosted macOS and Windows runners have no guaranteed adapter; see
-    /// `tests/effect_gpu.rs`.
+    /// `tests/integration/effect_gpu.rs`.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_readback_retires_its_pass() {

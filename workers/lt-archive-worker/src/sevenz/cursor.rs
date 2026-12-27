@@ -5,7 +5,7 @@
 use std::io::{self, BufReader, Read};
 
 use crc32fast::Hasher;
-use lt_format_api::{ProviderError, ReadError};
+use lt_format_api::{MemberCheckpoint, MemberProgress, ProviderError, ReadError};
 use lzma_rust2::{Lzma2Reader, LzmaReader, lzma_get_memory_usage_by_props, lzma2_get_memory_usage};
 use sevenz_rust2::{Archive, EncoderMethod, Error};
 
@@ -69,6 +69,7 @@ impl BlockCursor {
                 source,
                 position,
                 packed,
+                total: packed,
                 budget: read_bytes,
                 first_error: None,
             },
@@ -88,16 +89,9 @@ impl BlockCursor {
         block == Some(self.block) && index >= self.next
     }
 
-    pub(super) fn check_source(&self) -> Result<(), ProviderError> {
-        // The decoder may have enough buffered input for the entire request.
-        // Give the source a chance to report cancellation without refetching bytes.
-        let input = self.decoder.input();
-        input
-            .source
-            .lock()
-            .expect("archive source lock poisoned")
-            .read_at(input.position, &mut [])?;
-        Ok(())
+    #[cfg(test)]
+    pub(super) fn remaining(&self) -> u64 {
+        self.remaining
     }
 
     pub(super) fn read_member(
@@ -105,8 +99,10 @@ impl BlockCursor {
         archive: &Archive,
         index: usize,
         size: usize,
+        checkpoint: &mut MemberCheckpoint<'_>,
     ) -> Result<Vec<u8>, ProviderError> {
-        let result = self.advance(archive, index, size);
+        self.decoder.check_source()?;
+        let result = self.advance(archive, index, size, checkpoint);
         // The raw LZMA decoder's sticky IO error can lose the source payload.
         if let Some(error) = &self.decoder.input().first_error {
             return Err(error.clone().into());
@@ -114,21 +110,31 @@ impl BlockCursor {
         result.map_err(map_error)
     }
 
-    fn advance(&mut self, archive: &Archive, index: usize, size: usize) -> Result<Vec<u8>, Error> {
+    fn advance(
+        &mut self,
+        archive: &Archive,
+        index: usize,
+        size: usize,
+        checkpoint: &mut MemberCheckpoint<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut reader = CheckpointReader {
+            decoder: &mut self.decoder,
+            checkpoint,
+        };
         for file in archive.files[self.next..index]
             .iter()
             .filter(|file| file.has_stream())
         {
             self.remaining = charge(self.remaining, file.size())?;
-            drain_member(&mut self.decoder, file, &mut self.crc)?;
+            drain_member(&mut reader, file, &mut self.crc)?;
         }
         self.remaining = charge(self.remaining, size as u64)?;
         let file = &archive.files[index];
-        let output = read_member_bytes(&mut self.decoder, size)?;
+        let output = read_member_bytes(&mut reader, size)?;
         verify_crc(file.has_crc, file.crc, crc32fast::hash(&output))?;
         self.crc.update(&output);
         if archive.stream_map.file_block_index.get(index + 1) != Some(&Some(self.block)) {
-            if self.remaining != 0 || self.decoder.read(&mut [0])? != 0 {
+            if self.remaining != 0 || reader.read(&mut [0])? != 0 {
                 return Err(Error::Other(
                     "decoded block size does not match its declared size".into(),
                 ));
@@ -147,8 +153,26 @@ struct PackedInput {
     source: SharedSource,
     position: u64,
     packed: u64,
+    total: u64,
     budget: u64,
     first_error: Option<ReadError>,
+}
+
+struct CheckpointReader<'a, 'checkpoint> {
+    decoder: &'a mut Decoder,
+    checkpoint: &'a mut MemberCheckpoint<'checkpoint>,
+}
+
+impl Read for CheckpointReader<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let input = self.decoder.input();
+        (self.checkpoint)(MemberProgress {
+            packed: input.total - input.packed,
+            total: input.total,
+        })
+        .map_err(io::Error::other)?;
+        self.decoder.read(buf)
+    }
 }
 
 impl Read for PackedInput {
@@ -223,10 +247,30 @@ impl Decoder {
             Self::Lzma2(reader) => reader.inner().get_ref(),
         }
     }
+
+    fn check_source(&self) -> Result<(), ReadError> {
+        let input = self.input();
+        let result = input
+            .source
+            .lock()
+            .expect("archive source lock poisoned")
+            .read_at(input.position, &mut []);
+        // Polling consumes no input. An exhausted source budget only matters
+        // when the decoder needs more packed bytes than it has buffered.
+        match result {
+            Ok(_) | Err(ReadError::BudgetExhausted) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl Read for Decoder {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Packed input can stay buffered while we expand many output chunks.
+        // Poll the source even when the decoder needs no new packed bytes.
+        self.check_source().map_err(io::Error::other)?;
+        let count = buf.len().min(READ_CHUNK as usize);
+        let buf = &mut buf[..count];
         match self {
             Self::Copy(reader) => reader.read(buf),
             Self::Lzma(reader) => reader.read(buf),
@@ -293,6 +337,7 @@ mod tests {
                 source: Arc::new(Mutex::new(Box::new(NoReads))),
                 position: 0,
                 packed: 1,
+                total: 1,
                 budget: 1,
                 first_error: None,
             });

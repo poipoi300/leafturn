@@ -1274,9 +1274,14 @@ rendered in 0.07 s and was priced at 15 s.
   for its own paint is priced whole each time and counted as collected:
   documents mixing heavy context paint with many such shapes or `use`
   elements may be refused although usvg holds less.
-- The survey prices usvg and resvg from outside. The hard bound is to run
-  SVG in a worker process with an address-space limit, as the archive and
-  media workers do. That is a follow-up.
+- The survey prices usvg and resvg from outside. The Linux reader runs both
+  in `lt-svg-worker` with an address-space limit and the supervised format
+  deadlines. The reader charges the input snapshot and up to 16 MiB of shared
+  output per publication. The whole mapping counts against the worker's
+  address-space limit. The supervisor releases the arena's pages as it
+  accepts the published rows. The worker takes a 256 MiB snapshot of system
+  fonts, prioritizing the configured generic families and then sorting the
+  remaining font files by path.
 - The time constants were measured on one machine. A slower one may take
   longer than priced, by less than the margin they were rounded up by.
 - The plan assumes two monotone curve pieces cross no more often than the
@@ -1309,7 +1314,7 @@ rendered in 0.07 s and was priced at 15 s.
 | `cfg.Image.Svg.SupportFileTypes` | P1, pending: `.svg` works by default; user-edited `FileTypeCollection` lists wait on #6 |
 
 The evidence backing them is `lt-image` `animated::tests::*` and
-`svg::tests::*`, `lt-format-host` `tests/animation.rs`, `lt-settings`
+`svg::tests::*`, `lt-format-host` `tests/integration/animation.rs`, `lt-settings`
 `animation_switches_are_native_and_import_as_neeview_wrote_them`,
 `native_animation_switches_are_sparse_and_nest_under_image` and
 `image_svg_is_enabled_round_trips_and_imports_from_neeview`, `lt-ui`
@@ -1319,7 +1324,7 @@ The evidence backing them is `lt-image` `animated::tests::*` and
 
 ## Follow-ups
 
-- Run SVG in a worker process under an address-space limit (#281).
+- Implement and verify confined SVG workers on macOS and Windows ([#281](https://github.com/poipoi300/leafturn/issues/281)).
 - Check `acTL`/`fcTL` CRCs in `lt-image`'s APNG scan (#288).
 - Support animated playback in continuous strip mode and add a dedicated
   play/pause command for animated stills.

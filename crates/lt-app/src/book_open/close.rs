@@ -11,9 +11,8 @@
 use std::time::Duration;
 
 use gpui_kit::{App, AsyncApp};
-use lt_ui::reader::ReaderView;
 
-use super::ReaderLaunch;
+use super::{ReaderLaunch, ReaderWindow};
 
 /// How often a close looks again at the windows it waits for.
 const POLL: Duration = Duration::from_millis(20);
@@ -28,7 +27,7 @@ impl ReaderLaunch {
     /// reading memory and quits.
     pub(super) fn close_application(&self, cx: &mut App) {
         for handle in cx.windows() {
-            if let Some(window) = handle.downcast::<ReaderView>() {
+            if let Some(window) = ReaderWindow::from_window(handle, cx) {
                 let _ = window.update(cx, |reader, window, cx| {
                     if let Some(base_scale) = reader.commit_active_drag(window, cx) {
                         crate::adjacent::ActiveBooks::set_base_scale(
@@ -47,6 +46,7 @@ impl ReaderLaunch {
                 cx.background_executor().timer(POLL).await;
                 waited += POLL;
             }
+            cx.update(crate::reader_window::finish_workspace).await;
             cx.update(|cx| {
                 if let Some(library) = library {
                     library.flush();
@@ -63,7 +63,7 @@ fn settled(cx: &AsyncApp) -> bool {
     cx.update(|cx| {
         cx.windows()
             .into_iter()
-            .filter_map(|handle| handle.downcast::<ReaderView>())
+            .filter_map(|handle| ReaderWindow::from_window(handle, cx))
             .all(|window| window.read(cx).map_or(true, |reader| reader.settled()))
     })
 }

@@ -25,8 +25,9 @@ use lt_platform::{
 use lt_raster::{
     compose::Filter,
     export::{
-        ExportError, ExportNameContext, ExportOptions, ExportTemplate, ExportTransform,
-        ExportedImage, PixelEffect, export_bgra_to_dir,
+        ExportError, ExportFormat, ExportNameContext, ExportOptions, ExportTemplate,
+        ExportTransform, ExportedImage, PixelEffect, encode_image, export_bgra_to_dir,
+        write_selected_file_atomic,
     },
     image::Bgra8Image,
     print::{PrintLayoutConfig, PrintRenderError, ResolvedOrientation, render_print_page},
@@ -65,6 +66,17 @@ pub fn export_reader_page(
     effect: Option<&dyn PixelEffect>,
 ) -> Result<(PathBuf, ExportedImage), ExportError> {
     export_bgra_to_dir(page, directory, template, name_ctx, options, effect)
+}
+
+/// Encodes a composited reader image and saves it to the path the user
+/// confirmed in the file picker.
+pub(crate) fn save_reader_image(
+    pixels: &Bgra8Image,
+    path: PathBuf,
+    format: ExportFormat,
+) -> Result<PathBuf, ExportError> {
+    let bytes = encode_image(pixels, format, [0; 4])?;
+    write_selected_file_atomic(path, &bytes)
 }
 
 /// Why printing a reader page failed.

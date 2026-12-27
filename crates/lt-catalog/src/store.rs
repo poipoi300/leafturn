@@ -17,8 +17,8 @@ pub use import::{ImportBatchId, ImportError, ImportOutcome, RollbackReport};
 pub use locations::{LocationId, LocationState, Place};
 pub(crate) use playlists::page_place;
 pub use playlists::{
-    DecodeIdentity, EntryId, MarkablePages, NewEntry, PageMark, PlaylistEntry, PlaylistId,
-    PlaylistSummary,
+    DecodeIdentity, EntryId, MarkablePages, NewEntry, PageChange, PageEntries, PageMark,
+    PageToggle, PlaylistEntry, PlaylistId, PlaylistSummary,
 };
 pub use schema::SCHEMA_VERSION;
 pub(crate) use schema::{APPLICATION_ID, has_schema};

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use super::catalog;
+use super::{DocumentType, catalog};
 
 #[cfg(windows)]
 #[path = "windows_registry.rs"]
@@ -178,6 +178,14 @@ impl WindowsRegistrationPlan {
     /// Build the plan for an installed Leafturn executable. Supply a fully
     /// qualified Windows path to the installed file.
     pub fn new(executable: &str) -> io::Result<Self> {
+        Self::for_document_types(executable, catalog())
+    }
+
+    /// Build a plan for the document types supported by this distribution.
+    pub fn for_document_types<'a>(
+        executable: &str,
+        documents: impl IntoIterator<Item = &'a DocumentType>,
+    ) -> io::Result<Self> {
         // The shell extracts argv[0] as a pathname. Literal quotes are only
         // escapable in subsequent arguments, and cannot be in a Windows path.
         let leaf = validate_windows_executable(executable)?;
@@ -206,7 +214,7 @@ impl WindowsRegistrationPlan {
         let file_associations = format!(r"{CAPABILITIES}\FileAssociations");
         let supported_types = format!(r"{application}\SupportedTypes");
         let mut shared_entries = Vec::new();
-        for document in catalog() {
+        for document in documents {
             let Some(prog_id) = document.windows_prog_id else {
                 continue;
             };

@@ -8,9 +8,11 @@
 //! [`downsample_2x`](crate::levels::downsample_2x) uses. The JPEG is opaque, so
 //! alpha is flattened onto the white matte before encoding. Orientation is
 //! applied before scaling, either by the caller's already oriented page or by
-//! [`render_rgba`]. The JPEG carries no EXIF, ICC, comment or path: it names
-//! nothing about where its source lives, so the bytes are safe to keep in a
-//! profile-private cache and are never written for the OS to index.
+//! [`render_rgba`], except that [`render_color_managed`] scales in the
+//! frame's own orientation and turns the small result. The JPEG carries no
+//! EXIF, ICC, comment or path: it names nothing about where its source lives,
+//! so the bytes are safe to keep in a profile-private cache and are never
+//! written for the OS to index.
 
 use std::{fmt, io::Cursor};
 
@@ -267,8 +269,14 @@ pub fn render_rgba(
 }
 
 /// Colour-manages a decoded frame through premultiplied linear sRGB light,
-/// orients it, downsamples directly in linear light, and encodes once to an
-/// SDR sRGB thumbnail.
+/// downsamples directly in linear light, orients the result and encodes once
+/// to an SDR sRGB thumbnail.
+///
+/// The frame goes through linear light a chunk at a time into the averaging
+/// accumulators, which are laid out in the frame's own orientation, so no
+/// linear plane of the frame is ever held (#381). The encoded result is
+/// turned. Averaging commutes with turning, so the pixels match those of a
+/// frame turned first, up to the order of the sums.
 ///
 /// # Errors
 ///
@@ -286,34 +294,130 @@ pub fn render_color_managed(
         return Err(ThumbnailError::Empty);
     }
     if pipeline.is_srgb_passthrough(format) {
+        let pixels = crate::color::passthrough_rgba8(format, pixels);
         return render_rgba(width, height, pixels, orientation, policy);
     }
-    let linear = pipeline
-        .to_linear(width, height, format, &pixels)
-        .map_err(|_| ThumbnailError::Empty)?
-        .orient(orientation);
-    let (dst_width, dst_height) = policy.fit(linear.width(), linear.height());
-    let image = scale_flat_linear(&linear, dst_width, dst_height);
-    encode_thumbnail(image, policy)
+    let turn = crate::color::Turn::of(orientation);
+    let (upright_width, upright_height) = turn.oriented(width, height);
+    let (dst_width, dst_height) = policy.fit(upright_width, upright_height);
+    // The scaler works in the frame's own orientation; turning swaps back.
+    let mut scaler = LinearScaler::new((width, height), turn.oriented(dst_width, dst_height));
+    pipeline
+        .linear_chunks(width, height, format, &pixels, |start, chunk| {
+            scaler.add(start, chunk);
+        })
+        .map_err(|_| ThumbnailError::Empty)?;
+    drop(pixels);
+    let (scaled_width, bytes) = scaler.finish();
+    let bytes = turn.apply(bytes, scaled_width, 4);
+    encode_thumbnail(Bgra8Image::from_raw(dst_width, dst_height, bytes), policy)
+}
+
+/// Averages premultiplied linear-light pixels over destination cells as
+/// they arrive, as [`scale_flat`] does for an 8-bit image: each source row
+/// is summed across the destination columns in turn, then added to the
+/// destination rows it falls in. It holds the destination only, whatever
+/// the source size.
+struct LinearScaler {
+    /// The source's width and height.
+    src: (u64, u64),
+    /// The destination's width and height.
+    dst: (u64, u64),
+    /// The current source row summed across each destination column.
+    line: Vec<f32>,
+    accumulators: Vec<f32>,
+}
+
+impl LinearScaler {
+    fn new((src_width, src_height): (u32, u32), (width, height): (u32, u32)) -> Self {
+        Self {
+            src: (u64::from(src_width), u64::from(src_height)),
+            dst: (u64::from(width), u64::from(height)),
+            line: vec![0.0; width as usize * 4],
+            accumulators: vec![0.0; width as usize * height as usize * 4],
+        }
+    }
+
+    /// Adds the source pixels from index `start` on.
+    fn add(&mut self, start: usize, pixels: &[[f32; 4]]) {
+        let ((src_width, src_height), (width, height)) = (self.src, self.dst);
+        let row_len = self.line.len();
+        for (index, pixel) in (start as u64..).zip(pixels) {
+            let (x, y) = (index % src_width, index / src_width);
+            if x == 0 {
+                self.line.fill(0.0);
+            }
+            for (dst, share) in covered(src_width, width, x) {
+                for (sum, value) in self.line[dst * 4..dst * 4 + 4].iter_mut().zip(pixel) {
+                    *sum += value * share;
+                }
+            }
+            if x + 1 == src_width {
+                for (dst, share) in covered(src_height, height, y) {
+                    let out = &mut self.accumulators[dst * row_len..(dst + 1) * row_len];
+                    for (acc, value) in out.iter_mut().zip(&self.line) {
+                        *acc += value * share;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flattens the averages onto the white matte and encodes them to sRGB
+    /// BGRA8, returning the width and the bytes.
+    fn finish(self) -> (usize, Vec<u8>) {
+        let mut bytes = Vec::with_capacity(self.accumulators.len());
+        for sample in self.accumulators.as_chunks::<4>().0 {
+            let open = 1.0 - sample[3];
+            // The accumulators are RGBA; Bgra8Image is BGRA.
+            bytes.extend_from_slice(&[
+                srgb::encode((sample[2] + open).clamp(0.0, 1.0)),
+                srgb::encode((sample[1] + open).clamp(0.0, 1.0)),
+                srgb::encode((sample[0] + open).clamp(0.0, 1.0)),
+                255,
+            ]);
+        }
+        (self.line.len() / 4, bytes)
+    }
+}
+
+/// The destination cells source cell `index` falls in, of `dst` cells
+/// over `src`, with the share of each it fills as [`spans`] gives it.
+fn covered(src: u64, dst: u64, index: u64) -> impl Iterator<Item = (usize, f32)> {
+    let (low, high) = (index * dst, (index + 1) * dst);
+    (low / src..=(high - 1) / src).map(move |cell| {
+        (
+            usize::try_from(cell).expect("a destination index"),
+            share(src, dst, cell, index),
+        )
+    })
+}
+
+/// The share of destination cell `cell` that source cell `index` fills,
+/// with `dst` cells over `src`. Integer arithmetic keeps it exact: both axes
+/// are measured in units of `1 / (src * dst)`.
+fn share(src: u64, dst: u64, cell: u64, index: u64) -> f32 {
+    let overlap = ((cell + 1) * src).min((index + 1) * dst) - (cell * src).max(index * dst);
+    // Both counts are below 2^32, so f64 holds them exactly.
+    #[allow(clippy::cast_precision_loss)]
+    let share = overlap as f64 / src as f64;
+    #[allow(clippy::cast_possible_truncation)]
+    let share = share as f32;
+    share
 }
 
 /// For each destination cell, the source cells it covers and the share of the
-/// destination cell each one fills. Integer arithmetic keeps the shares
-/// exact: both axes are measured in units of `1 / (src * dst)`.
+/// destination cell each one fills.
 fn spans(src: u32, dst: u32) -> Vec<Vec<(usize, f32)>> {
     let (src, dst) = (u64::from(src), u64::from(dst));
     (0..dst)
         .map(|cell| {
-            let (low, high) = (cell * src, (cell + 1) * src);
-            (low / dst..=(high - 1) / dst)
+            (cell * src / dst..=((cell + 1) * src - 1) / dst)
                 .map(|index| {
-                    let overlap = high.min((index + 1) * dst) - low.max(index * dst);
-                    // Both counts are below 2^32, so f64 holds them exactly.
-                    #[allow(clippy::cast_precision_loss)]
-                    let share = overlap as f64 / src as f64;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let share = share as f32;
-                    (usize::try_from(index).expect("a source index"), share)
+                    (
+                        usize::try_from(index).expect("a source index"),
+                        share(src, dst, cell, index),
+                    )
                 })
                 .collect()
         })
@@ -372,64 +476,64 @@ fn scale_flat(source: &Bgra8Image, width: u32, height: u32) -> Bgra8Image {
     Bgra8Image::from_raw(width, height, bytes)
 }
 
-/// Averages a premultiplied linear-light sRGB image (`[r*a, g*a, b*a, a]`)
-/// directly over each destination cell, flattens onto the white matte, and
-/// encodes once to sRGB BGRA8 without an intermediate 8-bit quantization pass.
-fn scale_flat_linear(
-    source: &crate::color::LinearRgbaImage,
-    width: u32,
-    height: u32,
-) -> Bgra8Image {
-    let (src_width, src_height) = (source.width() as usize, source.height() as usize);
-    let (dst_width, dst_height) = (width as usize, height as usize);
-    let columns = spans(source.width(), width);
-    let rows = spans(source.height(), height);
-    let mut covering: Vec<Vec<(usize, f32)>> = vec![Vec::new(); src_height];
-    for (dst, cells) in rows.iter().enumerate() {
-        for &(src, share) in cells {
-            covering[src].push((dst, share));
-        }
-    }
-    let mut accumulators = vec![0.0f32; dst_width * dst_height * 4];
-    let mut line = vec![0.0f32; dst_width * 4];
-    let pixels = source.pixels();
-    for (y, targets) in covering.iter().enumerate() {
-        line.fill(0.0);
-        let row = &pixels[y * src_width..(y + 1) * src_width];
-        for (x, cells) in columns.iter().enumerate() {
-            let mut sum = [0.0f32; 4];
-            for &(index, share) in cells {
-                let pixel = row[index];
-                for channel in 0..4 {
-                    sum[channel] += pixel[channel] * share;
-                }
-            }
-            line[x * 4..x * 4 + 4].copy_from_slice(&sum);
-        }
-        for &(dst, share) in targets {
-            let out = &mut accumulators[dst * dst_width * 4..(dst + 1) * dst_width * 4];
-            for (acc, value) in out.iter_mut().zip(&line) {
-                *acc += value * share;
-            }
-        }
-    }
-    let mut bytes = Vec::with_capacity(dst_width * dst_height * 4);
-    for sample in accumulators.as_chunks::<4>().0 {
-        let open = 1.0 - sample[3];
-        // LinearRgbaImage is RGBA; Bgra8Image is BGRA.
-        bytes.extend_from_slice(&[
-            srgb::encode((sample[2] + open).clamp(0.0, 1.0)),
-            srgb::encode((sample[1] + open).clamp(0.0, 1.0)),
-            srgb::encode((sample[0] + open).clamp(0.0, 1.0)),
-            255,
-        ]);
-    }
-    Bgra8Image::from_raw(width, height, bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Averages a premultiplied linear-light sRGB image (`[r*a, g*a, b*a, a]`)
+    /// directly over each destination cell, flattens onto the white matte, and
+    /// encodes once to sRGB BGRA8 without an intermediate 8-bit quantization pass.
+    fn scale_flat_linear(
+        source: &crate::color::LinearRgbaImage,
+        width: u32,
+        height: u32,
+    ) -> Bgra8Image {
+        let (src_width, src_height) = (source.width() as usize, source.height() as usize);
+        let (dst_width, dst_height) = (width as usize, height as usize);
+        let columns = spans(source.width(), width);
+        let rows = spans(source.height(), height);
+        let mut covering: Vec<Vec<(usize, f32)>> = vec![Vec::new(); src_height];
+        for (dst, cells) in rows.iter().enumerate() {
+            for &(src, share) in cells {
+                covering[src].push((dst, share));
+            }
+        }
+        let mut accumulators = vec![0.0f32; dst_width * dst_height * 4];
+        let mut line = vec![0.0f32; dst_width * 4];
+        let pixels = source.pixels();
+        for (y, targets) in covering.iter().enumerate() {
+            line.fill(0.0);
+            let row = &pixels[y * src_width..(y + 1) * src_width];
+            for (x, cells) in columns.iter().enumerate() {
+                let mut sum = [0.0f32; 4];
+                for &(index, share) in cells {
+                    let pixel = row[index];
+                    for channel in 0..4 {
+                        sum[channel] += pixel[channel] * share;
+                    }
+                }
+                line[x * 4..x * 4 + 4].copy_from_slice(&sum);
+            }
+            for &(dst, share) in targets {
+                let out = &mut accumulators[dst * dst_width * 4..(dst + 1) * dst_width * 4];
+                for (acc, value) in out.iter_mut().zip(&line) {
+                    *acc += value * share;
+                }
+            }
+        }
+        let mut bytes = Vec::with_capacity(dst_width * dst_height * 4);
+        for sample in accumulators.as_chunks::<4>().0 {
+            let open = 1.0 - sample[3];
+            // LinearRgbaImage is RGBA; Bgra8Image is BGRA.
+            bytes.extend_from_slice(&[
+                srgb::encode((sample[2] + open).clamp(0.0, 1.0)),
+                srgb::encode((sample[1] + open).clamp(0.0, 1.0)),
+                srgb::encode((sample[0] + open).clamp(0.0, 1.0)),
+                255,
+            ]);
+        }
+        Bgra8Image::from_raw(width, height, bytes)
+    }
 
     #[test]
     fn fit_never_upscales_and_keeps_one_pixel_minimum() {
@@ -456,10 +560,19 @@ mod tests {
     #[test]
     fn spans_cover_each_cell_exactly_once() {
         for (src, dst) in [(7, 3), (3, 3), (1000, 7), (5, 10)] {
-            for cells in spans(src, dst) {
+            let cells = spans(src, dst);
+            for cells in &cells {
                 let total: f32 = cells.iter().map(|&(_, share)| share).sum();
                 assert!((total - 1.0).abs() < 1e-5, "{src}->{dst}: {total}");
             }
+            // `covered` walks the same shares from the source's side.
+            let mut inverted = vec![Vec::new(); dst as usize];
+            for index in 0..u64::from(src) {
+                for (cell, share) in covered(u64::from(src), u64::from(dst), index) {
+                    inverted[cell].push((usize::try_from(index).unwrap(), share));
+                }
+            }
+            assert_eq!(inverted, cells, "{src}->{dst}");
         }
     }
 
@@ -543,5 +656,87 @@ mod tests {
             .unwrap();
         let expected = scale_flat_linear(&linear, 64, 1);
         assert_eq!(thumb.image, expected);
+    }
+
+    #[test]
+    fn a_color_managed_frame_of_the_wrong_length_has_no_thumbnail() {
+        use lt_format_api::{AlphaMode, ColorInfo, ColorModel, PixelFormat};
+
+        let pipeline = crate::color::ColorPipeline::sdr_srgb(crate::color::ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Gray,
+                ..ColorInfo::default()
+            },
+            alpha: AlphaMode::Opaque,
+            icc_profile: None,
+        });
+        let short = render_color_managed(
+            4,
+            4,
+            PixelFormat::Gray8,
+            vec![0; 15],
+            6,
+            &pipeline,
+            ThumbnailPolicy::default(),
+        );
+        assert!(matches!(short, Err(ThumbnailError::Empty)));
+    }
+
+    #[test]
+    fn a_turned_color_managed_thumbnail_scales_before_turning_to_the_same_pixels() {
+        use lt_format_api::{AlphaMode, ColorInfo, ColorModel, PixelFormat};
+
+        let p3_icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let pipeline = crate::color::ColorPipeline::sdr_srgb(crate::color::ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Rgb,
+                bit_depth: 8,
+                cicp: None,
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Straight,
+            icc_profile: Some(&p3_icc),
+        });
+        // More pixels than one conversion chunk, so chunks start mid-row,
+        // and not a multiple of the destination size on either axis.
+        let (width, height) = (301, 157);
+        let pixels: Vec<u8> = (0..width * height * 4)
+            .map(|index| u8::try_from((index * 31 + index / 5) % 253).unwrap())
+            .collect();
+        let policy = ThumbnailPolicy::new(MIN_LONG_EDGE, 95);
+        for orientation in 0..=8 {
+            let thumb = render_color_managed(
+                width,
+                height,
+                PixelFormat::Rgba8,
+                pixels.clone(),
+                orientation,
+                &pipeline,
+                policy,
+            )
+            .unwrap();
+            let linear = pipeline
+                .to_linear(width, height, PixelFormat::Rgba8, &pixels)
+                .unwrap()
+                .orient(orientation);
+            let (w, h) = policy.fit(linear.width(), linear.height());
+            let expected = scale_flat_linear(&linear, w, h);
+            assert_eq!(
+                (thumb.image.width(), thumb.image.height()),
+                (w, h),
+                "orientation {orientation}"
+            );
+            // Averaging in another order may round a level apart.
+            for (got, want) in thumb.image.as_bytes().iter().zip(expected.as_bytes()) {
+                assert!(
+                    got.abs_diff(*want) <= 1,
+                    "orientation {orientation}: {got} vs {want}"
+                );
+            }
+            if matches!(orientation, 0 | 1) {
+                assert_eq!(thumb.image, expected);
+            }
+        }
     }
 }

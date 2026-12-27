@@ -285,8 +285,8 @@ pub fn resolve_neeview(name: &str) -> Result<LegacyResolution<'_>, NameError> {
     if clone.is_some()
         && matches!(
             base,
-            LegacyName::Disposed {
-                name: "ExportImageAs",
+            LegacyName::Registered {
+                id: CommandId::ExportImageAs,
                 ..
             }
         )
@@ -357,7 +357,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "NextHistoryPage"
         | "NextPlaylist"
         | "NextPlaylistItem"
-        | "NextPlaylistItemInBook"
         | "NextSizePage"
         | "OpenBookExplorer"
         | "OpenBookExternalAppAs"
@@ -374,7 +373,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "PrevHistoryPage"
         | "PrevPlaylist"
         | "PrevPlaylistItem"
-        | "PrevPlaylistItemInBook"
         | "PrevSizePage"
         | "RandomBook"
         | "RegisterBookmark"
@@ -420,7 +418,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "ToggleIsRecursiveFolder"
         | "ToggleMainViewFloating"
         | "TogglePermitFile"
-        | "TogglePlaylistItem"
         | "ToggleTopmost"
         | "ToggleVisibleAddressBar"
         | "ToggleVisibleBookmarkList"
@@ -441,7 +438,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         "CancelScript"
         | "ExportBookAs"
         | "ExportImage"
-        | "ExportImageAs"
         | "NextMediaPosition"
         | "OpenConsole"
         | "OpenScriptsFolder"

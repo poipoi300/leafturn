@@ -5,7 +5,7 @@ use gpui_kit::{KeyUpEvent, Keystroke, PlatformInput, WindowHandle};
 use lt_format_api::{MediaClass, ProviderInfo};
 use lt_format_host::plugins::{
     Grant, GrantDiff, ManagerConfig, PayloadHash, PendingReview, PluginDetail, PluginKind,
-    RootKind, Roots, SettingsSchema, Store, TrustLevel,
+    RootKind, Roots, SettingsSchema, Store, TrustLevel, WorkerBound,
 };
 use lt_theme::ThemeType;
 
@@ -139,7 +139,7 @@ fn open(
     app: &mut AccessKitApp,
     manager: PluginManager,
 ) -> (Entity<PluginsModel>, WindowHandle<PluginManagerView>) {
-    let model = app.update(|cx| cx.new(|_| PluginsModel::new(manager)));
+    let model = app.update(|cx| cx.new(|_| PluginsModel::new(manager, Loader::new())));
     let shared = model.clone();
     let window = app.open(move |window, cx| PluginManagerView::new(shared, theme(), window, cx));
     (model, window)
@@ -287,10 +287,26 @@ fn a_new_plugin_is_off_and_its_page_shows_the_exact_payload_and_request() {
         Some("Netpbm images, Unsigned Wasm, On"),
         "the keyboard returns to the list, which says what changed"
     );
+    // A loader without the confined Wasm worker runs Wasm plugins inside
+    // Leafturn; with the worker the banner names no place.
     let tree = app.tree(window);
     assert_eq!(
         tree.names(Role::Status),
-        ["Unsigned plugins are running: Netpbm images (Unsigned Wasm)"]
+        [
+            "Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm, \
+             inside Leafturn)"
+        ]
+    );
+    let confined = Loader::new().with_wasm_worker(
+        "/usr/lib/leafturn/lt-wasm-worker".into(),
+        WorkerBound::Scope,
+    );
+    assert_eq!(
+        app.update(|cx| banner(model.read(cx).manager(), &confined)),
+        Some(
+            "Unsigned plugins are running: Netpbm images (org.example.netpbm, Unsigned Wasm)"
+                .into()
+        )
     );
     assert_eq!(
         tree.names(Role::Button),
@@ -350,7 +366,7 @@ fn an_update_waits_with_what_it_adds_while_the_approved_version_runs() {
     );
     let update = PayloadHash::of(b"payload two");
     assert_eq!(
-        pending_lines(&pending),
+        pending.pending_lines(),
         [
             format!("New payload: SHA-256 {update}, replacing the approved {approved}"),
             "Memory from 256 to 512 MiB".to_owned(),
@@ -959,17 +975,17 @@ fn an_update_whose_approved_payload_is_gone_runs_nothing() {
         plugin: Some(detail),
     };
     assert_eq!(
-        activation_label(&status.activation),
+        status.activation.label(),
         "Update waiting for review; nothing runs"
     );
     assert_eq!(
-        pending_lines(&status),
+        status.pending_lines(),
         [
             "Approved as Unsigned native; the update is Signed",
             "The approved version is gone or cannot run here, so nothing runs until you accept the update"
         ]
     );
-    let facts = facts(&status);
+    let facts = status.facts();
     assert!(facts.contains(&("Signature", "Signed by Example Co".into())));
     assert!(facts.contains(&("Payload", "native worker, 3 bytes".into())));
     assert!(
@@ -977,6 +993,6 @@ fn an_update_whose_approved_payload_is_gone_runs_nothing() {
             .iter()
             .any(|(label, _)| *label == "Authors" || *label == "Homepage")
     );
-    assert_eq!(activation_label(&Activation::Blocked), "Blocked");
+    assert_eq!(Activation::Blocked.label(), "Blocked");
     assert_eq!(Typed::of(&SettingKind::Bool), None);
 }

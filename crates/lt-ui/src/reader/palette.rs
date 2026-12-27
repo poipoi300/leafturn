@@ -9,7 +9,7 @@
 
 mod search;
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::{
     AccessibleAction, AnyWindowHandle, App, AppContext as _, ClickEvent, Context, CursorStyle,
@@ -36,6 +36,7 @@ use self::search::{Ask, Field, Hit};
 use super::{
     ReaderView, composition,
     page_list::RowColors,
+    playlist_marks::PlaylistMarks,
     theme::{alpha, paint},
 };
 
@@ -48,8 +49,9 @@ const ROW_BORDER: f32 = 2.0;
 const RING: f32 = 2.0;
 
 /// Commands a reader window does not run itself, which the application runs
-/// for it: opening, reloading and closing books, moving between books and
-/// bookmarks. The keymap and the palette offer them once a host is installed.
+/// for it: opening, reloading and closing books, moving between books,
+/// bookmarks and the playlist. The keymap and the palette offer them once a
+/// host is installed.
 pub trait CommandHost: 'static {
     /// Whether the application runs `id`.
     fn runs(&self, id: CommandId) -> bool;
@@ -60,10 +62,17 @@ pub trait CommandHost: 'static {
 
     /// Runs `invocation` for the reader in `window`, once the window is free.
     fn run(&self, invocation: Invocation, window: AnyWindowHandle, cx: &mut App);
+
+    /// The pages of the book in `window` that the current playlist names,
+    /// for the page slider and the in-book playlist commands. `None` when
+    /// the application keeps no playlist or has not resolved them yet.
+    fn playlist_marks(&self, _window: WindowId, _cx: &App) -> Option<Arc<PlaylistMarks>> {
+        None
+    }
 }
 
 #[derive(Clone)]
-struct Host(Rc<dyn CommandHost>);
+pub(super) struct Host(pub(super) Rc<dyn CommandHost>);
 
 impl Global for Host {}
 
@@ -100,6 +109,8 @@ impl Unavailable {
                 DisabledReason::NoAdjacentBook => "No book that way",
                 DisabledReason::NoParent => "No parent folder",
                 DisabledReason::CannotBookmark => "Bookmarks need a library",
+                DisabledReason::NoLibrary => "Playlists need a library",
+                DisabledReason::NoPlaylistMarks => "No page of this book is in the playlist",
                 DisabledReason::AlreadyInFullscreenState => "Already that way",
                 DisabledReason::NoFilmstrip => "The filmstrip is hidden",
                 DisabledReason::LoupeInactive => "Loupe is not active",
@@ -404,6 +415,7 @@ impl ReaderView {
             retryable: false,
             effect_profiles: self.effect_profile_ids(),
         };
+        self.describe_playlist(&mut state, window, cx);
         if let Some(Host(host)) = cx.try_global::<Host>() {
             host.describe(window.window_handle().window_id(), &mut state, cx);
         }
@@ -462,6 +474,7 @@ impl ReaderView {
             | CommandId::SortPagesByName
             | CommandId::SortPagesByNameDescending => self.sort_mode.is_some(),
             CommandId::BaseScaleUp | CommandId::BaseScaleDown => !self.strip.enabled,
+            CommandId::ExportImageAs | CommandId::ExportViewAs => self.can_save_image(id),
             CommandId::TogglePageList => self.page_list.listing.is_some(),
             CommandId::ToggleHistory => super::history::HistoryPanel::available(cx),
             _ => true,

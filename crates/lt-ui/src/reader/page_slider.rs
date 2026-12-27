@@ -72,6 +72,15 @@ const THUMB: f32 = 14.0;
 const RAIL: f32 = 4.0;
 /// Width of the keyboard focus outline. The track always reserves it.
 const BORDER: f32 = 2.0;
+/// A playlist mark: NeeView strokes a 3 px line from 6 px above the track's
+/// centre to 1 px below it.
+const MARK_WIDTH: f32 = 3.0;
+const MARK_ABOVE: f32 = 6.0;
+const MARK_HEIGHT: f32 = 7.0;
+/// NeeView draws the marks gray whatever the theme. Leafturn draws them in
+/// the bar's ink at the strength of its secondary text, so they read on
+/// every theme and on the part of the track already read.
+const MARK_ALPHA: f32 = alpha::MUTED_TEXT;
 /// The side of the square the preview fits its thumbnail in.
 const PREVIEW: f32 = 160.0;
 /// The preview's padding, and its gap above the track.
@@ -580,9 +589,18 @@ impl ReaderView {
     /// reader cannot wait for it to reach its own.
     pub(super) fn slider_pointer_tracker(&self, cx: &Context<Self>) -> impl IntoElement {
         let reader = cx.entity().downgrade();
+        let measured = reader.clone();
+        let dock_hosted = self.dock_hosted;
         let bounds = Rc::clone(&self.page_slider.overlay.bounds);
         canvas(
-            move |laid_out, _, _| bounds.set(Some(laid_out)),
+            move |laid_out, _, cx| {
+                let previous = bounds.replace(Some(laid_out));
+                if dock_hosted && previous != Some(laid_out) {
+                    cx.defer(move |cx| {
+                        let _ = measured.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
             move |_, (), window, _| {
                 let moved = reader.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -943,11 +961,13 @@ impl ReaderView {
         let picture = super::thumbnails::picture(thumbnail, PREVIEW, number, ink);
         let width = PREVIEW + 2.0 * PREVIEW_PAD;
         let height = PREVIEW + PREVIEW_LABEL + 2.0 * PREVIEW_PAD;
-        let along = f32::from(track.left()) + scale.position(index) * f32::from(track.size.width);
+        let bounds = self.reader_bounds(window);
+        let along = f32::from(track.left() - bounds.left())
+            + scale.position(index) * f32::from(track.size.width);
         // Clear of the page list on the right and the toolbar above.
-        let right = f32::from(window.viewport_size().width) - panel - width - PREVIEW_PAD;
+        let right = f32::from(bounds.size.width) - panel - width - PREVIEW_PAD;
         let left = (along - width / 2.0).min(right).max(PREVIEW_PAD);
-        let top = (f32::from(track.top()) - height - PREVIEW_PAD)
+        let top = (f32::from(track.top() - bounds.top()) - height - PREVIEW_PAD)
             .max(self.appearance.metrics().toolbar + PREVIEW_PAD);
         Some(
             div()
@@ -1098,6 +1118,7 @@ impl ReaderView {
         surface: Hsla,
         colors: SliderColors,
         (placement, right): (ChromePlacement, f32),
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let background = match placement {
@@ -1149,7 +1170,13 @@ impl ReaderView {
         };
         Some(
             bar.children((layout == SliderIndexLayout::Left).then(label))
-                .child(self.page_slider_track(scale, index, ink, surface, colors, cx))
+                .child(self.page_slider_track(
+                    (scale, index),
+                    &self.playlist_ticks(window, cx),
+                    (ink, surface),
+                    colors,
+                    cx,
+                ))
                 .children((layout == SliderIndexLayout::Right).then(label)),
         )
     }
@@ -1158,10 +1185,9 @@ impl ReaderView {
     /// slider.
     fn page_slider_track(
         &self,
-        scale: Scale,
-        index: usize,
-        ink: Hsla,
-        surface: Hsla,
+        (scale, index): (Scale, usize),
+        marks: &[f32],
+        (ink, surface): (Hsla, Hsla),
         colors: SliderColors,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -1212,6 +1238,18 @@ impl ReaderView {
                     .rounded_full()
                     .bg(colors.mark),
             )
+            // The marks lie between the thumb's half-widths, as the thumb's
+            // centre does, and under it.
+            .children(marks.iter().map(|&at| {
+                div()
+                    .absolute()
+                    .left(relative(at))
+                    .ml(px(-MARK_WIDTH / 2.0))
+                    .top(px((track_height - 2.0 * BORDER) / 2.0 - MARK_ABOVE))
+                    .w(px(MARK_WIDTH))
+                    .h(px(MARK_HEIGHT))
+                    .bg(ink.opacity(MARK_ALPHA))
+            }))
             .child(
                 div()
                     .absolute()

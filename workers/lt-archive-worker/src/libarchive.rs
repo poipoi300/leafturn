@@ -299,10 +299,15 @@ impl Reader {
         self.check(status)
     }
 
-    pub fn member(&mut self, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+    pub fn member(
+        &mut self,
+        max_bytes: u32,
+        poll: &mut dyn FnMut() -> Result<(), ProviderError>,
+    ) -> Result<Vec<u8>, ProviderError> {
         let mut buffer = vec![0; BLOCK_BYTES];
         let mut out = Vec::new();
         loop {
+            poll()?;
             let remaining = max_bytes as usize - out.len();
             // Ask for one byte beyond the budget to distinguish EOF from overflow.
             let request = buffer.len().min(remaining.saturating_add(1));
@@ -330,7 +335,7 @@ impl Reader {
         bytes: u64,
         position: &mut u64,
         boundary: u64,
-        mut sink: impl FnMut(&[u8]),
+        mut sink: impl FnMut(&[u8]) -> Result<(), ProviderError>,
     ) -> Result<(), ProviderError> {
         let mut buffer = vec![0; BLOCK_BYTES];
         let mut remaining = bytes;
@@ -350,9 +355,9 @@ impl Reader {
             if count == 0 {
                 return Err(ProviderError::Truncated);
             }
-            sink(&buffer[..count]);
             remaining -= count as u64;
             *position += count as u64;
+            sink(&buffer[..count])?;
         }
         Ok(())
     }
@@ -507,7 +512,7 @@ mod tests {
         reader.restart().unwrap();
         let _header = reader.next().unwrap().unwrap();
         assert_eq!(
-            reader.member(1),
+            reader.member(1, &mut || Ok(())),
             Err(ProviderError::LimitExceeded(Limit::OutputBytes))
         );
     }

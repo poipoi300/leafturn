@@ -125,7 +125,27 @@ impl Channel {
         } else {
             SEND_FLAGS
         };
-        let bytes = self.socket_io(deadline, PollFlags::OUT, || send(flags))?;
+        // Darwin can block a Unix stream send despite MSG_DONTWAIT. Clones of
+        // the stream share this flag, so none may be in use during the send.
+        #[cfg(target_os = "macos")]
+        let restore_blocking = deadline.is_some()
+            && !rustix::fs::fcntl_getfl(&self.stream)
+                .map_err(std::io::Error::from)?
+                .contains(rustix::fs::OFlags::NONBLOCK);
+        #[cfg(target_os = "macos")]
+        if restore_blocking {
+            self.stream.set_nonblocking(true)?;
+        }
+        let written = self.socket_io(deadline, PollFlags::OUT, || send(flags));
+        #[cfg(target_os = "macos")]
+        let restored = if restore_blocking {
+            self.stream.set_nonblocking(false)
+        } else {
+            Ok(())
+        };
+        let bytes = written?;
+        #[cfg(target_os = "macos")]
+        restored?;
         if bytes == 0 {
             return Err(WireError::Closed);
         }
@@ -378,8 +398,10 @@ mod tests {
         let start = Instant::now();
         let result = host.send_until(&message, &[], Some(start + Duration::from_millis(100)));
         let elapsed = start.elapsed();
+        let after = rustix::fs::fcntl_getfl(&host).unwrap();
         drop(host);
         reader.join().unwrap();
+        assert!(!after.contains(rustix::fs::OFlags::NONBLOCK));
         assert!(matches!(result, Err(WireError::Timeout)), "{result:?}");
         assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
     }

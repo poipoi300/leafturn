@@ -57,13 +57,18 @@ offline open, library upgrade, and clean uninstall.
 | `linux-flatpak` | Flatpak | `flatpak install`, exported desktop metadata, `flatpak run --unshare=network` |
 | `linux-appimage` | AppImage | mark the image executable, extract its desktop file, `unshare --net`, upgrade with `install -D -m 0755` |
 | `macos-dmg` | DMG | `hdiutil attach`, `lsregister -f` on the app bundle, proxy-disabled `open` |
-| `windows-msi-msix` | MSI and MSIX | quiet `msiexec` plus a ProgID query, and `Add-AppxPackage` / `Get-AppxPackage` as the MSIX alternate |
-| `windows-portable-zip` | portable ZIP | expand beside a prefix, ProgID `Leafturn.Book`, proxy-disabled `lt-app.exe --help` |
+| `windows-msi-msix` | MSI and MSIX | MSI install, per-user CBZ Open With query and major upgrade, with older MSIX alternatives |
+| `windows-portable-zip` | portable ZIP | extract, launch with `--portable`, and remove the bundled files |
 
-`plan` does not install those packages. The macOS and Windows runners build
+Use the [Windows release runbook](packaging/windows.md) to stage and verify the
+authored MSI and ZIP. In the ZIP plan, substitute a list of paths from the ZIP
+for `{bundled-files}` to keep the portable profile during removal.
+
+`plan` describes commands. The macOS and Windows runners build
 `lt-app` and run the portable install, offline open, library upgrade, and
-uninstall against that binary. `plan --all` is still uploaded so the channel
-commands are in the artifact.
+uninstall against a synthetic ZIP containing that binary. On Windows the
+harness writes a marker file for registration and invokes `--help`. `plan --all`
+is uploaded so the channel commands are in the artifact.
 
 The Linux check that does run is a portable ZIP of a staged `lt-app`. It
 extracts the archive, writes `share/applications/leafturn.desktop` with an
@@ -101,9 +106,9 @@ that is not a Leafturn library is an error.
 
 `verify-linux --upgrader rust` seeds with `cargo run -p xtask -- gates seed`
 and migrates with `gates upgrade`. Both run with `cargo`'s working directory
-set to `--root`, including on macOS and Windows, so those hosts never call
-the POSIX-only Python seeder. `--upgrader python` applies the same SQL
-in-process and is what the unit tests use for the portable ZIP. The seeded
+set to `--root` on every platform. `--upgrader python` applies the same SQL
+in-process and is what the unit tests use for the portable ZIP. With that
+option Python seeds on POSIX and xtask seeds on Windows. The seeded
 `mapped_path` is the catalog's native path key: absolute, `.` and `..`
 collapsed, then `serde_json` of that `OsStr`. On Unix that is
 `{"Unix":[<path bytes>]}`, not a JSON string. After the migration, xtask
@@ -115,6 +120,7 @@ requires `Catalog::find_native` of `--book` to return the history book's id.
 `workflow_dispatch`. A prepare job writes the matrix. A schedule always
 includes `kit-main` and `gpui-fast`. A dispatch includes `gpui-fast` only when
 `include_gpui_fast` is true. The canary job reads that matrix with `fromJSON`.
+It uses `ubuntu-26.04` for the same FFmpeg packages as the workspace gates.
 It has no job-level `if` that mentions `matrix`, which `actionlint` rejects.
 Inputs `kit_ref` and `fast_ref` default to `main` and are passed through the
 environment, not interpolated into the shell script.

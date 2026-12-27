@@ -22,8 +22,8 @@ use gpui_kit::{
     div, px, transparent_black,
 };
 use lt_format_host::plugins::{
-    Activation, ManagerError, PluginKind, PluginManager, PluginStatus, Problem, Review,
-    SettingKind, SettingSpec, SettingValue,
+    Activation, Loader, ManagerError, PluginKind, PluginManager, PluginStatus, Review, SettingKind,
+    SettingSpec, SettingValue,
 };
 use lt_theme::{BackgroundMode, ColorToken, ReaderTheme};
 
@@ -49,9 +49,11 @@ const NATIVE_NOTE: &str = "Leafturn starts the approved copy of a native plugin 
 system restrictions and your memory limit before it runs. Enable native plugins only \
 from publishers you trust.";
 
-/// The plugin manager the windows share.
+/// The plugin manager the windows share, and the loader that starts its
+/// plugins, which decides where they run.
 pub struct PluginsModel {
     manager: PluginManager,
+    loader: Loader,
 }
 
 /// The plugins, their approvals, settings or "Open with" choices changed.
@@ -62,10 +64,11 @@ pub struct PluginsChanged;
 impl EventEmitter<PluginsChanged> for PluginsModel {}
 
 impl PluginsModel {
-    /// Shares `manager` with the views built on this model.
+    /// Shares `manager` with the views built on this model, whose banner
+    /// says where `loader` runs each plugin.
     #[must_use]
-    pub const fn new(manager: PluginManager) -> Self {
-        Self { manager }
+    pub const fn new(manager: PluginManager, loader: Loader) -> Self {
+        Self { manager, loader }
     }
 
     /// The manager, for reading.
@@ -101,105 +104,18 @@ impl PluginsModel {
 }
 
 /// What the persistent banner says while unsigned plugins run: each one's
-/// name and trust level. `None` while none runs.
+/// name, ID and trust level, and whether `loader` runs it inside Leafturn.
+/// `None` while none runs.
 #[must_use]
-pub fn banner(manager: &PluginManager) -> Option<String> {
-    let running = manager.banner();
-    (!running.is_empty()).then(|| {
-        let names: Vec<String> = running
-            .iter()
-            .map(|(status, trust)| format!("{} ({})", status.name, trust.label()))
-            .collect();
-        format!("Unsigned plugins are running: {}", names.join(", "))
-    })
-}
-
-/// Whether a provider runs, as the list and its page say it.
-fn activation_label(activation: &Activation) -> &'static str {
-    match activation {
-        Activation::Disabled => "Off",
-        Activation::Enabled => "On",
-        Activation::Pending(pending) if pending.keeps_running => {
-            "Update waiting for review; the approved version runs"
-        }
-        Activation::Pending(_) => "Update waiting for review; nothing runs",
-        Activation::Blocked => "Blocked",
-    }
-}
-
-/// The review's facts about `status`, label then text, in page order.
-fn facts(status: &PluginStatus) -> Vec<(&'static str, String)> {
-    let mut facts = vec![
-        ("Provider ID", status.id.clone()),
-        ("Version", status.version.clone()),
-        ("Trust", status.trust.label().to_owned()),
-    ];
-    let Some(plugin) = &status.plugin else {
-        facts.push(("Source", "Built into Leafturn".to_owned()));
-        return facts;
-    };
-    let rejected = plugin.problems.iter().any(|problem| {
-        matches!(
-            problem,
-            Problem::BadSignature(_) | Problem::UnpinnedSignedPayload
+pub fn banner(manager: &PluginManager, loader: &Loader) -> Option<String> {
+    lt_format_host::plugins::banner(manager.banner().into_iter().map(|(status, trust, kind)| {
+        (
+            status.name.as_str(),
+            status.id.as_str(),
+            trust,
+            loader.isolation(kind),
         )
-    });
-    facts.push((
-        "Signature",
-        match (&plugin.signer, plugin.foreign_signature) {
-            _ if rejected => "Present but rejected".to_owned(),
-            (Some(signer), _) => format!("Signed by {signer}"),
-            (None, true) => "Signed by a key you have not trusted".to_owned(),
-            (None, false) => "None".to_owned(),
-        },
-    ));
-    let kind = match plugin.kind {
-        PluginKind::Wasm => "Wasm component",
-        PluginKind::Native => "native worker",
-    };
-    facts.push(("Payload", format!("{kind}, {} bytes", plugin.payload_bytes)));
-    facts.push(("SHA-256", plugin.hash.to_string()));
-    facts.push(("License", plugin.license.clone()));
-    if !plugin.authors.is_empty() {
-        facts.push(("Authors", plugin.authors.join(", ")));
-    }
-    if let Some(homepage) = &plugin.homepage {
-        facts.push(("Homepage", homepage.clone()));
-    }
-    facts.push((
-        "Folder",
-        format!("{} ({})", plugin.dir.display(), plugin.root.label()),
-    ));
-    facts
-}
-
-/// What a pending update changes, line by line.
-fn pending_lines(status: &PluginStatus) -> Vec<String> {
-    let (Activation::Pending(pending), Some(plugin)) = (&status.activation, &status.plugin) else {
-        return Vec::new();
-    };
-    let mut lines = Vec::new();
-    if pending.approved_trust != status.trust {
-        lines.push(format!(
-            "Approved as {}; the update is {}",
-            pending.approved_trust.label(),
-            status.trust.label()
-        ));
-    }
-    if pending.payload_changed {
-        lines.push(format!(
-            "New payload: SHA-256 {}, replacing the approved {}",
-            plugin.hash, pending.approved
-        ));
-    }
-    lines.extend(pending.added.describe());
-    lines.push(if pending.keeps_running {
-        "Until you accept it, the approved version keeps running with what you approved".to_owned()
-    } else {
-        "The approved version is gone or cannot run here, so nothing runs until you accept the update"
-            .to_owned()
-    });
-    lines
+    }))
 }
 
 /// Something the page offers to do.
@@ -821,7 +737,7 @@ impl PluginManagerView {
                             "{}, {}, {}",
                             status.name,
                             status.trust.label(),
-                            activation_label(&status.activation)
+                            status.activation.label()
                         ))
                         .aria_position_in_set(index + 1)
                         .aria_size_of_set(count)
@@ -856,11 +772,7 @@ impl PluginManagerView {
                                 .child(status.name.clone()),
                         )
                         .child(div().text_size(px(12.0)).text_color(palette.muted()).child(
-                            format!(
-                                "{} · {}",
-                                status.trust.label(),
-                                activation_label(&status.activation)
-                            ),
+                            format!("{} · {}", status.trust.label(), status.activation.label()),
                         ));
                 // Assistive technology follows the selection while the list
                 // has the keyboard.
@@ -968,7 +880,8 @@ impl PluginManagerView {
         info =
             info.child(
                 div().flex().flex_col().gap_1().children(
-                    facts(status)
+                    status
+                        .facts()
                         .into_iter()
                         .enumerate()
                         .map(|(index, (label, text))| {
@@ -1008,21 +921,20 @@ impl PluginManagerView {
                 );
             }
         }
-        let pending = pending_lines(status);
+        let pending = status.pending_lines();
         if !pending.is_empty() {
             info = info.child(Self::section("Update waiting for review", pending, palette));
         }
-        if let Some(plugin) = &status.plugin {
-            info = info.children(plugin.problems.iter().enumerate().map(|(index, problem)| {
-                let text = problem.describe();
+        info = info.children(status.problem_lines().into_iter().enumerate().map(
+            |(index, text)| {
                 div()
                     .id(("plugin-problem", index))
                     .role(Role::Alert)
                     .aria_label(text.clone())
                     .font_weight(FontWeight::MEDIUM)
                     .child(text)
-            }));
-        }
+            },
+        ));
         let actions = actions(status, manager.approval(&status.id).is_some());
         let mut page = div()
             .id("plugin-page")
@@ -1286,7 +1198,8 @@ impl PluginManagerView {
 impl Render for PluginManagerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(&self.theme);
-        let banner = banner(self.model.read(cx).manager()).map(|text| {
+        let model = self.model.read(cx);
+        let banner = banner(model.manager(), &model.loader).map(|text| {
             div()
                 .id("plugin-banner")
                 .role(Role::Status)

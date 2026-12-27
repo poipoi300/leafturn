@@ -274,6 +274,7 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::fixtures::manifest::testing::ScratchDir;
 
     fn args(parts: &[&str]) -> Vec<String> {

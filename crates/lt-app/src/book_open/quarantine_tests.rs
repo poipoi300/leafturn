@@ -6,6 +6,8 @@
 //! a disk opens meanwhile, the late result is dropped, and a retry reads the
 //! page through a source of its own once the mount answers.
 
+use crate::reader_window::ReaderWindow;
+
 use std::{
     io,
     path::{Path, PathBuf},
@@ -14,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{TestAppContext, VisualTestContext, WindowHandle};
+use gpui_kit::{TestAppContext, VisualTestContext};
 use lt_format_host::source::Medium;
 use lt_sched::still::MAX_BLOCKED_PER_DEVICE;
 use lt_source::{ByteSource, FileSource, SeekClass};
@@ -139,7 +141,7 @@ fn copy_sample(to: &Path) -> PathBuf {
 #[track_caller]
 fn settle(
     app: &mut TestAppContext,
-    window: WindowHandle<ReaderView>,
+    window: ReaderWindow,
     mut done: impl FnMut(&mut TestAppContext) -> bool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -163,7 +165,7 @@ fn settle(
     }
 }
 
-fn status(app: &mut TestAppContext, window: WindowHandle<ReaderView>) -> Option<String> {
+fn status(app: &mut TestAppContext, window: ReaderWindow) -> Option<String> {
     app.update(|cx| {
         window
             .update(cx, |view, _, _| view.status_message().map(str::to_owned))
@@ -171,18 +173,14 @@ fn status(app: &mut TestAppContext, window: WindowHandle<ReaderView>) -> Option<
     })
 }
 
-fn title(app: &TestAppContext, window: WindowHandle<ReaderView>) -> String {
+fn title(app: &TestAppContext, window: ReaderWindow) -> String {
     VisualTestContext::from_window(window.into(), app)
         .window_title()
         .unwrap()
 }
 
 /// Opens `path` and runs until its first page is on screen.
-fn open_book(
-    app: &mut TestAppContext,
-    launch: &ReaderLaunch,
-    path: &Path,
-) -> WindowHandle<ReaderView> {
+fn open_book(app: &mut TestAppContext, launch: &ReaderLaunch, path: &Path) -> ReaderWindow {
     let window = app
         .update(|cx| super::super::open_window(path.to_path_buf(), launch.clone(), cx))
         .unwrap();
@@ -200,7 +198,7 @@ fn start(app: &mut TestAppContext, launch: &ReaderLaunch, policy: MountPolicy) {
 }
 
 /// Whether the reader tells the user, about `page`, that the mount is blocked.
-fn notice(app: &mut TestAppContext, window: WindowHandle<ReaderView>, page: u32) -> bool {
+fn notice(app: &mut TestAppContext, window: ReaderWindow, page: u32) -> bool {
     status(app, window).is_some_and(|status| {
         status.starts_with(&format!("Page {page} — ")) && status.contains(MOUNT_BLOCKED_NOTICE)
     })

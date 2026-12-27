@@ -1306,8 +1306,8 @@ source = "NeeView/Command/Commands/ToggleHidePageSliderCommand.cs"
 tier = "P2"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle auto hide slider: Hide the slider. It is displayed by moving the cursor to the lower end of the window."
-tests = []
+expected = "Toggle auto hide slider: Hide the slider. It is displayed by moving the cursor to the lower end of the window. `panel.page-slider.hide-toggle` flips `Slider.IsHidePageSlider` while the slider is enabled. The Windows reference replay is pending."
+tests = ["test:lt-command::the_slider_auto_hide_toggle_needs_the_slider_and_reports_its_setting", "test:lt-ui::the_hide_toggle_moves_the_slider_over_the_page_and_back"]
 
 [rows.defaults]
 group = "Window"
@@ -4306,8 +4306,8 @@ source = "NeeView/Command/Commands/TogglePlaylistItemCommand.cs"
 tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle playlist item: Add or delete the current page to the playlist."
-tests = []
+expected = "Toggle playlist item: Add or delete the current page to the playlist. The current playlist is the library's `Default.nvpls`, made on first use; the page is the first page of the frame on screen, or the active page in a strip view. A new entry is pinned to the page. The command acts on the entries the reader draws on the page, so one followed there after a rename or move is the one removed, and one followed to another page is left alone. The command takes NeeView's ToggleMode: Toggle flips, On and Off are idempotent. It is disabled with no library, and its checkmark follows the page on screen. Not behaviour_matches yet. `Playlist.CurrentPlaylist` is not a native setting, so the playlist is always `Default.nvpls`. The command's message waits for the app's on-screen messages. Entries imported without a page pin, as NeeView's own playlists are, are neither drawn nor matched in the book; pinning them is deferred. Another window on the same book redraws its marks when it next opens the book. Leafturn binds Ctrl+M, NeeView's shortcut, on every platform (Control on macOS) and adds no Command shortcut, since Cmd+M minimizes the window there."
+tests = ["test:lt-catalog::a_page_change_acts_on_the_entries_the_reader_drew_there", "test:lt-catalog::an_entry_the_reader_placed_elsewhere_is_not_the_page_its_old_name_now_names", "test:lt-catalog::the_journal_changes_a_page_of_a_playlist_it_creates_on_first_use", "test:lt-command::playlist_commands_need_a_library_and_marks_and_check_the_current_page", "test:lt-app::a_toggle_needs_resolved_marks_and_the_page_the_book_reported", "test:lt-app::a_page_another_window_added_since_the_book_was_read_is_drawn_once_toggled", "test:lt-app::the_playlist_toggle_marks_the_page_and_the_in_book_moves_return_to_it"]
 
 [rows.defaults]
 group = "Playlist"
@@ -4320,10 +4320,9 @@ show_message = true
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.PrevPlaylistItem"
@@ -4377,8 +4376,8 @@ source = "NeeView/Command/Commands/PrevPlaylistItemInBookCommand.cs"
 tier = "P2"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Prev playlist item in book: Move to the previous page mark in the current book."
-tests = []
+expected = "Prev playlist item in book: Move to the previous page mark in the current book. It moves to the previous page of this book that is in the current playlist, by the pages' place in the reader's order, as NeeView's slider marks do; with no such page that way the reader stays. It is disabled with no library and while no page of the book is in the playlist. Not behaviour_matches yet. `MovePlaylistItemInBook`'s `IsLoop` and `IsIncludeTerminal` are not read, so the command runs with NeeView's defaults, both off. The book-crossing `PrevPlaylistItem` and `NextPlaylistItem`, which follow the playlist panel's selection, wait for that panel."
+tests = ["test:lt-core::in_book_moves_go_to_the_nearest_mark_with_wrap_and_terminals", "test:lt-command::playlist_commands_need_a_library_and_marks_and_check_the_current_page", "test:lt-ui::the_in_book_moves_jump_to_the_nearest_mark_and_stop_at_the_last", "test:lt-app::the_playlist_toggle_marks_the_page_and_the_in_book_moves_return_to_it"]
 
 [rows.defaults]
 group = "Playlist"
@@ -4391,7 +4390,7 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -4401,8 +4400,8 @@ source = "NeeView/Command/Commands/NextPlaylistItemInBookCommand.cs"
 tier = "P2"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Next playlist item in book: Move to the next page mark in the current book."
-tests = []
+expected = "Next playlist item in book: Move to the next page mark in the current book. It moves to the next page of this book that is in the current playlist, by the pages' place in the reader's order, as NeeView's slider marks do; with no such page that way the reader stays. It is disabled with no library and while no page of the book is in the playlist. Not behaviour_matches yet. `MovePlaylistItemInBook`'s `IsLoop` and `IsIncludeTerminal` are not read, so the command runs with NeeView's defaults, both off. The book-crossing `PrevPlaylistItem` and `NextPlaylistItem`, which follow the playlist panel's selection, wait for that panel."
+tests = ["test:lt-core::in_book_moves_go_to_the_nearest_mark_with_wrap_and_terminals", "test:lt-command::playlist_commands_need_a_library_and_marks_and_check_the_current_page", "test:lt-ui::the_in_book_moves_jump_to_the_nearest_mark_and_stop_at_the_last", "test:lt-app::the_playlist_toggle_marks_the_page_and_the_in_book_moves_return_to_it"]
 
 [rows.defaults]
 group = "Playlist"
@@ -4416,7 +4415,7 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -9952,18 +9951,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsHidePageSlider` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Deferred to Phase 2. It backs `cmd.ToggleHidePageSlider`, the auto-hiding slider that lies over the page and shows when the pointer reaches the bottom edge, and the reader has no overlay chrome for it. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
-tests = []
+expected = "`Config.Slider.IsHidePageSlider` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Makes the enabled slider overlay the page and reveal from the bottom edge of the reader. The native preference imports from NeeView and updates live. The Windows reference replay is pending."
+tests = ["test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::a_hiding_slider_lies_over_the_page_and_shows_at_the_bottom_edge", "test:lt-ui::the_hide_toggle_moves_the_slider_over_the_page_and_back"]
 
 [rows.defaults]
 default = false
 type = "bool"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.IsHidePageSliderInAutoHideMode"
@@ -9971,18 +9969,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsHidePageSliderInAutoHideMode` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Deferred to Phase 2. It hides the slider when the window enters NeeView's auto-hide mode (`cfg.AutoHide.*`), which Leafturn has not built. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
-tests = []
+expected = "`Config.Slider.IsHidePageSliderInAutoHideMode` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. When this setting is enabled, the slider auto-hides whenever the active workspace layout is in auto-hide mode. A standalone reader follows fullscreen. The native preference imports from NeeView and updates live. The Windows reference replay is pending."
+tests = ["test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::the_slider_hides_in_auto_hide_mode_which_follows_fullscreen", "test:lt-app::the_workspace_controls_slider_auto_hide_while_windowed"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.IsVisiblePlaylistMark"
@@ -9990,7 +9987,7 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsVisiblePlaylistMark` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Deferred to Phase 2. It shows the playlist's marks along the track, and Leafturn has no playlists yet. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
+expected = "`Config.Slider.IsVisiblePlaylistMark` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Deferred to Phase 2. The slider draws the current playlist's marks along the track as NeeView does by default: a short gray line at each page of the book that is in the playlist, mirrored for a right-to-left book and left out from 1,000 entries (`test:lt-ui::the_slider_draws_the_marks_and_the_registry_hears_of_them`). The key that hides them is not read yet. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
 tests = []
 
 [rows.defaults]
@@ -10027,18 +10024,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.Opacity` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`. Deferred to Phase 2. NeeView applies it to the background of chrome that lies over the page, not to a docked slider (`PageSliderView.IsBackgroundOpacityEnabled`): the slider while `IsHidePageSlider` or auto-hide mode makes it overlay, and the overlay filmstrip and media bar. Leafturn's slider always docks, so the key would change nothing there, and its auto-hiding filmstrip waits with the rest of the overlay chrome. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
-tests = []
+expected = "`Config.Slider.Opacity` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`. Sets the background opacity of the overlay slider and the filmstrip it carries over the page. The docked slider stays opaque. The native preference imports from NeeView and updates live. Media-bar opacity and the Windows reference replay are pending."
+tests = ["test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::the_slider_hides_in_auto_hide_mode_which_follows_fullscreen", "test:lt-ui::the_filmstrip_lies_over_the_page_with_an_overlaid_slider"]
 
 [rows.defaults]
 default = 1.0
 type = "double"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.SliderIndexLayout"
@@ -19276,8 +19272,8 @@ source = "NeeView/Archiver/ArchiveType.cs"
 tier = "P1"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`ArchiveType.PdfArchive` is accepted wherever upstream stores it and selects the 46.3 behaviour. PDF books open through the confined native worker (lt-pdf-worker, pdfium-render with hayro fallback) with page navigation, zoom-responsive crisp tile re-rendering, reading memory resume, private thumbnails and outline entries in the page list. Linux native worker confinement is proven by providers/conformance; macOS/Windows worker sandboxes and nested PDFs inside folders or archives remain pending."
-tests = ["test:lt-pdf::every_page_reports_its_own_rotated_size_and_a_ceiling", "test:lt-pdf::views_render_a_window_of_the_page_at_the_zoom_asked_for", "test:lt-pdf::the_outline_arrives_flattened_with_depth_titles_and_pages", "test:lt-pdf::bookmarks_to_other_files_or_programs_have_no_page_and_are_not_followed", "test:lt-format-host::document_book_exposes_listing_outline_and_resolves_page_locators", "test:lt-ui::page_list_outline_lists_bookmarks_jumps_to_pages_and_ignores_unlinked_headers", "test:lt-app::pdf_book_zoom_tiles_edge_clamping_worker_gone_retry_and_thumbnails_work", "test:lt-app::pdf_book_opens_in_reader_with_navigation_zoom_tiles_outline_and_settings"]
+expected = "`ArchiveType.PdfArchive` is accepted wherever upstream stores it and selects the 46.3 behaviour. PDF books open through the confined native worker (lt-pdf-worker, pdfium-render with hayro fallback) with page navigation, zoom-responsive crisp tile re-rendering (rotated, effected and nearest-neighbour views included), reading memory resume, private thumbnails and outline entries in the page list. Linux native worker confinement is proven by providers/conformance; macOS/Windows worker sandboxes and nested PDFs inside folders or archives remain pending."
+tests = ["test:lt-pdf::every_page_reports_its_own_rotated_size_and_a_ceiling", "test:lt-pdf::views_render_a_window_of_the_page_at_the_zoom_asked_for", "test:lt-pdf::the_outline_arrives_flattened_with_depth_titles_and_pages", "test:lt-pdf::bookmarks_to_other_files_or_programs_have_no_page_and_are_not_followed", "test:lt-format-host::document_book_exposes_listing_outline_and_resolves_page_locators", "test:lt-ui::page_list_outline_lists_bookmarks_jumps_to_pages_and_ignores_unlinked_headers", "test:lt-app::pdf_book_zoom_tiles_edge_clamping_worker_gone_retry_and_thumbnails_work", "test:lt-app::pdf_book_opens_in_reader_with_navigation_zoom_tiles_outline_and_settings", "test:lt-ui::rotated_document_composites_from_display_resolution_tiles", "test:lt-ui::nearest_neighbour_document_composites_from_display_resolution_tiles", "test:lt-ui::effected_document_composites_from_display_resolution_tiles"]
 
 [rows.defaults]
 enum = "ArchiveType"
@@ -25804,7 +25800,7 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "The page slider scrubs through the open book and shows the page number according to its index layout. The slider is a bar below the canvas, shown by default as `Slider.IsEnabled` is, with the page number at its right as the default `SliderIndexLayout` places it. It follows the default `SyncBookReadDirection`, so a right-to-left book starts at the right end, and it stands on the first page of a spread as NeeView's slider value does. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`; the thumb shows the page asked for while the canvas keeps its last frame. The `Slider` settings (#126) shape it live in every open reader: visibility, thickness, the page number's place, the direction, the spread step, the wheel and the filmstrip link, each on its own row. `IsHidePageSlider`, `IsHidePageSliderInAutoHideMode`, `Opacity` and `IsVisiblePlaylistMark` wait for the overlay slider, the window auto-hide mode and playlists. The Windows reference replay is pending."
+expected = "The page slider scrubs through the open book and shows the page number according to its index layout. The slider sits below the canvas by default, with the page number at its right as `SliderIndexLayout` specifies. The default `SyncBookReadDirection` starts a right-to-left book at the right end. The thumb stands on the first page of a spread. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`. The thumb shows the page requested while the canvas keeps its last frame. The auto-hide settings let the slider overlay the reader at the configured opacity. Playlist marks and the Windows reference replay are pending."
 tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions", "test:lt-ui::rapid_page_scrubbing_publishes_only_the_committed_revision", "test:lt-ui::page_slider_colours_come_from_theme_tokens_and_meet_wcag", "test:lt-ui::thickness_sizes_the_bar_and_the_default_draws_as_before", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely"]
 
 [rows.defaults]

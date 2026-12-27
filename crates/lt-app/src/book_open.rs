@@ -10,9 +10,10 @@ use std::{
 use crate::{
     adjacent::{ActiveBooks, Neighbours, ReloadPage, Status},
     bookmark,
+    reader_window::ReaderWindow,
     routing::Target,
 };
-use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
+use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window};
 use lt_command::InputSettings;
 use lt_command::{CommandId, DisabledReason, ToggleMode};
 use lt_core::book_setting::PageSortMode;
@@ -54,13 +55,16 @@ mod reading_mvp_tests;
 mod rebind_tests;
 #[cfg(test)]
 mod remote_resume_tests;
+#[cfg(test)]
+mod roster_tests;
 pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
 use super::{
-    OpenOptions, OpenedBook, ReaderBook, open, pdf, reader_policy, remember,
-    still_version_with_svg, stills_with_svg, theme_source,
+    OpenOptions, OpenedBook, ReaderBook, StillProviders, open, pdf, reader_policy, remember,
+    still_version_with, stills_with, theme_source,
 };
+use crate::plugins::{AppPlugins, PluginPaths};
 
 gpui_kit::actions!(
     leafturn,
@@ -99,6 +103,9 @@ pub(super) struct ReaderLaunch {
     thumbnails: Option<Arc<lt_catalog::thumbnails::ThumbnailCache>>,
     /// The profile, the sandbox and the folders granted in it.
     platform: Platform,
+    /// The profile's plugins: found, and once the launch is the program
+    /// that will run, started.
+    plugins: AppPlugins,
 }
 
 /// Why the reader could not start from its saved files.
@@ -191,7 +198,71 @@ impl ReaderLaunch {
                 profile: profile.cloned(),
                 ..Platform::default()
             },
+            plugins: AppPlugins::discover(
+                profile.map(PluginPaths::of).as_ref(),
+                &crate::plugins::command_line_dirs(args),
+            ),
         })
+    }
+
+    /// Starts the plugins the user approved. Like [`Self::with_library`], it
+    /// waits until the launch is the program that will run: a launch that
+    /// hands its books to another, or is refused, runs no plugin.
+    #[must_use]
+    pub fn with_plugins(self) -> Self {
+        self.with_plugins_from(AppPlugins::start)
+    }
+
+    /// [`Self::with_plugins`], with `start` starting them.
+    pub(crate) fn with_plugins_from(
+        mut self,
+        start: impl FnOnce(AppPlugins) -> AppPlugins,
+    ) -> Self {
+        self.plugins = start(self.plugins);
+        self
+    }
+
+    /// Shows the banner of the plugins that run once Wasm plugins held for
+    /// the confined worker start, or the reader gives up on it, in every
+    /// reader window already open. Windows opened later read it themselves.
+    fn bind_plugin_banner(&self, cx: &mut App) {
+        let Some(settled) = self.plugins.settled() else {
+            return;
+        };
+        let plugins = self.plugins.clone();
+        cx.spawn(async move |cx| {
+            // Closing is the signal.
+            let _ = settled.recv().await;
+            let banner = plugins.current().banner();
+            cx.update(|cx| {
+                for window in cx.windows() {
+                    if let Some(reader) = ReaderWindow::from_window(window, cx) {
+                        let _ = reader.update(cx, |reader, _, cx| {
+                            reader.set_plugin_banner(banner.clone(), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Fetches the plugin index in the background when an interval the
+    /// user opted into says it is due, and returns the thread that does.
+    /// Call it after [`Self::with_plugins`], which records whether a fetch
+    /// is due; before, it fetches nothing.
+    pub fn refresh_plugin_index(&self) -> Option<std::thread::JoinHandle<Result<(), String>>> {
+        self.plugins
+            .refresh_index_if_due(&crate::plugins::Catalog::official())
+    }
+
+    /// The still-image providers this launch's registries get: the plugins
+    /// running now, which stay the same for every page they decode.
+    pub(super) fn still_providers(&self) -> StillProviders {
+        StillProviders {
+            svg: self.settings.image_svg.is_enabled,
+            plugins: self.plugins.current(),
+        }
     }
 
     /// Opens the library that remembers reading. It waits until the launch is
@@ -221,8 +292,9 @@ impl ReaderLaunch {
     pub fn supports(&self, path: &Path) -> bool {
         path.is_dir()
             || self.is_archive(path)
+            || self.plugins.current().lists(path)
             || is_page(
-                &stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
+                &stills_with(self.still.clone(), &self.still_providers()),
                 path,
             )
     }
@@ -238,9 +310,15 @@ impl ReaderLaunch {
     }
 
     /// Binds the open shortcuts and shares the settings with every window,
-    /// saving edits when a settings file was given.
+    /// saving edits when a settings file was given. Open windows' plugin
+    /// banners follow Wasm plugins that start late.
     pub fn bind_open(&self, cx: &mut App) {
+        self.bind_plugin_banner(cx);
         let model = SettingsModel::install(self.settings.clone(), self.settings_path.clone(), cx);
+        #[cfg(target_os = "linux")]
+        if let Some(profile) = self.profile() {
+            crate::scripts::install(profile, cx);
+        }
         let shortcuts =
             ShortcutEditor::new(&self.keymap).expect("a loaded keymap builds its keymap");
         model.update(cx, |model, cx| {
@@ -282,7 +360,7 @@ impl ReaderLaunch {
     /// the library is changed before this returns. A deferred change could
     /// run out of order with the next one, or after the app has flushed the
     /// library on quitting. Toggling is a rare action, and one commit is short.
-    fn bookmark_book(&self, mode: ToggleMode, window: WindowHandle<ReaderView>, cx: &mut App) {
+    fn bookmark_book(&self, mode: ToggleMode, window: ReaderWindow, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         match bookmark::run(self.library.as_ref(), status.as_ref(), mode) {
             bookmark::Outcome::Done { .. }
@@ -294,12 +372,29 @@ impl ReaderLaunch {
         }
     }
 
+    /// `playlist.page.toggle` with `mode` on the page `window` shows.
+    fn toggle_playlist_page(&self, mode: ToggleMode, window: ReaderWindow, cx: &mut App) {
+        let Some(playlist) = ActiveBooks::playlist(window.window_id(), cx) else {
+            return;
+        };
+        let Ok(current) = window.read(cx).map(ReaderView::playlist_page) else {
+            return;
+        };
+        match playlist.toggle(current, mode) {
+            crate::playlist::Outcome::Done(_) => {
+                let _ = window.update(cx, |_, _, cx| cx.notify());
+            }
+            crate::playlist::Outcome::Refused(DisabledReason::Loading) => {}
+            crate::playlist::Outcome::Refused(reason) => {
+                eprintln!("Cannot change the playlist now — {reason:?}");
+            }
+            crate::playlist::Outcome::Failed(error) => eprintln!("{error}"),
+        }
+    }
+
     /// Asks the active reader window for folders to open.
     fn prompt(&self, directory: bool, cx: &mut App) {
-        if let Some(window) = cx
-            .active_window()
-            .and_then(|handle| handle.downcast::<ReaderView>())
-        {
+        if let Some(window) = ReaderWindow::active(cx) {
             self.prompt_for(directory, window, cx);
         }
     }
@@ -308,7 +403,7 @@ impl ReaderLaunch {
     /// what is chosen as a request of the picker's own. The first book
     /// replaces the window that asked, and each other book opens in a window
     /// of its own.
-    fn prompt_for(&self, directory: bool, window: WindowHandle<ReaderView>, cx: &mut App) {
+    fn prompt_for(&self, directory: bool, window: ReaderWindow, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         if let Err(reason) = flow::gate(CommandId::OpenBook, status.as_ref(), false) {
             eprintln!("Cannot open a book — {reason:?}");
@@ -342,7 +437,7 @@ impl ReaderLaunch {
     /// registry whether `id` can run against that listing and, if it can,
     /// replaces the window's book as the picker does, so the book opens with
     /// its remembered page and settings and the one it leaves is saved.
-    fn open_adjacent(&self, id: CommandId, window: WindowHandle<ReaderView>, cx: &mut App) {
+    fn open_adjacent(&self, id: CommandId, window: ReaderWindow, cx: &mut App) {
         let Some((active, ticket)) = ActiveBooks::begin_move(window.window_id(), cx) else {
             return;
         };
@@ -395,7 +490,7 @@ impl ReaderLaunch {
 
     /// The books around `active`, in the order the commands use.
     pub(crate) async fn listing(&self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
-        let stills = stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled);
+        let stills = stills_with(self.still.clone(), &self.still_providers());
         AdjacentBooks::scan(
             &active,
             &FolderOptions::default().exclusions,
@@ -409,7 +504,7 @@ impl ReaderLaunch {
     fn replace(
         self,
         path: PathBuf,
-        handle: WindowHandle<ReaderView>,
+        handle: ReaderWindow,
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
         self.replace_with(Opening::book(path), handle, cx)
@@ -421,7 +516,7 @@ impl ReaderLaunch {
     fn replace_with(
         self,
         opening: Opening,
-        handle: WindowHandle<ReaderView>,
+        handle: ReaderWindow,
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
         self.replace_prepared(opening, None, handle, cx)
@@ -431,7 +526,7 @@ impl ReaderLaunch {
         mut self,
         opening: Opening,
         prepared: Option<Prepared>,
-        handle: WindowHandle<ReaderView>,
+        handle: ReaderWindow,
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
         handle.update(cx, |reader, window, cx| {
@@ -442,7 +537,7 @@ impl ReaderLaunch {
             self.settings.current_book = book;
             self.theme = reader.theme_source();
             let theme_file = reader.theme_file().map(Path::to_path_buf);
-            window.replace_root(cx, |window, cx| {
+            handle.replace_view(window, cx, |window, cx| {
                 let mut next = self.reader_with(opening, prepared, window, cx);
                 next.inherit_book_transform(previous);
                 if let Some(file) = theme_file {
@@ -543,7 +638,10 @@ impl ReaderLaunch {
         let this = self.edited(cx);
         let filename_language = prepared_language.unwrap_or_else(|| this.filename_language(reload));
         let (progress, position) = ActiveBooks::record(id, &path, filename_language, cx);
+        let playlist = this.library.clone().map(crate::playlist::BookPlaylist::new);
+        ActiveBooks::set_playlist(id, playlist.clone(), cx);
         let theme = this.theme.clone();
+        let banner = this.plugins.current().banner();
         let options = this.options();
         let journal = this.library.as_ref().map(remember::Library::handle);
         if let Some(journal) = journal.clone() {
@@ -592,6 +690,7 @@ impl ReaderLaunch {
                         };
                         reader.journal = reports;
                         reader.position = position;
+                        reader.playlist = playlist;
                         Ok((count, root, folder, reader, preview))
                     })()
                     .map_err(|error: String| (Status::Failed, error)),
@@ -616,6 +715,11 @@ impl ReaderLaunch {
             cx,
         );
         reader.select_theme(theme, window, cx);
+        reader.set_plugin_banner(banner, cx);
+        #[cfg(target_os = "linux")]
+        if let Some(scripts) = lt_ui::reader::scripts::ScriptsModel::global(cx) {
+            reader.attach_scripts(scripts, window, cx);
+        }
         reader
     }
 
@@ -646,8 +750,13 @@ impl ReaderLaunch {
         } else {
             NonZeroUsize::new(book.count()).ok_or("This folder has no supported image pages")?
         };
-        let svg_enabled = self.settings.image_svg.is_enabled;
-        let provider = still_version_with_svg(&self.still, svg_enabled);
+        let providers = self.still_providers();
+        // A PDF's pages are its renderer's alone; asking the still registry
+        // would start page workers it never uses.
+        let provider = match &book {
+            OpenedBook::Standard(_) => still_version_with(&self.still, &providers),
+            OpenedBook::Pdf(pdf) => pdf.renderer(),
+        };
         let window_title = folder.as_deref().map(title);
         Ok(Prepared {
             count,
@@ -657,7 +766,7 @@ impl ReaderLaunch {
             reader: ReaderBook {
                 book,
                 policy: self.still.clone(),
-                svg_enabled,
+                providers,
                 provider,
                 initial: Some(opened),
                 start,
@@ -666,6 +775,7 @@ impl ReaderLaunch {
                 thumbnails: self.thumbnails.clone(),
                 title: window_title,
                 pending,
+                playlist: None,
             },
         })
     }
@@ -706,7 +816,7 @@ impl ReaderLaunch {
             let book = open(
                 path,
                 &self.book,
-                stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
+                stills_with(self.still.clone(), &self.still_providers()),
             )?;
             let book = match filename_language {
                 Some(language) => book.with_filename_language(language),
@@ -794,7 +904,7 @@ impl ReaderLaunch {
         !path.is_dir()
             && !self.is_archive(path)
             && is_page(
-                &stills_with_svg(self.still.clone(), self.settings.image_svg.is_enabled),
+                &stills_with(self.still.clone(), &self.still_providers()),
                 path,
             )
     }
@@ -1254,7 +1364,7 @@ PageEndAction = "Loop"
             super::super::open_window(source.clone(), launch.clone(), cx).unwrap()
         });
         app.run_until_parked();
-        let shown = |app: &mut gpui_kit::TestAppContext, window: WindowHandle<ReaderView>| {
+        let shown = |app: &mut gpui_kit::TestAppContext, window: ReaderWindow| {
             app.update(|cx| window.read(cx).unwrap().window_state().slider_visible)
         };
         assert!(
@@ -1976,6 +2086,100 @@ PresetPageReadOrder = "LeftToRight"
         app.update(|cx| cx.shutdown());
     }
 
+    /// `TogglePlaylistItem` keeps the page on screen in the current playlist
+    /// and the in-book moves come back to it, from the palette as from a
+    /// key.
+    #[test]
+    fn the_playlist_toggle_marks_the_page_and_the_in_book_moves_return_to_it() {
+        use lt_ui::reader::{PaletteRow, Unavailable};
+
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let series = series(directory.path());
+        let vol_2 = series.join("Vol 2.cbz");
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--library".as_ref(),
+                library.as_os_str(),
+                vol_2.as_os_str(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(vol_2.clone(), launch.clone(), cx).unwrap()
+        });
+        let settle = |app: &mut gpui_kit::TestAppContext| {
+            for _ in 0..3 {
+                app.run_until_parked();
+                app.update_window(window.into(), |_, window, cx| {
+                    window.activate_window();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+            }
+        };
+        settle(&mut app);
+        let find = |app: &mut gpui_kit::TestAppContext, query: &str| -> PaletteRow {
+            app.simulate_keystrokes(window.into(), "ctrl-shift-p");
+            app.simulate_input(window.into(), query);
+            settle(app);
+            let row = app.update(|cx| {
+                window
+                    .update(cx, |view, _, _| view.palette_rows().0[0].clone())
+                    .unwrap()
+            });
+            app.simulate_keystrokes(window.into(), "escape");
+            row
+        };
+        let run = |app: &mut gpui_kit::TestAppContext, query: &str| {
+            app.simulate_keystrokes(window.into(), "ctrl-shift-p");
+            app.simulate_input(window.into(), query);
+            settle(app);
+            app.simulate_keystrokes(window.into(), "enter");
+            settle(app);
+        };
+        let marked = |app: &mut gpui_kit::TestAppContext| find(app, "TogglePlaylistItem").checked;
+
+        let toggle = find(&mut app, "TogglePlaylistItem");
+        assert_eq!(
+            (toggle.id, toggle.checked, toggle.availability),
+            (CommandId::PlaylistPageToggle, Some(false), Ok(()))
+        );
+        assert_eq!(
+            find(&mut app, "NextPlaylistItemInBook").availability,
+            Err(Unavailable::Disabled(DisabledReason::NoPlaylistMarks))
+        );
+
+        app.simulate_keystrokes(window.into(), "ctrl-m");
+        settle(&mut app);
+        assert_eq!(marked(&mut app), Some(true));
+        let catalog = lt_catalog::store::Catalog::open_read_only(&library).unwrap();
+        let playlist = catalog
+            .find_playlist(crate::playlist::CURRENT)
+            .unwrap()
+            .unwrap();
+        let entries = catalog.playlist_entries(playlist).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].mark.is_some(), "the entry is pinned to its page");
+
+        run(&mut app, "LastPage");
+        assert_eq!(marked(&mut app), Some(false));
+        assert_eq!(
+            find(&mut app, "PrevPlaylistItemInBook").availability,
+            Ok(())
+        );
+        run(&mut app, "PrevPlaylistItemInBook");
+        assert_eq!(marked(&mut app), Some(true), "back on the marked page");
+
+        run(&mut app, "TogglePlaylistItem");
+        assert_eq!(marked(&mut app), Some(false));
+        assert!(catalog.playlist_entries(playlist).unwrap().is_empty());
+        app.update(|cx| cx.shutdown());
+    }
+
     /// Reads a book in one process and reopens it in another, as a user does.
     #[test]
     fn a_reopened_book_returns_to_the_remembered_duplicate_member() {
@@ -2209,12 +2413,20 @@ PresetPageReadOrder = "LeftToRight"
             ReaderLaunch::from_args(&args).unwrap()
         };
 
-        // Session 1: open book_a, toggle spread.shift on, verify persisted in SQLite.
-        let launch_a = make_launch(&book_a);
+        // A pathname used to open a book can differ from its canonical library key.
+        #[cfg(unix)]
+        let first_open = {
+            let alias = directory.path().join("alias.cbz");
+            std::os::unix::fs::symlink(&book_a, &alias).unwrap();
+            alias
+        };
+        #[cfg(not(unix))]
+        let first_open = book_a.clone();
+        let launch_a = make_launch(&first_open);
         let mut app = gpui_kit::TestAppContext::single();
         let window = app.update(|cx| {
             launch_a.bind_open(cx);
-            super::super::open_window(book_a.clone(), launch_a.clone(), cx).unwrap()
+            super::super::open_window(first_open.clone(), launch_a.clone(), cx).unwrap()
         });
         app.run_until_parked();
         app.update_window(window.into(), |_, window, cx| {
@@ -2249,7 +2461,10 @@ PresetPageReadOrder = "LeftToRight"
         assert!(after);
         app.update(|cx| cx.shutdown());
         assert_eq!(
-            launch_a.library().unwrap().spread_shift(&book_a),
+            launch_a
+                .library()
+                .unwrap()
+                .spread_shift(&book_a.canonicalize().unwrap()),
             Some(true)
         );
         drop(launch_a);

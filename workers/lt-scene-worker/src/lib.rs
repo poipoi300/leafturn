@@ -14,7 +14,7 @@
 #[cfg(target_os = "linux")]
 mod document;
 #[cfg(all(target_os = "linux", test))]
-#[path = "../tests/support/mod.rs"]
+#[path = "../tests/integration/support/mod.rs"]
 mod fixture;
 #[cfg(target_os = "linux")]
 mod format;
@@ -32,7 +32,7 @@ mod raster;
 mod stream;
 
 #[cfg(target_os = "linux")]
-pub use document::{description, info, output_size, probe};
+pub use document::{PREVIEW_WORKING_SET, description, info, output_size, probe};
 #[cfg(target_os = "linux")]
 pub use format::main as format_main;
 #[cfg(target_os = "linux")]
@@ -43,7 +43,7 @@ pub use parse::{
     MAX_TEXTURES, MAX_TRIANGLES, MAX_VERTICES, Scene, Triangle, parse,
 };
 #[cfg(target_os = "linux")]
-pub use raster::{BACKGROUND, Camera, render};
+pub use raster::{BACKGROUND, Camera, MAX_RASTER_WORK, raster_work, render};
 #[cfg(target_os = "linux")]
 pub use stream::main as stream_main;
 

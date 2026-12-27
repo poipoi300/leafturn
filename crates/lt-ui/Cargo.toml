@@ -37,10 +37,10 @@ raw-window-handle = "0.6.2"
 # Media workers are Linux-only for now (spike D).
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["time"] }
-lt-script = { path = "../lt-script", version = "0.1.0", features = ["worker"] }
+lt-script = { path = "../lt-script", version = "0.1.0", features = ["registry", "worker"] }
 
 [dev-dependencies]
-lt-script = { path = "../lt-script", version = "0.1.0" }
+lt-script = { path = "../lt-script", version = "0.1.0", features = ["registry"] }
 # The accessibility tests' platform: its window type and prompt channel.
 futures-channel = "0.3.34"
 raw-window-handle = "0.6.2"

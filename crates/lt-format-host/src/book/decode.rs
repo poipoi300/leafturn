@@ -6,7 +6,8 @@ use std::{
 
 use lt_format_api::{
     AlphaMode, ByteSource, DecodeRequest, DecodeTarget, Description, ExpectedSize, Frame, FrameBuf,
-    FrameShape, FrameSink, Limit, OutputContract, PixelFormat, ReadError, SampledRegionLimits,
+    FrameShape, FrameSink, Limit, MemberProgress, OutputContract, PixelFormat, ReadError,
+    SampledRegionLimits,
 };
 use lt_provider_zip::{MemberReader, SeekEntry, SeekPath, ZipError, ZipIndex, ZipProvider};
 
@@ -21,6 +22,26 @@ pub const LOCAL_STILL_BYTES: u64 = 8 << 30;
 const FRAME_BYTES: u64 = 64 << 20;
 const WORKING_BYTES: u64 = 128 << 20;
 const PREVIEW_EDGE: u32 = 1024;
+/// Pixels in the largest frame the host accepts: 64 MiB of `Rgba8`.
+const FRAME_PIXELS: u64 = FRAME_BYTES / 4;
+
+/// Bytes of the largest decoded frame the host accepts in `format`: 64 MiB,
+/// or 16 Mi pixels when a deeper format needs more bytes for the same
+/// image, so a 16-bit photo is not refused where its 8-bit twin opens.
+#[must_use]
+pub const fn frame_limit(format: PixelFormat) -> u64 {
+    let pixels = FRAME_PIXELS * format.bytes_per_pixel() as u64;
+    if pixels > FRAME_BYTES {
+        pixels
+    } else {
+        FRAME_BYTES
+    }
+}
+
+/// Bytes of the largest preview frame: 1024 pixels square in `Rgba16`.
+pub const PREVIEW_FRAME_BYTES: u64 =
+    PREVIEW_EDGE as u64 * PREVIEW_EDGE as u64 * PixelFormat::Rgba16.bytes_per_pixel() as u64;
+
 pub(super) const ARCHIVE_CHUNK: usize = 64 << 10;
 
 /// Output requested by the reader.
@@ -56,6 +77,10 @@ pub struct DecodeBudget {
     pub scratch: u64,
     /// Maximum decoded frame allocation for the requested output.
     pub frame: u64,
+    /// Store a full-size `Rgba16` frame as `Rgba8`, rounding its rows as
+    /// they arrive, so `frame` need cover only 4 bytes a pixel. A preview,
+    /// a vector render and a page no deeper than 8 bits decode as they are.
+    pub narrow: bool,
 }
 
 impl Default for DecodeBudget {
@@ -64,7 +89,8 @@ impl Default for DecodeBudget {
             input: LOCAL_STILL_BYTES,
             codec_input: None,
             scratch: WORKING_BYTES,
-            frame: FRAME_BYTES,
+            frame: frame_limit(PixelFormat::Rgba16),
+            narrow: false,
         }
     }
 }
@@ -83,12 +109,20 @@ pub struct RegionDecode {
 }
 
 impl RegionDecode {
+    /// Pixel format of the sampled sprites.
+    #[must_use]
+    pub const fn format(&self) -> PixelFormat {
+        self.format
+    }
+
     fn describe(
         candidate: &Candidate,
         still: &dyn Session,
         description: &Description,
     ) -> Option<Self> {
-        if !description.modes.region || description.format != PixelFormat::Rgba8 {
+        if !description.modes.region
+            || !matches!(description.format, PixelFormat::Rgba8 | PixelFormat::Rgba16)
+        {
             return None;
         }
         Some(Self {
@@ -174,6 +208,18 @@ enum Input {
         book: Arc<nested::NestedBook>,
         page_index: usize,
     },
+}
+
+/// Why a video page's player did not start.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+pub enum VideoStartError {
+    /// The page's file or member changed, went missing or could not be read.
+    #[error(transparent)]
+    Source(#[from] BookError),
+    /// The media worker did not start, confine itself or open the media.
+    #[error(transparent)]
+    Stream(#[from] crate::stream::StreamError),
 }
 
 /// Immutable, revision-scoped read capability for one still page.
@@ -335,6 +381,98 @@ impl PageDecode {
         self.size
     }
 
+    /// Opens the exact revision used for the poster as a timed stream source.
+    ///
+    /// # Errors
+    /// The source changed, its ZIP member exceeds the spool cap, playback
+    /// was cancelled, or this book has no supported stream source.
+    #[cfg(target_os = "linux")]
+    pub fn video_stream_source(
+        &self,
+        cancelled: &AtomicBool,
+    ) -> Result<crate::stream::StreamSource, BookError> {
+        use crate::stream::StreamSource;
+
+        check_cancel(cancelled)?;
+        let name = Some(self.name.clone());
+        let result = match &self.input {
+            Input::Folder { snapshot, slot } => {
+                let file = snapshot.open(*slot)?;
+                StreamSource::from_span(
+                    file.descriptor().try_clone_to_owned()?.into(),
+                    0,
+                    self.size,
+                    name,
+                )?
+            }
+            Input::Loose(file) => {
+                self.validate()?;
+                let fd = file.descriptor().expect("a file source has a descriptor");
+                StreamSource::from_span(fd.try_clone_to_owned()?.into(), 0, self.size, name)?
+            }
+            Input::Zip { source, member } => {
+                self.validate()?;
+                let guarded = FlagSource {
+                    inner: source.local(),
+                    cancelled,
+                };
+                let location = match member {
+                    ZipMember::Slot { index, slot } => index.locate_member(&guarded, *slot)?,
+                    ZipMember::Sought(entry) => entry.locate_member(&guarded)?,
+                };
+                match location.method {
+                    lt_provider_zip::Method::Stored => {
+                        let fd = source.descriptor().expect("a file source has a descriptor");
+                        StreamSource::from_span(
+                            fd.try_clone_to_owned()?.into(),
+                            location.data_offset,
+                            location.uncompressed_size,
+                            name,
+                        )?
+                    }
+                    lt_provider_zip::Method::Deflate => {
+                        let cap = u64::from(MEMBER_BYTES);
+                        if location.uncompressed_size > cap {
+                            return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+                        }
+                        let reader = member.open_in_blocks(&guarded, ARCHIVE_CHUNK)?;
+                        crate::media::spool_reader(reader, name, cap)?
+                    }
+                }
+            }
+            Input::Archive { .. } | Input::Nested { .. } => {
+                return Err(ProviderError::Unsupported.into());
+            }
+        };
+        check_cancel(cancelled)?;
+        self.validate()?;
+        Ok(result)
+    }
+
+    /// Starts the reader's player for this page: the media worker at
+    /// `program` confined, the poster's revision opened and described, and
+    /// nothing bound. `cancel` stops the source preparation and wakes the
+    /// worker handshake, so a page left while starting gives up at once.
+    ///
+    /// # Errors
+    ///
+    /// The source failed as [`Self::video_stream_source`] does, or the
+    /// worker did not start, confine itself or open the media.
+    #[cfg(target_os = "linux")]
+    pub fn prepare_video(
+        &self,
+        program: std::path::PathBuf,
+        cancel: &crate::stream::StreamCancel,
+    ) -> Result<crate::stream::PreparedStream, VideoStartError> {
+        let source = self.video_stream_source(cancel.flag())?;
+        let spec = crate::stream::StreamSpec::player(program);
+        Ok(crate::stream::PreparedStream::start_with_cancel(
+            &spec,
+            &source,
+            Some(cancel),
+        )?)
+    }
+
     /// The saved-revision identity of a built-in ZIP member.
     #[must_use]
     pub fn zip_evidence(&self) -> Option<PageEvidence> {
@@ -448,8 +586,25 @@ impl PageDecode {
         budget: DecodeBudget,
         cancelled: Arc<AtomicBool>,
     ) -> Result<DecodedPage, BookError> {
+        self.decode_with_member_progress(stills, quality, budget, cancelled, |_| {})
+    }
+
+    /// Decodes a page and reports packed input consumed during an archive seek.
+    /// A final `None` ends the seek before the image decoder starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the source, cancellation, provider or budget error.
+    pub fn decode_with_member_progress(
+        &self,
+        stills: &mut Registry,
+        quality: DecodeQuality,
+        budget: DecodeBudget,
+        cancelled: Arc<AtomicBool>,
+        progress: impl FnMut(Option<MemberProgress>),
+    ) -> Result<DecodedPage, BookError> {
         let policy = stills.still_policy.clone();
-        self.with_still(stills, budget, &cancelled, |opened, mut still| {
+        self.with_still(stills, budget, &cancelled, progress, |opened, mut still| {
             decode_image(opened, &mut *still, &policy, quality, budget, &cancelled)
         })
     }
@@ -469,32 +624,38 @@ impl PageDecode {
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Frame, BookError> {
-        self.with_still(stills, budget, cancelled, |opened, mut still| {
-            let description = still.describe()?.checked()?;
-            if RegionDecode::describe(&opened.candidate, &*still, &description).as_ref()
-                != Some(descriptor)
-            {
-                return Err(BookError::Changed);
-            }
-            check_workspace(descriptor.limits.workspace, budget)?;
-            let contract = OutputContract {
-                size: ExpectedSize::Exact {
-                    width: u32::try_from(xs.len())
-                        .map_err(|_| ProviderError::LimitExceeded(Limit::OutputBytes))?,
-                    height: u32::try_from(ys.len())
-                        .map_err(|_| ProviderError::LimitExceeded(Limit::OutputBytes))?,
-                },
-                format: description.format,
-                alpha: description.alpha,
-                max_bytes: budget.frame.min(FRAME_BYTES),
-            };
-            let mut sink = CancelSink {
-                frame: FrameBuf::new(contract),
-                cancelled,
-            };
-            still.decode_samples(xs, ys, &mut sink)?;
-            Ok(sink.frame.finish()?)
-        })
+        self.with_still(
+            stills,
+            budget,
+            cancelled,
+            |_| {},
+            |opened, mut still| {
+                let description = still.describe()?.checked()?;
+                if RegionDecode::describe(&opened.candidate, &*still, &description).as_ref()
+                    != Some(descriptor)
+                {
+                    return Err(BookError::Changed);
+                }
+                check_workspace(descriptor.limits.workspace, budget)?;
+                let contract = OutputContract {
+                    size: ExpectedSize::Exact {
+                        width: u32::try_from(xs.len())
+                            .map_err(|_| ProviderError::LimitExceeded(Limit::OutputBytes))?,
+                        height: u32::try_from(ys.len())
+                            .map_err(|_| ProviderError::LimitExceeded(Limit::OutputBytes))?,
+                    },
+                    format: description.format,
+                    alpha: description.alpha,
+                    max_bytes: budget.frame.min(frame_limit(description.format)),
+                };
+                let mut sink = CancelSink {
+                    frame: FrameBuf::new(contract),
+                    cancelled,
+                };
+                still.decode_samples(xs, ys, &mut sink)?;
+                Ok(sink.frame.finish()?)
+            },
+        )
     }
 
     /// Opens the page as an animation for playback: frames then decode in
@@ -515,21 +676,27 @@ impl PageDecode {
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<AnimationSession, BookError> {
-        self.with_still(animations, budget, cancelled, |opened, mut session| {
-            if opened.candidate.probe.media != MediaClass::AnimatedRaster {
-                return Err(ProviderError::Unsupported.into());
-            }
-            let description = session.describe()?.checked()?;
-            if !description.is_animated() {
-                return Err(ProviderError::Unsupported.into());
-            }
-            check_workspace(description.peak_working_set, budget)?;
-            Ok(AnimationSession {
-                session,
-                description,
-                container: opened.container,
-            })
-        })
+        self.with_still(
+            animations,
+            budget,
+            cancelled,
+            |_| {},
+            |opened, mut session| {
+                if opened.candidate.probe.media != MediaClass::AnimatedRaster {
+                    return Err(ProviderError::Unsupported.into());
+                }
+                let description = session.describe()?.checked()?;
+                if !description.is_animated() {
+                    return Err(ProviderError::Unsupported.into());
+                }
+                check_workspace(description.peak_working_set, budget)?;
+                Ok(AnimationSession {
+                    session,
+                    description,
+                    container: opened.container,
+                })
+            },
+        )
     }
 
     fn with_still<T>(
@@ -537,9 +704,25 @@ impl PageDecode {
         stills: &mut Registry,
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
+        mut progress: impl FnMut(Option<MemberProgress>),
         decode: impl FnOnce(&Opened, Box<dyn Session>) -> Result<T, BookError>,
     ) -> Result<T, BookError> {
         check_cancel(cancelled)?;
+        let mut read_member = |session: &mut dyn Session, token, cap, show_progress| {
+            let mut reported = false;
+            let result = session.read_member_with(token, cap, &mut |sample| {
+                check_cancel(cancelled)?;
+                if show_progress && sample.total != 0 {
+                    reported = true;
+                    progress(Some(sample));
+                }
+                check_cancel(cancelled)
+            });
+            if reported {
+                progress(None);
+            }
+            result
+        };
         if self.size > u64::from(MEMBER_BYTES)
             && (matches!(self.input, Input::Zip { .. })
                 || matches!(
@@ -661,7 +844,7 @@ impl PageDecode {
                     if let Some(spooled) = spooled {
                         spooled
                     } else {
-                        match session.read_member(*token, cap) {
+                        match read_member(&mut **session, *token, cap, solid.is_some()) {
                             Ok(bytes) => {
                                 // Published before the lock is released, so a
                                 // read waiting on it finds the member.
@@ -788,7 +971,7 @@ impl PageDecode {
                     }
                     let cap_u64 = u64::from(member_cap).min(rem_exp);
                     let cap = u32::try_from(cap_u64).expect("member size is bounded");
-                    let bytes = match session.read_member(*token, cap) {
+                    let bytes = match read_member(&mut **session, *token, cap, solid.is_some()) {
                         Ok(bytes) => bytes,
                         Err(ProviderError::Unsupported) => fallback
                             .as_ref()
@@ -957,6 +1140,7 @@ fn decode_image(
     let native_bytes = u64::from(native.0)
         .saturating_mul(u64::from(native.1))
         .saturating_mul(u64::from(description.format.bytes_per_pixel()));
+    let frame_cap = frame_limit(description.format);
     let maximum = policy.maximum_source_size;
     let detail_size = maximum.map_or(native, |size| crate::still::fitted_size(native, size));
     let preview = quality == DecodeQuality::Preview;
@@ -966,7 +1150,7 @@ fn decode_image(
                 native,
                 edge,
                 u64::from(description.format.bytes_per_pixel()),
-                budget.frame.min(FRAME_BYTES),
+                budget.frame.min(frame_cap),
             ))
         }
         _ => None,
@@ -980,9 +1164,7 @@ fn decode_image(
         DecodeTarget::Full
     };
     if target == DecodeTarget::Full
-        && (native.0.max(native.1) > 16_384
-            || native_bytes > FRAME_BYTES
-            || !description.modes.full)
+        && (native.0.max(native.1) > 16_384 || native_bytes > frame_cap || !description.modes.full)
     {
         return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
     }
@@ -1002,11 +1184,17 @@ fn decode_image(
     let edge = NonZeroU32::new(PREVIEW_EDGE).unwrap();
     let frame = if preview && !scaled {
         let (width, height) = crate::still::fitted_size(detail_size, (edge, edge));
-        let contract = OutputContract::for_request(&description, 0, target, FRAME_BYTES)?;
+        let contract = OutputContract::for_request(&description, 0, target, frame_cap)?;
         FrameBuf::preview(contract, width, height, budget.frame)
+    } else if target == DecodeTarget::Full
+        && budget.narrow
+        && description.format == PixelFormat::Rgba16
+    {
+        let contract = OutputContract::for_request(&description, 0, target, frame_cap)?;
+        FrameBuf::narrowed(contract, budget.frame.min(frame_limit(PixelFormat::Rgba8)))
     } else {
         let contract =
-            OutputContract::for_request(&description, 0, target, budget.frame.min(FRAME_BYTES))?;
+            OutputContract::for_request(&description, 0, target, budget.frame.min(frame_cap))?;
         FrameBuf::new(contract)
     };
     let mut sink = CancelSink { frame, cancelled };
@@ -1056,6 +1244,7 @@ fn decode_image(
         scratch_bytes,
         regions,
         animation,
+        video: opened.candidate.probe.media == MediaClass::Video,
         vector: description.vector,
     })
 }

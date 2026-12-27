@@ -292,11 +292,26 @@ enum State {
     Rejected(ProviderError),
 }
 
+/// What a [`FrameBuf`] keeps of the rows the contract admits.
+#[derive(Clone, Copy, Debug)]
+enum Keep {
+    /// Every row as written.
+    Full,
+    /// Samples of a smaller size, within the bytes given.
+    Preview {
+        width: u32,
+        height: u32,
+        max_bytes: u64,
+    },
+    /// `Rgba16` rows rounded to `Rgba8`, within the bytes given.
+    Narrowed { max_bytes: u64 },
+}
+
 /// Host memory a provider writes one frame into.
 #[derive(Debug)]
 pub struct FrameBuf {
     contract: OutputContract,
-    preview: Option<(u32, u32, u64)>,
+    keep: Keep,
     state: State,
 }
 
@@ -306,7 +321,7 @@ impl FrameBuf {
     pub const fn new(contract: OutputContract) -> Self {
         Self {
             contract,
-            preview: None,
+            keep: Keep::Full,
             state: State::Open,
         }
     }
@@ -322,7 +337,31 @@ impl FrameBuf {
     ) -> Self {
         Self {
             contract,
-            preview: Some((width, height, max_bytes)),
+            keep: Keep::Preview {
+                width,
+                height,
+                max_bytes,
+            },
+            state: State::Open,
+        }
+    }
+
+    /// Validates a decoder's `Rgba16` rows against `contract` but stores
+    /// them rounded to `Rgba8` as they arrive, so the frame never takes
+    /// more than its 8-bit size, at most `max_bytes`.
+    ///
+    /// # Panics
+    ///
+    /// When `contract` is for a format other than [`PixelFormat::Rgba16`].
+    #[must_use]
+    pub const fn narrowed(contract: OutputContract, max_bytes: u64) -> Self {
+        assert!(
+            matches!(contract.format, PixelFormat::Rgba16),
+            "only Rgba16 narrows to Rgba8"
+        );
+        Self {
+            contract,
+            keep: Keep::Narrowed { max_bytes },
             state: State::Open,
         }
     }
@@ -372,20 +411,35 @@ impl FrameSink for FrameBuf {
             Err(error) => return Err(self.reject(error)),
         };
         let mut output = shape;
-        let mut output_bytes = bytes;
-        if let Some((width, height, max_bytes)) = self.preview {
-            if width == 0 || height == 0 || width > shape.width || height > shape.height {
-                return Err(
-                    self.reject(ProviderError::OutputRejected("invalid preview size".into()))
-                );
+        let max_bytes = match self.keep {
+            Keep::Full => None,
+            Keep::Preview {
+                width,
+                height,
+                max_bytes,
+            } => {
+                if width == 0 || height == 0 || width > shape.width || height > shape.height {
+                    return Err(
+                        self.reject(ProviderError::OutputRejected("invalid preview size".into()))
+                    );
+                }
+                output.width = width;
+                output.height = height;
+                Some(max_bytes)
             }
-            output.width = width;
-            output.height = height;
-            output_bytes = output
+            Keep::Narrowed { max_bytes } => {
+                output.format = PixelFormat::Rgba8;
+                Some(max_bytes)
+            }
+        };
+        let output_bytes = match max_bytes {
+            None => bytes,
+            Some(max_bytes) => output
                 .frame_bytes()
                 .filter(|bytes| *bytes <= max_bytes)
-                .ok_or_else(|| self.reject(ProviderError::LimitExceeded(Limit::OutputBytes)))?;
-        }
+                .ok_or_else(|| self.reject(ProviderError::LimitExceeded(Limit::OutputBytes)))?,
+        };
+        let sampled = (output.width, output.height) != (shape.width, shape.height);
         let row_bytes = shape.row_bytes().and_then(|row| usize::try_from(row).ok());
         let (Some(row_bytes), Ok(len)) = (row_bytes, usize::try_from(output_bytes)) else {
             return Err(self.reject(ProviderError::LimitExceeded(Limit::OutputBytes)));
@@ -401,19 +455,19 @@ impl FrameSink for FrameBuf {
             shape,
             output,
             row_bytes,
-            sample_rows: if shape == output {
-                Vec::new()
-            } else {
+            sample_rows: if sampled {
                 (0..output.height)
                     .map(|y| sample(y, shape.height, output.height))
                     .collect()
-            },
-            sample_cols: if shape == output {
-                Vec::new()
             } else {
+                Vec::new()
+            },
+            sample_cols: if sampled {
                 (0..output.width)
                     .map(|x| sample(x, shape.width, output.width))
                     .collect()
+            } else {
+                Vec::new()
             },
             pixels,
             written: vec![false; shape.height as usize],
@@ -461,10 +515,7 @@ impl FrameSink for FrameBuf {
             ));
             return Err(self.reject(error));
         }
-        if sample_rows.is_empty() {
-            let start = first * *row_bytes;
-            pixels[start..start + data.len()].copy_from_slice(data);
-        } else {
+        if !sample_rows.is_empty() {
             let begin = sample_rows.partition_point(|&source| source < first);
             let end = sample_rows.partition_point(|&source| source < first + rows);
             let stride = output.width as usize * output.format.bytes_per_pixel() as usize;
@@ -477,6 +528,16 @@ impl FrameSink for FrameBuf {
                     pixels[target..target + channels]
                         .copy_from_slice(&data[source..source + channels]);
                 }
+            }
+        } else if output.format == shape.format {
+            let start = first * *row_bytes;
+            pixels[start..start + data.len()].copy_from_slice(data);
+        } else {
+            // Rgba16 narrowing to Rgba8: one output byte per 16-bit sample.
+            let start = first * *row_bytes / 2;
+            let narrowed = &mut pixels[start..start + data.len() / 2];
+            for (level, sample) in narrowed.iter_mut().zip(data.as_chunks::<2>().0) {
+                *level = crate::types::rgba8_sample(u16::from_le_bytes(*sample));
             }
         }
         for flag in &mut written[first..first + rows] {
@@ -561,6 +622,65 @@ mod tests {
                 .reserve(shape(8, 6))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn narrowed_rgba16_rows_round_to_rgba8_as_they_arrive() {
+        let mut deep = description(2, 2);
+        deep.format = PixelFormat::Rgba16;
+        let contract = OutputContract::for_request(&deep, 0, DecodeTarget::Full, 32).unwrap();
+        let mut wide = shape(2, 2);
+        wide.format = PixelFormat::Rgba16;
+        let samples = |levels: [u16; 8]| -> Vec<u8> {
+            levels
+                .iter()
+                .flat_map(|level| level.to_le_bytes())
+                .collect()
+        };
+        let mut sink = FrameBuf::narrowed(contract, 16);
+        sink.reserve(wide).unwrap();
+        sink.write_rows(1, &samples([0, 128, 129, 255, 385, 386, 65_534, 65_535]))
+            .unwrap();
+        sink.write_rows(0, &samples([0x00ff; 8])).unwrap();
+        sink.commit().unwrap();
+        let frame = sink.finish().unwrap();
+        assert_eq!(frame.shape, shape(2, 2));
+        assert_eq!(
+            frame.pixels,
+            [[1; 8], [0, 0, 1, 1, 1, 2, 255, 255]].concat()
+        );
+
+        let mut sink = FrameBuf::narrowed(contract, 16);
+        sink.reserve(wide).unwrap();
+        assert!(rejected(sink.write_rows(0, &[0; 8])).contains("whole number"));
+        let mut sink = FrameBuf::narrowed(contract, 16);
+        sink.reserve(wide).unwrap();
+        sink.write_rows(1, &[0; 16]).unwrap();
+        assert!(rejected(sink.commit()).contains("1 rows unwritten"));
+        assert!(
+            rejected(FrameBuf::narrowed(contract, 16).reserve(shape(2, 2)))
+                .contains("differs from described"),
+            "the provider still writes the described Rgba16"
+        );
+        assert_eq!(
+            FrameBuf::narrowed(contract, 15).reserve(wide),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes)),
+            "the narrowed frame keeps to its own budget"
+        );
+        let contract = OutputContract::for_request(&deep, 0, DecodeTarget::Full, 31).unwrap();
+        assert_eq!(
+            FrameBuf::narrowed(contract, 16).reserve(wide),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes)),
+            "and the Rgba16 frame to the contract's"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "only Rgba16 narrows")]
+    fn only_an_rgba16_contract_narrows() {
+        let contract =
+            OutputContract::for_request(&description(1, 1), 0, DecodeTarget::Full, 4).unwrap();
+        let _ = FrameBuf::narrowed(contract, 4);
     }
 
     #[test]

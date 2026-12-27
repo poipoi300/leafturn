@@ -281,6 +281,7 @@ impl ScheduledBook for StubStripBook {
         let detail = self.detail.clone();
         let page = LoadedPage {
             animation: None,
+            video: None,
             vector: None,
             pixel_aspect: 1.0,
             name: format!("strip-{index}.png"),
@@ -311,7 +312,7 @@ impl ScheduledBook for StubStripBook {
                 quality,
             },
             work: Work {
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, _| {
                     if quality == Quality::Detail {
                         detail.lock().unwrap().push(index);
                     }
@@ -324,8 +325,10 @@ impl ScheduledBook for StubStripBook {
                                 input: 1,
                                 oriented_size: (800, 1800),
                                 frame_bytes: 1,
+                                frame_limit: u64::MAX,
                                 peak_output: TileGrid::DEFAULT.sprite_bytes(),
                                 scratch: 1,
+                                narrowed: None,
                             },
                         ),
                     })

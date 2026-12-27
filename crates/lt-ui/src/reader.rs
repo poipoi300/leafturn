@@ -5,10 +5,10 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, CursorStyle, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, NavigationDirection, ParentElement as _,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
-    px, rgba,
+    AppContext as _, Bounds, ClickEvent, Context, CursorStyle, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
+    NavigationDirection, ParentElement as _, Pixels, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
 };
 use lt_command::{Argument, CommandId, InputSettings, Invocation, ToggleMode, TurnDirection};
 use lt_core::{
@@ -50,12 +50,14 @@ mod history;
 mod input;
 mod look;
 mod loupe;
+mod output;
 mod overlap_cue;
 pub(crate) mod page_list;
 mod page_slider;
 mod palette;
 mod pinch;
 mod placeholder;
+mod playlist_marks;
 pub mod plugins;
 pub mod probe;
 mod quick_open;
@@ -77,10 +79,14 @@ mod viewport;
 mod which_key;
 mod window_commands;
 
+/// A test platform that records each window's accessibility tree and options.
+#[cfg(test)]
+pub(crate) use accessibility::tree::AccessKitApp;
+
 pub use decode::{
-    DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    MOUNT_BLOCKED_NOTICE, MountPolicy, Quality, ScheduledBook, SettledListing, Shown, StartPage,
-    ThumbnailJob, ThumbnailKey, ThumbnailWork,
+    ArchiveProgress, DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput,
+    DecodeUrgency, DetailHint, MOUNT_BLOCKED_NOTICE, MountPolicy, NarrowedDetail, Quality,
+    ScheduledBook, SettledListing, Shown, StartPage, ThumbnailJob, ThumbnailKey, ThumbnailWork,
 };
 pub use thumbnails::ThumbnailSource;
 
@@ -91,6 +97,7 @@ pub use gesture_hud::{GestureHud, GestureHudRow};
 pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
+pub use playlist_marks::PlaylistMarks;
 pub use quick_open::{
     Category as QuickOpenCategory, Collection, QuickOpenCommit, QuickOpenHost, QuickOpenItem,
     QuickOpenLibrary, QuickOpenRow, QuickOpenSelection, install_quick_open_host,
@@ -123,6 +130,8 @@ pub struct LoadedPage {
     /// How to play the page, when its first bytes show it animates and
     /// these sprites are its final pyramid.
     pub animation: Option<Arc<dyn animation::PageAnimation>>,
+    /// How to play the page, when it is a video's poster.
+    pub video: Option<Arc<dyn video::PageVideo>>,
     /// How to re-render the page sharply when zoomed, if it is a vector image.
     pub vector: Option<Arc<dyn vector::PageVector>>,
 }
@@ -655,6 +664,7 @@ enum LoaderUpdate {
     Frame(Box<LoadedFrame>),
     Error(String),
     StripPositionRecorded(u64),
+    ArchiveProgress(u64, Option<lt_format_api::MemberProgress>),
 }
 
 impl LoaderUpdate {
@@ -876,6 +886,11 @@ struct VisiblePage {
     /// Debounced vector render for the current target, kept on failure
     /// until the target changes so a redraw cannot retry it.
     vector_render: Option<vector::VectorRender>,
+    /// Playback source when the page is a video's poster.
+    video_source: Option<Arc<dyn video::PageVideo>>,
+    /// The video's playback once the viewer pressed play.
+    #[cfg(target_os = "linux")]
+    video: Option<video::playback::VideoPlayback>,
 }
 
 #[derive(Clone, Copy)]
@@ -1015,6 +1030,8 @@ pub struct ReaderView {
     provisional: bool,
     show_loading: bool,
     loading_style: ShowMessageStyle,
+    /// Packed input consumed by the current foreground solid seek.
+    archive_progress: Option<u8>,
     /// Whether the loading placeholder is on screen.
     placeholder_shown: bool,
     /// Counts the placeholder's appearances, so each fades in on its own.
@@ -1038,6 +1055,8 @@ pub struct ReaderView {
     turn_unit: TurnUnit,
     sizing: ReaderSizing,
     transforms: transforms::Transforms,
+    /// The still frame as last laid out, for a save request.
+    output: Option<output::Frame>,
     visible: Vec<Option<VisiblePage>>,
     /// The frame a page move is moving out, until the move ends. With
     /// `visible`, the second of PLAN §5.4's two scene snapshots.
@@ -1045,6 +1064,9 @@ pub struct ReaderView {
     /// The cross-fade the visible frame is still part of.
     fade: Option<transition::Fade>,
     status: Option<String>,
+    /// Which unsigned plugins run in this program (RFC 176), shown for as
+    /// long as they do.
+    plugin_banner: Option<gpui_kit::SharedString>,
     progress: String,
     viewport_name: Option<String>,
     /// The polite announcements of completed page changes.
@@ -1055,6 +1077,7 @@ pub struct ReaderView {
     /// `F6` past the last open region, or `Shift+F6` past the first, leaves
     /// the reader for the panels around it instead of wrapping.
     hands_off_f6: bool,
+    dock_hosted: bool,
     frame_revision: u64,
     /// The frame the loader last published, even when its pixels failed to
     /// load or were replaced by a fallback, and the book's page count.
@@ -1076,6 +1099,9 @@ pub struct ReaderView {
     /// model.
     settings: Option<[gpui_kit::Subscription; 3]>,
     settings_focus: FocusHandle,
+    /// The video transport bar's play button, seek bar and mute button.
+    #[cfg(target_os = "linux")]
+    video_focus: [FocusHandle; 3],
     /// What keys, clicks and the wheel mean.
     input: InputRouter,
     /// The device-pixel fraction remaining from this pointer drag.
@@ -1514,6 +1540,12 @@ impl ReaderView {
                         LoaderUpdate::Title(title) => view.retitle(title, window, cx),
                         LoaderUpdate::Frame(frame) => view.apply(Ok(*frame), window, cx),
                         LoaderUpdate::Error(error) => view.apply(Err(error), window, cx),
+                        LoaderUpdate::ArchiveProgress(intent, Some(sample)) => {
+                            view.report_archive_progress(intent, sample, cx);
+                        }
+                        LoaderUpdate::ArchiveProgress(intent, None) => {
+                            view.finish_archive_progress(intent, cx);
+                        }
                         LoaderUpdate::StripPositionRecorded(revision) => {
                             if view.pending_strip_position == Some(revision) {
                                 view.pending_strip_position = None;
@@ -1564,6 +1596,7 @@ impl ReaderView {
             provisional: false,
             show_loading: options.show_loading,
             loading_style: options.loading_style,
+            archive_progress: None,
             placeholder_shown: false,
             placeholder_serial: 0,
             grace: None,
@@ -1581,15 +1614,18 @@ impl ReaderView {
             turn_unit,
             sizing,
             transforms,
+            output: None,
             visible: Vec::new(),
             outgoing: None,
             fade: None,
             status: None,
+            plugin_banner: None,
             progress: String::new(),
             viewport_name: None,
             announcer: accessibility::Announcer::default(),
             page_ring: false,
             hands_off_f6: false,
+            dock_hosted: false,
             frame_revision: 0,
             frame: None,
             frame_drawable: true,
@@ -1600,6 +1636,12 @@ impl ReaderView {
             log: probe::FrameLog::default(),
             settings: None,
             settings_focus: cx.focus_handle().tab_stop(true),
+            #[cfg(target_os = "linux")]
+            video_focus: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
             input: options.input.clone(),
             drag_pan_remainder: Point::default(),
             drag_actions: drag_actions::DragActions::default(),
@@ -1846,6 +1888,19 @@ impl ReaderView {
     #[must_use]
     pub fn status_message(&self) -> Option<&str> {
         self.status.as_deref()
+    }
+
+    /// Keeps `text` on screen above the pages, as RFC 176 asks while an
+    /// unsigned plugin runs; `None` takes it away.
+    pub fn set_plugin_banner(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        self.plugin_banner = text.map(Into::into);
+        cx.notify();
+    }
+
+    /// The plugin banner on screen, if any.
+    #[must_use]
+    pub fn plugin_banner(&self) -> Option<&str> {
+        self.plugin_banner.as_deref()
     }
 
     /// Select a built-in theme or watch and validate a theme file.
@@ -2140,6 +2195,7 @@ impl ReaderView {
                 self.stop_slideshow_for_close();
                 self.strip.navigation_pending = false;
                 self.loading = false;
+                self.clear_archive_progress();
                 self.transforms.awaiting_turn = false;
                 self.page_slider.abandon();
                 self.status = Some(error);
@@ -2170,6 +2226,10 @@ impl ReaderView {
             }
         }
         if !loaded.refinement {
+            // A strip can publish another page while its visible seek runs.
+            if loaded.strip_window.is_none() {
+                self.clear_archive_progress();
+            }
             self.transforms.awaiting_turn = false;
             self.strip.navigation_pending = false;
         }
@@ -2416,6 +2476,9 @@ impl ReaderView {
                 if page_state.vector_source.is_none() {
                     page_state.vector_source = page.vector;
                 }
+                if page_state.video_source.is_none() {
+                    page_state.video_source = page.video;
+                }
                 page_state
             } else {
                 // A page redrawn from its preview keeps the place it was drawn
@@ -2487,6 +2550,9 @@ impl ReaderView {
                     vector_source: page.vector,
                     vector_edge,
                     vector_render: None,
+                    video_source: page.video,
+                    #[cfg(target_os = "linux")]
+                    video: None,
                 }
             };
             let native_edge = visible
@@ -2581,14 +2647,25 @@ impl ReaderView {
     fn stop_disallowed_animations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = animation::animation_settings(&self.image_standard);
         let reduced = cx.reduce_motion();
-        for page in self.visible.iter_mut().flatten() {
+        // A video page's frames belong to its player.
+        for page in self
+            .visible
+            .iter_mut()
+            .flatten()
+            .filter(|page| page.video_source.is_none())
+        {
             let allowed = page.animation_source.as_ref().is_some_and(|source| {
                 lt_format_host::animation::Playback::initial(settings, source.container(), reduced)
                     == lt_format_host::animation::Playback::Playing
             });
             if !allowed {
                 page.animation = None;
-                page.atlas.borrow_mut().clear_frames(window);
+                let mut atlas = page.atlas.borrow_mut();
+                if atlas.drawn_frame().is_some() {
+                    // The still will be on screen after the redraw.
+                    self.output = None;
+                }
+                atlas.clear_frames(window);
             }
         }
     }
@@ -2632,6 +2709,10 @@ impl ReaderView {
             let Some(page) = self.visible[slot].as_ref() else {
                 continue;
             };
+            // A video page's frames belong to its player.
+            if page.video_source.is_some() {
+                continue;
+            }
             if can_play(page, cx) {
                 if !self.loading
                     && page.animation.is_none()
@@ -2953,6 +3034,13 @@ impl ReaderView {
                         page.atlas.borrow_mut().freeze_frame(window);
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(video) = page.video.take() {
+                    navigation.retired_animations.extend(video.retire());
+                    if keeps {
+                        page.atlas.borrow_mut().freeze_frame(window);
+                    }
+                }
             }
         }
         if !self.strip.enabled
@@ -2979,6 +3067,7 @@ impl ReaderView {
             return false;
         }
         self.intent = intent;
+        self.clear_archive_progress();
         if self.strip.enabled && !strip_window {
             self.strip.navigation_pending = true;
         }
@@ -3039,24 +3128,42 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// Viewport area available to pages, excluding top toolbar, docked side
-    /// panels, page slider, and docked filmstrip, in device pixels.
-    pub(super) fn viewport_rect(&self, window: &Window) -> Rect {
-        let page_list_width = if self.page_list.open {
-            page_list::WIDTH
-        } else {
-            0.0
-        };
-        let size = window.viewport_size();
-        let viewport_width = f32::from(size.width);
-        let dock = dock::Dock::new(
-            viewport_width,
-            page_list_width,
+    /// Gives the surrounding dock the ends of the F6 ring and fits to the
+    /// viewer panel's bounds inside the window.
+    pub fn set_dock_hosted(&mut self) {
+        self.dock_hosted = true;
+        self.set_hands_off_f6(true);
+    }
+
+    fn reader_bounds(&self, window: &Window) -> Bounds<Pixels> {
+        if self.dock_hosted
+            && let Some(bounds) = self.page_slider.overlay.bounds.get()
+        {
+            return bounds;
+        }
+        Bounds::new(gpui_kit::Point::default(), window.viewport_size())
+    }
+
+    fn reader_dock(&self, width: f32) -> dock::Dock {
+        dock::Dock::new(
+            width,
+            if self.page_list.open {
+                page_list::WIDTH
+            } else {
+                0.0
+            },
             self.history.width(),
             self.effects.width(),
             self.file_info.width(),
-        );
-        let (_, canvas_width) = clamped_panel_inset(viewport_width, dock.taken, 0.0);
+        )
+    }
+
+    /// Viewport available to pages in window-relative device pixels,
+    /// excluding the toolbar, docked panels, slider and filmstrip.
+    pub(super) fn viewport_rect(&self, window: &Window) -> Rect {
+        let bounds = self.reader_bounds(window);
+        let width = f32::from(bounds.size.width);
+        let (_, canvas_width) = clamped_panel_inset(width, self.reader_dock(width).taken, 0.0);
         let toolbar_height = self.appearance.metrics().toolbar;
         let chrome_bottom = self.slider_docked_height(window)
             + if self.slider_overlaid(window) {
@@ -3069,7 +3176,11 @@ impl ReaderView {
             0.0,
             f64::from(toolbar_height) * scale,
             f64::from(canvas_width) * scale,
-            f64::from((f32::from(size.height) - chrome_bottom).max(toolbar_height)) * scale,
+            f64::from((f32::from(bounds.size.height) - chrome_bottom).max(toolbar_height)) * scale,
+        )
+        .translate(
+            f64::from(f32::from(bounds.origin.x)) * scale,
+            f64::from(f32::from(bounds.origin.y)) * scale,
         )
     }
 
@@ -3140,23 +3251,13 @@ impl Render for ReaderView {
         if !self.page_moving() {
             self.appearance.auto.settle();
         }
-        let page_list_width = if self.page_list.open {
-            page_list::WIDTH
-        } else {
-            0.0
-        };
         // The history, Effects and file info panels dock beside the page list,
         // and the canvas gives way to all open right-side panels without going
         // negative on narrow viewports. A window too narrow for them keeps
         // each on screen, over its neighbours.
-        let viewport_width = f32::from(window.viewport_size().width);
-        let dock = dock::Dock::new(
-            viewport_width,
-            page_list_width,
-            self.history.width(),
-            self.effects.width(),
-            self.file_info.width(),
-        );
+        let size = self.reader_bounds(window).size;
+        let viewport_width = f32::from(size.width);
+        let dock = self.reader_dock(viewport_width);
         let (panel_width, canvas_width) = clamped_panel_inset(viewport_width, dock.taken, 0.0);
         let file_info_pages = if self.file_info.open {
             self.file_info(cx)
@@ -3249,14 +3350,8 @@ impl Render for ReaderView {
                 .on_mouse_up(button, cx.listener(Self::button_released))
                 .on_mouse_up_out(button, cx.listener(Self::button_released_away));
         }
-        let size = window.viewport_size();
         let scale = f64::from(window.scale_factor());
-        let viewport = Rect::new(
-            0.0,
-            f64::from(toolbar_height) * scale,
-            f64::from(canvas_width) * scale,
-            f64::from((f32::from(size.height) - chrome_bottom).max(toolbar_height)) * scale,
-        );
+        let viewport = self.viewport_rect(window);
         let mode = self.sizing.selection.mode();
         let native_pixels = mode == StretchMode::ActualSize;
         let base_scale = self.sizing.base_scale(&self.transforms.book);
@@ -3268,7 +3363,11 @@ impl Render for ReaderView {
         let (width, height) = FAILED_PAGE_SIZE;
         let failed = Rect::from_size(f64::from(width), f64::from(height));
         let effects = self.effects.chain();
+        self.output = None;
         let mut drawn = [false; 2];
+        // Document pages the compositor samples from tiles their worker
+        // renders, which keep their tile jobs running.
+        let mut composited_from_tiles = [false; 2];
         let policy = StretchPolicy {
             mode,
             ..self.sizing.preferences.policy
@@ -3370,6 +3469,11 @@ impl Render for ReaderView {
                     pixel_exact && self.transforms.manual.scale() == 1.0 && loupe.is_none();
                 let mut content = div().absolute().inset_0();
                 let mut layers = Vec::new();
+                let mut output_page = None;
+                let mut original_size = self.transforms.manual;
+                original_size.recenter();
+                let output_map = original_size.map(Point::new(0.0, 0.0), automatic);
+                let mut layer_models = Vec::new();
                 for (slot, geometry, fitted) in [(0, left, Some(left_fit)), (1, right, right_fit)] {
                     if let (Some(page), Some(geometry), Some(mut fitted)) =
                         (self.visible_page(slot), geometry, fitted)
@@ -3398,8 +3502,9 @@ impl Render for ReaderView {
                             vector_drawn_edges[slot] =
                                 Some(device_bounds.width().max(device_bounds.height()));
                         }
+                        let mut source_to_device = view.source_to_device;
                         if composited {
-                            let mut source_to_device = view.source_to_device.then(map);
+                            source_to_device = source_to_device.then(map);
                             if let Some(loupe) = loupe {
                                 source_to_device = source_to_device.then(loupe.map);
                             }
@@ -3409,11 +3514,6 @@ impl Render for ReaderView {
                                 source_to_device.e = (source_to_device.e + 0.5).floor();
                                 source_to_device.f = (source_to_device.f + 0.5).floor();
                             }
-                            layers.push(Layer {
-                                source: page.model.read(cx).source().clone(),
-                                crop: geometry.source,
-                                source_to_device,
-                            });
                         } else if !view.viewport.is_empty() {
                             drawn[slot] = true;
                             shown[slot] = Some(transition::Drawn {
@@ -3428,20 +3528,62 @@ impl Render for ReaderView {
                                 pixel_exact,
                             ));
                         }
+                        let layer = Layer {
+                            source: page.model.read(cx).source().clone(),
+                            crop: geometry.source,
+                            source_to_device,
+                        };
+                        if output_page
+                            .as_ref()
+                            .is_none_or(|first: &output::Page| first.index > page.placement.index)
+                        {
+                            output_page = Some(output::Page::capture(
+                                page,
+                                page.geometry(self.frames, true, cx),
+                                &layer,
+                                output_map,
+                            ));
+                        }
+                        layers.push(layer);
+                        layer_models.push((slot, page.model.clone()));
                     }
                 }
                 let effects = (!effects.is_empty()).then(|| compositor::Effects {
                     chain: effects,
                     device: window.scale_factor(),
                 });
-                if let Some(scene) =
-                    compositor::Scene::new(layers, canvas, self.transforms.filter, effects)
-                {
-                    self.transforms.compositor.request(scene, window, cx);
+                let mut scene =
+                    compositor::Scene::new(layers, canvas, self.transforms.filter, effects.clone());
+                if let Some(scene) = scene.as_mut().filter(|_| composited) {
+                    // Document pages composite from tiles rendered at the
+                    // size they are shown, asked for once the view rests.
+                    let at_rest = self.transforms.compositor.at_rest(scene);
+                    let window_id = window.window_handle().window_id().as_u64();
+                    let (extent, filter) = (scene.extent(), scene.filter());
+                    for (index, (slot, model)) in layer_models.iter().enumerate() {
+                        let layer = scene.layers()[index].clone();
+                        composited_from_tiles[*slot] =
+                            lt_raster::viewport::renders_at_any_size(layer.source.as_ref());
+                        let source = model.update(cx, |model, cx| {
+                            model.composite_source(window_id, &layer, extent, filter, at_rest, cx)
+                        });
+                        scene.refine(index, source);
+                    }
+                    self.transforms
+                        .compositor
+                        .request(scene.clone(), window, cx);
                     content = content.children(self.transforms.compositor.image(canvas));
                 } else {
                     self.transforms.compositor.clear(window);
                 }
+                let view = scene.filter(compositor::Scene::can_export_view);
+                self.output = output_page.map(|page| output::Frame {
+                    page,
+                    view,
+                    effects,
+                    filter: self.transforms.filter,
+                    revision: self.frame_revision,
+                });
                 if self.transforms.is_gliding() {
                     window.request_animation_frame();
                 }
@@ -3465,6 +3607,8 @@ impl Render for ReaderView {
             }
         }
         self.sync_animations(composited_render, window, cx);
+        #[cfg(target_os = "linux")]
+        self.sync_videos(composited_render, window, cx);
         self.sync_vectors(&vector_drawn_edges, window, cx);
         let appearance = &self.appearance;
         // The page's focus ring: ink outside, the chrome surface inside, so
@@ -3488,14 +3632,18 @@ impl Render for ReaderView {
             );
         }
         if self.scheduled {
-            for (page, drawn) in self.visible.iter().zip(drawn) {
+            for ((page, drawn), from_tiles) in
+                self.visible.iter().zip(drawn).zip(composited_from_tiles)
+            {
                 let Some(page) = page else { continue };
-                if drawn {
+                if drawn || from_tiles {
                     if !self.loading {
                         page.model.update(cx, |model, _| model.resume_tiles());
                     }
                 } else {
                     page.model.update(cx, |model, _| model.pause_tiles());
+                }
+                if !drawn {
                     page.atlas.borrow_mut().release(window);
                 }
             }
@@ -3530,11 +3678,23 @@ impl Render for ReaderView {
                     ),
             );
         }
+        if let Some(banner) = &self.plugin_banner {
+            reader = reader.child(plugin_banner(
+                banner.clone(),
+                ink,
+                appearance.surface(),
+                toolbar_height,
+            ));
+        }
         if let Some(notice) = &self.notice {
             reader = reader.child(notice_toast(notice.text.clone(), ink, appearance.surface()));
         }
         if let Some(badge) = self.loupe_indicator(ink, appearance.surface(), toolbar_height) {
             reader = reader.child(badge);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(transport) = self.video_transport(ink, appearance.surface(), cx) {
+            reader = reader.child(transport);
         }
         let compact = theme::compact(size.width);
         let metrics = appearance.metrics();
@@ -3565,6 +3725,7 @@ impl Render for ReaderView {
                     appearance.surface(),
                     page_slider::SliderColors::new(&appearance.theme),
                     (slider_placement, panel_width),
+                    window,
                     cx,
                 )
                 .map(|bar| bar.children(probe(token_inspector::Region::PageSlider))),
@@ -3629,7 +3790,7 @@ impl Render for ReaderView {
             .children(self.inspector_overlay(window, cx))
             .children(self.which_key_overlay(chrome_bottom))
             .children(self.gesture_hud_overlay(toolbar_height))
-            .children(self.marquee_overlay())
+            .children(self.marquee_overlay(window))
             .child(accessibility::LiveRegion::new(self.announcer.spoken()))
     }
 }
@@ -3692,6 +3853,32 @@ fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
         .child(message)
 }
 
+/// The strip naming the unsigned plugins that run, under the toolbar.
+fn plugin_banner(
+    message: gpui_kit::SharedString,
+    ink: Hsla,
+    surface: Hsla,
+    toolbar_height: f32,
+) -> impl IntoElement {
+    div()
+        .id("plugin-banner")
+        .role(Role::Status)
+        .aria_label(message.clone())
+        .absolute()
+        .top(px(toolbar_height))
+        .left_0()
+        .right_0()
+        .bg(surface)
+        .border_b_1()
+        .border_color(ink.opacity(theme::alpha::DIAGNOSTIC_BORDER))
+        .px_4()
+        .py_1()
+        .text_size(px(13.0))
+        .child(message)
+}
+
+#[cfg(test)]
+mod composite_tiles_tests;
 #[cfg(test)]
 mod drag_action_tests;
 #[cfg(test)]

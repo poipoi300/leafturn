@@ -28,4 +28,5 @@ wgpu.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 lt-command = { path = "../../crates/lt-command", version = "0.1.0" }
 lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0", default-features = false }
+lt-provider-zip = { workspace = true, features = ["builder"] }
 tempfile = "3.27.0"

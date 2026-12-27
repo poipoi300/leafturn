@@ -1,0 +1,9 @@
+# Every Leafturn window carries `lt_platform::APP_ID`, which GPUI takes only
+# from each window's options (#376), so windows open through `lt_ui::window`.
+# The ban leaves the test harness contexts' own openers alone (`TestApp`,
+# `TestAppContext`, `HeadlessAppContext`): no desktop sees their windows.
+disallowed-methods = [
+    { path = "gpui_kit::App::open_window", reason = "open windows with lt_ui::window::open, which sets Leafturn's app id (#376)" },
+    { path = "gpui_kit::AsyncApp::open_window", reason = "call lt_ui::window::open inside cx.update; it sets Leafturn's app id (#376)" },
+    { path = "gpui_kit::open_window", reason = "open windows with lt_ui::window::open_in_root, which sets Leafturn's app id (#376)" },
+]

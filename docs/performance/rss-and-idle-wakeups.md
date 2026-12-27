@@ -74,7 +74,7 @@ asks for `^1.6.0`, `oo7` `^1.5.1`, `async-fs` and `smol` `^1.3.0`, `async-net`
 and `async-process` `^1.0.0`), and no crate in the graph calls 1.7.0's one addition, `set_max_blocking_threads`.
 `Cargo.lock` now has 1.6.2, and `lt-app` declares `blocking = "~1.6.2"` as a
 development dependency, so `cargo update` cannot bring 1.7.0 back while that
-line stands. `lt-app/tests/idle_threads.rs` runs eight overlapping jobs on the
+line stands. `lt-app/tests/integration/idle_threads.rs` runs eight overlapping jobs on the
 pool and requires every `blocking-N` thread to exit within 10 s. Against 1.7.0
 it fails with eight threads still alive. Drop the pin once a fixed `blocking`
 is released.

@@ -338,7 +338,7 @@ def main(argv: Sequence[str]) -> None:
     out = Path(argv[1])
     result, md = summarize(out)
     (out / "summary.json").write_text(json.dumps(jsonable(result), indent=2, allow_nan=False) + "\n")
-    (out / "summary.md").write_text("\n".join(md) + "\n")
+    (out / "summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print("\n".join(md))
 
 

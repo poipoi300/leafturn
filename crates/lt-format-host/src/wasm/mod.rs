@@ -7,6 +7,13 @@
 //! its sessions expire, and repeated poisons disable the provider.
 
 mod convert;
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod worker;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -232,10 +239,20 @@ impl WasmRuntime {
     ///
     /// [`LoadError::Compile`] when the engine cannot be configured.
     pub fn new(cache_dir: Option<PathBuf>) -> Result<Arc<Self>, LoadError> {
+        Self::configured(cache_dir, true, |_| {})
+    }
+
+    fn configured(
+        cache_dir: Option<PathBuf>,
+        memory_init_cow: bool,
+        tune: impl FnOnce(&mut Config),
+    ) -> Result<Arc<Self>, LoadError> {
         let mut config = Config::new();
         config.epoch_interruption(true);
         config.wasm_component_model(true);
         config.cranelift_opt_level(OptLevel::Speed);
+        config.memory_init_cow(memory_init_cow);
+        tune(&mut config);
         let engine = Engine::new(&config).map_err(|error| LoadError::Compile(error.to_string()))?;
         let ticker = Arc::new(Ticker::default());
         let thread = {
@@ -313,7 +330,9 @@ impl WasmRuntime {
     }
 
     fn compile(&self, wasm: &[u8]) -> Result<(Component, bool), LoadError> {
-        let failed = |error: wasmtime::Error| LoadError::Compile(error.to_string());
+        // The alternate form keeps the cause, such as the OS error behind a failed open.
+        let failed = |error: wasmtime::Error| LoadError::Compile(format!("{error:#}"));
+        let io = |error: std::io::Error| LoadError::Compile(error.to_string());
         let Some(dir) = &self.cache_dir else {
             return Ok((Component::new(&self.engine, wasm).map_err(failed)?, false));
         };
@@ -327,14 +346,13 @@ impl WasmRuntime {
         let cache_hit = path.is_file();
         if !cache_hit {
             let artifact = self.engine.precompile_component(wasm).map_err(failed)?;
-            std::fs::create_dir_all(dir).map_err(|error| LoadError::Compile(error.to_string()))?;
+            std::fs::create_dir_all(dir).map_err(io)?;
             // A uniquely named temporary file renamed into place keeps
             // concurrent loads of one component from sharing a partial file.
-            let io = |error: std::io::Error| LoadError::Compile(error.to_string());
             let mut partial = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
             std::io::Write::write_all(&mut partial, &artifact).map_err(io)?;
             // A concurrent load may have placed the same artifact first, and
-            // Windows cannot replace a file another loader has mapped. The
+            // Windows cannot replace a file another loader has open. The
             // name fixes the content, so a copy already in place serves.
             if let Err(error) = partial.persist(&path)
                 && !path.is_file()
@@ -342,12 +360,21 @@ impl WasmRuntime {
                 return Err(io(error.error));
             }
         }
+        // Wasmtime opens the file on Windows sharing it only with readers,
+        // which fails while the load that placed it still has its writing or
+        // renaming handle open. An ordinary read shares with those handles.
+        #[cfg(windows)]
+        let artifact = std::fs::read(&path).map_err(io)?;
         // SAFETY: the file is named by the SHA-256 of the component it was
         // compiled from and the engine compatibility hash, and lives in the
         // application's private cache, which only this function writes, each
         // file whole by rename.
-        let component =
-            unsafe { Component::deserialize_file(&self.engine, &path) }.map_err(failed)?;
+        #[cfg(windows)]
+        let component = unsafe { Component::deserialize(&self.engine, &artifact) };
+        // SAFETY: as above.
+        #[cfg(not(windows))]
+        let component = unsafe { Component::deserialize_file(&self.engine, &path) };
+        let component = component.map_err(failed)?;
         Ok((component, cache_hit))
     }
 }
@@ -881,6 +908,60 @@ impl Session for WasmSession {
             .map_err(convert::error_from)?
             .checked(cursor, limit)
     }
+
+    fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        let handle = self.handle;
+        let mut instance = lock(&self.inner);
+        instance.session(self.generation)?;
+        let deadline = instance.config.deadlines.open;
+        instance.call(deadline, |live| {
+            let provider = live.bindings.lt_format_provider();
+            let child =
+                provider
+                    .session()
+                    .call_open_member(&mut live.store, handle, token, max_bytes)?;
+            let child = match child {
+                Ok(child) => child,
+                Err(error) => return Ok(Err(convert::error_from(error))),
+            };
+            let source = provider.member_byte_source();
+            let len = source.call_len(&mut live.store, child)?;
+            let bytes = collect_member(len, max_bytes, |offset, len| {
+                source.call_read_at(&mut live.store, child, offset, len)
+            })?;
+            child.resource_drop(&mut live.store)?;
+            Ok(bytes)
+        })?
+    }
+}
+
+fn collect_member(
+    len: u64,
+    max_bytes: u32,
+    mut read: impl FnMut(u64, u32) -> wasmtime::Result<Result<Vec<u8>, wit::ReadError>>,
+) -> wasmtime::Result<Result<Vec<u8>, ProviderError>> {
+    let Some(len) = u32::try_from(len).ok().filter(|&len| len <= max_bytes) else {
+        return Ok(Err(ProviderError::LimitExceeded(
+            lt_format_api::Limit::OutputBytes,
+        )));
+    };
+    let mut bytes = Vec::new();
+    let mut offset = 0;
+    while offset < len {
+        let requested = (len - offset).min(MAX_READ_BYTES);
+        let chunk = match read(u64::from(offset), requested)? {
+            Ok(chunk) => chunk,
+            Err(error) => return Ok(Err(convert::read_error_from(error).into())),
+        };
+        if chunk.len() != requested as usize {
+            return Ok(Err(ProviderError::OutputRejected(
+                "member read disagrees with its length".into(),
+            )));
+        }
+        bytes.extend(chunk);
+        offset += requested;
+    }
+    Ok(Ok(bytes))
 }
 
 impl Drop for WasmSession {

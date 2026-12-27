@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -117,6 +118,10 @@ pub struct StreamSpec {
     pub confine: bool,
     /// What the frames' pixels should mean.
     pub colour: ColourTarget,
+    /// Retain per-frame and per-seek samples for measurement harnesses.
+    pub record_timings: bool,
+    /// Maximum aggregate subtitle payload retained ahead of the clock.
+    pub subtitle_bytes: usize,
 }
 
 impl StreamSpec {
@@ -135,9 +140,27 @@ impl StreamSpec {
             send_timeout: Duration::from_secs(5),
             confine: matches!(backend, BackendKind::Ffmpeg | BackendKind::Synthetic),
             colour: ColourTarget::default(),
+            record_timings: true,
+            subtitle_bytes: usize::MAX,
+        }
+    }
+
+    /// The reader's player: FFmpeg, confined, keeping no per-frame or
+    /// per-seek records (a page may play for hours), and at most
+    /// [`PLAYER_SUBTITLE_BYTES`] of subtitles queued ahead of the clock.
+    #[must_use]
+    pub fn player(program: PathBuf) -> Self {
+        Self {
+            record_timings: false,
+            subtitle_bytes: PLAYER_SUBTITLE_BYTES,
+            ..Self::new(program, BackendKind::Ffmpeg)
         }
     }
 }
+
+/// Subtitle bytes the reader's player lets a worker queue ahead of the
+/// clock: a few seconds of full-screen 2160p bitmap cues.
+pub const PLAYER_SUBTITLE_BYTES: usize = 64 << 20;
 
 /// Parses a CPU list such as `0,1,2,3,16-19` into CPU numbers, in order.
 ///
@@ -515,6 +538,8 @@ struct Shared {
     has_audio: bool,
     /// Who keeps time.
     master: ClockMaster,
+    record_timings: bool,
+    subtitle_bytes: usize,
     /// Bumped by a seek; the audio pump flushes the device when it changes.
     audio_flush: AtomicU32,
     /// Volume in 16.16 fixed point, applied by the audio pump.
@@ -531,6 +556,38 @@ struct Shared {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Interrupts a timed worker connection, including a start or bind in progress.
+#[derive(Default, Debug)]
+pub struct StreamCancel {
+    cancelled: AtomicBool,
+    connection: Mutex<Option<UnixStream>>,
+}
+
+impl StreamCancel {
+    /// The same stop signal for preparing the input.
+    #[must_use]
+    pub const fn flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
+    /// Wakes transport operations. The session owner reaps the worker.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(connection) = lock(&self.connection).take() {
+            let _ = connection.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn connect(&self, connection: &UnixStream) -> Result<(), StreamError> {
+        let mut slot = lock(&self.connection);
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(StreamError::Closed);
+        }
+        *slot = Some(connection.try_clone()?);
+        Ok(())
+    }
 }
 
 impl Shared {
@@ -592,12 +649,17 @@ impl Shared {
 
     /// Kills the worker for breaking the protocol.
     fn violation(&self, why: &str) {
-        {
-            let mut state = lock(&self.state);
-            state.error.get_or_insert_with(|| {
-                ProviderError::OutputRejected(format!("worker broke the protocol: {why}"))
-            });
-        }
+        self.abandon(ProviderError::OutputRejected(format!(
+            "worker broke the protocol: {why}"
+        )));
+    }
+
+    /// Ends the stream with `error`, unless it already failed, and kills the
+    /// worker.
+    fn abandon(&self, error: ProviderError) {
+        // The error goes in first, so a thread that then sees the
+        // connection close keeps it.
+        lock(&self.state).error.get_or_insert(error);
         self.kill();
         self.arrived.notify_all();
     }
@@ -675,7 +737,8 @@ impl Shared {
         while state.bitmaps.len() > 1 && state.bitmaps[1].start_us <= clock {
             state.bitmaps.pop_front();
         }
-        let too_many = state.bitmaps.len() > MAX_BITMAP_CUES_AHEAD;
+        let too_many = state.bitmaps.len() > MAX_BITMAP_CUES_AHEAD
+            || state.bitmaps.iter().map(|cue| cue.bytes()).sum::<usize>() > self.subtitle_bytes;
         drop(state);
         if too_many {
             self.violation("more bitmap cues ahead of the clock than any queue holds");
@@ -726,7 +789,9 @@ impl Shared {
                     end_us,
                     text,
                 });
-                let too_many = state.cue.len() > MAX_CUES_AHEAD;
+                let too_many = state.cue.len() > MAX_CUES_AHEAD
+                    || state.cue.iter().map(|cue| cue.text.len()).sum::<usize>()
+                        > self.subtitle_bytes;
                 drop(state);
                 if too_many {
                     self.violation("more subtitle cues ahead of the clock than any queue holds");
@@ -962,7 +1027,22 @@ impl PreparedStream {
     /// [`StreamError::Unconfined`] when confinement was required and is not
     /// in force; the worker is stopped.
     pub fn start(spec: &StreamSpec, source: &StreamSource) -> Result<Self, StreamError> {
+        Self::start_with_cancel(spec, source, None)
+    }
+
+    /// Starts a worker with optional connection cancellation for page teardown.
+    ///
+    /// # Errors
+    /// As in [Self::start], or [StreamError::Closed] when already cancelled.
+    pub fn start_with_cancel(
+        spec: &StreamSpec,
+        source: &StreamSource,
+        cancel: Option<&StreamCancel>,
+    ) -> Result<Self, StreamError> {
         let (ours, theirs) = UnixStream::pair()?;
+        if let Some(cancel) = cancel {
+            cancel.connect(&ours)?;
+        }
         let child =
             ChildProcess::spawn(&spec.program, &[], &theirs, spec.memory_bytes, &spec.cpus)?;
         drop(theirs);
@@ -1245,6 +1325,8 @@ impl PreparedStream {
             arena,
             has_audio: audio_active,
             master: caps.clock,
+            record_timings: spec.record_timings,
+            subtitle_bytes: spec.subtitle_bytes,
             audio_flush: AtomicU32::new(0),
             gain: AtomicU32::new(UNITY_GAIN),
             muted: AtomicBool::new(false),
@@ -1258,7 +1340,7 @@ impl PreparedStream {
         threads.push(
             std::thread::Builder::new()
                 .name("lt-stream-reader".into())
-                .spawn(move || read_loop(&reader_shared, &recv))?,
+                .spawn(move || guarded(&reader_shared, || read_loop(&reader_shared, &recv)))?,
         );
         if let (Some((_, ring)), Some(sink), Some(format)) = (ring, sink, caps.audio) {
             let pump_shared = Arc::clone(&shared);
@@ -1266,7 +1348,11 @@ impl PreparedStream {
             threads.push(
                 std::thread::Builder::new()
                     .name("lt-stream-audio".into())
-                    .spawn(move || audio_pump(&pump_shared, reader, sink, format))?,
+                    .spawn(move || {
+                        guarded(&pump_shared, || {
+                            audio_pump(&pump_shared, reader, sink, format);
+                        });
+                    })?,
             );
         }
         Ok(MediaSession {
@@ -1497,15 +1583,17 @@ impl MediaSession {
                 }
             }
             state.stats.seeks += 1;
-            state.seeks.push(SeekRecord {
-                generation,
-                target_us: pts_us,
-                issued_us: mono,
-                flushed_us: None,
-                flush_complete_us: None,
-                first_frame_us: None,
-                presented_us: None,
-            });
+            if self.shared.record_timings {
+                state.seeks.push(SeekRecord {
+                    generation,
+                    target_us: pts_us,
+                    issued_us: mono,
+                    flushed_us: None,
+                    flush_complete_us: None,
+                    first_frame_us: None,
+                    presented_us: None,
+                });
+            }
             (generation, flushed)
         };
         self.shared.audio_flush.store(generation, Ordering::Release);
@@ -1609,7 +1697,9 @@ impl MediaSession {
             let mut state = lock(&self.shared.state);
             let clock_us = state.clock.now_us(mono);
             let tick = state.scheduler.tick(clock_us);
-            if let Some(frame) = tick.present {
+            if self.shared.record_timings
+                && let Some(frame) = tick.present
+            {
                 state.presents.push(PresentRecord {
                     mono_us: mono,
                     generation: frame.generation,
@@ -1837,6 +1927,18 @@ impl MediaSession {
 impl Drop for MediaSession {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Runs the body of one of the session's threads. If it panics, the stream
+/// fails as if the worker were gone and the worker is killed, so callers get
+/// an error instead of waiting out their timeouts. A panic once the session is
+/// closing changes nothing: its owner is already stopping the worker.
+fn guarded(shared: &Shared, body: impl FnOnce()) {
+    // `lock` takes back a mutex the panic poisoned. The panic may have left
+    // the state half-updated, but the stream has failed by then.
+    if catch_unwind(AssertUnwindSafe(body)).is_err() && !shared.closing.load(Ordering::Acquire) {
+        shared.abandon(ProviderError::WorkerGone);
     }
 }
 
@@ -2094,8 +2196,21 @@ mod tests {
         script: impl FnOnce(Fake) + Send + 'static,
     ) -> (MediaSession, JoinHandle<()>) {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let worker_media = media.clone();
-        let worker = std::thread::spawn(move || {
+        let worker = fake_worker(theirs, media, script);
+        let mut spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        edit(&mut spec);
+        let session = MediaSession::attach(&spec, ours, &source(), caps, sink).unwrap();
+        (session, worker)
+    }
+
+    /// Runs a scripted worker on `theirs` that completes the handshake for
+    /// `media` and then runs `script`.
+    fn fake_worker(
+        theirs: UnixStream,
+        media: MediaInfo,
+        script: impl FnOnce(Fake) + Send + 'static,
+    ) -> JoinHandle<()> {
+        std::thread::spawn(move || {
             let channel = Channel::new(theirs);
             let (hello, _) = channel.recv::<StreamHost>(None).unwrap();
             let StreamHost::Hello { backend, .. } = hello else {
@@ -2114,9 +2229,7 @@ mod tests {
             let (open, fds) = channel.recv::<StreamHost>(None).unwrap();
             assert!(matches!(open, StreamHost::Open { .. }));
             assert_eq!(fds.len(), 1);
-            channel
-                .send(&StreamWorker::Opened(Ok(worker_media)), &[])
-                .unwrap();
+            channel.send(&StreamWorker::Opened(Ok(media)), &[]).unwrap();
             testing::answer_preparation(&channel, Err(ProviderError::Unsupported));
             let (bind, mut fds) = channel.recv::<StreamHost>(None).unwrap();
             let StreamHost::Bind(caps) = bind else {
@@ -2136,11 +2249,7 @@ mod tests {
                 )
                 .unwrap();
             script(Fake { channel, arena });
-        });
-        let mut spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
-        edit(&mut spec);
-        let session = MediaSession::attach(&spec, ours, &source(), caps, sink).unwrap();
-        (session, worker)
+        })
     }
 
     fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
@@ -2829,6 +2938,76 @@ mod tests {
         assert_killed(&session, worker);
     }
 
+    /// A wall clock that panics when the stream's reader thread reads it.
+    struct PanicsOnTheReader(SystemClock);
+
+    impl HostClock for PanicsOnTheReader {
+        fn elapsed(&self) -> Duration {
+            if std::thread::current().name() == Some("lt-stream-reader") {
+                panic!("injected reader panic");
+            }
+            self.0.elapsed()
+        }
+    }
+
+    /// Asserts that a panic on one of the session's threads ended the
+    /// stream: the session reports the worker gone, and the worker saw its
+    /// connection close.
+    fn assert_ended_by_a_panic(session: &MediaSession, worker: JoinHandle<()>) {
+        eventually("the stream to fail", || session.error().is_some());
+        assert_eq!(session.error(), Some(ProviderError::WorkerGone));
+        assert!(matches!(
+            session.play(),
+            Err(StreamError::Worker(ProviderError::WorkerGone))
+        ));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_panic_on_the_reader_thread_ends_the_stream_and_stops_the_worker() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let worker = fake_worker(theirs, info(), |fake| {
+            // Handling a frame reads the clock.
+            fake.send(fake.frame(0, 0, 0));
+            assert!(fake.channel.recv::<StreamHost>(None).is_err());
+        });
+        let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        let clock = Arc::new(PanicsOnTheReader(SystemClock::new()));
+        let session =
+            MediaSession::attach_with_clock(&spec, ours, &source(), caps(), None, clock).unwrap();
+        assert_ended_by_a_panic(&session, worker);
+    }
+
+    /// A device that panics when the audio thread flushes it for a seek.
+    struct PanicsOnFlush;
+
+    impl PcmSink for PanicsOnFlush {
+        fn write(&mut self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn latency(&mut self) -> io::Result<Duration> {
+            Ok(Duration::ZERO)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("injected audio device panic");
+        }
+    }
+
+    #[test]
+    fn a_panic_on_the_audio_thread_ends_the_stream_and_stops_the_worker() {
+        let (media, caps, _) = audio_media_and_caps();
+        let (session, worker) = scripted(media, caps, Some(Box::new(PanicsOnFlush)), |fake| {
+            // The seek may or may not reach the worker before the host
+            // stops it.
+            while fake.channel.recv::<StreamHost>(None).is_ok() {}
+        });
+        // The seek wakes the audio thread to flush the device.
+        let _ = session.seek(0, SeekMode::Exact);
+        assert_ended_by_a_panic(&session, worker);
+    }
+
     #[test]
     fn extreme_timestamps_from_the_worker_cannot_overflow_the_host() {
         let (session, worker) = session_with(|fake| {
@@ -2893,6 +3072,104 @@ mod tests {
             let _ = fake.channel.recv::<StreamHost>(None);
         });
         assert_killed(&session, worker);
+    }
+
+    #[test]
+    fn the_player_keeps_no_records_of_frames_or_seeks() {
+        let spec = StreamSpec::player(PathBuf::from("w"));
+        assert!(!spec.record_timings && spec.confine);
+        assert_eq!(spec.backend, BackendKind::Ffmpeg);
+        assert_eq!(spec.subtitle_bytes, PLAYER_SUBTITLE_BYTES);
+        let (session, worker) = scripted_with(
+            info(),
+            caps(),
+            None,
+            |spec| spec.record_timings = false,
+            |fake| {
+                let StreamHost::Seek { generation, .. } = fake.recv() else {
+                    panic!("expected seek");
+                };
+                fake.send(fake.frame(generation, 1, 5_000_000));
+                assert_eq!(fake.recv(), StreamHost::Release { slot: 1 });
+            },
+        );
+        let generation = session.seek(5_000_000, SeekMode::Exact).unwrap();
+        eventually("the frame", || session.stats().1.frames_received == 1);
+        assert_eq!(session.next_frame().unwrap().generation(), generation);
+        worker.join().unwrap();
+        assert_eq!(session.stats().0.presented, 1);
+        let (presents, seeks) = session.take_records();
+        assert!(presents.is_empty() && seeks.is_empty());
+        assert!(session.seek_timing(generation).is_none());
+    }
+
+    #[test]
+    fn subtitles_queued_past_the_byte_cap_are_a_violation() {
+        let cap = |spec: &mut StreamSpec| spec.subtitle_bytes = 8;
+        let (session, worker) = scripted_with(info(), caps(), None, cap, |fake| {
+            for n in 0..2 {
+                fake.send(StreamWorker::Subtitle {
+                    generation: 0,
+                    start_us: 100_000_000 + n,
+                    end_us: 101_000_000 + n,
+                    text: "ahead".into(),
+                });
+            }
+            let _ = fake.channel.recv::<StreamHost>(None);
+        });
+        assert_killed(&session, worker);
+        let (session, worker) = scripted_with(info(), caps(), None, cap, |fake| {
+            fake.send(StreamWorker::BitmapSubtitle(BitmapCue {
+                generation: 0,
+                start_us: 100_000_000,
+                end_us: i64::MAX,
+                canvas_width: 4,
+                canvas_height: 4,
+                rects: vec![lt_format_api::stream::BitmapRect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    bgra: vec![0; 16],
+                }],
+            }));
+            let _ = fake.channel.recv::<StreamHost>(None);
+        });
+        assert_killed(&session, worker);
+    }
+
+    #[test]
+    fn a_cancelled_start_spawns_nothing_and_a_cancel_wakes_a_waiting_handshake() {
+        let cancel = StreamCancel::default();
+        cancel.cancel();
+        assert!(cancel.flag().load(Ordering::Acquire));
+        let mut spec = StreamSpec::new(PathBuf::from("/nonexistent"), BackendKind::Synthetic);
+        assert!(matches!(
+            PreparedStream::start_with_cancel(&spec, &source(), Some(&cancel)),
+            Err(StreamError::Closed)
+        ));
+
+        // A worker that never says hello holds the start until the cancel.
+        let dir = tempfile::tempdir().unwrap();
+        let silent = dir.path().join("silent");
+        std::fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&silent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        spec.program = silent;
+        let cancel = Arc::new(StreamCancel::default());
+        let canceller = Arc::clone(&cancel);
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+        let began = Instant::now();
+        assert!(PreparedStream::start_with_cancel(&spec, &source(), Some(&cancel)).is_err());
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
+        waker.join().unwrap();
     }
 
     #[test]

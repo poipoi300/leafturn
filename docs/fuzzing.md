@@ -88,13 +88,13 @@ ready for `cargo fuzz run`.
 
 The corpus holds three kinds of input.
 
-- **Generated seeds.** `fuzz/harness/tests/seeds/` builds each one and records
+- **Generated seeds.** `fuzz/harness/tests/integration/seeds/` builds each one and records
   the verdict its harness must reach: accepted, rejected, or either when only
   the path through the code matters. The test fails when a checked-in file
   differs from what the generator builds. To regenerate them, run
-  `LT_FUZZ_BLESS=1 cargo test -p lt-fuzz --test seeds`.
+  `LT_FUZZ_BLESS=1 cargo test -p lt-fuzz --test integration -- seeds::`.
 - **Seeds made with outside tools.** They are checked in as files and listed
-  with their verdicts in `CHECKED_IN` in `fuzz/harness/tests/seeds/main.rs`.
+  with their verdicts in `CHECKED_IN` in `fuzz/harness/tests/integration/seeds/mod.rs`.
   `media::heifs` derives the hostile HEIC seeds from `heic-16x12`: a truncated
   file, `ftyp` alone, lying `ispe` sizes, a garbled `hvcC` and an oversized
   `mdat`. The others were made with libheif 1.23.7 (x265 4.3, aom 3.15.3),
@@ -128,10 +128,10 @@ The corpus holds three kinds of input.
 - **libFuzzer finds.** They keep their SHA-1 names and stay out of git. To
   keep one, shrink it with `cargo fuzz tmin` and give it a descriptive name.
   Register it as a seed made with outside tools, or write a builder for it in
-  `tests/seeds`. Commit it with the fix it proves. Before mining a grown
+  `tests/integration/seeds`. Commit it with the fix it proves. Before mining a grown
   corpus for seeds, run `cargo fuzz cmin` on it.
 
-The seed tests and `fuzz/harness/tests/corpus.rs` enforce the corpus rules:
+The seed tests and `fuzz/harness/tests/integration/corpus.rs` enforce the corpus rules:
 
 - Names are lower-case kebab case with no extension, so the hooks that parse
   `.json`, `.toml` and `.yaml` files leave seeds alone. Windows device names
@@ -146,7 +146,7 @@ The seed tests and `fuzz/harness/tests/corpus.rs` enforce the corpus rules:
 
 The dictionaries hold each format's keywords, taken from the schema sources,
 the command registry and the NeeView fixtures. Extend them by hand when a
-format grows. `tests/corpus.rs` checks that every line parses the way libFuzzer
+format grows. `tests/integration/corpus.rs` checks that every line parses the way libFuzzer
 reads it.
 
 ## CI

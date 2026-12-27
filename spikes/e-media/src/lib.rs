@@ -1,10 +1,10 @@
 //! Phase 0 spike E: the media path. Measurement scenarios for the three
 //! media backends behind `lt:stream@1`; the report is `docs/spikes/e-media.md`.
 //!
-//! Everything here is Linux-only, like the media worker. Real windows are
+//! Media measurement is Linux-only, like the media worker. Real windows are
 //! measured by `lt-media-probe` in `lt-app`; this crate measures what needs
 //! no window (the decode and host path, seeks, stale frames, A/V sync,
-//! container matrix) and summarises both.
+//! container matrix). Statistics and summary tools build on every platform.
 
 #[cfg(target_os = "linux")]
 pub mod avsync;

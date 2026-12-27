@@ -30,12 +30,11 @@ use std::os::unix::process::CommandExt;
 use std::os::windows::io::{
     AsHandle, BorrowedHandle as BorrowedAttachment, OwnedHandle as OwnedAttachment,
 };
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use lt_format_api::scene::{
@@ -44,18 +43,20 @@ use lt_format_api::scene::{
 #[cfg(windows)]
 use lt_format_api::transport::Arena;
 use lt_format_api::transport::Channel;
-use lt_format_api::wire::{Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage};
+use lt_format_api::wire::{
+    Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage, member_checkpoint_probe,
+};
 #[cfg(target_os = "linux")]
 use lt_format_api::wire::{WORKER_FD, WORKER_FD_ENV};
 use lt_format_api::{
     ByteSource, DecodeRequest, Description, FormatProvider, FrameShape, FrameSink, Limit, ListPage,
-    MAX_READ_BYTES, OutlinePage, PageGeometry, PageView, ProbeResult, ProviderError, ProviderInfo,
-    Session,
+    MAX_READ_BYTES, MemberCheckpoint, MemberProgress, OutlinePage, PageGeometry, PageView,
+    ProbeResult, ProviderError, ProviderInfo, Session,
 };
 #[cfg(unix)]
 use memmap2::Mmap as Arena;
 #[cfg(target_os = "linux")]
-use rustix::fs::{MemfdFlags, SealFlags};
+use rustix::fs::{FallocateFlags, MemfdFlags, SealFlags};
 
 use crate::deadline::CallDeadlines;
 
@@ -89,6 +90,11 @@ pub struct WorkerSpec {
     pub deadlines: CallDeadlines,
     /// Bytes in the shared output arena; the largest frame it can return.
     pub arena_bytes: u64,
+    /// Maximum bytes in each row publication. When set, discard the shared
+    /// pages before acknowledging those rows, so the caller can reserve a
+    /// bounded part of the arena for each active decode.
+    #[cfg(target_os = "linux")]
+    pub transient_output_bytes: Option<u64>,
     /// Address-space cap on Unix or process commit limit on Windows.
     pub memory_bytes: Option<u64>,
     /// Whether launch requires OS confinement. Windows currently requires an
@@ -104,10 +110,15 @@ pub struct WorkerSpec {
     /// through its descriptor does; an image codec that buffers its input
     /// does not.
     pub large_sources: bool,
+    /// Negotiate request-scoped member cancellation for a bundled archive worker.
+    pub archive_checkpoints: bool,
     /// Environment variables set for the worker, on top of what it inherits:
     /// how a host selects a provider's backend or names its library.
     pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
+
+/// The output arena a worker gets unless its spec says otherwise.
+pub(crate) const ARENA_BYTES: u64 = 256 << 20;
 
 impl WorkerSpec {
     /// PLAN §6.3 defaults: restarts after 100 ms, 400 ms and 1.6 s, a 256 MiB
@@ -120,7 +131,9 @@ impl WorkerSpec {
             program,
             args: Vec::new(),
             deadlines: CallDeadlines::default(),
-            arena_bytes: 256 << 20,
+            arena_bytes: ARENA_BYTES,
+            #[cfg(target_os = "linux")]
+            transient_output_bytes: None,
             memory_bytes: (!cfg!(target_os = "macos")).then_some(1 << 30),
             confine: true,
             backoff: vec![
@@ -130,6 +143,7 @@ impl WorkerSpec {
             ],
             spool_bytes: 512 << 20,
             large_sources: false,
+            archive_checkpoints: false,
             env: Vec::new(),
         }
     }
@@ -203,13 +217,16 @@ pub struct WorkerStats {
     pub failures: u32,
     /// Of those, kills for a missed deadline.
     pub deadline_kills: u32,
+    /// Controlled reads ended with a cancellation acknowledged by the worker.
+    pub member_cancellations: u32,
     /// The last exchange timeout that led to a kill request, retained across restarts.
     pub last_deadline_kill: Option<DeadlineKill>,
     /// Whether the worker is disabled for the session.
     pub disabled: bool,
     /// The last worker's host-applied or self-reported confinement.
     pub confinement: Confinement,
-    /// The last [`STDERR_TAIL`] bytes of stderr from the last failed worker.
+    /// Why the last worker failed: the last [`STDERR_TAIL`] bytes of its
+    /// stderr, or the host-side reason the supervisor gave up.
     pub stderr_tail: String,
 }
 
@@ -228,6 +245,9 @@ struct Process {
     process: ChildProcess,
     channel: Channel,
     arena: Arena,
+    #[cfg(target_os = "linux")]
+    arena_backing: Option<File>,
+    member_checkpoints: bool,
 }
 
 /// How long a worker may take to exit after its connection closes.
@@ -237,6 +257,14 @@ const EXIT_GRACE: Duration = Duration::from_millis(500);
 #[derive(Clone)]
 enum WorkerLaunch {
     Bundled,
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wasm",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    Wasm(Arc<crate::wasm::worker::Launch>),
     #[cfg(all(
         target_os = "linux",
         target_pointer_width = "64",
@@ -254,6 +282,14 @@ impl WorkerLaunch {
             Self::Bundled => None,
             #[cfg(all(
                 target_os = "linux",
+                feature = "wasm",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Self::Wasm(_) => None,
+            #[cfg(all(
+                target_os = "linux",
                 target_pointer_width = "64",
                 target_endian = "little",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -269,6 +305,15 @@ impl WorkerLaunch {
             Self::Bundled => Ok(()),
             #[cfg(all(
                 target_os = "linux",
+                feature = "wasm",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            // SAFETY: the caller runs in the prepared single-threaded child.
+            Self::Wasm(launch) => unsafe { launch.exec() },
+            #[cfg(all(
+                target_os = "linux",
                 target_pointer_width = "64",
                 target_endian = "little",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -282,7 +327,8 @@ impl WorkerLaunch {
 impl ChildProcess {
     /// Starts `program` with `connection` on [`WORKER_FD`], no core dumps, a
     /// parent-death signal and, when given, an address-space cap and a CPU
-    /// affinity mask.
+    /// affinity mask. The worker inherits no other descriptor, even one the
+    /// host left open without close-on-exec.
     #[cfg(target_os = "linux")]
     pub(crate) fn spawn(
         program: &std::path::Path,
@@ -358,8 +404,9 @@ impl ChildProcess {
         }
         let pinned = !cpus.is_empty();
         // SAFETY: the closure runs between fork and exec and calls only
-        // async-signal-safe functions (dup2, fcntl, prctl, setrlimit,
-        // sched_setaffinity) and the sealed launch's prebuilt syscall setup.
+        // async-signal-safe functions (dup2, fcntl, close_range, prctl,
+        // setrlimit, sched_setaffinity) and the sealed launch's prebuilt
+        // syscall setup.
         unsafe {
             command.pre_exec(move || {
                 if child_fd == WORKER_FD {
@@ -369,6 +416,7 @@ impl ChildProcess {
                 } else if libc::dup2(child_fd, WORKER_FD) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                close_on_exec_from(WORKER_FD + 1)?;
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -474,6 +522,36 @@ impl ChildProcess {
 }
 
 impl Process {
+    #[cfg(target_os = "linux")]
+    fn discard_output(&self) -> Result<(), WireError> {
+        if let Some(backing) = &self.arena_backing {
+            rustix::fs::fallocate(
+                backing,
+                FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+                0,
+                self.arena.len() as u64,
+            )
+            .map_err(std::io::Error::from)?;
+        }
+        Ok(())
+    }
+
+    fn negotiate_member_checkpoints(&self, deadline: Instant) -> Result<bool, WireError> {
+        self.channel
+            .send_until(&member_checkpoint_probe(), &[], Some(deadline))?;
+        match self.channel.recv::<WorkerMessage>(Some(deadline))? {
+            (WorkerMessage::MemberCheckpoints, attachments) if attachments.is_empty() => Ok(true),
+            (WorkerMessage::Probed(Ok(ProbeResult::NOT_MINE)), attachments)
+                if attachments.is_empty() =>
+            {
+                Ok(false)
+            }
+            _ => Err(WireError::Protocol(
+                "invalid member checkpoint capability reply",
+            )),
+        }
+    }
+
     fn arena_capacity(&self) -> usize {
         #[cfg(unix)]
         {
@@ -510,13 +588,17 @@ impl Process {
 }
 
 struct Supervisor {
+    owner: Weak<Mutex<Supervisor>>,
+    cancel_recovery: Option<mpsc::Sender<()>>,
     spec: WorkerSpec,
     #[cfg(target_os = "linux")]
     launch: WorkerLaunch,
     process: Option<Process>,
-    info: Option<ProviderInfo>,
+    id: String,
     generation: u64,
-    restart_at: Option<Instant>,
+    /// Full metadata that a bundled worker launched in the background must
+    /// report in every hello; other launches are checked by id.
+    expected_info: Option<ProviderInfo>,
     next_session: u32,
     stats: WorkerStats,
 }
@@ -541,6 +623,33 @@ fn arena(bytes: u64) -> std::io::Result<(File, Arena)> {
     Ok((file, map))
 }
 
+/// Marks every descriptor from `first` up close-on-exec, so a child keeps
+/// only the descriptors below `first` across exec, whatever the host left
+/// open: C libraries in the reader may leave a display connection, a GPU
+/// node or an audio socket without close-on-exec. Marking rather than
+/// closing keeps `Command`'s failure pipe open until the exec succeeds.
+///
+/// Async-signal-safe, for a `pre_exec` hook. `CLOSE_RANGE_CLOEXEC` needs
+/// Linux 5.11, so every Linux worker launch does, unconfined media backends
+/// included; confined workers need 5.13 for Landlock anyway. On an older
+/// kernel the spawn fails rather than leak.
+#[cfg(target_os = "linux")]
+pub(crate) fn close_on_exec_from(first: i32) -> std::io::Result<()> {
+    // SAFETY: close_range takes integers and touches no memory.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first.cast_unsigned(),
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// A spawn request for the spawner thread.
 #[cfg(target_os = "linux")]
 type SpawnRequest = (Command, mpsc::SyncSender<std::io::Result<Child>>);
@@ -552,27 +661,54 @@ type SpawnRequest = (Command, mpsc::SyncSender<std::io::Result<Child>>);
 /// with that thread. The spawner thread never exits: its sender is a static.
 #[cfg(target_os = "linux")]
 fn spawn_child(command: Command) -> std::io::Result<Child> {
-    static SPAWNER: OnceLock<mpsc::Sender<SpawnRequest>> = OnceLock::new();
-    let spawner = SPAWNER.get_or_init(|| {
-        let (sender, requests) = mpsc::channel::<SpawnRequest>();
-        std::thread::Builder::new()
-            .name("lt-worker-spawner".into())
-            .spawn(move || {
-                for (mut command, reply) in requests {
-                    // The requester blocks on this reply, so it is listening.
-                    let _ = reply.send(command.spawn());
-                }
-            })
-            .expect("the spawner thread starts");
-        sender
-    });
-    let (reply, spawned) = mpsc::sync_channel(1);
-    spawner
-        .send((command, reply))
-        .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?;
-    spawned
-        .recv()
-        .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?
+    static SPAWNER: Spawner = Spawner::new();
+    SPAWNER.spawn(
+        command,
+        std::thread::Builder::new().name("lt-worker-spawner".into()),
+    )
+}
+
+/// The request queue of a thread that forks workers.
+#[cfg(target_os = "linux")]
+struct Spawner(Mutex<Option<mpsc::Sender<SpawnRequest>>>);
+
+#[cfg(target_os = "linux")]
+impl Spawner {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// Spawns `command` on this spawner's thread, starting the thread from
+    /// `thread` on first use.
+    ///
+    /// A thread that fails to start is an error like a failed fork, and the
+    /// next spawn tries again.
+    fn spawn(&self, command: Command, thread: std::thread::Builder) -> std::io::Result<Child> {
+        let spawner = {
+            // Held until the thread is stored: a second thread would replace
+            // the first, which then exits and kills every worker it forked.
+            let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(sender) = &*slot {
+                sender.clone()
+            } else {
+                let (sender, requests) = mpsc::channel::<SpawnRequest>();
+                thread.spawn(move || {
+                    for (mut command, reply) in requests {
+                        // The requester blocks on this reply, so it is listening.
+                        let _ = reply.send(command.spawn());
+                    }
+                })?;
+                slot.insert(sender).clone()
+            }
+        };
+        let (reply, spawned) = mpsc::sync_channel(1);
+        spawner
+            .send((command, reply))
+            .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?;
+        spawned
+            .recv()
+            .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?
+    }
 }
 
 /// How long `stop` waits for the stderr reader to see end of file.
@@ -591,37 +727,131 @@ fn drain(mut stderr: impl Read, tail: &Mutex<VecDeque<u8>>) {
     }
 }
 
+/// The text of a panic payload, or a placeholder when it carries none.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-text panic payload")
+}
+
+fn replace_worker(
+    owner: Weak<Mutex<Supervisor>>,
+    cancel: mpsc::Receiver<()>,
+    spec: WorkerSpec,
+    #[cfg(target_os = "linux")] launch: WorkerLaunch,
+    id: String,
+    expected_info: Option<ProviderInfo>,
+    mut delay: Duration,
+) {
+    loop {
+        if cancel.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+        let mut spawns = 0;
+        let result = Supervisor::start_process(
+            &spec,
+            #[cfg(target_os = "linux")]
+            &launch,
+            Some(&id),
+            &mut spawns,
+        )
+        .and_then(|(process, info, confinement)| match &expected_info {
+            Some(known) if *known != info => Err(StartError::Hello(
+                WireError::Protocol("unexpected bundled provider metadata"),
+                process.stop(),
+            )),
+            _ => Ok((process, info, confinement)),
+        });
+        let Some(shared) = owner.upgrade() else {
+            if let Ok((process, _, _)) = result {
+                process.retire();
+            }
+            return;
+        };
+        let mut supervisor = lock(&shared);
+        supervisor.stats.spawns += spawns;
+        match result {
+            Ok((process, _, confinement)) => {
+                supervisor.stats.confinement = confinement;
+                supervisor.generation += 1;
+                supervisor.process = Some(process);
+                supervisor.cancel_recovery = None;
+                return;
+            }
+            Err(error) => supervisor.stats.stderr_tail = error.to_string(),
+        }
+        let Some(next) = supervisor.record_failure() else {
+            supervisor.cancel_recovery = None;
+            return;
+        };
+        delay = next;
+    }
+}
+
 impl Supervisor {
-    fn spawn(&mut self) -> Result<(), StartError> {
+    fn hosts_component(&self) -> bool {
+        #[cfg(all(
+            target_os = "linux",
+            feature = "wasm",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            matches!(self.launch, WorkerLaunch::Wasm(_))
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            feature = "wasm",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            false
+        }
+    }
+
+    fn start_process(
+        spec: &WorkerSpec,
+        #[cfg(target_os = "linux")] launch: &WorkerLaunch,
+        expected_id: Option<&str>,
+        spawns: &mut u32,
+    ) -> Result<(Process, ProviderInfo, Confinement), StartError> {
         #[cfg(target_os = "linux")]
         let (child, channel, backing, arena) = {
-            let (backing, arena) = arena(self.spec.arena_bytes)?;
+            let (backing, arena) = arena(spec.arena_bytes)?;
             let (ours, theirs) = UnixStream::pair()?;
             let child = ChildProcess::spawn_command(
-                &self.spec.program,
-                &self.spec.args,
+                &spec.program,
+                &spec.args,
                 &theirs,
-                self.spec.memory_bytes,
+                spec.memory_bytes,
                 &[],
-                &self.spec.env,
-                self.launch.clone(),
+                &spec.env,
+                launch.clone(),
             )?;
             (child, Channel::new(ours), backing, arena)
         };
         #[cfg(target_os = "macos")]
-        let (child, channel, backing, arena) = macos::start(&self.spec)?;
+        let (child, channel, backing, arena) = macos::start(spec)?;
         #[cfg(windows)]
-        let (child, channel, backing, arena) = windows::start(&self.spec)?;
-        let process = Process {
+        let (child, channel, backing, arena) = windows::start(spec)?;
+        let mut process = Process {
             process: child,
             channel,
             arena,
+            #[cfg(target_os = "linux")]
+            arena_backing: None,
+            member_checkpoints: false,
         };
-        self.stats.spawns += 1;
+        *spawns += 1;
         #[cfg(target_os = "linux")]
-        let host_confinement = self.launch.report();
+        let host_confinement = launch.report();
         #[cfg(target_os = "linux")]
-        let confine = host_confinement.is_none() && self.spec.confine;
+        let confine = host_confinement.is_none() && spec.confine;
         #[cfg(not(target_os = "linux"))]
         let confine = false;
         #[cfg(unix)]
@@ -630,13 +860,30 @@ impl Supervisor {
         let attachment = backing.as_handle();
         let hello = HostMessage::Hello {
             protocol: PROTOCOL_VERSION,
-            arena_bytes: self.spec.arena_bytes,
+            arena_bytes: spec.arena_bytes,
             confine,
         };
-        let deadline = Instant::now() + self.spec.deadlines.start;
+        let attachments: Vec<_> = [
+            Some(attachment),
+            #[cfg(all(
+                target_os = "linux",
+                feature = "wasm",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            match launch {
+                WorkerLaunch::Wasm(launch) => Some(launch.payload.as_fd()),
+                _ => None,
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let deadline = Instant::now() + spec.deadlines.start;
         let ack = process
             .channel
-            .send_until(&hello, &[attachment], Some(deadline))
+            .send_until(&hello, &attachments, Some(deadline))
             .and_then(|()| process.channel.recv::<WorkerMessage>(Some(deadline)));
         let (protocol, info, confinement) = match ack {
             Ok((
@@ -653,7 +900,16 @@ impl Supervisor {
                     process.stop(),
                 ));
             }
-            Err(error) => return Err(StartError::Hello(error, process.stop())),
+            Err(error) => {
+                // A worker that hung up is exiting, and says why on stderr
+                // as it does; one that is still silent is ended now.
+                let stderr = if matches!(error, WireError::Closed) {
+                    process.process.retire()
+                } else {
+                    process.stop()
+                };
+                return Err(StartError::Hello(error, stderr));
+            }
         };
         if protocol != PROTOCOL_VERSION {
             return Err(StartError::Hello(
@@ -661,54 +917,136 @@ impl Supervisor {
                 process.stop(),
             ));
         }
-        if let Some(known) = &self.info
-            && known.id != info.id
+        if let Some(expected) = expected_id
+            && expected != info.id
         {
             process.stop();
-            return Err(StartError::Identity(info.id, known.id.clone()));
+            return Err(StartError::Identity(info.id, expected.into()));
         }
         #[cfg(target_os = "linux")]
         let confinement = host_confinement.unwrap_or(confinement);
         // The unreaped child retains its PID for this check. For sealed launches,
         // Landlock is attested by the successful pre-exec setup syscall.
         #[cfg(target_os = "linux")]
-        if (self.spec.confine || host_confinement.is_some())
+        if (spec.confine || host_confinement.is_some())
             && !confinement_holds(&confinement, kernel_confined(&process.process.child))
         {
             process.stop();
             return Err(StartError::Unconfined(confinement));
         }
-        self.info = Some(info);
-        self.stats.confinement = confinement;
-        self.generation += 1;
-        self.restart_at = None;
-        self.process = Some(process);
-        Ok(())
+        #[cfg(all(
+            target_os = "linux",
+            feature = "wasm",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let WorkerLaunch::Wasm(launch) = launch
+            && let Err(error) = launch.verify(process.process.child.id())
+        {
+            process.stop();
+            return Err(error.into());
+        }
+        if spec.archive_checkpoints {
+            match process.negotiate_member_checkpoints(deadline) {
+                Ok(supported) => process.member_checkpoints = supported,
+                Err(error) => return Err(StartError::Hello(error, process.stop())),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let process = Process {
+            arena_backing: spec.transient_output_bytes.map(|_| backing),
+            ..process
+        };
+        Ok((process, info, confinement))
     }
 
-    fn ensure_running(&mut self) -> Result<(), ProviderError> {
+    fn restart_pending(&self) -> Result<bool, ProviderError> {
         if self.stats.disabled {
             return Err(ProviderError::WorkerGone);
         }
-        if self.process.is_some() {
-            return Ok(());
-        }
-        if self.restart_at.is_some_and(|at| Instant::now() < at) {
-            return Err(ProviderError::WorkerGone);
-        }
-        self.spawn().map_err(|error| {
-            self.stats.stderr_tail = error.to_string();
-            self.record_failure();
-            ProviderError::WorkerGone
-        })
+        Ok(self.process.is_none())
     }
 
-    fn record_failure(&mut self) {
+    fn ensure_running(&self) -> Result<(), ProviderError> {
+        self.process
+            .as_ref()
+            .map(|_| ())
+            .ok_or(ProviderError::WorkerGone)
+    }
+
+    fn record_failure(&mut self) -> Option<Duration> {
         self.stats.failures += 1;
-        match self.spec.backoff.get(self.stats.failures as usize - 1) {
-            Some(delay) => self.restart_at = Some(Instant::now() + *delay),
-            None => self.stats.disabled = true,
+        let delay = self
+            .spec
+            .backoff
+            .get(self.stats.failures as usize - 1)
+            .copied();
+        self.stats.disabled = delay.is_none();
+        delay
+    }
+
+    fn start_recovery(&mut self, delay: Duration) {
+        let owner = self.owner.clone();
+        let spec = self.spec.clone();
+        #[cfg(target_os = "linux")]
+        let launch = self.launch.clone();
+        let id = self.id.clone();
+        let expected_info = self.expected_info.clone();
+        self.spawn_recovery(move |cancel| {
+            replace_worker(
+                owner,
+                cancel,
+                spec,
+                #[cfg(target_os = "linux")]
+                launch,
+                id,
+                expected_info,
+                delay,
+            );
+        });
+    }
+
+    /// Runs `recover` on the recovery thread with the receiver that cancels it.
+    ///
+    /// A recovery that panics before it installs a worker disables the
+    /// worker, so callers polling [`Self::restart_pending`] get an error
+    /// instead of waiting forever.
+    fn spawn_recovery(&mut self, recover: impl FnOnce(mpsc::Receiver<()>) + Send + 'static) {
+        let (sender, cancel) = mpsc::channel();
+        self.cancel_recovery = Some(sender);
+        let owner = self.owner.clone();
+        let generation = self.generation;
+        let thread = std::thread::Builder::new().name("lt-worker-recovery".into());
+        let spawned = thread.spawn(move || {
+            // The handler only writes plain fields, and `lock` takes the
+            // supervisor back from a panic that poisoned it.
+            let Err(panic) = catch_unwind(AssertUnwindSafe(|| recover(cancel))) else {
+                return;
+            };
+            let Some(shared) = owner.upgrade() else {
+                return;
+            };
+            let mut supervisor = lock(&shared);
+            // A recovery that installed its worker finished its job, and a
+            // later failure may already have started the next recovery.
+            if supervisor.generation == generation {
+                supervisor.disable(format!(
+                    "worker recovery panicked: {}",
+                    panic_message(&*panic)
+                ));
+            }
+        });
+        if let Err(error) = spawned {
+            self.disable(error.to_string());
         }
+    }
+
+    /// Disables the worker for the session, recording why.
+    fn disable(&mut self, reason: String) {
+        self.cancel_recovery = None;
+        self.stats.stderr_tail = reason;
+        self.stats.disabled = true;
     }
 
     /// Kills the worker after a failed call and maps the failure.
@@ -721,7 +1059,9 @@ impl Supervisor {
         let process = self.process.take().expect("failed exchange has a worker");
         let (stderr_tail, kill_returned_at) = process.process.stop_with_kill_time();
         self.stats.stderr_tail = stderr_tail;
-        self.record_failure();
+        if let Some(delay) = self.record_failure() {
+            self.start_recovery(delay);
+        }
         if matches!(error, WireError::Timeout) {
             let (started_at, deadline) = exchange_times.expect("a timed-out exchange has times");
             self.stats.deadline_kills += 1;
@@ -746,7 +1086,7 @@ impl Supervisor {
         deadline: Duration,
         sink: Option<&mut dyn FrameSink>,
     ) -> Result<WorkerMessage, ProviderError> {
-        self.exchange_inner(request, fd, deadline, sink, None)
+        self.exchange_inner(request, fd, deadline, sink, None, None)
             .map(|(message, _)| message)
     }
 
@@ -757,10 +1097,11 @@ impl Supervisor {
         deadline: Duration,
         mut sink: Option<&mut dyn FrameSink>,
         grants: Option<&BTreeMap<String, OwnedAttachment>>,
+        mut checkpoint: Option<&mut MemberCheckpoint<'_>>,
     ) -> Result<(WorkerMessage, Option<SceneBounds>), ProviderError> {
         self.ensure_running()?;
         let started_at = Instant::now();
-        let deadline = started_at + deadline;
+        let mut deadline = started_at + deadline;
         let mut output = Output::default();
         let process = self.process.as_ref().expect("running");
         let fds: &[BorrowedAttachment<'_>] = match &fd {
@@ -770,6 +1111,7 @@ impl Supervisor {
         let sent = process.channel.send_until(request, fds, Some(deadline));
         let mut grant_requests = 0_usize;
         let mut seen_bounds = None;
+        let mut checkpoint_rejection = None;
         let result = sent.and_then(|()| {
             loop {
                 let message = match process.channel.recv::<WorkerMessage>(Some(deadline)) {
@@ -777,6 +1119,17 @@ impl Supervisor {
                     Ok(_) => break Err(WireError::Protocol("worker sent a descriptor")),
                     Err(error) => break Err(error),
                 };
+                if let Some(expected) = &checkpoint_rejection {
+                    match &message {
+                        WorkerMessage::MemberRead(Err(error)) if error == expected => {
+                            if *error == ProviderError::Cancelled {
+                                self.stats.member_cancellations += 1;
+                            }
+                            break Ok(message);
+                        }
+                        _ => break Err(WireError::Protocol("member ignored checkpoint rejection")),
+                    }
+                }
                 if let WorkerMessage::GrantRequest { uri } = &message {
                     let Some(grants) = grants else {
                         break Err(WireError::Protocol("grant request outside open"));
@@ -813,14 +1166,48 @@ impl Supervisor {
                     seen_bounds = Some(bounds);
                     continue;
                 }
+                if let WorkerMessage::MemberCheckpoint(progress) = message {
+                    let Some(checkpoint) = checkpoint.as_deref_mut() else {
+                        break Err(WireError::Protocol(
+                            "checkpoint outside controlled member read",
+                        ));
+                    };
+                    if progress.total != 0 && progress.packed > progress.total {
+                        break Err(WireError::Protocol("invalid packed progress"));
+                    }
+                    let decision = checkpoint(progress);
+                    if let Err(error) = &decision {
+                        checkpoint_rejection = Some(error.clone());
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(50));
+                    }
+                    let reply = HostMessage::SinkReply(decision);
+                    if let Err(error) = process.channel.send_until(&reply, &[], Some(deadline)) {
+                        break Err(error);
+                    }
+                    continue;
+                }
                 let reply = match message {
                     WorkerMessage::Reserve(shape) => {
                         output.reserve(sink.as_deref_mut(), &shape, process.arena_capacity())
                     }
                     WorkerMessage::WriteRows { first_row, bytes } => {
-                        output.write_rows(sink.as_deref_mut(), first_row, bytes, |range| {
-                            process.published_pixels(range)
-                        })
+                        #[cfg(target_os = "linux")]
+                        if self
+                            .spec
+                            .transient_output_bytes
+                            .is_some_and(|limit| bytes > limit)
+                        {
+                            break Err(WireError::Protocol("row publication exceeds its limit"));
+                        }
+                        let reply =
+                            output.write_rows(sink.as_deref_mut(), first_row, bytes, |range| {
+                                process.published_pixels(range)
+                            });
+                        #[cfg(target_os = "linux")]
+                        if let Err(error) = process.discard_output() {
+                            break Err(error);
+                        }
+                        reply
                     }
                     WorkerMessage::Commit => output.commit(sink.as_deref_mut()),
                     terminal => break Ok(terminal),
@@ -838,6 +1225,13 @@ impl Supervisor {
                     None => break Err(WireError::Protocol("sink call outside decode")),
                 }
             }
+        });
+        #[cfg(target_os = "linux")]
+        let result = result.and_then(|message| {
+            if sink.is_some() {
+                process.discard_output()?;
+            }
+            Ok(message)
         });
         result
             .map(|message| (message, seen_bounds))
@@ -960,6 +1354,36 @@ impl std::fmt::Debug for WorkerProvider {
 }
 
 impl WorkerProvider {
+    /// Launches a bundled provider with known metadata on the recovery
+    /// thread, so the caller does not wait for its hello. Calls fail with
+    /// `WorkerGone` until [`Self::restart_pending`] clears. Every hello must
+    /// report `info`, and failed launches use the restart backoff.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn start_bundled_in_background(spec: WorkerSpec, info: ProviderInfo) -> Self {
+        let large_sources = spec.large_sources;
+        let shared = Arc::new_cyclic(|owner| {
+            Mutex::new(Supervisor {
+                owner: owner.clone(),
+                cancel_recovery: None,
+                spec,
+                launch: WorkerLaunch::Bundled,
+                process: None,
+                id: info.id.clone(),
+                expected_info: Some(info.clone()),
+                generation: 0,
+                next_session: 0,
+                stats: WorkerStats::default(),
+            })
+        });
+        lock(&shared).start_recovery(Duration::ZERO);
+        Self {
+            shared,
+            info,
+            large_sources,
+        }
+    }
+
     /// Starts the worker and reads its identity from the hello.
     ///
     /// # Errors
@@ -975,6 +1399,20 @@ impl WorkerProvider {
             #[cfg(target_os = "linux")]
             WorkerLaunch::Bundled,
         )
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wasm",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn start_wasm(
+        spec: WorkerSpec,
+        launch: crate::wasm::worker::Launch,
+    ) -> Result<Self, StartError> {
+        Self::start_supervisor(spec, WorkerLaunch::Wasm(Arc::new(launch)))
     }
 
     /// Starts an installed plugin with a sealed executable and a mandatory memory cap.
@@ -1004,22 +1442,36 @@ impl WorkerProvider {
         spec: WorkerSpec,
         #[cfg(target_os = "linux")] launch: WorkerLaunch,
     ) -> Result<Self, StartError> {
-        let mut supervisor = Supervisor {
-            spec,
+        let mut spawns = 0;
+        let (process, info, confinement) = Supervisor::start_process(
+            &spec,
             #[cfg(target_os = "linux")]
-            launch,
-            process: None,
-            info: None,
-            generation: 0,
-            restart_at: None,
-            next_session: 0,
-            stats: WorkerStats::default(),
-        };
-        supervisor.spawn()?;
-        let info = supervisor.info.clone().expect("spawn records the identity");
-        let large_sources = supervisor.spec.large_sources;
+            &launch,
+            None,
+            &mut spawns,
+        )?;
+        let large_sources = spec.large_sources;
+        let shared = Arc::new_cyclic(|owner| {
+            Mutex::new(Supervisor {
+                owner: owner.clone(),
+                cancel_recovery: None,
+                spec,
+                #[cfg(target_os = "linux")]
+                launch,
+                process: Some(process),
+                id: info.id.clone(),
+                expected_info: None,
+                generation: 1,
+                next_session: 0,
+                stats: WorkerStats {
+                    spawns,
+                    confinement,
+                    ..WorkerStats::default()
+                },
+            })
+        });
         Ok(Self {
-            shared: Arc::new(Mutex::new(supervisor)),
+            shared,
             info,
             large_sources,
         })
@@ -1031,12 +1483,13 @@ impl WorkerProvider {
         lock(&self.shared).stats.clone()
     }
 
-    /// When the next call can use or restart the worker. A disabled worker
-    /// cannot be restarted during this supervisor's lifetime.
-    #[must_use]
-    pub fn restart_eligible_at(&self) -> Option<Instant> {
-        let supervisor = lock(&self.shared);
-        (!supervisor.stats.disabled).then(|| supervisor.restart_at.unwrap_or_else(Instant::now))
+    /// Whether a replacement is still in backoff or waiting for its hello.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerGone` when the supervisor has exhausted its attempts.
+    pub fn restart_pending(&self) -> Result<bool, ProviderError> {
+        lock(&self.shared).restart_pending()
     }
 
     /// Opens a logical session with its own set of canonical relative buffer grants.
@@ -1051,6 +1504,11 @@ impl WorkerProvider {
         source: Box<dyn ByteSource>,
         grants: BTreeMap<String, OwnedAttachment>,
     ) -> Result<WorkerSession, ProviderError> {
+        let mut spool_bytes = {
+            let supervisor = lock(&self.shared);
+            supervisor.ensure_running()?;
+            supervisor.spec.spool_bytes
+        };
         #[cfg(target_os = "linux")]
         crate::scene::validate_grants(&grants)?;
         #[cfg(not(target_os = "linux"))]
@@ -1059,7 +1517,6 @@ impl WorkerProvider {
         }
         let len = source.len();
         let scene = self.info.media == [lt_format_api::MediaClass::Model3d];
-        let mut spool_bytes = lock(&self.shared).spec.spool_bytes;
         if scene {
             spool_bytes = spool_bytes.min(MAX_SCENE_SOURCE_BYTES as u64);
             if len.is_some_and(|len| len > MAX_SCENE_SOURCE_BYTES as u64) {
@@ -1095,6 +1552,7 @@ impl WorkerProvider {
             fd,
             len,
             remote: None,
+            listed_members: false,
             grants,
             scene_bounds: None,
         };
@@ -1212,17 +1670,42 @@ impl FormatProvider for WorkerProvider {
     }
 }
 
-/// A session that survives worker restarts by reopening its descriptor.
+/// An open worker session. Its descriptor allows reopening after a restart
+/// unless a component session has issued session-local member tokens.
 pub struct WorkerSession {
     shared: Arc<Mutex<Supervisor>>,
     fd: OwnedAttachment,
     len: Option<u64>,
     remote: Option<(u64, u32)>,
+    listed_members: bool,
     grants: BTreeMap<String, OwnedAttachment>,
     scene_bounds: Option<SceneBounds>,
 }
 
 impl WorkerSession {
+    /// Whether this session's worker is being replaced; see
+    /// [`WorkerProvider::restart_pending`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerGone` when the supervisor has exhausted its attempts.
+    pub fn restart_pending(&self) -> Result<bool, ProviderError> {
+        lock(&self.shared).restart_pending()
+    }
+
+    /// Backed bytes in the shared arena for a frame published in bounded
+    /// chunks. A publication starting partway through a page can touch an
+    /// extra page. The total never exceeds the frame rounded up to a page.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn transient_output_workspace(&self, frame_bytes: u64) -> Option<u64> {
+        let limit = lock(&self.shared).spec.transient_output_bytes?;
+        let page = rustix::param::page_size() as u64;
+        frame_bytes
+            .min(limit.saturating_add(page - 1))
+            .checked_next_multiple_of(page)
+    }
+
     /// Bounds reported on the most recent successful open of this session.
     #[must_use]
     pub const fn scene_bounds(&self) -> Option<SceneBounds> {
@@ -1231,10 +1714,13 @@ impl WorkerSession {
 
     fn remote(&mut self, supervisor: &mut Supervisor) -> Result<u32, ProviderError> {
         supervisor.ensure_running()?;
-        if let Some((generation, id)) = self.remote
-            && generation == supervisor.generation
-        {
-            return Ok(id);
+        if let Some((generation, id)) = self.remote {
+            if generation == supervisor.generation {
+                return Ok(id);
+            }
+            if self.listed_members && supervisor.hosts_component() {
+                return Err(ProviderError::SessionExpired);
+            }
         }
         let id = supervisor.next_session;
         supervisor.next_session = id.wrapping_add(1);
@@ -1249,6 +1735,7 @@ impl WorkerSession {
             deadline,
             None,
             Some(&self.grants),
+            None,
         )?;
         match reply {
             WorkerMessage::Opened(result) => result?,
@@ -1367,29 +1854,97 @@ impl Session for WorkerSession {
             deadline,
             None,
         )? {
-            WorkerMessage::Listed(result) => result?.checked(cursor, limit),
+            WorkerMessage::Listed(result) => {
+                let page = result?.checked(cursor, limit)?;
+                self.listed_members |= !page.entries.is_empty();
+                Ok(page)
+            }
             _ => Err(supervisor.violation("list answered out of turn")),
         }
     }
 
     fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        self.member(token, max_bytes, None)
+    }
+
+    fn read_member_with(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        checkpoint: &mut MemberCheckpoint<'_>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        self.member(token, max_bytes, Some(checkpoint))
+    }
+}
+
+impl WorkerSession {
+    fn member(
+        &mut self,
+        token: u64,
+        max_bytes: u32,
+        mut checkpoint: Option<&mut MemberCheckpoint<'_>>,
+    ) -> Result<Vec<u8>, ProviderError> {
         let shared = Arc::clone(&self.shared);
         let mut supervisor = lock(&shared);
-        if u64::from(max_bytes) > supervisor.spec.arena_bytes {
-            return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+        let component = supervisor.hosts_component();
+        if let Some(checkpoint) = checkpoint.as_deref_mut() {
+            checkpoint(MemberProgress::default())?;
         }
-        let session = self.remote(&mut supervisor)?;
-        let deadline = supervisor.spec.deadlines.decode;
-        let request = HostMessage::ReadMember {
-            session,
-            token,
-            max_bytes,
+        let max_bytes = if u64::from(max_bytes) <= supervisor.spec.arena_bytes {
+            max_bytes
+        } else if component {
+            u32::try_from(supervisor.spec.arena_bytes)
+                .expect("arena is smaller than the u32 ceiling")
+        } else {
+            return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
         };
-        match supervisor.exchange(&request, None, deadline, None)? {
+        let session = self.remote(&mut supervisor)?;
+        let deadline = if component {
+            supervisor.spec.deadlines.open
+        } else {
+            supervisor.spec.deadlines.decode
+        };
+        let controlled = checkpoint.is_some()
+            && supervisor
+                .process
+                .as_ref()
+                .expect("running")
+                .member_checkpoints;
+        if let Some(checkpoint) = checkpoint.as_deref_mut() {
+            checkpoint(MemberProgress::default())?;
+        }
+        let reply = if controlled {
+            let request = HostMessage::ReadMemberWith {
+                session,
+                token,
+                max_bytes,
+            };
+            supervisor
+                .exchange_inner(
+                    &request,
+                    None,
+                    deadline,
+                    None,
+                    None,
+                    checkpoint.as_deref_mut(),
+                )?
+                .0
+        } else {
+            let request = HostMessage::ReadMember {
+                session,
+                token,
+                max_bytes,
+            };
+            supervisor.exchange(&request, None, deadline, None)?
+        };
+        match reply {
             WorkerMessage::MemberRead(result) => {
                 let count = result?;
                 if count > max_bytes {
                     return Err(supervisor.violation("member exceeded requested size"));
+                }
+                if let Some(checkpoint) = checkpoint {
+                    checkpoint(MemberProgress::default())?;
                 }
                 supervisor
                     .process

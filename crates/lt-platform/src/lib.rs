@@ -7,8 +7,15 @@
 //!   arguments, `open-urls` events, `%U` expansions) into one ordered queue of
 //!   paths.
 //! - [`allocator`]: the C allocator's process-wide settings.
-//! - [`instance`]: one running program per profile, and the hand-off of a
-//!   second launch's arguments to it.
+//! - [`instance`]: one running program per profile, the hand-off of a
+//!   second launch's arguments to it, and the lock that gives one session at
+//!   a time the profile's settings and library.
+//! - [`lock_file`]: the private lock files a profile keeps, which other
+//!   users of a shared profile directory can neither hold nor link
+//!   elsewhere. lt-settings and lt-script take theirs here, and use nothing
+//!   else from this crate.
+//! - [`notice`]: startup messages the user must act on, shown in an alert
+//!   when nothing carries standard error to a person.
 //! - [`profile`]: where a native or portable profile keeps its files.
 //! - [`grant`]: the sandbox's folder grants, behind a portal trait.
 //! - [`open`]: the recoverable ways opening a book fails.
@@ -26,6 +33,8 @@ pub mod clipboard;
 pub mod external_app;
 pub mod grant;
 pub mod instance;
+pub mod lock_file;
+pub mod notice;
 pub mod open;
 pub mod print;
 pub mod profile;

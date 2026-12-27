@@ -76,11 +76,17 @@ pub struct Entry {
     pub number: Option<usize>,
 }
 
-/// A name's letters and digits, lower-cased, and for each whether it starts
-/// a word and which character of the name it came from.
+/// A name's letters and digits, lower-cased, and for each byte of them
+/// whether its letter starts a word and which character of the name it came
+/// from. They are a string because the standard library searches strings many
+/// bytes at a time, and every keystroke searches every name.
 #[derive(Clone, Debug, Default)]
 struct Letters {
-    text: Vec<char>,
+    text: String,
+    /// How many letters `text` holds.
+    count: usize,
+    /// The [`letter_bit`] of each of them.
+    present: u64,
     starts: Vec<bool>,
     source: Vec<usize>,
 }
@@ -100,8 +106,10 @@ impl Letters {
                 });
                 for lower in c.to_lowercase() {
                     letters.text.push(lower);
-                    letters.starts.push(start);
-                    letters.source.push(index);
+                    letters.count += 1;
+                    letters.present |= letter_bit(lower);
+                    letters.starts.resize(letters.text.len(), start);
+                    letters.source.resize(letters.text.len(), index);
                 }
             }
             previous = Some(c);
@@ -110,12 +118,20 @@ impl Letters {
     }
 }
 
+/// The bit that stands for a letter in a set of them. Letters that share one
+/// only cost a search that finds nothing.
+const fn letter_bit(letter: char) -> u64 {
+    1 << (letter as u32 % u64::BITS)
+}
+
 /// A query: an optional category filter and the words to find.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {
     /// Only this category, when the query starts with its filter.
     pub filter: Option<Category>,
-    terms: Vec<Vec<char>>,
+    terms: Vec<Term>,
+    /// The terms as one run of letters.
+    joined: Term,
     number: Option<usize>,
 }
 
@@ -138,13 +154,15 @@ impl Query {
             })
             .unwrap_or((None, text));
         let rest = rest.trim();
+        let terms: Vec<Term> = rest
+            .split_whitespace()
+            .map(Term::new)
+            .filter(|term| term.count > 0)
+            .collect();
         Self {
             filter,
-            terms: rest
-                .split_whitespace()
-                .map(compact)
-                .filter(|term| !term.is_empty())
-                .collect(),
+            joined: Term::new(rest),
+            terms,
             number: rest
                 .parse::<usize>()
                 .ok()
@@ -175,23 +193,39 @@ fn filter(head: &str) -> Option<Category> {
     }
 }
 
-/// Lower-case letters and digits, without spaces and punctuation.
-fn compact(text: &str) -> Vec<char> {
-    text.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+/// What a query looks for: lower-case letters and digits, without spaces and
+/// punctuation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Term {
+    text: String,
+    /// How many letters `text` holds.
+    count: usize,
+    /// The [`letter_bit`] of each of them.
+    present: u64,
+}
+
+impl Term {
+    fn new(text: &str) -> Self {
+        let text: String = text
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        Self {
+            count: text.chars().count(),
+            present: text.chars().map(letter_bit).fold(0, |set, bit| set | bit),
+            text,
+        }
+    }
 }
 
 /// One entry a query found.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
     /// The entry's place in the corpus.
     pub index: usize,
     /// Higher is better. Zero for a query without words.
     pub score: u32,
-    /// The characters of the label that matched, by position, ascending.
-    pub highlights: Vec<usize>,
 }
 
 /// Entries, prepared once so every keystroke ranks them quickly.
@@ -248,17 +282,12 @@ impl Corpus {
         if query.is_empty() {
             return (0..self.entries.len())
                 .filter(wanted)
-                .map(|index| Hit {
-                    index,
-                    score: 0,
-                    highlights: Vec::new(),
-                })
+                .map(|index| Hit { index, score: 0 })
                 .collect();
         }
-        let joined: Vec<char> = query.terms.concat();
         let mut hits: Vec<Hit> = (0..self.entries.len())
             .filter(wanted)
-            .filter_map(|index| self.score(index, query, &joined))
+            .filter_map(|index| self.score(index, query).map(|score| Hit { index, score }))
             .collect();
         hits.sort_by(|left, right| {
             right
@@ -269,148 +298,166 @@ impl Corpus {
         hits
     }
 
-    fn score(&self, index: usize, query: &Query, joined: &[char]) -> Option<Hit> {
-        if query.number.is_some() && query.number == self.entries[index].number {
-            return Some(Hit {
-                index,
-                score: EXACT * 2,
-                highlights: Vec::new(),
-            });
-        }
+    /// The characters of entry `index`'s label that `query` matched, by
+    /// position, ascending. Empty when the page number or the detail line
+    /// ranked the entry. Ranking leaves this out: only the rows on screen
+    /// need it, and a one-letter query finds nearly every entry.
+    #[must_use]
+    pub fn highlights(&self, query: &Query, index: usize) -> Vec<usize> {
         let label = &self.labels[index];
-        let mut highlights = Vec::new();
-        let in_label = match_name(&query.terms, joined, label, &mut highlights);
-        // The detail counts for half, and lights up nothing in the label.
-        let in_detail = match_name(&query.terms, joined, &self.details[index], &mut Vec::new())
-            .map(|score| score / 2);
-        let score = match (in_label, in_detail) {
-            (Some(label), Some(detail)) if detail > label => {
-                highlights.clear();
-                detail
-            }
-            (Some(label), _) => label,
-            (None, detail) => detail?,
+        let Some((score, reading)) = read_name(query, label) else {
+            return Vec::new();
         };
+        if self.score(index, query) != Some(score) {
+            return Vec::new();
+        }
+        let mut letters = Vec::new();
+        match reading {
+            Reading::Whole => mark(&query.joined, label, &mut letters),
+            Reading::Words => {
+                for term in &query.terms {
+                    mark(term, label, &mut letters);
+                }
+            }
+        }
         // Letters are in name order, and a character that lower-cases to
         // several letters lights up once.
-        highlights.sort_unstable();
-        let mut highlights: Vec<usize> =
-            highlights.into_iter().map(|at| label.source[at]).collect();
+        letters.sort_unstable();
+        let mut highlights: Vec<usize> = letters.into_iter().map(|at| label.source[at]).collect();
         highlights.dedup();
-        Some(Hit {
-            index,
-            score,
-            highlights,
-        })
+        highlights
+    }
+
+    fn score(&self, index: usize, query: &Query) -> Option<u32> {
+        if query.number.is_some() && query.number == self.entries[index].number {
+            return Some(NUMBERED);
+        }
+        let in_label = read_name(query, &self.labels[index]).map(|(score, _)| score);
+        // The detail counts for half.
+        let in_detail = read_name(query, &self.details[index]).map(|(score, _)| score / 2);
+        in_label.max(in_detail)
     }
 }
 
+/// A page whose number is the query.
+const NUMBERED: u32 = 8000;
 const EXACT: u32 = 4000;
 const PREFIX: u32 = 3000;
 const WORD_START: u32 = 2000;
 const INSIDE: u32 = 1000;
 
+/// How a query matched a name.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// As one run of letters.
+    Whole,
+    /// Word by word.
+    Words,
+}
+
 /// The best of the query as one run of letters and the sum of its words,
-/// each against the whole name, with the letters that matched. None when the
-/// name does not match.
-fn match_name(
-    terms: &[Vec<char>],
-    joined: &[char],
-    name: &Letters,
-    highlights: &mut Vec<usize>,
-) -> Option<u32> {
-    let mut whole = Vec::new();
-    let whole_score = term_score(joined, name, &mut whole);
-    let mut words = Vec::new();
-    let words_score = if terms.len() > 1 {
-        terms
+/// each against the whole name. None when the name does not match.
+fn read_name(query: &Query, name: &Letters) -> Option<(u32, Reading)> {
+    let whole = place(&query.joined, name).map(|(score, _)| score);
+    let words = if query.terms.len() > 1 {
+        query
+            .terms
             .iter()
-            .map(|term| term_score(term, name, &mut words))
+            .map(|term| place(term, name).map(|(score, _)| score))
             .sum::<Option<u32>>()
     } else {
         None
     };
-    match (whole_score, words_score) {
-        (Some(whole_score), Some(words_score)) if words_score > whole_score => {
-            highlights.extend(words);
-            Some(words_score)
-        }
-        (Some(whole_score), _) => {
-            highlights.extend(whole);
-            Some(whole_score)
-        }
-        (None, Some(words_score)) => {
-            highlights.extend(words);
-            Some(words_score)
-        }
-        (None, None) => None,
+    if words > whole {
+        words.map(|score| (score, Reading::Words))
+    } else {
+        whole.map(|score| (score, Reading::Whole))
     }
 }
 
-/// How well one run of letters matches a name, adding the letters it used.
-fn term_score(term: &[char], name: &Letters, used: &mut Vec<usize>) -> Option<u32> {
-    let text = &name.text;
-    if term.is_empty() || term.len() > text.len() {
+/// Where a term's letters are in a name.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Side by side, from this byte on.
+    Run(usize),
+    /// In order, each as early as possible.
+    Spread,
+}
+
+/// How well one run of letters matches a name, and where. Every keystroke
+/// asks this of every name, so it allocates nothing.
+fn place(term: &Term, name: &Letters) -> Option<(u32, Place)> {
+    if term.count == 0 || term.count > name.count {
         return None;
     }
-    // Letters in order, taken as early as possible: the cheap test every
-    // entry gets, which most entries fail before anything is allocated.
-    let mut rest = text.iter();
-    if !term.iter().all(|wanted| rest.any(|c| c == wanted)) {
+    // Most names lack a letter of the term, which this tells without a search.
+    if term.present & !name.present != 0 {
         return None;
-    }
-    let mut found = Vec::with_capacity(term.len());
-    let mut position = 0;
-    for wanted in term {
-        let at = text[position..]
-            .iter()
-            .position(|c| c == wanted)
-            .expect("the letters occur in order")
-            + position;
-        found.push(at);
-        position = at + 1;
     }
     // Longer runs are worth more, and a shorter name is a closer match.
     let fit = |base: u32| {
-        let length = u32::try_from(term.len()).unwrap_or(u32::MAX);
-        let spare = u32::try_from(text.len() - term.len()).unwrap_or(u32::MAX);
+        let length = u32::try_from(term.count).unwrap_or(u32::MAX);
+        let spare = u32::try_from(name.count - term.count).unwrap_or(u32::MAX);
         base + length.saturating_mul(8).saturating_sub(spare.min(200))
     };
-    let run = |at: usize| (at..at + term.len()).collect::<Vec<_>>();
-    if text.as_slice() == term {
-        used.extend(run(0));
-        return Some(EXACT);
+    let Some(mut run) = name.text.find(&term.text) else {
+        return spread(term, name).map(|score| (score, Place::Spread));
+    };
+    if run == 0 {
+        let score = if name.count == term.count {
+            EXACT
+        } else {
+            fit(PREFIX)
+        };
+        return Some((score, Place::Run(0)));
     }
-    if text.starts_with(term) {
-        used.extend(run(0));
-        return Some(fit(PREFIX));
+    // A later run that starts a word beats an earlier one inside a word.
+    let first = run;
+    while !name.starts[run] {
+        // Runs may overlap, so look again from the next letter.
+        let next = run + name.text[run..].chars().next().map_or(1, char::len_utf8);
+        match name.text[next..].find(&term.text) {
+            Some(at) => run = next + at,
+            None => return Some((fit(INSIDE), Place::Run(first))),
+        }
     }
-    let runs: Vec<usize> = text
-        .windows(term.len())
-        .enumerate()
-        .filter(|(_, window)| *window == term)
-        .map(|(at, _)| at)
-        .collect();
-    if let Some(&at) = runs.iter().find(|at| name.starts[**at]) {
-        used.extend(run(at));
-        return Some(fit(WORD_START));
-    }
-    if let Some(&at) = runs.first() {
-        used.extend(run(at));
-        return Some(fit(INSIDE));
-    }
-    let mut score: u32 = 0;
-    for (index, &at) in found.iter().enumerate() {
+    Some((fit(WORD_START), Place::Run(run)))
+}
+
+/// The score of a term's letters found in order, each as early as possible.
+fn spread(term: &Term, name: &Letters) -> Option<u32> {
+    let mut score = 0;
+    let mut end = 0;
+    for letter in term.text.chars() {
+        let skipped = name.text[end..].find(letter)?;
+        let at = end + skipped;
         score += 1;
         if name.starts[at] {
             score += 10;
         }
-        if index > 0 && found[index - 1] + 1 == at {
+        if end > 0 && skipped == 0 {
             score += 5;
         }
+        end = at + letter.len_utf8();
     }
-    used.extend(found);
     Some(score)
+}
+
+/// Adds the bytes of `name`'s letters that `term` matched.
+fn mark(term: &Term, name: &Letters, letters: &mut Vec<usize>) {
+    match place(term, name) {
+        Some((_, Place::Run(at))) => letters.extend(at..at + term.text.len()),
+        Some((_, Place::Spread)) => {
+            let mut end = 0;
+            for letter in term.text.chars() {
+                if let Some(skipped) = name.text[end..].find(letter) {
+                    letters.push(end + skipped);
+                    end += skipped + letter.len_utf8();
+                }
+            }
+        }
+        None => {}
+    }
 }
 
 #[cfg(test)]

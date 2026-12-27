@@ -12,7 +12,7 @@
 #   scripts/check-linux-release.sh target/release <empty output directory>
 set -euo pipefail
 
-bin=$(realpath "${1:?directory holding lt-app and lt-archive-worker}")
+bin=$(realpath "${1:?directory holding lt-app, lt-archive-worker, lt-svg-worker and lt-wasm-worker}")
 out=$(realpath -m "${2:?output directory}")
 mkdir -p "$out"
 if [[ -n $(ls -A "$out") ]]; then
@@ -93,6 +93,8 @@ while read -r mode path; do
 done <<MODES
 755 bin/lt-app
 755 bin/lt-archive-worker
+755 bin/lt-svg-worker
+755 bin/lt-wasm-worker
 644 share/applications/$id.desktop
 644 share/metainfo/$id.metainfo.xml
 644 share/icons/hicolor/scalable/apps/$id.svg
@@ -106,13 +108,24 @@ for notice in NOTICE LICENSE-MIT LICENSE-APACHE; do
 done
 desktop-file-validate "$prefix/share/applications/$id.desktop"
 appstreamcli validate --no-net "$prefix/share/metainfo/$id.metainfo.xml"
-ldd "$prefix/bin/lt-app" "$prefix/bin/lt-archive-worker" | tee "$out/ldd.txt"
+programs=(lt-app lt-archive-worker lt-svg-worker lt-wasm-worker)
+ldd "${programs[@]/#/$prefix/bin/}" | tee "$out/ldd.txt"
 if grep -q 'not found' "$out/ldd.txt"; then
     echo "a shared library is missing" >&2
     exit 1
 fi
-objdump -T "$prefix/bin/lt-app" "$prefix/bin/lt-archive-worker" |
+objdump -T "${programs[@]/#/$prefix/bin/}" |
     grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | tee "$out/glibc-floor.txt"
+# The installed Wasm worker runs and refuses a launch it was not built for.
+# The reader starts it only in a capped systemd user scope or under an
+# address-space limit.
+status=0
+refusal=$("$prefix/bin/lt-wasm-worker" 1 2 2>&1 < /dev/null) || status=$?
+if [[ $status != 1 || $refusal != "Wasm worker: expected guest and worker limits and five deadlines" ]]; then
+    echo "the installed lt-wasm-worker answered $status: $refusal" >&2
+    exit 1
+fi
+echo "lt-wasm-worker refuses a malformed launch"
 
 step "Start a private headless sway with Xwayland"
 books=$out/books
@@ -270,6 +283,16 @@ echo "buffers created (width, height):"
 grep -Eo 'create_immed\(new id wl_buffer#[0-9]+, [0-9]+, [0-9]+' "$out/wayland.log" |
     awk -F', ' '{ print $2 "x" $3 }' | sort | uniq -c
 stop_primary
+
+step "Render an SVG with the installed codec worker"
+cat > "$books/page.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="64">
+  <rect x="8" y="8" width="80" height="48" fill="#4468cf"/>
+</svg>
+SVG
+env -i "${allow[@]}" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" timeout 25s "$prefix/bin/lt-app" \
+    --probe open:8 --probe-out "$out/svg.jsonl" "$books/page.svg" > "$out/svg.log" 2>&1
+jq -es 'any(.[]; .summary == true and .open.pages == 1 and .open.full_ms != null)' "$out/svg.jsonl" > /dev/null
 
 step "Xwayland with GPUI_X11_SCALE_FACTOR=1.5 on a scale-1 output: open a folder, then hand over a CBZ"
 swaymsg -q output HEADLESS-1 scale 1

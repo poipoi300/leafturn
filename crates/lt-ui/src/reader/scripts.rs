@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
-use gpui_kit::{AppContext as _, Context, Entity, Task, Window};
+use gpui_kit::{AppContext as _, Context, Entity, Subscription, Task, Window};
 use lt_command::ScriptEvent;
 use lt_core::{page_order::PageHandle, reading::Turn, spread::PagePortion};
 use lt_script::{
@@ -15,6 +15,11 @@ use lt_script::{
 use super::{LoadedFrame, ReaderView};
 
 mod bridge;
+mod profile;
+#[cfg(test)]
+pub(crate) mod test_profile;
+
+pub use profile::{Listed, ReviewState};
 
 const QUEUED_CALLS: usize = 64;
 const RECENT_RUNS: usize = 128;
@@ -25,6 +30,9 @@ const DISPATCH_ORDER: &str = "one reader drives its host and dispatch in order";
 pub struct ScriptsModel {
     host: ScriptHost,
     executor: Executor,
+    /// The folder and review file of an installed registry.
+    profile: Option<profile::Profile>,
+    listing: profile::Listing,
 }
 
 #[derive(Clone)]
@@ -56,9 +64,18 @@ impl ScriptsModel {
     /// with the worker off the UI thread before requesting approval.
     #[cfg(target_os = "linux")]
     pub fn supervised(worker: lt_script::ScriptWorker, limits: lt_script::Limits) -> Self {
+        Self::in_memory(
+            ScriptHost::new(limits),
+            Executor::Supervised(Arc::new(worker)),
+        )
+    }
+
+    fn in_memory(host: ScriptHost, executor: Executor) -> Self {
         Self {
-            host: ScriptHost::new(limits),
-            executor: Executor::Supervised(Arc::new(worker)),
+            host,
+            executor,
+            profile: None,
+            listing: profile::Listing::in_memory(),
         }
     }
 
@@ -90,6 +107,8 @@ impl ScriptsModel {
 #[derive(Default)]
 pub(super) struct ScriptCoordinator {
     model: Option<Entity<ScriptsModel>>,
+    /// Runs the start-up hook and queued triggers once the registry loads.
+    observed: Option<Subscription>,
     active: Option<ActiveDispatch>,
     queued: VecDeque<Call>,
     runs: VecDeque<Run>,
@@ -170,9 +189,35 @@ impl ScriptCoordinator {
 impl ReaderView {
     /// Gives this reader a reviewed script registry and its execution backend.
     /// Replacing the registry cancels work queued against the old one.
-    pub fn attach_scripts(&mut self, model: Entity<ScriptsModel>) {
+    /// Triggers wait for an installed registry's first scan, and the first
+    /// reader to see it finish runs the start-up hook.
+    pub fn attach_scripts(
+        &mut self,
+        model: Entity<ScriptsModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_scripts();
+        self.scripts.observed = Some(cx.observe_in(&model, window, |view, _, window, cx| {
+            view.scripts_changed(window, cx);
+        }));
         self.scripts.model = Some(model);
+        self.scripts_changed(window, cx);
+    }
+
+    fn scripts_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.scripts.model.clone() else {
+            return;
+        };
+        if model.update(cx, |model, _| model.take_startup()) {
+            self.trigger_script(Call::new(Trigger::Event(ScriptEvent::Startup)), window, cx);
+        }
+        self.pump_scripts(window, cx);
+    }
+
+    /// Whether a script registry is attached to this reader.
+    pub fn has_scripts(&self) -> bool {
+        self.scripts.attached()
     }
 
     /// Stops further callbacks and discards queued triggers. A turn already
@@ -185,6 +230,7 @@ impl ReaderView {
         self.cancel_scripts();
         self.scripts.active = None;
         self.scripts.model = None;
+        self.scripts.observed = None;
         self.scripts.awaiting_book_loaded = false;
         self.scripts.pages = bridge::Pages::default();
     }
@@ -217,7 +263,9 @@ impl ReaderView {
         let Some(model) = &self.scripts.model else {
             return false;
         };
-        if model.read(cx).gate(call.trigger.stem()).is_none()
+        let model = model.read(cx);
+        // Before the first scan no stem is known yet; the call waits.
+        if (model.loaded() && model.gate(call.trigger.stem()).is_none())
             || self.scripts.queued.len() == QUEUED_CALLS
         {
             return false;
@@ -244,6 +292,9 @@ impl ReaderView {
         let Some(model) = self.scripts.model.clone() else {
             return;
         };
+        if !model.read(cx).loaded() {
+            return;
+        }
         loop {
             let mut opening_pages = None;
             if self.scripts.active.is_none() {

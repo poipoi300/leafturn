@@ -431,3 +431,22 @@ fn wizard_theme_tokens_meet_wcag_contrast_across_all_built_in_themes() {
         }
     }
 }
+
+#[test]
+fn the_wizard_window_carries_leafturns_app_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = crate::reader::AccessKitApp::new();
+    let window = app.update(|cx| {
+        ImportWizardView::open(
+            ProfileTarget::single(dir.path()),
+            ImportWizardView::default_theme(),
+            cx,
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        app.app_id(window.into()).as_deref(),
+        Some(lt_platform::APP_ID),
+        "the desktop groups and names the wizard as Leafturn"
+    );
+}

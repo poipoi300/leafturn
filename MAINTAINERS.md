@@ -17,7 +17,7 @@ issues in that area.
 | --- | --- | --- |
 | Reader Core & Input | `crates/lt-core`, `crates/lt-command`, `crates/lt-layout`, `crates/lt-input`, `crates/lt-sched` | @poipoi300 |
 | Raster & GPU Effects | `crates/lt-raster`, `crates/lt-fx` | @poipoi300 |
-| Format Providers, Plugin Host & Workers | `wit/lt-format@1`, `crates/lt-format-api`, `crates/lt-format-host`, `providers/*`, `workers/*` | @poipoi300 |
+| Format Providers, Plugin Host & Workers | `wit/lt-format@1`, `crates/lt-format-api`, `crates/lt-format-host`, `crates/lt-plugin-fetch`, `providers/*`, `workers/*` | @poipoi300 |
 | Catalog, Sources & Settings | `crates/lt-catalog`, `crates/lt-source`, `crates/lt-settings`, `crates/lt-json`, `crates/lt-i18n`, `crates/lt-script` | @poipoi300 |
 | UI, Themes & Application Shell | `crates/lt-ui`, `crates/lt-theme`, `crates/lt-app`, `crates/lt-platform` | @poipoi300 |
 | Tooling, Ledger, Packaging, Release & CI | `xtask/`, `ledger/`, `oracle/`, `tools/`, `forge.project.toml`, `.github/workflows/` | @poipoi300 |

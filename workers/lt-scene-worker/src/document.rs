@@ -7,12 +7,18 @@ use lt_format_api::{
 
 use lt_format_api::scene::MAX_SCENE_EDGE;
 
+/// The version reported at hello. Kept thumbnails and cached decodes are
+/// keyed by it, so bump the `+rN` renderer revision in any change that can
+/// alter the still previews drawn for the same scene, including moving a
+/// rendering or glTF dependency's pin.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+r1");
+
 /// Identity reported at hello.
 #[must_use]
 pub fn info() -> ProviderInfo {
     ProviderInfo {
         id: "org.leafturn.scene".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: VERSION.into(),
         media: vec![MediaClass::Model3d],
         extensions: vec!["glb".into(), "gltf".into()],
     }
@@ -63,6 +69,11 @@ pub fn output_size(target: DecodeTarget) -> Result<(u32, u32), ProviderError> {
     }
 }
 
+/// What a preview costs the host's still budget: the colour and depth planes
+/// of one 512² draw. The source, buffers and triangles live in the worker
+/// under their own caps and its address-space limit, not in the host's scratch.
+pub const PREVIEW_WORKING_SET: u64 = 2 * (MAX_SCENE_EDGE as u64) * (MAX_SCENE_EDGE as u64) * 4;
+
 /// One opaque RGBA preview page.
 #[must_use]
 pub fn description() -> Description {
@@ -83,6 +94,6 @@ pub fn description() -> Description {
             region: false,
         },
         vector: false,
-        peak_working_set: 32 << 20,
+        peak_working_set: PREVIEW_WORKING_SET,
     }
 }

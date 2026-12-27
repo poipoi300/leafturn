@@ -1,0 +1,16 @@
+schema = 1
+repo = "poipoi300/leafturn"
+description = "Comic, manga and image viewer for Linux, inspired by NeeView. Opens CBZ and CBR. Early development, written in Rust."
+topics = [
+    "cbr",
+    "cbz",
+    "comic-reader",
+    "comic-viewer",
+    "gpui",
+    "image-viewer",
+    "linux",
+    "manga-reader",
+    "neeview",
+    "rust",
+]
+searches = ["neeview", "comic viewer rust", "comic reader linux", "cbz linux"]

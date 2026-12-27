@@ -18,10 +18,13 @@
 //! verifies every checksum itself.
 
 use std::fmt::{self, Write as _};
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use crc32fast::Hasher;
-use lt_format_api::{EntryKind, Limit, ProviderError};
+use lt_format_api::{EntryKind, Limit, MemberCheckpoint, MemberProgress, ProviderError};
 use lzma_rust2::lzma2_get_memory_usage;
 use sevenz_rust2::{Archive, Block, EncoderMethod};
 
@@ -58,6 +61,7 @@ pub(super) fn read_member(
     size: usize,
     work_bytes: u64,
     read_bytes: u64,
+    checkpoint: &mut MemberCheckpoint<'_>,
 ) -> Result<Vec<u8>, ProviderError> {
     let archive = from.archive;
     let folder = &archive.blocks[block];
@@ -128,6 +132,12 @@ pub(super) fn read_member(
     }
 
     let budget = Arc::new(AtomicU64::new(read_bytes));
+    let mut poll = || {
+        checkpoint(MemberProgress {
+            packed: (read_bytes - budget.load(Ordering::Relaxed)).min(packed_len),
+            total: packed_len,
+        })
+    };
     let sizes: Vec<_> = block_members
         .members
         .iter()
@@ -146,17 +156,25 @@ pub(super) fn read_member(
         start: packed_start,
     };
     if !probe {
-        return read(&mut open(0, live())?, folder, &block_members);
+        poll()?;
+        return read(&mut open(0, live())?, folder, &block_members, &mut poll);
     }
-    let bytes = fetch(from.source, &budget, packed_start, packed_len)?;
+    let bytes = fetch(from.source, &budget, packed_start, packed_len, &mut poll)?;
+    poll()?;
     let extra = aligned + BUFFER_BYTES - total;
     probe_stream(
         &mut open(extra, Packed::Memory(Arc::clone(&bytes)))?,
         &sizes,
         extra,
         aligned,
+        &mut poll,
     )?;
-    read(&mut open(0, Packed::Memory(bytes))?, folder, &block_members)
+    read(
+        &mut open(0, Packed::Memory(bytes))?,
+        folder,
+        &block_members,
+        &mut poll,
+    )
 }
 
 /// The decoders in decode order: one main codec that reads the packed stream,
@@ -383,11 +401,13 @@ fn read(
     reader: &mut Reader,
     folder: &Block,
     block: &BlockMembers,
+    poll: &mut dyn FnMut() -> Result<(), ProviderError>,
 ) -> Result<Vec<u8>, ProviderError> {
     let mut folder_crc = Hasher::new();
     let mut output = Vec::new();
     let mut position = 0;
     for (ordinal, member) in block.members[..=block.target].iter().enumerate() {
+        poll()?;
         open(reader, ordinal, member.size, false)?;
         let mut crc = Hasher::new();
         let keep = ordinal == block.target;
@@ -406,6 +426,7 @@ fn read(
             if keep {
                 output.extend_from_slice(chunk);
             }
+            poll()
         })?;
         if let Some(expected) = member.crc {
             verify_crc(true, u64::from(expected), crc.finalize()).map_err(map_error)?;
@@ -426,15 +447,22 @@ fn probe_stream(
     sizes: &[u64],
     extra: u64,
     aligned: u64,
+    poll: &mut dyn FnMut() -> Result<(), ProviderError>,
 ) -> Result<(), ProviderError> {
     let mut position = 0;
+    let mut rejected = None;
+    let mut poll = || poll().inspect_err(|error| rejected = Some(error.clone()));
     let result = (|| {
         for (ordinal, size) in sizes.iter().copied().chain([extra]).enumerate() {
+            poll()?;
             open(reader, ordinal, size, ordinal == sizes.len())?;
-            reader.read_exact_with(size, &mut position, BUFFER_BYTES, |_| ())?;
+            reader.read_exact_with(size, &mut position, BUFFER_BYTES, |_| poll())?;
         }
         Ok(())
     })();
+    if let Some(error) = rejected {
+        return Err(error);
+    }
     probe_outcome(result, position, aligned)
 }
 
@@ -460,6 +488,19 @@ fn probe_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probe_does_not_treat_checkpoint_rejection_as_expected_eof() {
+        use lt_format_host::source::MemorySource;
+
+        let mut reader = Reader::new(Box::new(MemorySource(Arc::from([]))), Format::SevenZip);
+        assert_eq!(
+            probe_stream(&mut reader, &[1], BUFFER_BYTES - 1, 0, &mut || Err(
+                ProviderError::Truncated
+            )),
+            Err(ProviderError::Truncated)
+        );
+    }
 
     #[test]
     fn the_probe_accepts_only_a_stream_that_ends_where_the_final_buffer_starts() {

@@ -16,19 +16,28 @@ use std::os::windows::{
     io::{AsHandle, FromRawHandle, OwnedHandle},
 };
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use lt_format_api::transport::Channel;
 #[cfg(windows)]
 use lt_format_api::transport::{OutputArena, WORKER_BOOTSTRAP_ENV};
-use lt_format_api::wire::{Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage};
+use lt_format_api::wire::{
+    Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage,
+    is_member_checkpoint_probe,
+};
 #[cfg(unix)]
 use lt_format_api::wire::{WORKER_FD, WORKER_FD_ENV};
 use lt_format_api::{
-    ByteSource, FormatProvider, FrameShape, FrameSink, Limit, MAX_READ_BYTES, ProviderError,
-    ReadError, Session,
+    ByteSource, FormatProvider, FrameShape, FrameSink, Limit, MAX_READ_BYTES, MemberCheckpoint,
+    MemberProgress, ProviderError, ReadError, Session,
 };
 #[cfg(unix)]
 use memmap2::MmapMut as OutputArena;
+
+#[cfg(unix)]
+type Attachment = OwnedFd;
+#[cfg(windows)]
+type Attachment = OwnedHandle;
 
 /// A source the host passed as a read-only descriptor.
 struct FdSource {
@@ -172,6 +181,28 @@ pub fn handshake(
     channel: &Channel,
     info: &lt_format_api::ProviderInfo,
 ) -> Result<OutputArena, WireError> {
+    let (arena, confine, _) = receive_hello(channel, false)?;
+    #[cfg(target_os = "linux")]
+    let confinement = if confine && single_threaded()? {
+        crate::confine().report
+    } else {
+        Confinement::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let confinement = {
+        if confine {
+            return Err(WireError::Protocol("worker-side confinement is Linux-only"));
+        }
+        Confinement::default()
+    };
+    acknowledge_hello(channel, info, confinement)?;
+    Ok(arena)
+}
+
+fn receive_hello(
+    channel: &Channel,
+    has_payload: bool,
+) -> Result<(OutputArena, bool, Option<Attachment>), WireError> {
     let (hello, mut fds) = channel.recv::<HostMessage>(None)?;
     let HostMessage::Hello {
         protocol,
@@ -184,10 +215,11 @@ pub fn handshake(
     if protocol != PROTOCOL_VERSION {
         return Err(WireError::Version(protocol));
     }
-    let arena = fds
-        .pop()
-        .filter(|_| fds.is_empty())
-        .ok_or(WireError::Descriptors("hello needs one arena"))?;
+    if fds.len() != 1 + usize::from(has_payload) {
+        return Err(WireError::Descriptors("unexpected hello attachments"));
+    }
+    let payload = if has_payload { fds.pop() } else { None };
+    let arena = fds.pop().expect("hello needs an arena");
     let len = usize::try_from(arena_bytes).map_err(|_| WireError::TooLarge(arena_bytes))?;
     #[cfg(unix)]
     let arena = {
@@ -203,19 +235,14 @@ pub fn handshake(
     // SAFETY: the trusted supervisor created a fresh section for this
     // process and waits for protocol publication before reading it.
     let arena = unsafe { OutputArena::map(arena.as_handle(), len)? };
-    #[cfg(target_os = "linux")]
-    let confinement = if confine && single_threaded()? {
-        crate::confine()
-    } else {
-        Confinement::default()
-    };
-    #[cfg(not(target_os = "linux"))]
-    let confinement = {
-        if confine {
-            return Err(WireError::Protocol("worker-side confinement is Linux-only"));
-        }
-        Confinement::default()
-    };
+    Ok((arena, confine, payload))
+}
+
+fn acknowledge_hello(
+    channel: &Channel,
+    info: &lt_format_api::ProviderInfo,
+    confinement: Confinement,
+) -> Result<(), WireError> {
     channel.send(
         &WorkerMessage::HelloAck {
             protocol: PROTOCOL_VERSION,
@@ -223,8 +250,32 @@ pub fn handshake(
             confinement,
         },
         &[],
-    )?;
-    Ok(arena)
+    )
+}
+
+/// Initializes a provider from an attached payload after installing Linux
+/// confinement, then acknowledges the worker hello and serves requests.
+///
+/// # Errors
+///
+/// A failed handshake, incomplete confinement or provider initialization.
+#[cfg(target_os = "linux")]
+pub fn run_confined_payload<P: FormatProvider>(
+    load: impl FnOnce(OwnedFd) -> Result<P, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let channel = worker_channel()?;
+    let (mut arena, confine, payload) = receive_hello(&channel, true)?;
+    if !confine || !single_threaded()? {
+        return Err(WireError::Protocol("payload requires worker-side confinement").into());
+    }
+    let report = crate::confine().report;
+    if !report.no_new_privs || !report.seccomp || report.landlock_abi < 1 {
+        return Err(WireError::Protocol("payload confinement failed").into());
+    }
+    let mut provider = load(payload.expect("received the payload descriptor"))?;
+    acknowledge_hello(&channel, provider.info(), report)?;
+    serve(&mut provider, &channel, &mut arena)?;
+    Ok(())
 }
 
 /// Checks whether confinement can cover every thread in this process.
@@ -272,6 +323,7 @@ fn serve_calls(
     arena: &mut dyn ArenaOutput,
 ) -> Result<(), WireError> {
     let mut sessions: HashMap<u32, Box<dyn Session>> = HashMap::new();
+    let mut member_checkpoints = false;
     loop {
         let (message, mut fds) = match channel.recv::<HostMessage>(None) {
             Ok(received) => received,
@@ -284,6 +336,13 @@ fn serve_calls(
             ));
         }
         let reply = match message {
+            HostMessage::Probe { head, name_hint }
+                if provider.member_checkpoints()
+                    && is_member_checkpoint_probe(&head, name_hint.as_deref()) =>
+            {
+                member_checkpoints = true;
+                WorkerMessage::MemberCheckpoints
+            }
             HostMessage::Probe { head, name_hint } => {
                 WorkerMessage::Probed(provider.probe(&head, name_hint.as_deref()))
             }
@@ -354,20 +413,49 @@ fn serve_calls(
                 token,
                 max_bytes,
             } => {
-                let result = lookup(&mut sessions, session).and_then(|session| {
-                    if max_bytes as usize > arena.len() {
-                        return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+                let result = lookup(&mut sessions, session)
+                    .and_then(|session| read_member(&mut **session, token, max_bytes, arena, None));
+                WorkerMessage::MemberRead(result)
+            }
+            HostMessage::ReadMemberWith {
+                session,
+                token,
+                max_bytes,
+            } => {
+                if !member_checkpoints {
+                    return Err(WireError::Protocol(
+                        "member checkpoints were not negotiated",
+                    ));
+                }
+                let mut broken = None;
+                let mut last = None;
+                let mut reported_data = false;
+                let mut checkpoint = |progress: MemberProgress| {
+                    let first_data = progress.packed != 0 && !reported_data;
+                    if !first_data
+                        && last.is_some_and(|at: Instant| at.elapsed() < CHECKPOINT_INTERVAL)
+                    {
+                        return Ok(());
                     }
-                    let bytes = session.read_member(token, max_bytes)?;
-                    let count = u32::try_from(bytes.len())
-                        .ok()
-                        .filter(|&count| count <= max_bytes)
-                        .ok_or_else(|| {
-                            ProviderError::OutputRejected("member exceeded requested size".into())
-                        })?;
-                    arena.put(0, &bytes);
-                    Ok(count)
+                    last = Some(Instant::now());
+                    reported_data |= first_data;
+                    member_checkpoint(channel, progress).map_err(|error| {
+                        broken = Some(error);
+                        ProviderError::WorkerGone
+                    })?
+                };
+                let result = lookup(&mut sessions, session).and_then(|session| {
+                    read_member(
+                        &mut **session,
+                        token,
+                        max_bytes,
+                        arena,
+                        Some(&mut checkpoint),
+                    )
                 });
+                if let Some(error) = broken {
+                    return Err(error);
+                }
                 WorkerMessage::MemberRead(result)
             }
             HostMessage::Close { session } => {
@@ -383,6 +471,41 @@ fn serve_calls(
         };
         channel.send(&reply, &[])?;
     }
+}
+
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(10);
+
+fn member_checkpoint(
+    channel: &Channel,
+    progress: MemberProgress,
+) -> Result<Result<(), ProviderError>, WireError> {
+    channel.send(&WorkerMessage::MemberCheckpoint(progress), &[])?;
+    match channel.recv::<HostMessage>(None)? {
+        (HostMessage::SinkReply(result), attachments) if attachments.is_empty() => Ok(result),
+        _ => Err(WireError::Protocol("expected member checkpoint reply")),
+    }
+}
+
+fn read_member(
+    session: &mut dyn Session,
+    token: u64,
+    max_bytes: u32,
+    arena: &mut dyn ArenaOutput,
+    checkpoint: Option<&mut MemberCheckpoint<'_>>,
+) -> Result<u32, ProviderError> {
+    if max_bytes as usize > arena.len() {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+    }
+    let bytes = match checkpoint {
+        Some(checkpoint) => session.read_member_with(token, max_bytes, checkpoint)?,
+        None => session.read_member(token, max_bytes)?,
+    };
+    let count = u32::try_from(bytes.len())
+        .ok()
+        .filter(|&count| count <= max_bytes)
+        .ok_or_else(|| ProviderError::OutputRejected("member exceeded requested size".into()))?;
+    arena.put(0, &bytes);
+    Ok(count)
 }
 
 fn lookup(
@@ -443,7 +566,15 @@ fn worker_channel() -> Result<Channel, WireError> {
 
 #[cfg(windows)]
 fn worker_channel() -> Result<Channel, WireError> {
-    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    };
+    // Windows runs its error reporter with a crashed worker's own restricted
+    // token and error mode. The reporter cannot initialize under that token, and
+    // without SEM_FAILCRITICALERRORS it raises a dialog about it, which keeps
+    // the dead worker, and the connection its host waits on, open.
+    // SAFETY: changes only this process's error mode.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     let bootstrap = std::env::var(WORKER_BOOTSTRAP_ENV)
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -461,11 +592,8 @@ fn worker_channel() -> Result<Channel, WireError> {
         .filter(|&value| value != 0 && value != usize::MAX)
         .ok_or(WireError::Protocol("invalid worker connection"))?;
     // SAFETY: the trusted host duplicated this endpoint into our process
-    // and published it exactly once. Disable fault-report dialogs here.
-    unsafe {
-        SetErrorMode(SEM_NOGPFAULTERRORBOX);
-        Ok(Channel::worker(OwnedHandle::from_raw_handle(pipe as _))?)
-    }
+    // and published it exactly once.
+    unsafe { Ok(Channel::worker(OwnedHandle::from_raw_handle(pipe as _))?) }
 }
 
 #[cfg(all(test, target_os = "linux"))]

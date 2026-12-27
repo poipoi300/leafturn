@@ -65,6 +65,14 @@ pub struct BookState {
     pub can_bookmark: bool,
     /// The book is bookmarked.
     pub bookmarked: bool,
+    /// The reader can keep the current page in the current playlist. A
+    /// library must be attached to hold the playlist.
+    pub can_playlist: bool,
+    /// The current page is in the current playlist.
+    pub playlist_page: bool,
+    /// A page of the book is in the current playlist, for the in-book moves
+    /// to reach.
+    pub has_playlist_marks: bool,
     /// Active stretch mode.
     pub stretch: Stretch,
     /// The page is flipped horizontally.
@@ -155,6 +163,10 @@ pub enum DisabledReason {
     NoParent,
     /// The book cannot be bookmarked, because no library is attached to keep it.
     CannotBookmark,
+    /// No library is attached to keep a playlist.
+    NoLibrary,
+    /// No page of the book is in the current playlist.
+    NoPlaylistMarks,
     /// The window already has the requested fullscreen state.
     AlreadyInFullscreenState,
     /// The window's filmstrip is not enabled.
@@ -219,6 +231,13 @@ pub enum Availability {
     Parent,
     /// A book that can be bookmarked is needed.
     Bookmark,
+    /// A page that can join the current playlist is needed, as NeeView's
+    /// `TogglePlaylistItem` asks `CanMark`.
+    Playlist,
+    /// A page of the book must be in the current playlist, as NeeView's
+    /// in-book playlist moves ask when they do not count the first and last
+    /// pages.
+    PlaylistMark,
     /// The window must know a book to open again: one is open, or the last
     /// open failed and can be retried. NeeView's `CanReload` asks only for an
     /// address, and a load in progress ignores the request.
@@ -362,6 +381,11 @@ impl Availability {
             }
             Self::Loupe | Self::LoupeActive if book.strip_mode => Err(Reason::LoupeInStrip),
             Self::LoupeActive => book.loupe_active.then_some(()).ok_or(Reason::LoupeInactive),
+            Self::Playlist => book.can_playlist.then_some(()).ok_or(Reason::NoLibrary),
+            Self::PlaylistMark => book
+                .has_playlist_marks
+                .then_some(())
+                .ok_or(Reason::NoPlaylistMarks),
             _ => Ok(()),
         }
     }
@@ -394,6 +418,8 @@ pub enum Checked {
     FlipVertical,
     /// Current book is bookmarked.
     Bookmark,
+    /// The current page is in the current playlist.
+    PlaylistPage,
     /// Fullscreen, or the fullscreen state requested by a fixed binding.
     Fullscreen,
     /// Window is maximized.
@@ -456,6 +482,7 @@ impl Checked {
             Self::FlipHorizontal => book?.flipped_horizontal,
             Self::FlipVertical => book?.flipped_vertical,
             Self::Bookmark => book?.bookmarked,
+            Self::PlaylistPage => book?.playlist_page,
             Self::Fullscreen => match argument {
                 Some(Argument::Toggle(ToggleMode::Off)) => !window?.fullscreen,
                 _ => window?.fullscreen,

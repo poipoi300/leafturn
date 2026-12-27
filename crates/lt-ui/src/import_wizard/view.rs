@@ -128,7 +128,7 @@ impl ImportWizardView {
             }),
             ..WindowOptions::default()
         };
-        cx.open_window(options, |window, cx| {
+        crate::window::open(options, cx, |window, cx| {
             cx.new(|cx| Self::new(ImportWizardController::new(target), theme, window, cx))
         })
     }

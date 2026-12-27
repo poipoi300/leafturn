@@ -1,0 +1,31 @@
+[package]
+name = "lt-plugin-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The index and package checks; no Wasm engine is needed to fetch.
+lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false }
+# ring is the crypto provider: the workspace already builds it, and aws-lc-rs
+# needs cmake and NASM and carries OpenSSL terms the licence list excludes.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# The system's root certificates. Not webpki-roots, whose CDLA-Permissive-2.0
+# licence the licence list excludes.
+rustls-native-certs = "0.8.5"
+# A blocking HTTP/1.1 client with no async runtime. `rustls-no-provider` only:
+# no cookie store, compression, bundled roots or proxy support is built in,
+# and deny.toml holds it to that.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider"] }
+
+[dev-dependencies]
+lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["testing"] }
+lt-provider-zip = { workspace = true, features = ["builder"] }
+# Test certificate authorities, made at test time so no key or expiry date is
+# committed.
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

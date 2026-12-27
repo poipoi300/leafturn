@@ -144,6 +144,7 @@ end
 declare extern type LeafturnCommandMap with
     read CancelFullScreen: LeafturnCommandToggleOptional
     read CloseApplication: LeafturnCommandDefault
+    read ExportImageAs: LeafturnCommandDefault
     read FirstPage: LeafturnCommandBooleanOptional
     read FocusMainView: LeafturnCommandFocusOptional
     read JumpPage: LeafturnCommandPageNumber
@@ -158,12 +159,16 @@ declare extern type LeafturnCommandMap with
     read NextEffectProfile: LeafturnCommandDefault
     read NextOnePage: LeafturnCommandBooleanOptional
     read NextPage: LeafturnCommandBooleanOptional
+    read NextPagemarkInBook: LeafturnCommandDefault
+    read NextPlaylistItemInBook: LeafturnCommandDefault
     read NextScrollPage: LeafturnCommandScrollPageOptional
     read OpenOptionsWindow: LeafturnCommandDefault
     read PrevBook: LeafturnCommandDefault
     read PrevEffectProfile: LeafturnCommandDefault
     read PrevOnePage: LeafturnCommandBooleanOptional
     read PrevPage: LeafturnCommandBooleanOptional
+    read PrevPagemarkInBook: LeafturnCommandDefault
+    read PrevPlaylistItemInBook: LeafturnCommandDefault
     read PrevScrollPage: LeafturnCommandScrollPageOptional
     read ReLoad: LeafturnCommandDefault
     read SetBackgroundAuto: LeafturnCommandBackgroundOptional
@@ -207,6 +212,7 @@ declare extern type LeafturnCommandMap with
     read TogglePageMode: LeafturnCommandBooleanOptional
     read TogglePageModeReverse: LeafturnCommandBooleanOptional
     read TogglePageOrientation: LeafturnCommandDefault
+    read TogglePlaylistItem: LeafturnCommandToggleOptional
     read ToggleSlideShow: LeafturnCommandToggleOptional
     read ToggleSortMode: LeafturnCommandDefault
     read ToggleStretchAllowScaleDown: LeafturnCommandToggleOptional
@@ -253,6 +259,8 @@ declare extern type LeafturnCommandMap with
     ["effect.profile.previous"]: LeafturnCommandDefault
     ["effect.profile.set"]: LeafturnCommandDefault
     ["effect.toggle"]: LeafturnCommandToggleOptional
+    ["file.export-image-as"]: LeafturnCommandDefault
+    ["file.export-view-as"]: LeafturnCommandDefault
     ["page.divide.toggle"]: LeafturnCommandToggleOptional
     ["page.first"]: LeafturnCommandBooleanOptional
     ["page.jump"]: LeafturnCommandPageNumber
@@ -283,6 +291,9 @@ declare extern type LeafturnCommandMap with
     ["panel.page-list.toggle"]: LeafturnCommandToggleOptional
     ["panel.page-slider.hide-toggle"]: LeafturnCommandDefault
     ["panel.page-slider.toggle"]: LeafturnCommandToggleOptional
+    ["playlist.mark.next"]: LeafturnCommandDefault
+    ["playlist.mark.previous"]: LeafturnCommandDefault
+    ["playlist.page.toggle"]: LeafturnCommandToggleOptional
     ["reading.order.set"]: LeafturnCommandReadOrder
     ["reading.order.toggle"]: LeafturnCommandDefault
     ["scene.camera.reset"]: LeafturnCommandDefault

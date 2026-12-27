@@ -174,6 +174,7 @@ pub(super) fn fetch(
     budget: &AtomicU64,
     start: u64,
     len: u64,
+    mut poll: impl FnMut() -> Result<(), ProviderError>,
 ) -> Result<Arc<Vec<u8>>, ProviderError> {
     let len = usize::try_from(len).map_err(|_| ProviderError::LimitExceeded(Limit::Memory))?;
     let mut bytes = Vec::new();
@@ -182,6 +183,7 @@ pub(super) fn fetch(
         .map_err(|_| ProviderError::LimitExceeded(Limit::Memory))?;
     let mut chunk = vec![0; FETCH_BYTES];
     while bytes.len() < len {
+        poll()?;
         let count = chunk.len().min(len - bytes.len());
         let offset = start + bytes.len() as u64;
         let read = read_budgeted(source, budget, offset, &mut chunk[..count])?;
@@ -392,7 +394,7 @@ mod tests {
     fn fetched_bytes_are_served_from_memory_and_spend_the_budget_once() {
         let source: SharedSource = Arc::new(Mutex::new(Box::new(Bytes(b"01234abc56".to_vec()))));
         let budget = AtomicU64::new(10);
-        let packed = fetch(&source, &budget, 5, 3).unwrap();
+        let packed = fetch(&source, &budget, 5, 3, || Ok(())).unwrap();
         assert_eq!(&*packed, b"abc");
         assert_eq!(budget.load(Ordering::Relaxed), 7);
         for (start, len, expected) in [
@@ -400,7 +402,10 @@ mod tests {
             (0, 8, ProviderError::LimitExceeded(Limit::ReadBytes)),
         ] {
             let budget = AtomicU64::new(if start == 0 { 4 } else { 10 });
-            assert_eq!(fetch(&source, &budget, start, len).err(), Some(expected));
+            assert_eq!(
+                fetch(&source, &budget, start, len, || Ok(())).err(),
+                Some(expected)
+            );
         }
         let coders = [Coder {
             id: &[0],

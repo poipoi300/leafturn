@@ -322,38 +322,45 @@ impl Channel {
                 return Err(error);
             }
         }
-        let millis = deadline.map_or(INFINITE, |at| {
-            let nanos = at.saturating_duration_since(Instant::now()).as_nanos();
-            u32::try_from(nanos.div_ceil(1_000_000))
-                .unwrap_or(INFINITE - 1)
-                .min(INFINITE - 1)
-        });
         let pipe = self.pipe.as_raw_handle();
         let mut count = 0;
         // SAFETY: request, event, pipe and the I/O buffer remain valid until
         // the operation completes, including after a cancellation request.
         unsafe {
-            if GetOverlappedResultEx(pipe, &raw const request, &raw mut count, millis, 0) != 0 {
-                return if past(deadline) {
+            loop {
+                let millis = deadline.map_or(INFINITE, |at| {
+                    let nanos = at.saturating_duration_since(Instant::now()).as_nanos();
+                    u32::try_from(nanos.div_ceil(1_000_000))
+                        .unwrap_or(INFINITE - 1)
+                        .min(INFINITE - 1)
+                });
+                if GetOverlappedResultEx(pipe, &raw const request, &raw mut count, millis, 0) != 0 {
+                    return if past(deadline) {
+                        Err(io::ErrorKind::TimedOut.into())
+                    } else {
+                        Ok(count as usize)
+                    };
+                }
+                let error = io::Error::last_os_error();
+                let timed_out = matches!(
+                    error.raw_os_error().map(i32::cast_unsigned),
+                    Some(WAIT_TIMEOUT | ERROR_IO_INCOMPLETE)
+                );
+                // Windows can report a timeout before the monotonic deadline.
+                if timed_out && deadline.is_some_and(|at| Instant::now() < at) {
+                    continue;
+                }
+                if timed_out && let Some(peer) = &self.peer {
+                    TerminateProcess(peer.as_raw_handle(), 1);
+                }
+                CancelIoEx(pipe, &raw const request);
+                GetOverlappedResult(pipe, &raw const request, &raw mut count, 1);
+                return if timed_out {
                     Err(io::ErrorKind::TimedOut.into())
                 } else {
-                    Ok(count as usize)
+                    Err(error)
                 };
             }
-            let error = io::Error::last_os_error();
-            let timed_out = matches!(
-                error.raw_os_error().map(i32::cast_unsigned),
-                Some(WAIT_TIMEOUT | ERROR_IO_INCOMPLETE)
-            );
-            if timed_out && let Some(peer) = &self.peer {
-                TerminateProcess(peer.as_raw_handle(), 1);
-            }
-            CancelIoEx(pipe, &raw const request);
-            GetOverlappedResult(pipe, &raw const request, &raw mut count, 1);
-            if timed_out {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            Err(error)
         }
     }
 }

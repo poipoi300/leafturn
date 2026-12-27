@@ -917,6 +917,7 @@ mod tests {
                 Duration::ZERO,
             )),
             animation,
+            video: None,
             vector: None,
         }
     }
@@ -971,6 +972,16 @@ mod tests {
         app.run_until_parked();
         window.draw();
         assert_eq!(window.read(|v, _| drawn_first_pixel(v)), Some(colors[1]));
+        window.update(|reader, window, cx| {
+            for id in [
+                lt_command::CommandId::ExportImageAs,
+                lt_command::CommandId::ExportViewAs,
+            ] {
+                let invocation = id.spec().invocation(None).unwrap();
+                assert!(!reader.dispatch_registered(invocation, window, cx));
+            }
+        });
+        assert!(!app.did_prompt_for_new_path());
 
         // Advance another 55ms -> frame 2 (final frame of 1 play).
         app.background_executor()
@@ -1043,6 +1054,11 @@ mod tests {
             0
         );
         assert!(cancelled_flags.lock().unwrap()[0].load(Ordering::Relaxed));
+        window.read(|reader, _| {
+            assert!(reader.visible_page(0).unwrap().animation_source.is_some());
+            assert!(reader.can_save_image(lt_command::CommandId::ExportImageAs));
+            assert!(reader.can_save_image(lt_command::CommandId::ExportViewAs));
+        });
 
         // Re-enable -> playback starts again.
         app.update(|cx| {
@@ -1068,6 +1084,19 @@ mod tests {
             window.read(|v, _| v.visible_page(0).unwrap().atlas.borrow().resident_frames()),
             0
         );
+
+        app.update(|cx| cx.set_reduce_motion(false));
+        window.draw();
+        app.run_until_parked();
+        window.draw();
+        window.update(|reader, window, cx| {
+            assert!(drawn_first_pixel(reader).is_some());
+            reader.image_standard.is_animated_webp_enabled = false;
+            reader.stop_disallowed_animations(window, cx);
+            assert!(drawn_first_pixel(reader).is_none());
+            assert!(!reader.can_save_image(lt_command::CommandId::ExportImageAs));
+            assert!(!reader.can_save_image(lt_command::CommandId::ExportViewAs));
+        });
     }
 
     #[test]
@@ -1280,8 +1309,10 @@ mod tests {
                             input: 1024,
                             oriented_size: (DETAIL_EDGE, DETAIL_EDGE),
                             frame_bytes: u64::from(DETAIL_EDGE).pow(2) * 4,
+                            frame_limit: u64::MAX,
                             peak_output: 4 << 20,
                             scratch: 1024,
+                            narrowed: None,
                         });
                 let gate = self.gate.clone();
                 let device = if gate.is_some() {
@@ -1321,7 +1352,7 @@ mod tests {
                                 panel_bytes + TileGrid::DEFAULT.sprite_bytes()
                             },
                         },
-                        data: Arc::new(move |_| {
+                        data: Arc::new(move |_, _| {
                             if let Some(gate) = &gate {
                                 gate.entered.send(()).unwrap();
                                 gate.release
@@ -1340,6 +1371,7 @@ mod tests {
                                         Duration::ZERO,
                                     )),
                                     animation: anim.clone(),
+                                    video: None,
                                     vector: vector.clone(),
                                 },
                                 bytes: panel_bytes,

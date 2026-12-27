@@ -14,8 +14,11 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+#[cfg(test)]
+use std::time::Instant;
 
 use lt_catalog::thumbnails::{ThumbnailCache, ThumbnailId};
 use lt_core::{
@@ -61,16 +64,16 @@ const PREVIEW_MAX_EDGE: u32 = 1024;
 const DETAIL_TARGET_EDGE: u32 = 2048;
 /// Host-side scratch credit for a single 512x512 zoom tile.
 const PDF_TILE_SCRATCH: u64 = 2 * MIB;
-/// Poll step while waiting for a killed worker to finish its restart backoff.
+/// Poll step while waiting for a replacement worker to finish its hello.
 const RESTART_POLL: Duration = Duration::from_millis(25);
 
 static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
 
-type RestartDeadline = Box<dyn Fn() -> Option<Instant> + Send + Sync>;
+type RestartPending = Box<dyn Fn() -> Result<bool, ProviderError> + Send + Sync>;
 
 struct PdfSession {
     document: Mutex<Document>,
-    restart_eligible_at: RestartDeadline,
+    restart_pending: RestartPending,
 }
 
 /// Builds [`DocumentOptions`] from persisted PDF settings and the active
@@ -92,6 +95,9 @@ pub(crate) struct PdfBook {
     meta: DocumentMetadata,
     options: DocumentOptions,
     provider_key: Arc<str>,
+    /// The provider and version that render the pages, which kept
+    /// thumbnails are keyed by.
+    renderer: Arc<str>,
 }
 
 impl PdfBook {
@@ -105,10 +111,10 @@ impl PdfBook {
     pub(crate) fn open_with(
         path: &Path,
         options: DocumentOptions,
-        register: impl FnOnce(&mut Registry) -> Result<RestartDeadline, String>,
+        register: impl FnOnce(&mut Registry) -> Result<RestartPending, String>,
     ) -> Result<Self, String> {
         let mut documents = Registry::default();
-        let restart_eligible_at = register(&mut documents)?;
+        let restart_pending = register(&mut documents)?;
         let book = match DocumentBook::open(path, &mut documents, options) {
             Ok(book) => book,
             Err(BookError::Open(OpenFailure::NoCandidate)) => {
@@ -123,6 +129,11 @@ impl PdfBook {
             Err(error) => return Err(format!("Could not open PDF — {error}")),
         };
         let (document, meta) = book.split();
+        // A kept thumbnail is another provider's or version's to render again.
+        let info = documents
+            .info(meta.provider())
+            .expect("the provider that opened the book is registered");
+        let renderer: Arc<str> = format!("{}@{}", info.id, info.version).into();
         let open_id = NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed);
         let provider_key: Arc<str> = format!(
             "{}@{:?}:{:?}:#{open_id}",
@@ -134,11 +145,12 @@ impl PdfBook {
         Ok(Self {
             document: Arc::new(PdfSession {
                 document: Mutex::new(document),
-                restart_eligible_at,
+                restart_pending,
             }),
             meta,
             options,
             provider_key,
+            renderer,
         })
     }
 
@@ -170,6 +182,12 @@ impl PdfBook {
         self.meta.resolve(locator)
     }
 
+    /// The provider and version that render the pages, which their kept
+    /// thumbnails are keyed by.
+    pub(crate) fn renderer(&self) -> Arc<str> {
+        Arc::clone(&self.renderer)
+    }
+
     pub(crate) fn thumbnails(
         &self,
         cache: Option<Arc<ThumbnailCache>>,
@@ -178,6 +196,7 @@ impl PdfBook {
             document: Arc::downgrade(&self.document),
             meta: self.meta.clone(),
             provider_key: Arc::clone(&self.provider_key),
+            renderer: Arc::clone(&self.renderer),
             cache,
         })
     }
@@ -237,7 +256,7 @@ impl PdfBook {
 
         let document = Arc::downgrade(&self.document);
         let options = self.options;
-        let data = Arc::new(move |cancelled: Arc<AtomicBool>| {
+        let data = Arc::new(move |cancelled: Arc<AtomicBool>, _| {
             if cancelled.load(Ordering::Acquire) {
                 return Err(DecodeFailure::Page("cancelled".into()));
             }
@@ -265,8 +284,12 @@ impl PdfBook {
                     input,
                     oriented_size: plan.layout_size,
                     frame_bytes: detail_bytes,
+                    frame_limit: lt_format_host::book::frame_limit(
+                        lt_format_api::PixelFormat::Bgra8,
+                    ),
                     peak_output: detail_bytes + TileGrid::DEFAULT.sprite_bytes(),
                     scratch,
+                    narrowed: None,
                 }
             });
             let allow_view_tiles = detail_hint.is_none();
@@ -286,6 +309,7 @@ impl PdfBook {
                     pixel_aspect: 1.0,
                     sprites: Arc::new(sprites),
                     animation: None,
+                    video: None,
                     vector: None,
                 },
                 bytes,
@@ -630,6 +654,7 @@ struct PdfThumbnails {
     document: Weak<PdfSession>,
     meta: DocumentMetadata,
     provider_key: Arc<str>,
+    renderer: Arc<str>,
     cache: Option<Arc<ThumbnailCache>>,
 }
 
@@ -686,7 +711,10 @@ impl ThumbnailSource for PdfThumbnails {
         let document = self.document.clone();
         let stored = self.cache.clone().and_then(|cache| {
             let locator = self.meta.locator(page)?;
-            Some((cache, ThumbnailId::of(&locator, policy.generation())))
+            Some((
+                cache,
+                ThumbnailId::of(&locator, policy.generation(), &self.renderer),
+            ))
         });
         let data: ThumbnailWork = Arc::new(move |cancelled: Arc<AtomicBool>| {
             if let Some((cache, id)) = &stored
@@ -733,8 +761,8 @@ impl ThumbnailSource for PdfThumbnails {
     }
 }
 
-/// Calls `op` on the locked document, retrying once at the supervisor's
-/// restart deadline. Waiting keeps neither the document nor its lock alive.
+/// Calls `op` on the locked document, retrying once when the replacement is
+/// ready. Waiting keeps neither the document nor its lock alive.
 fn call_with_restart_retry<T>(
     document: &Weak<PdfSession>,
     cancelled: &Arc<AtomicBool>,
@@ -744,7 +772,7 @@ fn call_with_restart_retry<T>(
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
-        let restart_at = {
+        {
             let Some(session) = document.upgrade() else {
                 return Err("The PDF document was closed".into());
             };
@@ -756,18 +784,19 @@ fn call_with_restart_retry<T>(
             if attempt != 0 || !matches!(result, Err(ProviderError::WorkerGone)) {
                 return result.map_err(|error| error.to_string());
             }
-            (session.restart_eligible_at)().ok_or_else(|| ProviderError::WorkerGone.to_string())?
-        };
-        while Instant::now() < restart_at {
+        }
+        loop {
             if cancelled.load(Ordering::Acquire) {
                 return Err("cancelled".into());
             }
-            if document.strong_count() == 0 {
-                return Err("The PDF document was closed".into());
+            let pending = document
+                .upgrade()
+                .ok_or_else(|| "The PDF document was closed".to_string())
+                .and_then(|session| (session.restart_pending)().map_err(|err| err.to_string()))?;
+            if !pending {
+                break;
             }
-            std::thread::sleep(
-                RESTART_POLL.min(restart_at.saturating_duration_since(Instant::now())),
-            );
+            std::thread::sleep(RESTART_POLL);
         }
     }
     unreachable!("loop returns on attempt 1")
@@ -794,7 +823,7 @@ fn render_with_restart_retry(
 mod pack {
     use lt_format_host::registry::Registry;
 
-    pub(super) fn register(_documents: &mut Registry) -> Result<super::RestartDeadline, String> {
+    pub(super) fn register(_documents: &mut Registry) -> Result<super::RestartPending, String> {
         Err(super::unsupported_platform_error())
     }
 }
@@ -830,7 +859,7 @@ mod pack {
 
     static SHARED: Mutex<Option<(WorkerKey, WorkerProvider)>> = Mutex::new(None);
 
-    pub(super) fn register(documents: &mut Registry) -> Result<super::RestartDeadline, String> {
+    pub(super) fn register(documents: &mut Registry) -> Result<super::RestartPending, String> {
         let program = program(
             std::env::var_os("LEAFTURN_PDF_WORKER"),
             std::env::current_exe(),
@@ -845,7 +874,7 @@ mod pack {
                 priority: 0,
             })
             .map_err(|error| error.to_string())?;
-        Ok(Box::new(move || worker.restart_eligible_at()))
+        Ok(Box::new(move || worker.restart_pending()))
     }
 
     pub(super) fn program(
@@ -1151,7 +1180,12 @@ mod tests {
                     priority: 0,
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(Box::new(move || *deadline.lock().unwrap()))
+            Ok(Box::new(move || {
+                Ok(deadline
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|at| Instant::now() < at))
+            }))
         })
         .unwrap();
 
@@ -1170,7 +1204,8 @@ mod tests {
                 Limits::default(),
             )
             .unwrap();
-        let preview = (preview_job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let preview =
+            (preview_job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
         assert_eq!(preview.display_size, (763.0, 1080.0));
         assert_eq!(preview.page.sprites.layout_size(), Some((763, 1080)));
         let hint = preview.detail.expect("preview asks for 2048px base detail");
@@ -1191,7 +1226,8 @@ mod tests {
                 Limits::low_memory(),
             )
             .unwrap();
-        let detail = (detail_job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let detail =
+            (detail_job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
         assert!(detail.detail.is_none());
         let pyramid = detail.page.sprites.pyramid();
         assert_eq!(pyramid.height(), 32_768);
@@ -1252,7 +1288,8 @@ mod tests {
                 Limits::default(),
             )
             .unwrap();
-        let narrow = (narrow_job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let narrow =
+            (narrow_job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
         let edge_key = TileKey {
             level: 3,
             col: narrow.page.sprites.pyramid().level(3).cols - 1,
@@ -1314,7 +1351,9 @@ mod tests {
                 Limits::default(),
             )
             .unwrap();
-        assert!((cancelled_job.work.data)(Arc::new(AtomicBool::new(true))).is_err());
+        assert!(
+            (cancelled_job.work.data)(Arc::new(AtomicBool::new(true)), Default::default()).is_err()
+        );
         let tight = Limits {
             scratch: 24 * MIB,
             ..Limits::default()
@@ -1496,7 +1535,7 @@ mod tests {
                     priority: 0,
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(Box::new(|| None))
+            Ok(Box::new(|| Ok(false)))
         })
         .err()
         .expect("probe failure must error");
@@ -1504,6 +1543,46 @@ mod tests {
             err.contains("test.failing-pdf"),
             "probe failure should name provider instead of NoCandidate: {err}"
         );
+    }
+
+    #[test]
+    fn pdf_thumbnails_are_rendered_again_by_another_provider_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_sample_pdf(dir.path());
+        let cache =
+            crate::thumbnails::open_cache(&dir.path().join("thumbnails"), Limits::default())
+                .unwrap();
+        // The pages the provider at `version` scaled for the first page's
+        // thumbnail.
+        let renders = |version: &str| {
+            let (mut provider, spy) = FakePdfProvider::new(vec![(595, 842)], 32_768, Vec::new());
+            provider.info.version = version.into();
+            let renderer = format!("{}@{version}", provider.info.id);
+            let options = document_options(&PdfArchiveSettings::default(), None);
+            let book = PdfBook::open_with(&path, options, |registry| {
+                registry
+                    .register(Registration {
+                        provider: Box::new(provider),
+                        executor: Executor::Builtin,
+                        priority: 0,
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(Box::new(|| Ok(false)))
+            })
+            .unwrap();
+            assert_eq!(*book.renderer(), *renderer);
+            let page = book.order().request(0).unwrap().handle();
+            let job = book
+                .thumbnails(Some(Arc::clone(&cache)))
+                .job(page, ThumbnailPolicy::default(), None, Limits::default())
+                .unwrap();
+            (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+            spy.scaled.lock().unwrap().len()
+        };
+        assert!(renders("0.1.0") > 0);
+        assert_eq!(renders("0.1.0"), 0, "the kept thumbnail is served");
+        assert!(renders("0.2.0") > 0, "an upgraded provider renders again");
+        assert_eq!(cache.stats().unwrap().entries, 1);
     }
 
     #[test]
@@ -1541,7 +1620,7 @@ mod tests {
                     priority: 0,
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(Box::new(|| None))
+            Ok(Box::new(|| Ok(false)))
         })
         .unwrap();
 
@@ -1585,7 +1664,7 @@ mod tests {
         let mut reader_book = crate::ReaderBook {
             book: opened,
             policy: lt_format_host::still::StillPolicy::default(),
-            svg_enabled: true,
+            providers: crate::StillProviders::builtin(true),
             provider: Arc::from("test.fake-pdf"),
             initial: None,
             start: None,
@@ -1594,6 +1673,7 @@ mod tests {
             thumbnails: None,
             title: None,
             pending: None,
+            playlist: None,
         };
         assert_eq!(
             lt_ui::reader::ScheduledBook::sort(
@@ -1607,7 +1687,7 @@ mod tests {
         let mut app = gpui_kit::TestAppContext::single();
         let window = app.update(|cx| {
             gpui_kit::init(cx);
-            cx.open_window(
+            lt_ui::window::open(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         point(px(0.0), px(0.0)),
@@ -1615,6 +1695,7 @@ mod tests {
                     ))),
                     ..Default::default()
                 },
+                cx,
                 |window, cx| {
                     cx.new(|cx| {
                         ReaderView::with_scheduled_loader(
@@ -1679,6 +1760,33 @@ mod tests {
         assert!(
             max_zoom_edge >= 4096,
             "zooming a PDF page in the reader must request high-DPI View tiles, saw max edge {max_zoom_edge}"
+        );
+
+        // A rotated view is composited on the CPU. Zoomed further, it asks the
+        // worker for View tiles at the finer displayed size once it rests.
+        views.lock().unwrap().clear();
+        app.simulate_keystrokes(window.into(), "] = = = =");
+        let rotated_edge = |views: &Mutex<Vec<PageView>>| {
+            views
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|view| view.edge)
+                .max()
+                .unwrap_or(0)
+        };
+        // The worker renders on its own threads, in real time.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while rotated_edge(&views) <= max_zoom_edge && std::time::Instant::now() < deadline {
+            app.executor()
+                .advance_clock(std::time::Duration::from_millis(50));
+            draw(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let rotated_edge = rotated_edge(&views);
+        assert!(
+            rotated_edge > max_zoom_edge,
+            "a rotated zoomed PDF page must request View tiles at its displayed size, saw max edge {rotated_edge} after {max_zoom_edge}"
         );
 
         // Page navigation advances to 002.png (US Letter 612x792: >3 MiB preview + 1 MiB seed tile).

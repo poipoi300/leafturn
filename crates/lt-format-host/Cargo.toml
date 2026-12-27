@@ -10,15 +10,21 @@ default = ["wasm"]
 # The Wasmtime executor. A host that only supervises native workers, such as
 # the media pack, leaves it out and skips building Cranelift.
 wasm = ["dep:tempfile", "dep:wasmtime"]
-# A PulseAudio (and PipeWire's pulse server) output for streams, always to a
-# named sink. Needs libpulse at build and run time.
+# A PulseAudio (and PipeWire's pulse server) output for streams: a named sink,
+# or the default output for the reader's player. Needs libpulse at build and
+# run time.
 pulse = ["dep:libpulse-binding", "dep:libpulse-simple-binding"]
-# An in-process scripted worker for tests of code built on a media session.
-testing = []
+# An in-process scripted worker for tests of code built on a media session,
+# and minisign test keys for tests of code that verifies plugins.
+testing = ["dep:blake2", "dep:ed25519-compact"]
 
 [dependencies]
 # Reads trusted keys' bytes, so one key is never trusted twice.
 base64 = "0.22.1"
+# Sign test manifests and indexes the way minisign does (prehashed Ed25519),
+# for the `testing` feature. Keep these pins equal to the dev-dependencies.
+blake2 = { version = "0.11.0", optional = true }
+ed25519-compact = { version = "2.6.1", default-features = false, optional = true }
 # Open plugin files relative to one directory handle, never through links.
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
@@ -29,7 +35,6 @@ lt-i18n = { path = "../lt-i18n", version = "0.1.0" }
 lt-source.workspace = true
 lt-provider-zip.workspace = true
 encoding_rs = "0.8"
-lt-sched = { path = "../lt-sched", version = "0.1.0" }
 # Verifies minisign signatures of plugin manifests and the plugin index; it
 # has no dependencies of its own.
 minisign-verify = "0.3.0"
@@ -39,15 +44,16 @@ sha2 = "0.11.1"
 tempfile = { version = "3.27.0", optional = true }
 thiserror = "2.0.21"
 toml = "1.1.2"
-wasmtime = { version = "50.0.4", optional = true, default-features = false, features = ["anyhow", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
+wasmtime = { version = "50.0.5", optional = true, default-features = false, features = ["anyhow", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
 lt-command = { path = "../lt-command", version = "0.1.0" }
+lt-sched = { path = "../lt-sched", version = "0.1.0" }
 libpulse-binding = { version = "2.29.0", optional = true }
 libpulse-simple-binding = { version = "2.29.0", optional = true }
 memmap2 = "0.9.12"
-rustix = { version = "1.1.6", features = ["event", "fs", "process", "std", "time"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "param", "process", "std", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 getrandom = "0.4.3"
@@ -64,15 +70,23 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 lt-codec-worker = { path = "../../workers/lt-codec-worker", version = "0.1.0" }
 
 [dev-dependencies]
+# The SDK starter plugin and its fixtures, for the confined Wasm worker's
+# end-to-end test.
+conformance = { path = "../../providers/conformance", version = "0.1.0" }
 # Sign test manifests and indexes the way minisign does (prehashed Ed25519).
 blake2 = "0.11.0"
 ed25519-compact = { version = "2.6.1", default-features = false }
-image = { workspace = true, features = ["jpeg"] }
+image = { workspace = true, features = ["jpeg", "tiff"] }
 lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
+png = "0.18.1"
 tempfile = "3.27.0"
-wasmtime = { version = "50.0.4", default-features = false, features = ["wat"] }
+wasmtime = { version = "50.0.5", default-features = false, features = ["wat"] }
+
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
+# Fail one confinement step of the Wasm helper in its end-to-end test.
+seccompiler = "0.5.0"
 
 [lints]
 workspace = true

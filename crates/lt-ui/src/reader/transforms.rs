@@ -350,6 +350,13 @@ impl ReaderView {
         &self.transforms.book
     }
 
+    /// The zoom, angle, flips and pan the reader's view commands have set,
+    /// relative to the page's stretch.
+    #[must_use]
+    pub const fn view_transform(&self) -> ViewTransform {
+        self.transforms.manual
+    }
+
     /// Releases the outgoing book's atlas images and returns its settings and
     /// manual state for the replacement reader in the same window.
     pub fn release_book(

@@ -42,6 +42,9 @@ pub(super) const GRACE: Duration = Duration::from_millis(500);
 /// How long the placeholder takes to fade in, as upstream's overlay does. A
 /// reader that reduces motion shows it at once.
 const FADE_IN: Duration = Duration::from_millis(500);
+/// A long solid seek needs feedback while the last page stays on screen.
+const ARCHIVE_GRACE: Duration = Duration::from_millis(100);
+const ARCHIVE_FADE: Duration = Duration::from_millis(100);
 /// One turn of the spinner.
 const SPIN: Duration = Duration::from_millis(1000);
 const ICON_SIZE: f32 = 28.0;
@@ -52,6 +55,7 @@ const TINY_MARGIN: f32 = 12.0;
 /// What the placeholder says while the book is still opening.
 const OPENING: &str = "Opening archive…";
 const LOADING: &str = "Loading page…";
+const SEEKING: &str = "Loading archive page…";
 
 impl ReaderView {
     /// Whether the reader has nothing to draw and is waiting for something.
@@ -77,7 +81,9 @@ impl ReaderView {
 
     /// What the placeholder says: the book is opening, or a page is loading.
     fn placeholder_message(&self) -> &'static str {
-        if self.frame.is_none() {
+        if self.archive_progress.is_some() {
+            SEEKING
+        } else if self.frame.is_none() {
             OPENING
         } else {
             LOADING
@@ -93,10 +99,16 @@ impl ReaderView {
     /// Brings the placeholder in line with what the reader has to show. Call
     /// it after anything that changes the pages, the waiting or the settings.
     pub(super) fn sync_placeholder(&mut self, cx: &mut Context<Self>) {
-        if self.placeholder_enabled() && self.awaiting_pixels() {
+        if self.placeholder_enabled() && (self.awaiting_pixels() || self.archive_progress.is_some())
+        {
             if !self.placeholder_shown && self.grace.is_none() {
+                let delay = if self.archive_progress.is_some() {
+                    ARCHIVE_GRACE
+                } else {
+                    GRACE
+                };
                 self.grace = Some(cx.spawn(async move |reader, cx| {
-                    cx.background_executor().timer(GRACE).await;
+                    cx.background_executor().timer(delay).await;
                     let _ = reader.update(cx, |reader, cx| reader.grace_elapsed(cx));
                 }));
             }
@@ -105,6 +117,48 @@ impl ReaderView {
             if std::mem::take(&mut self.placeholder_shown) {
                 cx.notify();
             }
+        }
+    }
+
+    pub(super) fn report_archive_progress(
+        &mut self,
+        intent: u64,
+        sample: lt_format_api::MemberProgress,
+        cx: &mut Context<Self>,
+    ) {
+        if intent != self.intent
+            || (!self.loading && self.frame.is_some() && !self.strip.enabled)
+            || sample.total == 0
+        {
+            return;
+        }
+        let percent = u8::try_from(
+            u128::from(sample.packed.min(sample.total)) * 100 / u128::from(sample.total),
+        )
+        .expect("a percentage fits in u8");
+        if self.archive_progress == Some(percent) {
+            return;
+        }
+        if self.archive_progress.replace(percent).is_none() {
+            self.restart_grace(cx);
+        }
+        if self.placeholder_shown {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_archive_progress(&mut self) {
+        if self.archive_progress.take().is_some() {
+            self.grace = None;
+            self.placeholder_shown = false;
+        }
+    }
+
+    pub(super) fn finish_archive_progress(&mut self, intent: u64, cx: &mut Context<Self>) {
+        if intent == self.intent && self.archive_progress.is_some() {
+            self.clear_archive_progress();
+            self.sync_placeholder(cx);
+            cx.notify();
         }
     }
 
@@ -121,7 +175,10 @@ impl ReaderView {
         // The wait may have ended since the timer was set, though a dropped
         // timer never gets here. Nothing shows over pixels.
         self.grace = None;
-        if self.placeholder_enabled() && self.awaiting_pixels() && !self.placeholder_shown {
+        if self.placeholder_enabled()
+            && (self.awaiting_pixels() || self.archive_progress.is_some())
+            && !self.placeholder_shown
+        {
             self.placeholder_shown = true;
             self.placeholder_serial += 1;
             cx.notify();
@@ -138,7 +195,11 @@ impl ReaderView {
             place
                 .with_animation(
                     ElementId::NamedInteger("loading-placeholder".into(), self.placeholder_serial),
-                    Animation::new(FADE_IN),
+                    Animation::new(if self.archive_progress.is_some() {
+                        ARCHIVE_FADE
+                    } else {
+                        FADE_IN
+                    }),
                     |place, progress| place.opacity(progress),
                 )
                 .into_any_element()
@@ -198,7 +259,11 @@ impl ReaderView {
             body = body.flex_col().p_3().bg(appearance.surface());
         }
         if let Some(label) = label {
-            body = body.child(label);
+            let text = self.archive_progress.map_or_else(
+                || label.to_owned(),
+                |percent| format!("{label} {percent}% of block input"),
+            );
+            body = body.child(text);
         }
         let mut place = div()
             .id("reader-placeholder")

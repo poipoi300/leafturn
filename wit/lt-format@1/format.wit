@@ -208,10 +208,15 @@ interface types {
 
     /// Which budget a call exceeded.
     enum limit {
+        /// The executor's time budget for the operation.
         deadline,
+        /// The provider's memory budget.
         memory,
+        /// The reservation for decoded output or an unpacked member.
         output-bytes,
+        /// The budget for reading source bytes.
         read-bytes,
+        /// The requested bound on a listing page.
         entries,
     }
 
@@ -228,7 +233,7 @@ interface types {
         cancelled,
         worker-gone,
         /// The host rejected output that broke the contract: frame-sink
-        /// calls, listing pages or descriptions.
+        /// calls, listing pages, descriptions or member bytes.
         output-rejected(string),
     }
 
@@ -286,7 +291,7 @@ interface log {
 interface provider {
     use types.{
         provider-info, probe-result, description, decode-request, list-page,
-        provider-error,
+        provider-error, read-error,
     };
     use source.{byte-source};
     use output.{frame-sink};
@@ -294,6 +299,8 @@ interface provider {
     info: func() -> provider-info;
 
     /// Pure: no IO; only `log` may fire. `head` holds at most 64 KiB.
+    /// The provider returns a verdict. The executor can still fail the call
+    /// if it traps, misses its deadline or loses the worker.
     probe: func(head: list<u8>, name-hint: option<string>) -> probe-result;
 
     /// Takes ownership of the source for the session's lifetime.
@@ -305,6 +312,21 @@ interface provider {
         decode: func(request: decode-request, sink: borrow<frame-sink>) -> result<_, provider-error>;
         /// Containers and documents only; other media return `unsupported`.
         %list: func(cursor: u64, limit: u32) -> result<list-page, provider-error>;
+        /// Opens a member by a token from this session's listing. The child
+        /// owns its bytes until dropped. Its length may be zero and must not
+        /// exceed `max-bytes`; an over-budget member returns
+        /// `limit-exceeded(output-bytes)`. Providers without member access
+        /// return `unsupported`.
+        open-member: func(token: u64, max-bytes: u32) -> result<member-byte-source, provider-error>;
+    }
+
+    /// Provider-owned positional access to the unpacked bytes of one member.
+    resource member-byte-source {
+        /// The exact, stable length of this member.
+        len: func() -> u64;
+        /// Reads up to `len` bytes at `offset`; `len` must be at most 1 MiB.
+        /// A short result means end of input.
+        read-at: func(offset: u64, len: u32) -> result<list<u8>, read-error>;
     }
 }
 

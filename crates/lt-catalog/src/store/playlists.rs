@@ -7,6 +7,7 @@
 //! share a [`DecodeIdentity`] and so one decode.
 
 use std::{
+    collections::HashSet,
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -144,6 +145,76 @@ pub struct NewEntry {
     pub name: Option<String>,
     /// Whether the target is known to be missing.
     pub unlinked: bool,
+}
+
+/// What `TogglePlaylistItem` asks of the current page, as its `ToggleMode`
+/// says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageChange {
+    /// Remove the page's first entry if it has one, else add it.
+    Toggle,
+    /// Add the page unless it already has an entry, as NeeView's `Add`
+    /// returns the existing item.
+    On,
+    /// Remove the page's first entry, if it has one.
+    Off,
+}
+
+/// The entries of a playlist the reader placed in a book, as a change to
+/// one page sees them: the reader's view decides which entries are the
+/// page's, so a toggle acts on the marks the reader draws.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageEntries {
+    /// The entries the reader draws on the page, which it may have followed
+    /// there by their evidence after the page was renamed or moved.
+    pub here: Vec<EntryId>,
+    /// The entries the reader read for the book and drew on another page or
+    /// not at all. One still pinned to this page's name is not the page's:
+    /// its page moved away, or its content changed.
+    pub elsewhere: Vec<EntryId>,
+}
+
+/// What a [`Writer::change_page`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageToggle {
+    /// The entry removed from the page.
+    pub removed: Option<EntryId>,
+    /// The page's entries afterwards, by position: the one appended for it,
+    /// or those it kept.
+    pub entries: Vec<EntryId>,
+}
+
+impl PageToggle {
+    /// Whether the page is in the playlist afterwards, as it still is when
+    /// it was there twice.
+    #[must_use]
+    pub fn marked(&self) -> bool {
+        !self.entries.is_empty()
+    }
+}
+
+/// The entries of `playlist` pinned to pages of `book`, by position, each
+/// with the page it was pinned to.
+fn page_marks(
+    connection: &Connection,
+    playlist: PlaylistId,
+    book: BookId,
+) -> Result<Vec<(EntryId, PageLocator)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT e.id, m.locator FROM playlist_entry e JOIN page_mark m ON m.entry_id = e.id
+         WHERE e.playlist_id = ?1 AND m.book_id = ?2 ORDER BY e.position",
+    )?;
+    let rows = statement
+        .query_map(params![playlist.0, book.get()], |row| {
+            Ok((EntryId(row.get(0)?), row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(entry, locator)| {
+            let StoredLocator(locator) = serde_json::from_str(&locator)?;
+            Ok((entry, locator))
+        })
+        .collect()
 }
 
 /// The pages of an open book, as the reader can name them for marking.
@@ -538,6 +609,16 @@ impl Catalog {
         Ok(PlaylistFile::new(items))
     }
 
+    /// The entries of `playlist` pinned to pages of `book`, by position,
+    /// each with the page it was pinned to.
+    pub fn page_marks(
+        &self,
+        playlist: PlaylistId,
+        book: BookId,
+    ) -> Result<Vec<(EntryId, PageLocator)>, StoreError> {
+        page_marks(&self.connection, playlist, book)
+    }
+
     /// The marks `playlist` draws on the page slider of `book`, open as
     /// `pages`: every entry pinned to a page of this book that the reader
     /// can still verify. A page that moved within the book is followed by
@@ -548,23 +629,14 @@ impl Catalog {
         book: BookId,
         pages: &impl OpenedPages,
     ) -> Result<SliderMarks, StoreError> {
-        let mut statement = self.connection.prepare(
-            "SELECT m.locator FROM playlist_entry e JOIN page_mark m ON m.entry_id = e.id
-             WHERE e.playlist_id = ?1 AND m.book_id = ?2 ORDER BY e.position",
-        )?;
-        let locators = statement
-            .query_map(params![playlist.0, book.get()], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut ordinals = Vec::with_capacity(locators.len());
-        for locator in locators {
-            let StoredLocator(locator) = serde_json::from_str(&locator)?;
-            if let Resolution::Exact(index) | Resolution::Recovered(index) = pages.resolve(&locator)
-            {
-                ordinals.push(index);
-            }
-        }
+        let ordinals: Vec<usize> = self
+            .page_marks(playlist, book)?
+            .iter()
+            .filter_map(|(_, locator)| match pages.resolve(locator) {
+                Resolution::Exact(index) | Resolution::Recovered(index) => Some(index),
+                Resolution::Missing | Resolution::Changed | Resolution::Ambiguous => None,
+            })
+            .collect();
         Ok(SliderMarks::new(pages.count(), ordinals))
     }
 }
@@ -715,24 +787,67 @@ impl Writer<'_> {
         locator: &PageLocator,
         at: Timestamp,
     ) -> Result<bool, StoreError> {
+        self.change_page(
+            playlist,
+            book,
+            locator,
+            &PageEntries::default(),
+            PageChange::Toggle,
+            at,
+        )
+        .map(|toggle| toggle.marked())
+    }
+
+    /// `TogglePlaylistItem` with its toggle mode on the page `locator` of
+    /// `book`. The page's entries are those of `playlist` the reader draws
+    /// there, and those pinned to that occurrence that the reader placed
+    /// nowhere else, such as one another window added since it read the
+    /// playlist. Removing takes the first of them by position; adding
+    /// appends an entry pinned to the page. Entries of other playlists are
+    /// left alone.
+    pub fn change_page(
+        &mut self,
+        playlist: PlaylistId,
+        book: BookId,
+        locator: &PageLocator,
+        placed: &PageEntries,
+        change: PageChange,
+        at: Timestamp,
+    ) -> Result<PageToggle, StoreError> {
         require_playlist(&self.transaction, playlist)?;
         if self.book(book)?.is_none() {
             return Err(StoreError::UnknownBook(book));
         }
         let place = page_place(locator)?;
-        let same_page: Vec<EntryId> = read_entries(&self.transaction, playlist)?
+        let (here, elsewhere): (HashSet<_>, HashSet<_>) = (
+            placed.here.iter().collect(),
+            placed.elsewhere.iter().collect(),
+        );
+        let mut entries: Vec<EntryId> = page_marks(&self.transaction, playlist, book)?
             .into_iter()
-            .filter(|entry| {
-                entry.mark.as_ref().is_some_and(|mark| {
-                    mark.book == book
-                        && mark.locator.occurrence.selector == locator.occurrence.selector
-                })
+            .filter(|(entry, pinned)| {
+                here.contains(entry)
+                    || (!elsewhere.contains(entry)
+                        && pinned.occurrence.selector == locator.occurrence.selector)
             })
-            .map(|entry| entry.id)
+            .map(|(entry, _)| entry)
             .collect();
-        if let Some(&first) = same_page.first() {
+        let remove = match change {
+            PageChange::Toggle | PageChange::Off if !entries.is_empty() => Some(entries.remove(0)),
+            PageChange::Toggle | PageChange::Off | PageChange::On => None,
+        };
+        if let Some(first) = remove {
             self.remove_entry(first)?;
-            return Ok(same_page.len() > 1);
+            return Ok(PageToggle {
+                removed: Some(first),
+                entries,
+            });
+        }
+        if change == PageChange::Off || !entries.is_empty() {
+            return Ok(PageToggle {
+                removed: None,
+                entries,
+            });
         }
         let location = self.native_location(&place)?;
         let entry = NewEntry {
@@ -742,7 +857,19 @@ impl Writer<'_> {
         };
         let entry = EntryId(append_entry(&self.transaction, playlist, &entry)?);
         self.set_page_mark(entry, book, locator, at)?;
-        Ok(true)
+        Ok(PageToggle {
+            removed: None,
+            entries: vec![entry],
+        })
+    }
+
+    /// The playlist named `file_name`, created empty if there is none, as
+    /// NeeView creates its current playlist on first use.
+    pub fn playlist_named(&mut self, file_name: &str) -> Result<PlaylistId, StoreError> {
+        match find_playlist(&self.transaction, file_name)? {
+            Some(playlist) => Ok(playlist),
+            None => insert_playlist(&self.transaction, file_name),
+        }
     }
 
     /// Creates the playlist `file_name`, or empties it, and fills it from a

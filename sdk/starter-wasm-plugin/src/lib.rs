@@ -12,7 +12,9 @@ wit_bindgen::generate!({
     world: "format-provider",
 });
 
-use exports::lt::format::provider::{Guest, GuestSession, Session};
+use exports::lt::format::provider::{
+    Guest, GuestMemberByteSource, GuestSession, MemberByteSource, Session,
+};
 use lt::format::output::FrameSink;
 use lt::format::source::ByteSource;
 use lt::format::types::{
@@ -174,6 +176,7 @@ struct Netpbm;
 
 impl Guest for Netpbm {
     type Session = Image;
+    type MemberByteSource = NoMember;
 
     fn info() -> ProviderInfo {
         ProviderInfo {
@@ -196,6 +199,18 @@ impl Guest for Netpbm {
         let head = read(&source, 0, HEADER_BYTES)?;
         let header = Header::parse(&head)?;
         Ok(Session::new(Image { source, header }))
+    }
+}
+
+enum NoMember {}
+
+impl GuestMemberByteSource for NoMember {
+    fn len(&self) -> u64 {
+        match *self {}
+    }
+
+    fn read_at(&self, _offset: u64, _len: u32) -> Result<Vec<u8>, ReadError> {
+        match *self {}
     }
 }
 
@@ -285,6 +300,10 @@ impl GuestSession for Image {
     }
 
     fn list(&self, _cursor: u64, _limit: u32) -> Result<ListPage, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    fn open_member(&self, _token: u64, _max_bytes: u32) -> Result<MemberByteSource, ProviderError> {
         Err(ProviderError::Unsupported)
     }
 }

@@ -6,7 +6,8 @@ pre-launch governance steps for Leafturn.
 
 ## 1. `NOTICE` Audit
 
-`NOTICE` at the repository root was audited against the codebase on 2026-11-26:
+`NOTICE` at the repository root was audited against the codebase on 2026-11-26
+and re-checked against the shipped data on 2026-12-18 (#377):
 
 - **Independence statement**: clearly states that Leafturn is an independent
   project compatible with and inspired by NeeView, and is neither affiliated
@@ -15,11 +16,22 @@ pre-launch governance steps for Leafturn.
   release `46.3` (commit `686a43362dc4b3c9f2ea014240dbba2d0e9fbcaa`) and
   release `39.5` (commit `bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91`) for the
   legacy page-mark layout, and enumerates each derived module and generated
-  file (`ledger/neeview-46.3.toml`,
-  `crates/lt-settings/data/neeview-46.3-schema.json`, `lt-core`, `lt-command`,
-  `lt-catalog`, `lt-settings`, `lt-ui`, and ZIP ordering rules).
-- **Clean-room boundary**: confirms that no NeeView source file, translation,
-  theme, icon, or binary is included in this repository.
+  file: the generated `ledger/neeview-46.3.toml` and
+  `crates/lt-settings/data/neeview-46.3-schema.json`; translated or ported
+  rules in `lt-core`, `lt-command`, `lt-input`, `lt-catalog`, `lt-script`
+  (including Luau test fixtures ported from NeeView's `SampleScripts/`),
+  `lt-settings`, `lt-layout`, `lt-theme` and `lt-ui`; folder recursion, path
+  exclusion, natural page order and ZIP ordering rules; and the `.restext`
+  converter in `xtask/src/i18n/`.
+- **NeeView material shipped in the application**: `crates/lt-i18n/locales/`
+  holds NeeView's interface text in its nine languages, including the work of
+  NeeView's translators, converted to Fluent by `xtask restext2ftl`; each file
+  carries its provenance and the MIT licence. `crates/lt-theme/data/neeview/`
+  holds NeeView's five built-in themes, unmodified apart from trailing
+  whitespace and final newlines. Both are compiled into the application.
+- **Clean-room boundary**: `NOTICE` states: "Apart from those translations and
+  five theme files, no NeeView source file, theme, icon or binary is included
+  in this repository."
 - **Upstream MIT notice**: includes the full MIT license text with copyright
   `Copyright (c) 2016-2026 Ito Mitsuhiro (nee)`.
 - **GPUI Kit theme data**: credits `gpui-component` `0.10.0` (`Apache-2.0`,
@@ -27,10 +39,13 @@ pre-launch governance steps for Leafturn.
   `crates/lt-theme/tests/fixtures/kit-default.json` and the color scales in
   `crates/lt-theme/data/kit-palette.json` (which upstream attributes to
   shadcn).
+- **PDF rendering**: records that `providers/lt-pdf` binds PDFium at run time
+  and does not ship it, what a package that includes PDFium must carry, and
+  that the pure-Rust backend's `hayro` embeds the fourteen standard PDF fonts
+  as Foxit Type 1 fonts under BSD-3-Clause.
 
-Workspace crates declare `license = "MIT OR Apache-2.0"` in `Cargo.toml`.
-Adding standalone top-level `LICENSE-MIT` and `LICENSE-APACHE` files is tracked
-in the pre-launch checklist below.
+Workspace crates declare `license = "MIT OR Apache-2.0"` in `Cargo.toml`, and
+the root `LICENSE-MIT` and `LICENSE-APACHE` files carry both texts.
 
 ## 2. Bundled Assets Audit
 
@@ -38,12 +53,15 @@ Every non-code asset checked into the repository was audited by category:
 
 | Category | Paths | Provenance & License | Status |
 | --- | --- | --- | --- |
-| **Fonts** | *(none)* | No `.ttf`, `.otf`, `.woff`, or `.woff2` files are bundled; UI text uses OS system fonts through GPUI. | Verified |
+| **Fonts** | `fixtures/svg/worker-glyph.ttf` (tests only) | Leafturn ships no font file of its own; UI text uses OS system fonts through GPUI. One test font is checked in, outside `crates/`, and embedded only by SVG tests; its provenance is not recorded yet (#421). The pure-Rust PDF backend's `hayro` embeds the fourteen standard PDF fonts in the binary (Foxit, BSD-3-Clause, credited in `NOTICE`). | Test font provenance open |
 | **Icons** | `crates/lt-ui/data/icons/{chevron-down,dark,file,light,loading,settings,system}.svg` | Seven minimal 16×16 monochrome SVGs authored directly in this repository (commits `84dab73`, `e621263`, `8b9b424`, `91ae47bd`); `MIT OR Apache-2.0`. No NeeView or third-party icon packs are bundled. | Verified |
 | **Built-in themes** | `crates/lt-ui/data/reader-themes.json` | Original Leafturn Light, Dark, and Safe themes; `MIT OR Apache-2.0`. | Verified |
+| **NeeView translations** | `crates/lt-i18n/locales/` | NeeView 46.3's interface text in nine languages, including the work of NeeView's translators, converted to Fluent by `xtask restext2ftl`; `MIT`, credited in `NOTICE` and in each file. Shipped in the application. | Verified |
+| **NeeView themes** | `crates/lt-theme/data/neeview/{DarkTheme,LightTheme,HighContrastTheme,DarkMonochromeTheme,LightMonochromeTheme}.json` | NeeView 46.3's five built-in themes, unmodified apart from trailing whitespace and final newlines; `MIT`, credited in `NOTICE`. Shipped in the application so that themes based on `themes://` import. | Verified |
 | **Theme palette & schema** | `crates/lt-theme/data/kit-palette.json`, `crates/lt-theme/tests/fixtures/kit-default.json`, `crates/lt-theme/data/reader-theme.schema.json` | `kit-palette.json` and `kit-default.json` from `gpui-component` `0.10.0` (`Apache-2.0`, credited in `NOTICE` and `crates/lt-theme/data/LICENSE-APACHE`); schema is original (`MIT OR Apache-2.0`). | Verified |
 | **Generated NeeView schema & ledger** | `crates/lt-settings/data/neeview-46.3-schema.json`, `ledger/neeview-46.3.toml` | Generated by `xtask` from pinned NeeView 46.3 metadata (`MIT`, credited in `NOTICE`). | Verified |
-| **Test archives & still fixtures** | `fixtures/baseline-stills/pages.cbz`, `fixtures/kill-test/sample.{cbz,cbr}`, `providers/lt-png/tests/fixtures/rgba-{41,64}-adam7.png`, `providers/lt-heif/tests/fixtures/gradient-512.heic` | Synthetic geometric/gradient test media generated by repo scripts; dedicated to the public domain under `CC0-1.0` (generators under `MIT OR Apache-2.0`). | Verified |
+| **Test archives & still fixtures** | `fixtures/baseline-stills/pages.cbz`, `fixtures/kill-test/sample.{cbz,cbr}`, `providers/lt-png/tests/fixtures/rgba-{41,64}-adam7.png`, `providers/lt-heif/tests/fixtures/{gradient-512,precision-rotated-10bit}.heic`, `providers/lt-heif/tests/fixtures/precision-srgb.icc` (the Little CMS built-in sRGB profile, "No copyright, use freely") | Synthetic geometric/gradient test media generated by repo scripts, the HEIF files encoded from them with libheif's `heif-enc` as their README records; dedicated to the public domain under `CC0-1.0` (generators under `MIT OR Apache-2.0`), except `precision-srgb.icc`, which keeps Little CMS's "No copyright, use freely". | Verified |
+| **Ported NeeView sample scripts** | `crates/lt-script/tests/fixtures/luau/` | Luau ports of NeeView 46.3 `SampleScripts/`, each named after the sample it follows; `MIT`, credited in `NOTICE`. Tests only. | Verified |
 | **Large-still & settings fixtures** | `fixtures/large-stills/`, `fixtures/natural-sort/`, `crates/lt-settings/tests/fixtures/` | Procedural generators and hand-authored JSON test profiles (`MIT OR Apache-2.0`; schema shapes derived from NeeView 46.3/39.5 `MIT`). | Verified |
 | **Docs & oracle screenshots** | `docs/**/*.png`, `oracle/samples/**/*.png` | Project-captured screenshots of synthetic test fixtures used for visual verification (`MIT OR Apache-2.0`). | Verified |
 
@@ -112,10 +130,13 @@ Key properties verified by `tests/test_sbom.py`:
 
 ### Completed and Verified In-Repo
 
-- [x] `NOTICE` credits NeeView 46.3 (`MIT`, Ito Mitsuhiro / neelabo) and GPUI
-  Kit `0.10.0` (`Apache-2.0`).
-- [x] All bundled fonts (none), icons, themes, and sample media fixtures
-  audited with documented licenses.
+- [x] `NOTICE` credits NeeView 46.3 (`MIT`, Ito Mitsuhiro / neelabo),
+  including the translations and five themes it ships, and GPUI Kit `0.10.0`
+  (`Apache-2.0`).
+- [x] Root `LICENSE-MIT` and `LICENSE-APACHE` files match `Cargo.toml`'s
+  `MIT OR Apache-2.0` and ship in the release packages.
+- [x] Every row of the table above audited with documented licenses, except
+  the test font's provenance.
 - [x] `MAINTAINERS.md`, `CODE_OF_CONDUCT.md`, and `SECURITY.md` checked in.
 - [x] Good-first-issue templates for format plugins, themes, and translations
   checked in under `.github/ISSUE_TEMPLATE/`.
@@ -125,8 +146,6 @@ Key properties verified by `tests/test_sbom.py`:
 
 ### Requires Human Action Before Public Launch
 
-- [ ] **Root license texts**: commit top-level `LICENSE-MIT` and
-  `LICENSE-APACHE` files matching `Cargo.toml`'s `MIT OR Apache-2.0`.
 - [ ] **Trademark and name clearance**: complete trademark searches
   (USPTO/EUIPO/WIPO/JPO) and package-registry/organization checks (GitHub,
   Flathub, Homebrew, winget, crates.io) for the final release name. ("Leafturn"
@@ -164,12 +183,17 @@ cross-platform (Linux, macOS, Windows) image and comic reader written in Rust.
 
 Leafturn is an independent project inspired by NeeView 46.3 and designed to be
 compatible with NeeView workflows and user settings. It is not affiliated with
-or endorsed by NeeView, and we do not use NeeView's name, logo, icons,
-binaries, source files, or translations.
+or endorsed by NeeView, and it does not use NeeView's name or logo as its own
+branding, nor NeeView's icons or binaries.
 
-Where we referenced NeeView 46.3's behavior, command/setting names, or save
-file formats, we credit NeeView and include the full MIT license notice and
-exact upstream commit references in our root NOTICE file:
+Leafturn does include some of NeeView's own material, under its MIT license:
+NeeView's interface text in its nine languages, including the work of
+NeeView's translators, and NeeView's five built-in themes, so that themes made
+for NeeView can be imported. Where we followed NeeView 46.3's behavior,
+command/setting names, save file formats or sample scripts, or reimplemented
+specific logic, our source names the upstream files it follows. Our root
+NOTICE file credits all of this, with the full MIT license notice and exact
+upstream commit references:
 https://github.com/poipoi300/leafturn/blob/main/NOTICE
 
 Before we announce the project publicly, please let me know if you have any

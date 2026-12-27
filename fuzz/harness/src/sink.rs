@@ -6,11 +6,12 @@
 //! as a buggy or hostile provider might make. A small model of the contract
 //! predicts which calls the [`FrameBuf`] admits; the two must agree call for
 //! call, and a committed frame must hold exactly the rows the model saw
-//! written, sampled when the buffer keeps a preview.
+//! written, sampled when the buffer keeps a preview and rounded to 8 bits
+//! when it narrows `Rgba16`.
 
 use lt_format_api::{
     AlphaMode, Blend, DecodeModes, DecodeTarget, Description, Disposal, ExpectedSize, FrameBuf,
-    FrameShape, FrameSink, FrameTiming, OutputContract, PixelFormat, Region,
+    FrameShape, FrameSink, FrameTiming, OutputContract, PixelFormat, Region, vector_size,
 };
 
 use crate::Verdict;
@@ -99,17 +100,25 @@ pub(crate) fn run(data: &[u8]) -> Verdict {
         return Verdict::Rejected;
     };
     check_contract(&contract, &description, target);
-    let preview = input.bool().then(|| {
+    // Bit 0 keeps a preview, as it always has; bit 1 narrows an `Rgba16`
+    // contract instead.
+    let mode = input.u8();
+    let keep = if mode & 1 == 1 {
         let (width, height) = (dimension(&mut input), dimension(&mut input));
-        (width, height, u64::from(input.u32()) % (BUDGET + 1))
-    });
-    let mut sink = match preview {
-        Some((width, height, bytes)) => FrameBuf::preview(contract, width, height, bytes),
-        None => FrameBuf::new(contract),
+        Keep::Preview(width, height, u64::from(input.u32()) % (BUDGET + 1))
+    } else if mode & 2 == 2 && contract.format == PixelFormat::Rgba16 {
+        Keep::Narrowed(u64::from(input.u32()) % (BUDGET + 1))
+    } else {
+        Keep::Full
+    };
+    let mut sink = match keep {
+        Keep::Full => FrameBuf::new(contract),
+        Keep::Preview(width, height, bytes) => FrameBuf::preview(contract, width, height, bytes),
+        Keep::Narrowed(bytes) => FrameBuf::narrowed(contract, bytes),
     };
     let mut model = Model {
         contract,
-        preview,
+        keep,
         state: State::Open,
     };
     for call in 0..CALLS {
@@ -145,6 +154,11 @@ fn check_contract(contract: &OutputContract, description: &Description, target: 
     let (width, height) = (description.width, description.height);
     let expected = match target {
         DecodeTarget::Full => ExpectedSize::Exact { width, height },
+        DecodeTarget::Scaled(edge) if description.vector => {
+            assert!(edge > 0, "a zero edge was admitted");
+            let (width, height) = vector_size(width, height, edge);
+            ExpectedSize::Exact { width, height }
+        }
         DecodeTarget::Scaled(max_edge) => {
             assert!(max_edge > 0, "a zero edge was admitted");
             ExpectedSize::Within {
@@ -182,10 +196,20 @@ enum State {
     Rejected,
 }
 
+/// What the buffer keeps of admitted rows.
+#[derive(Clone, Copy)]
+enum Keep {
+    Full,
+    /// Width, height and byte budget of the sampled preview.
+    Preview(u32, u32, u64),
+    /// Byte budget of the `Rgba8` frame.
+    Narrowed(u64),
+}
+
 /// What the contract admits, written out independently of [`FrameBuf`].
 struct Model {
     contract: OutputContract,
-    preview: Option<(u32, u32, u64)>,
+    keep: Keep,
     state: State,
 }
 
@@ -299,20 +323,29 @@ impl Model {
         if !valid {
             return None;
         }
-        let Some((width, height, max_bytes)) = self.preview else {
-            return Some(shape);
-        };
-        let output = FrameShape {
-            width,
-            height,
-            ..shape
-        };
-        (width > 0
-            && height > 0
-            && width <= shape.width
-            && height <= shape.height
-            && output.frame_bytes()? <= max_bytes)
-            .then_some(output)
+        match self.keep {
+            Keep::Full => Some(shape),
+            Keep::Preview(width, height, max_bytes) => {
+                let output = FrameShape {
+                    width,
+                    height,
+                    ..shape
+                };
+                (width > 0
+                    && height > 0
+                    && width <= shape.width
+                    && height <= shape.height
+                    && output.frame_bytes()? <= max_bytes)
+                    .then_some(output)
+            }
+            Keep::Narrowed(max_bytes) => {
+                let output = FrameShape {
+                    format: PixelFormat::Rgba8,
+                    ..shape
+                };
+                (output.frame_bytes()? <= max_bytes).then_some(output)
+            }
+        }
     }
 
     fn write(&mut self, first_row: u32, data: &[u8], admitted: bool) {
@@ -376,6 +409,18 @@ impl Model {
                 sampled.extend_from_slice(&row[at..at + channels]);
             }
         }
+        if output.format != shape.format {
+            // Each little-endian 16-bit sample to the nearest of 255 levels.
+            sampled = sampled
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let level = (u32::from(u16::from_le_bytes(*pair)) * 255 + 65_535 / 2) / 65_535;
+                    u8::try_from(level).expect("at most 255")
+                })
+                .collect();
+        }
         self.state = State::Committed {
             output: *output,
             pixels: sampled,
@@ -424,6 +469,49 @@ mod tests {
             &[2],
         ]);
         assert_eq!(run(&data), Verdict::Accepted);
+    }
+
+    #[test]
+    fn a_scaled_vector_frame_commits_at_the_requested_edge() {
+        // A 3 × 4 vector page scales to 5 × 6 with a requested edge of 6.
+        let data = bytes(&[
+            &[0b1010],
+            &3u32.to_le_bytes(),
+            &4u32.to_le_bytes(),
+            &[0, 0, 0, 0, 0, 0, 1],
+            &6u32.to_le_bytes(),
+            &1024u32.to_le_bytes(),
+            &[0],
+            &[0, 5],
+            &[1, 1, 0, 2, 1],
+            &[1, 1, 3, 2, 1],
+            &[2],
+        ]);
+        assert_eq!(run(&data), Verdict::Accepted);
+    }
+
+    #[test]
+    fn a_narrowed_rgba16_decode_commits_rounded_to_8_bits() {
+        // 2 × 2 Rgba16, opaque, full mode, a full request and a 1 KiB
+        // budget, narrowed within 16 bytes; then reserve, write both rows
+        // in one call and commit.
+        let data = |narrowed: u32| {
+            bytes(&[
+                &[1],
+                &2u32.to_le_bytes(),
+                &2u32.to_le_bytes(),
+                &[3, 0, 0, 0, 0, 0, 0],
+                &1024u32.to_le_bytes(),
+                &[2],
+                &narrowed.to_le_bytes(),
+                &[0, 5],
+                &[1, 1, 0, 1, 1],
+                &[2],
+            ])
+        };
+        assert_eq!(run(&data(16)), Verdict::Accepted);
+        // A 15-byte budget refuses the 16-byte frame.
+        assert_eq!(run(&data(15)), Verdict::Rejected);
     }
 
     #[test]

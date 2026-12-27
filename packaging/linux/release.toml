@@ -42,6 +42,19 @@ from = "build:lt-archive-worker"
 mode = 0o755
 
 [[tarball.files]]
+path = "bin/lt-svg-worker"
+from = "build:lt-svg-worker"
+mode = 0o755
+
+# The confined Wasm worker for plugins. Where no systemd user manager grants
+# it a capped scope, as in the Flatpak, the reader starts it directly under
+# an address-space limit.
+[[tarball.files]]
+path = "bin/lt-wasm-worker"
+from = "build:lt-wasm-worker"
+mode = 0o755
+
+[[tarball.files]]
 path = "share/applications/io.github.poipoi300.Leafturn.desktop"
 from = "packaging/linux/io.github.poipoi300.Leafturn.desktop"
 mode = 0o644
@@ -89,6 +102,8 @@ cargo_sources = "packaging/linux/cargo-sources.json"
 
 # The sandbox's whole reach. Files and folders arrive through the document
 # and file chooser portals, so the manifest grants no `--filesystem`.
+# `linux-check` refuses any permission not on ALLOWED_PERMISSIONS in
+# xtask/src/linux/mod.rs.
 [[flatpak.permissions]]
 arg = "--share=ipc"
 reason = "X11 shared memory, which Xwayland and X11 sessions need for a usable frame rate"

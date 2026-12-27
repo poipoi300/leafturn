@@ -20,10 +20,11 @@ lt-layout = { path = "../lt-layout", version = "0.1.0" }
 gpui-kit.workspace = true
 lt-ui.workspace = true
 lt-sched = { path = "../lt-sched", version = "0.1.0" }
-lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["pulse"] }
+lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["pulse", "wasm"] }
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
 lt-i18n = { path = "../lt-i18n", version = "0.1.0" }
 lt-platform = { path = "../lt-platform", version = "0.1.0" }
+lt-plugin-fetch = { path = "../lt-plugin-fetch", version = "0.1.0" }
 lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
 lt-provider-zip.workspace = true
@@ -36,15 +37,35 @@ tempfile = "3.27.0"
 # blocking 1.7.0 keeps idle pool threads alive, each waking every 500 ms
 # forever (smol-rs/blocking#83). zbus starts the pool at startup for GPUI's
 # D-Bus connections, and oo7 and async-fs can too, so this pins the whole
-# graph to 1.6, whose idle threads exit. tests/idle_threads.rs holds the
+# graph to 1.6, whose idle threads exit. tests/integration/idle_threads.rs holds the
 # reader to it.
 blocking = "~1.6.2"
+# The SDK starter plugin and Netpbm fixtures, built by its build script.
+conformance = { path = "../../providers/conformance", version = "0.1.0" }
+# The test index key and fixtures.
+lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["testing"] }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 image = { workspace = true, features = ["jpeg", "png"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 pollster.workspace = true
+# A local HTTPS server under a certificate authority made at test time, as
+# lt-plugin-fetch's tests run.
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rusqlite = { version = "0.43", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = "0.14"
+
+# Starts the reader as Explorer does, and reads the alert it shows.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lt-codec-worker = { path = "../../workers/lt-codec-worker", version = "0.1.0" }

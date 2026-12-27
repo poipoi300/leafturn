@@ -18,7 +18,9 @@ mod index;
 mod load;
 mod manager;
 mod manifest;
+mod present;
 mod settings;
+mod stage;
 mod state;
 mod store;
 mod trust;
@@ -37,9 +39,13 @@ pub use discovery::{
     system_root,
 };
 pub use index::{
-    FetchPolicy, FileSource, INDEX_SCHEMA, Index, IndexEntry, IndexError, IndexSource, verify_index,
+    FetchPolicy, FileSource, INDEX_SCHEMA, Index, IndexEntry, IndexError, IndexSource,
+    MAX_INDEX_BYTES, PackageSource, plain_https_url, verify_index,
 };
-pub use load::{Granted, Loader, PluginError};
+pub use load::{
+    Granted, Isolation, Loader, PluginError, RunningPlugins, StartedPlugin, WorkerBound,
+    WorkerProbeError,
+};
 pub use manager::{
     Activation, ManagerConfig, ManagerError, OpenWithChoice, PendingReview, PluginDetail,
     PluginManager, PluginStatus, Problem, Review,
@@ -48,6 +54,7 @@ pub use manifest::{
     LICENSE_FILE, MANIFEST_FILE, MANIFEST_SCHEMA, Manifest, ManifestError, PluginKind,
     SIGNATURE_FILE,
 };
+pub use present::{banner, printable};
 pub use settings::{
     MAX_SETTINGS, Resolved, SettingIssue, SettingKind, SettingSpec, SettingValue, SettingsError,
     SettingsSchema, ValueError,
@@ -110,14 +117,15 @@ impl Durable {
     /// of a bare file name is. A directory that cannot be opened fails
     /// here, before anything has changed.
     fn open(dir: &Path) -> std::io::Result<Self> {
-        #[cfg(unix)]
         let dir = if dir.as_os_str().is_empty() {
             Path::new(".")
         } else {
             dir
         };
         #[cfg(not(unix))]
-        let _ = dir;
+        if !std::fs::metadata(dir)?.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
         Ok(Self {
             #[cfg(unix)]
             dir: std::fs::File::open(dir)?,
@@ -192,8 +200,8 @@ impl std::fmt::Debug for PayloadHash {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testing;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 #[cfg(test)]
 mod tests {
@@ -204,7 +212,10 @@ mod tests {
         // `Path::new("plugins.toml").parent()` is the empty path.
         let parent = Path::new("plugins.toml").parent().unwrap();
         assert!(Durable::open(parent).is_ok());
-        assert!(Durable::open(Path::new("/nonexistent/leafturn")).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(Durable::open(&file.join("leafturn")).is_err());
     }
 
     #[test]

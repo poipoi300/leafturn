@@ -9,7 +9,13 @@
 use std::path::{Path, PathBuf};
 
 /// The binaries a release ships and `repro-check` compares.
-pub const RELEASE_BINS: [&str; 3] = ["lt-app", "lt-archive-worker", "lt-media-worker"];
+pub const RELEASE_BINS: [&str; 5] = [
+    "lt-app",
+    "lt-archive-worker",
+    "lt-media-worker",
+    "lt-svg-worker",
+    "lt-wasm-worker",
+];
 
 /// What the checkout is remapped to.
 pub const SOURCE_PREFIX: &str = "/leafturn";

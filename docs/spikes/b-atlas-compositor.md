@@ -174,7 +174,7 @@ setup; **assumed** marks every number that depends on other hardware.
 
 ### Seams and nearest-neighbour (C6, C7)
 
-`crates/lt-ui/tests/seams.rs` draws every case twice through GPUI's real wgpu renderer
+`crates/lt-ui/tests/integration/seams.rs` draws every case twice through GPUI's real wgpu renderer
 and reads both back pixel for pixel.
 
 - **Tiled:** the 2263 × 1627 page through the page element.
@@ -461,7 +461,7 @@ Run the same probe and scenarios: `lt-render-probe` has no platform code. Use PL
 reference machines: an Apple M1 with 16 GiB, and a Windows machine with a 4-core CPU and
 integrated GPU (Ryzen 5 5600G class).
 
-1. **Seams.** Enable `crates/lt-ui/tests/seams.rs` on macOS: GPUI's headless renderer
+1. **Seams.** Enable `crates/lt-ui/tests/integration/seams.rs` on macOS: GPUI's headless renderer
    there is Metal (`MetalHeadlessRenderer`), so the same tiled-versus-unsplit comparison
    runs as is. Windows has no headless renderer in `gpui-pre` 0.3.12. Run the probe's
    `seams` scenario in a real window and capture it with Windows.Graphics.Capture, or
@@ -500,7 +500,7 @@ Repeat on a Kit upgrade:
 
 ```sh
 cargo build --release --locked -p lt-app -p spike-b-atlas-compositor
-LT_SPIKE_SEAMS_OUT=seams.jsonl cargo nextest run --locked -p lt-ui --test seams   # ZED_DEVICE_ID=0x… picks the GPU
+LT_SPIKE_SEAMS_OUT=seams.jsonl cargo nextest run --locked -p lt-ui --test integration -E 'test(/^seams::/)'   # ZED_DEVICE_ID=0x… picks the GPU
 target/release/decode-cost decode-cost.jsonl
 target/release/rung2 rung2.jsonl
 target/release/rung3 rung3.jsonl 13c0

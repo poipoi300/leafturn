@@ -29,7 +29,7 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -131,7 +131,9 @@ fn spawn(spec: &WorkerSpec, bootstrap: BorrowedHandle<'_>) -> io::Result<(Child,
     startup.StartupInfo.hStdError = inherited[1];
     let mut result = PROCESS_INFORMATION::default();
     // SAFETY: all pointers refer to live storage with the layouts required by
-    // CreateProcessAsUserW. Job assignment is part of process creation, before
+    // CreateProcessAsUserW. DETACHED_PROCESS gives the worker no console: a
+    // hidden one needs win32k, so a console program would die before main.
+    // Job assignment is part of process creation, before
     // any worker code runs. The restricted primary token derives from ours.
     check(unsafe {
         CreateProcessAsUserW(
@@ -141,7 +143,7 @@ fn spawn(spec: &WorkerSpec, bootstrap: BorrowedHandle<'_>) -> io::Result<(Child,
             null(),
             null(),
             1,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
             env.as_ptr().cast(),
             null(),
             &raw const startup.StartupInfo,

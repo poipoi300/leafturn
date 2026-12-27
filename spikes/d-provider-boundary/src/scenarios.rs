@@ -462,9 +462,14 @@ pub fn cutoffs(
         "worker crash",
         samples,
         Box::new(|| {
-            let mut worker = start(fault_spec())?;
+            let spec = fault_spec();
+            let restart_timeout = spec.deadlines.start;
+            let mut worker = start(spec)?;
             let crashed = decode_fault(&mut worker, Mode::Crash);
             let started = Instant::now();
+            while worker.restart_pending() == Ok(true) && started.elapsed() < restart_timeout {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let probed = worker.probe(&Mode::Tile.source(), None);
             let elapsed = started.elapsed();
             match probed {

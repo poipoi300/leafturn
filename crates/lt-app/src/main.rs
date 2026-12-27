@@ -21,18 +21,20 @@ use lt_core::{
     book_setting::{BookSetting, PageSortMode},
     page_order::PageListing,
 };
-use lt_format_api::FormatProvider;
+use lt_format_api::{FormatProvider, PixelFormat};
 use lt_format_host::{
     book::{
         Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, FolderOptions,
-        FolderRecursion, LOCAL_STILL_BYTES, MEMBER_BYTES, PageDecode, PageOrdering, ZipOptions,
+        FolderRecursion, LOCAL_STILL_BYTES, MEMBER_BYTES, PREVIEW_FRAME_BYTES, PageDecode,
+        PageOrdering, ZipOptions, frame_limit,
     },
     registry::{Executor, Registration, Registry},
     still::StillPolicy,
 };
 use lt_platform::{
     ActivationQueue, OpenRequest, OpenSource,
-    instance::{Claim, Handoff, Primary, claim},
+    instance::{Claim, Handoff, InstanceError, Primary, ProfileLock, claim, claim_alone},
+    notice::{self, Urgency},
     profile::{Environment, Profile, ProfileMode},
 };
 use lt_provider_zip::{Encoding, NamePolicy};
@@ -40,18 +42,24 @@ use lt_raster::{
     color::{ColorMetadata, ColorPipeline},
     source::{RegionSprites, TileRead},
 };
-use lt_sched::still::{Bytes, Device, Limits, Work};
+use lt_sched::still::{Bytes, Device, Group, Limits, Work};
 use lt_ui::import_wizard::{ImportWizardEvent, ImportWizardView};
 use lt_ui::pacing::{WindowRole, inactive_frame_interval};
 use lt_ui::reader::{
-    DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    LoadedPage, MOUNT_BLOCKED_NOTICE, Quality, ReaderOptions, ReaderView, ScheduledBook,
-    SettledListing, Shown, StartPage, ThemeSource,
+    ArchiveProgress, DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput,
+    DecodeUrgency, DetailHint, LoadedPage, MOUNT_BLOCKED_NOTICE, NarrowedDetail, Quality,
+    ReaderOptions, ReaderView, ScheduledBook, SettledListing, Shown, StartPage, ThemeSource,
     probe::{ReaderProbe, ReaderProbeConfig},
 };
 
 const MIB: u64 = 1 << 20;
+/// Peak bytes of a 1024-square preview: at most 8 MiB of `Rgba16`, which
+/// narrows in place to a 4 MiB plane, or two 4 MiB planes while rotating.
+/// Its completed pyramid and coarse tile are smaller.
+const PREVIEW_OUTPUT: u64 = PREVIEW_FRAME_BYTES;
 const STAGING_BYTES: u64 = 2 * MIB;
+/// Decode slots a still page's job takes.
+const DECODE_CPU: usize = 1;
 
 mod adjacent;
 mod archive;
@@ -60,13 +68,26 @@ mod bookmark;
 mod import;
 mod library_cli;
 mod pdf;
+mod playlist;
+#[cfg(test)]
+mod plugin_cost_tests;
+mod plugins;
 #[cfg(test)]
 mod reader_benchmark_tests;
+mod reader_window;
 mod remember;
 mod routing;
+mod scene;
+#[cfg(target_os = "linux")]
+mod scripts;
 mod session;
+mod shell_launch;
+#[cfg(target_os = "linux")]
+mod svg;
 mod thumbnails;
 use book_open::{Opening, ReaderLaunch};
+use plugins::StillProviders;
+use shell_launch::Start;
 
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
@@ -96,6 +117,7 @@ fn arguments() -> clap::Command {
                 .value_parser(["on", "off"])
                 .help("Open every book in a new window, which is what a bare --new-window and =on do; =off uses the selected window"),
         )
+        .arg(plugins::plugin_dir_arg())
         .arg(
             Arg::new("portable")
                 .long("portable")
@@ -275,6 +297,7 @@ fn arguments() -> clap::Command {
         )
         .subcommand(import::command())
         .subcommand(library_cli::command())
+        .subcommand(plugins::command())
 }
 
 fn parse_code_page(label: &str) -> Result<&'static Encoding, String> {
@@ -432,7 +455,7 @@ fn selected_profile_in(
     match Profile::resolve(mode, environment) {
         Ok(profile) => Ok(import::uses_profile_files(args, &profile).then_some(profile)),
         Err(error) if portable => {
-            eprintln!("{error}");
+            notice::show(Urgency::Failure, &error.to_string());
             Err(ExitCode::from(2))
         }
         Err(error) => {
@@ -473,40 +496,106 @@ fn launch_refusal(
     (!reasons.is_empty()).then(|| reasons.join("\n"))
 }
 
+/// What a launch holds once it knows which program runs its profile. At
+/// most one field is set: a running program already holds the profile.
+#[derive(Debug, Default)]
+struct Session {
+    /// This launch is the running program: it receives later launches'
+    /// requests, and holds the profile while it does.
+    primary: Option<Primary>,
+    /// The profile, held by a launch that runs without the hand-off.
+    profile: Option<ProfileLock>,
+}
+
 /// Becomes the running program for the profile, or hands the request to the
-/// one that is. `Ok(None)` means there is nothing to start: the running
-/// program has the request. A hand-off that could not be set up is reported
-/// and the launch runs alone.
-fn single_instance(
-    launch: &ReaderLaunch,
+/// one that is. `Err` carries the exit code of a launch with nothing to
+/// start: success when the running program has the request, failure when
+/// the profile cannot be taken or its program does not answer, which names
+/// the books that did not open. A hand-off that could not be set up is
+/// reported, and the launch runs alone; when the reason names a fix, the
+/// user is told it too. `shell` holds the URIs of the books a shell sent
+/// in open events, which go with the command line's.
+fn start_session(
     args: &clap::ArgMatches,
     request: &OpenRequest,
     blank: bool,
     base: &Path,
-) -> Option<Option<Primary>> {
+    probing: bool,
+    target: Option<&lt_settings::neeview::apply::ProfileTarget>,
+    shell: &[String],
+) -> Result<Session, ExitCode> {
     // Without a profile there is nowhere to publish an address, so the launch
     // runs alone.
-    let Some(profile) = launch.profile() else {
-        return Some(None);
+    let Some(target) = target else {
+        return Ok(Session::default());
     };
-    let directory = profile.instance_directory();
-    let handoff = Handoff {
-        directory: base.to_path_buf(),
-        arguments: args
-            .get_many::<OsString>("path")
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect(),
-        // `--blank` with no book asks the running program for an empty window.
-        new_window: request.new_window() || (blank && request.is_empty()),
+    // `warning` says why the launch runs alone. If it cannot, both
+    // reasons go in one message.
+    let alone = |warning: Option<String>| match import::session_lock(target) {
+        Ok(profile) => {
+            if let Some(warning) = warning {
+                notice::show(Urgency::Recovery, &warning);
+            }
+            Ok(Session {
+                primary: None,
+                profile: Some(profile),
+            })
+        }
+        Err(error) => {
+            let text =
+                warning.map_or_else(|| error.clone(), |warning| format!("{warning}\n\n{error}"));
+            notice::show(Urgency::Failure, &text);
+            Err(ExitCode::FAILURE)
+        }
     };
-    match claim(directory, &handoff) {
-        Ok(Claim::Delivered) => None,
-        Ok(Claim::Primary(primary)) => Some(Some(primary)),
+    if probing {
+        return alone(None);
+    }
+    let directory = &target.config_dir;
+    let claimed = if never_hands_off(args) {
+        claim_alone(directory).map(Claim::Primary)
+    } else {
+        let handoff = Handoff {
+            directory: base.to_path_buf(),
+            arguments: args
+                .get_many::<OsString>("path")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .chain(shell.iter().map(OsString::from))
+                .collect(),
+            // `--blank` with no book asks the running program for an empty
+            // window.
+            new_window: request.new_window() || (blank && request.is_empty()),
+        };
+        claim(directory, &handoff)
+    };
+    match claimed {
+        Ok(Claim::Delivered) => Err(ExitCode::SUCCESS),
+        Ok(Claim::Primary(primary)) => Ok(Session {
+            primary: Some(primary),
+            profile: None,
+        }),
+        // The profile belongs to another session, so the launch cannot run
+        // alone either.
+        Err(error @ (InstanceError::Profile(_) | InstanceError::Unresponsive(_))) => {
+            let message = if request.is_empty() {
+                error.to_string()
+            } else {
+                format!("Could not open {} — {error}", shell_launch::books(request))
+            };
+            notice::show(Urgency::Failure, &message);
+            Err(ExitCode::FAILURE)
+        }
+        // A link or a file of someone else's at the guard: the user removes it.
+        Err(error @ (InstanceError::GuardLink { .. } | InstanceError::GuardAccess { .. })) => {
+            alone(Some(format!(
+                "Starting without the single-instance hand-off — {error}"
+            )))
+        }
         Err(error) => {
             eprintln!("Starting without the single-instance hand-off — {error}");
-            Some(None)
+            alone(None)
         }
     }
 }
@@ -519,6 +608,15 @@ fn main() -> ExitCode {
     let args = arguments().get_matches();
     if let Some(("import", sub)) = args.subcommand() {
         return import::run(sub);
+    }
+    if let Some(("plugins", sub)) = args.subcommand() {
+        if args.ids().any(|id| {
+            args.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
+        }) {
+            eprintln!("Put plugin options after `lt-app plugins`.");
+            return ExitCode::from(2);
+        }
+        return plugins::run(sub);
     }
     if let Some(("library", sub)) = args.subcommand() {
         if args.ids().any(|id| {
@@ -536,14 +634,17 @@ fn main() -> ExitCode {
     let launch = match ReaderLaunch::from_args_with(&args, profile.as_ref()) {
         Ok(launch) => launch,
         Err(error) => {
-            eprintln!("{error}");
+            notice::show(Urgency::Failure, &error.to_string());
             return ExitCode::from(2);
         }
     };
     let base = match std::env::current_dir() {
         Ok(base) => base,
         Err(error) => {
-            eprintln!("Could not read the working directory — {error}");
+            notice::show(
+                Urgency::Failure,
+                &format!("Could not read the working directory — {error}"),
+            );
             return ExitCode::from(2);
         }
     };
@@ -563,45 +664,45 @@ fn main() -> ExitCode {
     let explicit_import = args.get_flag("import-wizard");
     let target = profile.as_ref().map(import::profile_target);
     if explicit_import && target.is_none() {
-        eprintln!("The import wizard needs a Leafturn profile.");
+        notice::show(
+            Urgency::Failure,
+            "The import wizard needs a Leafturn profile.",
+        );
         return ExitCode::from(2);
     }
-    if let Some(reasons) =
-        launch_refusal(&request, &launch, blank || explicit_import, probe.is_some())
-    {
+    // Finder starts a launch with an empty command line and sends its books
+    // once the program runs.
+    let waits = shell_launch::waits(
+        cfg!(target_os = "macos") && std::env::args_os().len() == 1,
+        &request,
+        blank,
+        probe.is_some(),
+        never_hands_off(&args),
+    );
+    if let Some(reasons) = launch_refusal(
+        &request,
+        &launch,
+        blank || explicit_import || waits,
+        probe.is_some(),
+    ) {
         eprintln!("{reasons}\n{}", arguments().render_usage());
+        notice::alert(Urgency::Failure, &reasons);
         return ExitCode::from(2);
     }
-    // An explicit import needs the profile before participating in the
-    // ordinary hand-off. Keep that hand-off available when the reader opens.
-    let mut _profile_lock = None;
-    if explicit_import {
-        match import::session_lock(target.as_ref().expect("explicit import requires a profile")) {
-            Ok(lock) => _profile_lock = Some(lock),
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-    // A measurement run is its own program, never the one a book is sent to.
-    let primary = if probe.is_some() {
-        None
-    } else {
-        match single_instance(&launch, &args, &request, blank, &base) {
-            Some(primary) => primary,
-            None => return ExitCode::SUCCESS,
-        }
+    // The running program holds the profile for as long as it listens; a
+    // launch that runs alone holds it until it ends.
+    let start = match launch_start(
+        &args,
+        request,
+        blank,
+        &base,
+        probe.is_some(),
+        target.as_ref(),
+        waits,
+    ) {
+        Ok(start) => start,
+        Err(code) => return code,
     };
-    if !explicit_import && let Some(target) = &target {
-        match import::session_lock(target) {
-            Ok(lock) => _profile_lock = Some(lock),
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
     let reload_profile = target.is_some();
     let wizard = target.filter(|target| {
         explicit_import
@@ -619,7 +720,53 @@ fn main() -> ExitCode {
             Ok(launch)
         }
     };
-    run(request, load, wizard, probe, primary)
+    run(start, load, wizard, probe)
+}
+
+/// How a launch starts: with `request` and the session `start_session` gives
+/// it, or, when it `waits` for the shell's books, once they arrive.
+fn launch_start(
+    args: &clap::ArgMatches,
+    request: OpenRequest,
+    blank: bool,
+    base: &Path,
+    probing: bool,
+    target: Option<&lt_settings::neeview::apply::ProfileTarget>,
+    waits: bool,
+) -> Result<Start, ExitCode> {
+    if waits {
+        return Ok(Start::AfterShell(after_shell(
+            args.clone(),
+            base.to_path_buf(),
+            target.cloned(),
+        )));
+    }
+    let session = start_session(args, &request, blank, base, probing, target, &[])?;
+    Ok(Start::Ready(request, session))
+}
+
+/// The decision of a launch that waits for the shell's books: it opens them,
+/// or an empty window when none came, as a command line naming them would.
+fn after_shell(
+    args: clap::ArgMatches,
+    base: PathBuf,
+    target: Option<lt_settings::neeview::apply::ProfileTarget>,
+) -> shell_launch::Decide {
+    Box::new(move |urls| {
+        let request = lt_platform::open_request_from_shell_urls(urls, &base, false);
+        start_session(&args, &request, true, &base, false, target.as_ref(), urls)
+            .map(|session| (request, session))
+    })
+}
+
+/// Whether a launch never hands its books to a running program: it fails
+/// while another session holds the profile, and otherwise becomes the
+/// program later launches hand theirs to. An explicit import needs the
+/// profile to itself. A launch with its own plugin directories must not hand
+/// its books over, as the running program would open them without its
+/// plugins.
+fn never_hands_off(args: &clap::ArgMatches) -> bool {
+    args.get_flag("import-wizard") || args.contains_id("plugin-dir")
 }
 
 /// A hidden measurement run: the reader windows, scripted and recorded.
@@ -638,28 +785,45 @@ fn extension_is(path: &Path, extension: &str) -> bool {
 }
 
 fn run(
-    request: OpenRequest,
+    start: Start,
     load: impl FnOnce() -> Result<ReaderLaunch, book_open::LaunchError> + 'static,
     wizard: Option<lt_settings::neeview::apply::ProfileTarget>,
     probe: Option<Probing>,
-    primary: Option<Primary>,
 ) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
     let wizard_failed = Arc::clone(&failed);
+    // Why the reader did not start. Its alert waits until the event loop has
+    // returned and the profile is let go, so a second launch meanwhile runs.
+    let failure = std::rc::Rc::new(std::cell::Cell::new(None::<String>));
+    let (window_failure, wizard_failure) =
+        (std::rc::Rc::clone(&failure), std::rc::Rc::clone(&failure));
     // Requests that arrive while the program runs: a second launch's
     // hand-off, and the open events a macOS shell sends.
     let (outgoing, incoming) = async_channel::unbounded::<OpenRequest>();
-    // The published address stays until the program ends.
-    let _instance = primary.map(|Primary { server, lock }| {
-        if let Err(error) = session::listen(server, outgoing.clone()) {
-            eprintln!("Could not listen for a second launch — {error}");
-        }
-        lock
-    });
+    // The program holds the profile until `run` returns. Its address stays
+    // published while it listens. The app's callbacks only borrow it.
+    let launching = std::rc::Rc::new(shell_launch::Launch::new(start, outgoing));
+    let (events, begun) = (
+        std::rc::Rc::downgrade(&launching),
+        std::rc::Rc::downgrade(&launching),
+    );
     let app = gpui_kit::application().with_quit_mode(QuitMode::LastWindowClosed);
-    app.on_open_urls(move |urls| session::open_urls(&urls, &outgoing));
+    app.on_open_urls(move |urls| {
+        events
+            .upgrade()
+            .expect("the launch outlives the app")
+            .receive(urls);
+    });
     app.run(move |cx| {
+        let begun = begun.upgrade().expect("the launch outlives the app");
+        let request = match begun.begin() {
+            Ok(request) => request,
+            // Nothing to start, and nothing held: end with the decision's
+            // code, success or failure, which quitting the macOS app would
+            // replace with success.
+            Err(code) => std::process::exit(i32::from(code != ExitCode::SUCCESS)),
+        };
         let start = move |cx: &mut gpui_kit::App| {
             let result = load()
                 .map_err(|error| error.to_string())
@@ -667,14 +831,18 @@ fn run(
                     start_reader(launch, &request, incoming, probe, &window_failed, cx)
                 });
             if let Err(error) = result {
-                eprintln!("Could not start the reader: {error}");
+                let message = format!("Could not start the reader: {error}");
+                eprintln!("{message}");
+                window_failure.set(Some(message));
                 window_failed.store(true, Ordering::Relaxed);
                 cx.quit();
             }
         };
         if let Some(target) = wizard {
             if let Err(error) = start_import_wizard(target, start, cx) {
-                eprintln!("Could not open the import wizard: {error}");
+                let message = format!("Could not open the import wizard: {error}");
+                eprintln!("{message}");
+                wizard_failure.set(Some(message));
                 wizard_failed.store(true, Ordering::Relaxed);
                 cx.quit();
             }
@@ -682,6 +850,10 @@ fn run(
             start(cx);
         }
     });
+    drop(launching);
+    if let Some(message) = failure.take() {
+        notice::alert(Urgency::Failure, &message);
+    }
     if failed.load(Ordering::Relaxed) {
         ExitCode::FAILURE
     } else {
@@ -726,7 +898,12 @@ fn start_reader(
     failed: &Arc<AtomicBool>,
     cx: &mut gpui_kit::App,
 ) -> Result<(), String> {
-    let launch = launch.with_library();
+    let launch = launch.with_library().with_plugins();
+    // A measurement run makes no network request.
+    if probe.is_none() {
+        // The fetch carries on alone; the reader never waits for it.
+        let _ = launch.refresh_plugin_index();
+    }
     launch.bind_open(cx);
     let windows = session::start(&launch, request, probe.as_ref().map(|p| p.windows), cx)
         .map_err(|error| error.to_string())?;
@@ -759,17 +936,28 @@ fn open_window(
     path: PathBuf,
     launch: ReaderLaunch,
     cx: &mut gpui_kit::App,
-) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
-    open_window_with(path, launch, false, cx)
+) -> gpui_kit::Result<reader_window::ReaderWindow> {
+    open_window_for(Opening::book(path), launch, cx)
 }
 
-fn open_window_with(
+fn open_probe_window(
     path: PathBuf,
     launch: ReaderLaunch,
-    probing: bool,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
-    open_window_for(Opening::book(path), launch, probing, cx)
+    open_bare_reader(Opening::book(path), launch, true, cx)
+}
+
+fn open_window_for(
+    opening: Opening,
+    launch: ReaderLaunch,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Result<reader_window::ReaderWindow> {
+    if let Some(store) = reader_window::available_workspace(&launch, cx) {
+        gpui_kit::init(cx);
+        return reader_window::open_workspace(&launch, opening, store, cx);
+    }
+    open_bare_reader(opening, launch, false, cx).map(Into::into)
 }
 
 /// Opens a reader window. An inactive reader is capped at GPUI's 30 fps; a
@@ -777,7 +965,7 @@ fn open_window_with(
 /// headless compositor never focuses it (see `lt_ui::pacing`). It also opens
 /// at its display's size, so a compositor that makes it fullscreen does not
 /// resize it while the probe times its first frames.
-fn open_window_for(
+fn open_bare_reader(
     opening: Opening,
     launch: ReaderLaunch,
     probing: bool,
@@ -787,7 +975,10 @@ fn open_window_for(
     let display = probing
         .then(|| cx.displays().first().map(|display| display.bounds()))
         .flatten();
-    let bounds = display.unwrap_or_else(|| Bounds::centered(None, size(px(900.0), px(720.0)), cx));
+    let bounds = display.unwrap_or_else(|| {
+        let new = lt_layout::workspace::DEFAULT_WINDOW_SIZE;
+        Bounds::centered(None, size(px(new.width), px(new.height)), cx)
+    });
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
@@ -804,10 +995,9 @@ fn open_window_for(
             }),
             ..Default::default()
         }),
-        app_id: Some(lt_platform::APP_ID.to_owned()),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    lt_ui::window::open(options, cx, |window, cx| {
         cx.new(|cx| launch.reader_for(opening, window, cx))
     })
 }
@@ -941,7 +1131,7 @@ fn page_ordering(mode: PageSortMode) -> PageOrdering {
 struct ReaderBook {
     book: OpenedBook,
     policy: StillPolicy,
-    svg_enabled: bool,
+    providers: StillProviders,
     provider: Arc<str>,
     /// The per-book options resolved after consulting the journal.
     initial: Option<BookSetting>,
@@ -958,6 +1148,8 @@ struct ReaderBook {
     title: Option<String>,
     /// Remembered distant ZIP page shown provisionally before `finish_listing`.
     pending: Option<Box<remember::PendingResume>>,
+    /// The current playlist's marks in this book, if the library is open.
+    playlist: Option<playlist::BookPlaylist>,
 }
 
 impl ReaderBook {
@@ -1020,6 +1212,9 @@ impl ScheduledBook for ReaderBook {
             },
             shown.setting.sort_mode,
         ));
+        if let Some(playlist) = &self.playlist {
+            playlist.shown(&self.book, shown.index);
+        }
         if let Some(journal) = &self.journal
             && let Some(reading) = remember::reading(&self.book, &shown)
         {
@@ -1027,9 +1222,16 @@ impl ScheduledBook for ReaderBook {
         }
     }
 
+    /// The listing, with the playlist's marks resolved against it the first
+    /// time it is complete, so the reader that receives it draws them.
     fn listing(&self) -> Option<Arc<dyn PageListing>> {
         if self.pending.is_some() {
             return None;
+        }
+        if let Some(playlist) = &self.playlist
+            && self.book.is_listing_complete()
+        {
+            playlist.resolve(&self.book);
         }
         Some(self.book.listing())
     }
@@ -1042,7 +1244,7 @@ impl ScheduledBook for ReaderBook {
             OpenedBook::Standard(book) => Some(Arc::new(thumbnails::BookThumbnails {
                 reader: book.page_reader(),
                 policy: self.policy.clone(),
-                svg_enabled: self.svg_enabled,
+                providers: self.providers.clone(),
                 provider: Arc::clone(&self.provider),
                 cache: self.thumbnails.clone(),
             })),
@@ -1112,30 +1314,32 @@ impl ScheduledBook for ReaderBook {
         };
 
         if let Some(detail) = detail
-            && (detail.frame_bytes > 64 * MIB || detail.scratch > 128 * MIB)
+            && (detail.frame_bytes > detail.frame_limit || detail.scratch > 128 * MIB)
         {
             return Err("Full-resolution decode exceeds the provider limits. The preview remains available.".into());
         }
 
-        let (frame, scratch, output) = if let Some(detail) = detail {
+        let (frame, scratch, output, narrow) = if let Some(detail) = detail {
+            let reserve = detail_reserve(&detail, input, urgency, limits);
             (
-                detail.frame_bytes,
-                detail.scratch.saturating_add(STAGING_BYTES),
-                detail.peak_output,
+                reserve.frame,
+                reserve.scratch,
+                reserve.output,
+                reserve.narrow,
             )
         } else {
-            // A 1024-square preview can briefly hold two 4 MiB planes while
-            // rotating. Its completed pyramid and coarse tile are smaller.
-            const OUT: u64 = 8 * MIB;
             let visible = (24 * MIB).min(limits.scratch);
-            let speculative = limits.prefetch.saturating_sub(input + OUT).min(visible);
+            let speculative = limits
+                .prefetch
+                .saturating_sub(input + PREVIEW_OUTPUT)
+                .min(visible);
             let scratch = match urgency {
                 DecodeUrgency::Prefetch => speculative,
                 DecodeUrgency::PrefetchRetry(bytes) => bytes.scratch.unwrap_or(speculative),
                 DecodeUrgency::Visible => visible,
                 DecodeUrgency::Retry(bytes) => bytes.scratch.unwrap_or(visible),
             };
-            (4 * MIB, scratch, OUT)
+            (PREVIEW_FRAME_BYTES, scratch, PREVIEW_OUTPUT, false)
         };
         // Probing and container decompression have bounded buffers of their own.
         let scratch = scratch.max(STAGING_BYTES);
@@ -1155,22 +1359,29 @@ impl ScheduledBook for ReaderBook {
             }),
             scratch: workspace,
             frame,
+            narrow,
+        };
+        let lease = Bytes {
+            input,
+            scratch,
+            output,
         };
         let policy = self.policy.clone();
-        let svg_enabled = self.svg_enabled;
+        let providers = self.providers.clone();
         let guard = page.read_guard();
-        let data = Arc::new(move |cancelled| {
+        let data = Arc::new(move |cancelled, progress: ArchiveProgress| {
             let quality = match quality {
                 Quality::Preview => DecodeQuality::Preview,
                 Quality::Detail => DecodeQuality::Detail,
                 Quality::Scaled(edge) => DecodeQuality::Scaled(edge),
             };
             let mut decoded = page
-                .decode(
-                    &mut stills_with_svg(policy.clone(), svg_enabled),
+                .decode_with_member_progress(
+                    &mut stills_with(policy.clone(), &providers),
                     quality,
                     budget,
                     cancelled,
+                    |sample| progress.report(sample),
                 )
                 .map_err(|error| page_decode_failure(error, input))?;
             if let Some(regions) = decoded.regions.take() {
@@ -1179,20 +1390,18 @@ impl ScheduledBook for ReaderBook {
                     regions,
                     Arc::clone(&page),
                     policy.clone(),
-                    svg_enabled,
+                    providers.clone(),
                     budget,
-                    input,
-                )
-                .map_err(DecodeFailure::Page);
+                    lease,
+                );
             }
             display_page(
                 decoded,
                 page.name().to_owned(),
                 quality,
-                input,
-                Some((&page, &policy, svg_enabled)),
+                lease,
+                Some((&page, &policy, &providers)),
             )
-            .map_err(DecodeFailure::Page)
         });
         Ok(DecodeJob {
             guard,
@@ -1201,12 +1410,8 @@ impl ScheduledBook for ReaderBook {
                 data: data as _,
                 device,
                 service,
-                cpu: 1,
-                bytes: Bytes {
-                    input,
-                    scratch,
-                    output,
-                },
+                cpu: DECODE_CPU,
+                bytes: lease,
             },
         })
     }
@@ -1326,7 +1531,15 @@ fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, archive_member:
             lt_image::ImageProvider::ID => {
                 lt_image::ImageProvider::local_input_credit(head, encoded)
             }
-            // An SVG is read whole and converted before it renders.
+            // The sealed snapshot survives both phases. The spool buffer
+            // is gone before the worker parses and converts the document.
+            #[cfg(target_os = "linux")]
+            lt_image::SvgProvider::ID => {
+                encoded
+                    + u64::from(lt_format_api::MAX_READ_BYTES)
+                        .max(lt_image::SvgProvider::input_credit(encoded))
+            }
+            #[cfg(not(target_os = "linux"))]
             lt_image::SvgProvider::ID => lt_image::SvgProvider::input_credit(encoded),
             _ => 0,
         }
@@ -1334,28 +1547,89 @@ fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, archive_member:
 
 #[cfg(test)]
 fn still_version(policy: &StillPolicy) -> Arc<str> {
-    still_version_with_svg(policy, true)
+    still_version_with(policy, &StillProviders::builtin(true))
 }
 
-fn still_version_with_svg(policy: &StillPolicy, svg_enabled: bool) -> Arc<str> {
-    let png = lt_png::PngProvider::default();
-    let image = lt_image::ImageProvider::default();
-    let svg = if svg_enabled {
-        let svg = lt_image::SvgProvider::default();
-        format!("{}@{};", svg.info().id, svg.info().version)
-    } else {
-        String::from("svg:off;")
-    };
+/// What decoded pages are cached under: every provider [`stills_with`]
+/// registers, the policy and the started plugins' payload hashes.
+fn still_version_with(policy: &StillPolicy, providers: &StillProviders) -> Arc<str> {
+    still_version_of(
+        &stills_with(policy.clone(), providers),
+        providers.plugins.fingerprint(),
+    )
+}
+
+/// What pages `stills` decodes are cached under: the ID and version of each
+/// provider it holds, in ID order, then its still policy, the colour
+/// pipeline's revision and `plugins`, the started plugins' payload hashes.
+/// IDs and versions are quoted, so no provider's text can pass for another
+/// set's.
+fn still_version_of(stills: &Registry, plugins: &str) -> Arc<str> {
+    let named: String = stills
+        .providers()
+        .map(|info| format!("{:?}@{:?};", info.id, info.version))
+        .collect();
+    let policy = &stills.still_policy;
     format!(
-        "{}@{};{}@{};{svg}{:?};{};icc-srgb-v1",
-        png.info().id,
-        png.info().version,
-        image.info().id,
-        image.info().version,
-        policy.maximum_source_size,
-        policy.use_pixel_aspect
+        "{named}{:?};{};icc-srgb-v1;plugins:{plugins}",
+        policy.maximum_source_size, policy.use_pixel_aspect
     )
     .into()
+}
+
+/// What a detail job reserves, and whether it decodes narrowed to `Rgba8`.
+#[derive(Clone, Copy, Debug)]
+struct DetailReserve {
+    frame: u64,
+    scratch: u64,
+    output: u64,
+    narrow: bool,
+}
+
+/// The detail reserve of a page at its own depth, or narrowed to `Rgba8`
+/// when the scheduler would refuse that but take the narrowed one. Narrowing
+/// shrinks only the output, so a page refused for its input or scratch keeps
+/// its depth for when it is asked for again.
+///
+/// The groups mirror the reader's: it asks for speculative detail as
+/// `Imminent` work, held to the prefetch credit, and for visible detail as
+/// foreground work. It carries a prefetched detail onto the screen with the
+/// prefetch's urgency, so that detail keeps the prefetch's work and depth.
+fn detail_reserve(
+    detail: &DetailHint,
+    input: u64,
+    urgency: DecodeUrgency,
+    limits: Limits,
+) -> DetailReserve {
+    let scratch = detail.scratch.saturating_add(STAGING_BYTES);
+    let group = match urgency {
+        DecodeUrgency::Prefetch | DecodeUrgency::PrefetchRetry(_) => Group::Imminent,
+        DecodeUrgency::Visible | DecodeUrgency::Retry(_) => Group::VisibleRefinement,
+    };
+    let admits = |output| {
+        let bytes = Bytes {
+            input,
+            scratch,
+            output,
+        };
+        limits.admits(bytes, DECODE_CPU, group)
+    };
+    match detail.narrowed {
+        Some(narrowed) if !admits(detail.peak_output) && admits(narrowed.peak_output) => {
+            DetailReserve {
+                frame: narrowed.frame_bytes,
+                scratch,
+                output: narrowed.peak_output,
+                narrow: true,
+            }
+        }
+        _ => DetailReserve {
+            frame: detail.frame_bytes,
+            scratch,
+            output: detail.peak_output,
+            narrow: false,
+        },
+    }
 }
 
 fn pyramid_bytes(pyramid: &Pyramid) -> u64 {
@@ -1369,10 +1643,14 @@ fn pyramid_bytes(pyramid: &Pyramid) -> u64 {
 
 #[cfg(test)]
 fn stills(policy: StillPolicy) -> Registry {
-    stills_with_svg(policy, true)
+    stills_with(policy, &StillProviders::builtin(true))
 }
 
-fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
+/// A registry of the still-image providers: the built-ins, the scene and
+/// video-page workers when they run, then the started plugins, which share
+/// one instance across every registry. [`still_version_of`] names each of
+/// them.
+fn stills_with(policy: StillPolicy, providers: &StillProviders) -> Registry {
     let mut stills = Registry::default();
     stills.still_policy = policy;
     register(
@@ -1385,8 +1663,15 @@ fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
         Box::new(lt_image::ImageProvider::reader()),
         Executor::Builtin,
     );
-    if svg_enabled {
-        // Text draws with the installed fonts, as a reader shows it.
+    scene::register(&mut stills);
+    if providers.svg {
+        #[cfg(target_os = "linux")]
+        register(
+            &mut stills,
+            Box::new(svg::SvgWorker::default()),
+            Executor::Worker,
+        );
+        #[cfg(not(target_os = "linux"))]
         register(
             &mut stills,
             Box::new(lt_image::SvgProvider::new(lt_image::SvgFonts::System)),
@@ -1397,6 +1682,7 @@ fn stills_with_svg(policy: StillPolicy, svg_enabled: bool) -> Registry {
     if let Some(worker) = video_pages() {
         register(&mut stills, Box::new(worker), Executor::Worker);
     }
+    providers.plugins.register_into(&mut stills);
     stills
 }
 
@@ -1444,6 +1730,7 @@ impl AppPageAnimation {
             }),
             scratch: workspace,
             frame: 64 * MIB,
+            narrow: false,
         };
         self.page
             .open_animation(
@@ -1479,19 +1766,15 @@ impl lt_ui::reader::animation::AnimationFrames for AppAnimationFrames {
 
     fn conversion_workspace(&self) -> u64 {
         let description = &self.opened.description;
-        let pixels = u64::from(description.width) * u64::from(description.height);
-        if self.pipeline.is_srgb_passthrough(description.format) {
-            // An orientation that swaps axes may allocate another RGBA plane.
-            return if (5..=8).contains(&description.orientation) {
-                pixels * 4
-            } else {
-                0
-            };
-        }
-        // The linear output, straight RGB input, transformed RGB and alpha
-        // can coexist during ICC conversion. Rotation can hold two linear
-        // planes. Allow for the encoded output as well.
-        pixels * 48
+        // The still path's model: the presented plane where the frame
+        // cannot be turned or converted in place, and one chunk of linear
+        // light when colour-managed.
+        self.pipeline.oriented_bgra_workspace(
+            description.width,
+            description.height,
+            description.format,
+            description.orientation,
+        )
     }
 }
 
@@ -1546,7 +1829,7 @@ impl lt_ui::reader::animation::PageAnimation for AppPageAnimation {
 struct AppPageVector {
     page: Arc<PageDecode>,
     policy: StillPolicy,
-    svg_enabled: bool,
+    providers: StillProviders,
     intrinsic: (u32, u32),
     native_size: (u32, u32),
 }
@@ -1595,6 +1878,7 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
             }),
             scratch: scratch - STAGING_BYTES,
             frame: u64::from(width) * u64::from(height) * 4,
+            narrow: false,
         };
         let root = self.page.root();
         let volume = root.stamp.id.map_or(0, |id| id.volume);
@@ -1603,27 +1887,31 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
         } else {
             Device::Local(volume)
         };
+        let lease = Bytes {
+            input,
+            scratch,
+            output,
+        };
         let page = Arc::clone(&self.page);
         let policy = self.policy.clone();
-        let svg_enabled = self.svg_enabled;
-        let data = Arc::new(move |cancelled| {
+        let providers = self.providers.clone();
+        let data = Arc::new(move |cancelled, _| {
             let quality = DecodeQuality::Scaled(edge);
             let decoded = page
                 .decode(
-                    &mut stills_with_svg(policy.clone(), svg_enabled),
+                    &mut stills_with(policy.clone(), &providers),
                     quality,
                     budget,
                     cancelled,
                 )
                 .map_err(|error| page_decode_failure(error, input))?;
-            display_page(decoded, page.name().to_owned(), quality, input, None)
-                .map_err(DecodeFailure::Page)
+            display_page(decoded, page.name().to_owned(), quality, lease, None)
         });
         Ok(DecodeJob {
             key: DecodeKey {
                 source: root.clone(),
                 member: self.page.member().cloned(),
-                provider: still_version_with_svg(&self.policy, svg_enabled),
+                provider: still_version_with(&self.policy, &self.providers),
                 name: Arc::from(self.page.name()),
                 quality: Quality::Scaled(edge),
             },
@@ -1633,11 +1921,7 @@ impl lt_ui::reader::vector::PageVector for AppPageVector {
                 device,
                 service: edge.div_ceil(512),
                 cpu: 1,
-                bytes: Bytes {
-                    input,
-                    scratch,
-                    output,
-                },
+                bytes: lease,
             },
         })
     }
@@ -1651,14 +1935,66 @@ fn video_pages() -> Option<lt_format_host::worker::WorkerProvider> {
     static WORKER: std::sync::OnceLock<Option<lt_format_host::worker::WorkerProvider>> =
         std::sync::OnceLock::new();
     WORKER
-        .get_or_init(|| {
-            media_program(
-                std::env::var_os("LEAFTURN_MEDIA_WORKER"),
-                std::env::current_exe(),
-            )
-            .and_then(start_video_pages)
-        })
+        .get_or_init(|| video_page_program().and_then(start_video_pages))
         .clone()
+}
+
+#[cfg(target_os = "linux")]
+fn video_page_program() -> Option<PathBuf> {
+    sidecar_program(
+        std::env::var_os("LEAFTURN_MEDIA_WORKER"),
+        std::env::current_exe(),
+        "lt-media-format",
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn video_stream_program() -> Option<PathBuf> {
+    static PROGRAM: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PROGRAM
+        .get_or_init(|| stream_program(&video_page_program()?))
+        .clone()
+}
+
+/// The media pack's stream worker: `lt-media-worker` beside its page
+/// worker, when it is there.
+#[cfg(target_os = "linux")]
+fn stream_program(page_program: &Path) -> Option<PathBuf> {
+    let program = page_program.with_file_name("lt-media-worker");
+    program.is_file().then_some(program)
+}
+
+/// A video page's player: the media pack's stream worker over the page's
+/// file or archive member, playing to the default audio output.
+#[cfg(target_os = "linux")]
+struct AppPageVideo {
+    page: Arc<lt_format_host::book::PageDecode>,
+    worker: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl lt_ui::reader::video::PageVideo for AppPageVideo {
+    fn prepare(
+        &self,
+        cancel: &lt_format_host::stream::StreamCancel,
+    ) -> Result<lt_format_host::stream::PreparedStream, String> {
+        self.page
+            .prepare_video(self.worker.clone(), cancel)
+            .map_err(|error| error.to_string())
+    }
+
+    fn sink(
+        &self,
+        format: lt_format_api::stream::AudioFormat,
+    ) -> Option<Box<dyn lt_format_host::stream::PcmSink>> {
+        lt_format_host::stream::pulse::PulseSink::open_default(
+            "Leafturn video",
+            format,
+            std::time::Duration::from_millis(100),
+        )
+        .ok()
+        .map(|sink| Box::new(sink) as Box<dyn lt_format_host::stream::PcmSink>)
+    }
 }
 
 /// Starts the page worker at `program`, reading videos in place.
@@ -1678,16 +2014,17 @@ fn start_video_pages(program: PathBuf) -> Option<lt_format_host::worker::WorkerP
         .ok()
 }
 
-/// The page worker's executable: `LEAFTURN_MEDIA_WORKER`, or
-/// `lt-media-format` beside this one, when the file exists.
+/// A helper program: the one `configured` names (from its environment
+/// variable), or `name` beside this one, when the file exists.
 #[cfg(target_os = "linux")]
-fn media_program(
+fn sidecar_program(
     configured: Option<std::ffi::OsString>,
     current_exe: std::io::Result<PathBuf>,
+    name: &str,
 ) -> Option<PathBuf> {
     let program = match configured {
         Some(path) => PathBuf::from(path),
-        None => current_exe.ok()?.with_file_name("lt-media-format"),
+        None => current_exe.ok()?.with_file_name(name),
     };
     std::fs::canonicalize(program)
         .ok()
@@ -1703,7 +2040,39 @@ fn load_page(book: &mut Book, request: PageRequest) -> Result<LoadedPage, String
         .label(request.handle())
         .expect("decoded page is in the book")
         .into_owned();
-    Ok(display_page(page, name, DecodeQuality::Detail, 0, None)?.page)
+    // The book's own decode holds its frame without a scheduler lease.
+    let unbounded = Bytes {
+        input: 0,
+        scratch: u64::MAX,
+        output: u64::MAX,
+    };
+    display_page(page, name, DecodeQuality::Detail, unbounded, None)
+        .map(|output| output.page)
+        .map_err(|failure| format!("{failure:?}"))
+}
+
+/// Fails with a credit for more scratch when turning a decoded frame of
+/// `frame` bytes into what the page shows would take more than `lease` holds,
+/// `workspace` being what the conversion takes beside the frame. The
+/// provider has returned and released its workspace by then, so the
+/// conversion may use the job's scratch as well as its output.
+fn within_lease(frame: u64, workspace: u64, lease: Bytes) -> Result<(), DecodeFailure> {
+    let needed = frame.saturating_add(workspace);
+    let held = lease.output.saturating_add(lease.scratch);
+    if needed <= held {
+        return Ok(());
+    }
+    let shortfall = needed - held;
+    Err(DecodeFailure::Credit {
+        bytes: DecodeCredit {
+            input: lease.input,
+            scratch: Some(lease.scratch + shortfall),
+        },
+        error: format!(
+            "Presenting the page needs {} MiB beyond its decode lease",
+            shortfall.div_ceil(MIB)
+        ),
+    })
 }
 
 fn region_page(
@@ -1711,32 +2080,51 @@ fn region_page(
     regions: lt_format_host::book::RegionDecode,
     page: Arc<PageDecode>,
     policy: StillPolicy,
-    svg_enabled: bool,
+    providers: StillProviders,
     mut budget: DecodeBudget,
-    input: u64,
-) -> Result<DecodeOutput, String> {
+    lease: Bytes,
+) -> Result<DecodeOutput, DecodeFailure> {
+    let input = lease.input;
     let frame = decoded.frame;
     let pipeline = Arc::new(ColorPipeline::sdr_srgb(ColorMetadata {
         info: decoded.color,
         alpha: frame.shape.alpha,
         icc_profile: decoded.icc_profile.as_deref(),
     }));
-    let preview = pipeline.convert_to_oriented_bgra(
-        frame.shape.width,
-        frame.shape.height,
-        frame.shape.format,
-        frame.pixels,
-        decoded.orientation,
+    within_lease(
+        frame.pixels.len() as u64,
+        pipeline.oriented_bgra_workspace(
+            frame.shape.width,
+            frame.shape.height,
+            frame.shape.format,
+            decoded.orientation,
+        ),
+        lease,
     )?;
+    let preview = pipeline
+        .convert_to_oriented_bgra(
+            frame.shape.width,
+            frame.shape.height,
+            frame.shape.format,
+            frame.pixels,
+            decoded.orientation,
+        )
+        .map_err(DecodeFailure::Page)?;
     let bytes = preview.as_bytes().len() as u64;
     let name = page.name().to_owned();
     let size = regions.size;
     budget.scratch = regions.limits.workspace;
-    budget.frame = TileGrid::DEFAULT.sprite_bytes();
+    budget.frame =
+        TileGrid::DEFAULT.sprite_pixels() * u64::from(regions.format().bytes_per_pixel());
+    let edge = TileGrid::DEFAULT.sprite_edge();
     let read = TileRead {
         input,
-        // The validated frame and orientation can overlap before publication.
-        scratch: STAGING_BYTES + regions.limits.workspace + budget.frame,
+        // The validated frame and orientation can overlap before publication,
+        // and the colour conversion runs beside the decoded region.
+        scratch: STAGING_BYTES
+            + regions.limits.workspace
+            + budget.frame
+            + pipeline.rgba8_workspace(edge, edge, regions.format()),
         volume: page.root().stamp.id.map_or(0, |id| id.volume),
         serial: page.serial(),
     };
@@ -1753,7 +2141,7 @@ fn region_page(
         Box::new(move |xs, ys, cancelled| {
             let tile = page
                 .decode_samples(
-                    &mut stills_with_svg(policy.clone(), svg_enabled),
+                    &mut stills_with(policy.clone(), &providers),
                     &regions,
                     xs,
                     ys,
@@ -1774,6 +2162,7 @@ fn region_page(
     Ok(DecodeOutput {
         page: LoadedPage {
             animation: None,
+            video: None,
             vector: None,
             name,
             pixel_aspect: decoded.pixel_aspect,
@@ -1789,53 +2178,95 @@ fn display_page(
     page: lt_format_host::book::DecodedPage,
     name: String,
     quality: DecodeQuality,
-    input: u64,
-    source: Option<(&Arc<PageDecode>, &StillPolicy, bool)>,
-) -> Result<DecodeOutput, String> {
+    lease: Bytes,
+    source: Option<(&Arc<PageDecode>, &StillPolicy, &StillProviders)>,
+) -> Result<DecodeOutput, DecodeFailure> {
     use lt_raster::source::SpriteSource as _;
 
+    let input = lease.input;
     let frame = page.frame;
     let (width, height) = (frame.shape.width, frame.shape.height);
     let (w, h) = page.detail_size;
-    let detail = (quality == DecodeQuality::Preview && (w, h) != (width, height)).then(|| {
-        let rotated = (5..=8).contains(&page.orientation);
-        let oriented_size = if rotated { (h, w) } else { (w, h) };
-        let fitted_plane = u64::from(w) * u64::from(h) * 4;
-        let resizing = if fitted_plane < page.native_frame_bytes {
-            fitted_plane
-        } else {
-            0
-        };
-        let pyramid = Pyramid::new(w, h, TileGrid::DEFAULT);
-        let peak_output = (page.native_frame_bytes + resizing)
-            .max(if rotated {
-                2 * fitted_plane
-            } else {
-                fitted_plane
-            })
-            .max(pyramid_bytes(&pyramid) + TileGrid::DEFAULT.sprite_bytes());
-        DetailHint {
-            input,
-            oriented_size,
-            frame_bytes: page.native_frame_bytes,
-            peak_output,
-            scratch: page.scratch_bytes,
-        }
-    });
     let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
         info: page.color,
         alpha: frame.shape.alpha,
         icc_profile: page.icc_profile.as_deref(),
     });
-    let sprites = pipeline.build_level_sprites(
-        width,
-        height,
-        frame.shape.format,
-        frame.pixels,
-        page.orientation,
+    let detail = (quality == DecodeQuality::Preview && (w, h) != (width, height)).then(|| {
+        let rotated = (5..=8).contains(&page.orientation);
+        let oriented_size = if rotated { (h, w) } else { (w, h) };
+        // The presented BGRA plane, and room for the frame fitted in its own
+        // format, should shrinking it to a much smaller size move it.
+        let fitted_plane = u64::from(w) * u64::from(h) * 4;
+        let pyramid = Pyramid::new(w, h, TileGrid::DEFAULT);
+        let assembly = (if rotated {
+            2 * fitted_plane
+        } else {
+            fitted_plane
+        })
+        .max(pyramid_bytes(&pyramid) + TileGrid::DEFAULT.sprite_bytes());
+        // The detail frame at its fitted size, then what turning it into
+        // sprites holds beside it, colour conversion included.
+        let peak_output = |frame_bytes: u64, format: PixelFormat| {
+            let fitted = u64::from(w) * u64::from(h) * u64::from(format.bytes_per_pixel());
+            let resizing = if (w, h) == page.native_size {
+                0
+            } else {
+                fitted
+            };
+            let conversion =
+                fitted + pipeline.level_sprites_workspace(w, h, format, page.orientation);
+            (frame_bytes + resizing).max(assembly).max(conversion)
+        };
+        let format = frame.shape.format;
+        let narrowed = (format == PixelFormat::Rgba16).then(|| {
+            let (native_w, native_h) = page.native_size;
+            let frame_bytes = u64::from(native_w)
+                * u64::from(native_h)
+                * u64::from(PixelFormat::Rgba8.bytes_per_pixel());
+            NarrowedDetail {
+                frame_bytes,
+                peak_output: peak_output(frame_bytes, PixelFormat::Rgba8),
+            }
+        });
+        DetailHint {
+            input,
+            oriented_size,
+            frame_bytes: page.native_frame_bytes,
+            frame_limit: frame_limit(format),
+            peak_output: peak_output(page.native_frame_bytes, format),
+            scratch: page.scratch_bytes,
+            narrowed,
+        }
+    });
+    within_lease(
+        frame.pixels.len() as u64,
+        pipeline.level_sprites_workspace(width, height, frame.shape.format, page.orientation),
+        lease,
     )?;
+    let sprites = pipeline
+        .build_level_sprites(
+            width,
+            height,
+            frame.shape.format,
+            frame.pixels,
+            page.orientation,
+        )
+        .map_err(DecodeFailure::Page)?;
     let bytes = pyramid_bytes(sprites.pyramid());
     let final_pyramid = detail.is_none();
+    #[cfg(target_os = "linux")]
+    let video = (final_pyramid && page.video)
+        .then(|| {
+            let (decode, _, _) = source?;
+            Some(Arc::new(AppPageVideo {
+                page: Arc::clone(decode),
+                worker: video_stream_program()?,
+            }) as Arc<dyn lt_ui::reader::video::PageVideo>)
+        })
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    let video = None;
     let animation = final_pyramid
         .then(|| {
             let anim = page.animation?;
@@ -1856,7 +2287,7 @@ fn display_page(
     let vector = page
         .vector
         .then(|| {
-            let (decode, policy, svg_enabled) = source?;
+            let (decode, policy, providers) = source?;
             let rotated = (5..=8).contains(&page.orientation);
             let intrinsic = if rotated {
                 (page.detail_size.1, page.detail_size.0)
@@ -1866,7 +2297,7 @@ fn display_page(
             Some(Arc::new(AppPageVector {
                 page: Arc::clone(decode),
                 policy: policy.clone(),
-                svg_enabled,
+                providers: providers.clone(),
                 intrinsic,
                 native_size: page.native_size,
             }) as Arc<dyn lt_ui::reader::vector::PageVector>)
@@ -1875,6 +2306,7 @@ fn display_page(
     Ok(DecodeOutput {
         page: LoadedPage {
             animation,
+            video,
             vector,
             name,
             pixel_aspect: page.pixel_aspect,
@@ -2045,7 +2477,7 @@ mod tests {
         ReaderBook {
             book,
             policy,
-            svg_enabled: true,
+            providers: StillProviders::builtin(true),
             provider,
             initial: None,
             start: None,
@@ -2054,6 +2486,7 @@ mod tests {
             thumbnails: None,
             title: None,
             pending: None,
+            playlist: None,
         }
     }
 
@@ -2067,7 +2500,7 @@ mod tests {
         let prefetch = book
             .job(0, Quality::Preview, None, DecodeUrgency::Prefetch, limits)
             .unwrap();
-        assert!((prefetch.work.data)(Arc::new(AtomicBool::new(false))).is_ok());
+        assert!((prefetch.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).is_ok());
 
         std::fs::write(&path, "changed archive").unwrap();
         let result = book.job(0, Quality::Preview, None, DecodeUrgency::Visible, limits);
@@ -2092,7 +2525,8 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let smaller_tiff =
             codec_input_credit(lt_image::ImageProvider::ID, b"II*\0", 20 * MIB, false);
         assert!(smaller_tiff < limits.input);
@@ -2147,7 +2581,8 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let probe = make(DecodeUrgency::Visible, limits);
         assert!(probe.work.bytes.input < limits.input);
         let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(probe) else {
@@ -2211,7 +2646,7 @@ mod tests {
             ) > limits.input
         );
         assert!(job.work.bytes.input <= limits.input);
-        let output = (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let output = (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
         assert_eq!(output.display_size, (2048.0, 2048.0));
     }
 
@@ -2232,7 +2667,8 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let first = job(DecodeUrgency::Visible);
         let input = first.work.bytes.input;
         let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(first) else {
@@ -2269,7 +2705,8 @@ mod tests {
 
         let book = scheduled_book(&path);
         let limits = Limits::low_memory();
-        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         // Learn the preview's input and scratch credit the way the reader does.
         let mut urgency = DecodeUrgency::Visible;
         let preview = loop {
@@ -2300,7 +2737,7 @@ mod tests {
         );
         assert!(matches!(subscription, Subscription::Waiting));
         let work = scheduler.dispatch(Duration::ZERO).unwrap();
-        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false)), Default::default()) else {
             panic!("the preview decodes");
         };
         let hint = output.detail.expect("a scaled preview offers detail");
@@ -2334,7 +2771,7 @@ mod tests {
         // within the decode share of the 192 MiB host profile.
         assert!(scheduler.charged_bytes() <= limits.bytes);
         assert!(limits.bytes < 192 * MIB);
-        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false)), Default::default()) else {
             panic!("the detail decodes");
         };
         let pyramid = output.page.sprites.pyramid();
@@ -2361,7 +2798,8 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(job(DecodeUrgency::Prefetch))
         else {
             panic!("JPEG needs more input credit");
@@ -2419,7 +2857,7 @@ mod tests {
             let index = jobs.iter().position(|key| *key == attempt.key).unwrap();
             attempts[index] += 1;
             assert!(attempts[index] <= 3);
-            match (attempt.data)(attempt.cancelled) {
+            match (attempt.data)(attempt.cancelled, Default::default()) {
                 Ok(output) => {
                     let pyramid = output.page.sprites.pyramid();
                     assert_eq!((pyramid.width(), pyramid.height()), (1024, 1024));
@@ -2497,7 +2935,9 @@ mod tests {
                 .unwrap()
         };
         let preview = job(Quality::Preview, None);
-        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let run = |job: &DecodeJob| {
+            (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap()
+        };
         let frame = run(&preview);
         assert_eq!(frame.display_size, (1200.0, 600.0));
         let pyramid = frame.page.sprites.pyramid();
@@ -2518,19 +2958,476 @@ mod tests {
         assert!(frame.detail.is_none());
     }
 
+    /// A 16-bit RGB PNG of one sample, 0x00ff: rounding gives 1 of 255 where
+    /// keeping the high byte gives 0 and the wrong byte order 254.
+    pub(super) fn deep_png(path: &Path, width: u32, height: u32) {
+        use image::ImageEncoder as _;
+
+        let samples = width as usize * height as usize * 3;
+        // The encoder takes 16-bit samples in native byte order.
+        image::codecs::png::PngEncoder::new(std::fs::File::create(path).unwrap())
+            .write_image(
+                &0x00ff_u16.to_ne_bytes().repeat(samples),
+                width,
+                height,
+                image::ExtendedColorType::Rgb16,
+            )
+            .unwrap();
+    }
+
+    /// A solid PNG tagged Display P3 by a cICP chunk, so the reader takes it
+    /// through linear light.
+    fn tagged_png(path: &Path, width: u32, height: u32, pixel: &[u8]) {
+        use image::ImageEncoder as _;
+
+        let color = if pixel.len() == 8 {
+            image::ExtendedColorType::Rgba16
+        } else {
+            image::ExtendedColorType::Rgba8
+        };
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &pixel.repeat(width as usize * height as usize),
+                width,
+                height,
+                color,
+            )
+            .unwrap();
+        // The cICP chunk goes between the IHDR and the image data.
+        bytes.splice(33..33, *b"\0\0\0\x04cICP\x0c\x0d\0\x01\x6e\x03\xe3\xef");
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn display_p3() -> ColorPipeline {
+        ColorPipeline::sdr_srgb(ColorMetadata {
+            info: lt_format_api::ColorInfo {
+                cicp: Some(lt_format_api::Cicp {
+                    primaries: 12,
+                    transfer: 13,
+                    matrix: 0,
+                    full_range: true,
+                }),
+                ..lt_format_api::ColorInfo::default()
+            },
+            alpha: lt_format_api::AlphaMode::Straight,
+            icc_profile: None,
+        })
+    }
+
+    #[test]
+    fn a_tagged_12_megapixel_still_reserves_its_conversion_and_opens_on_default_limits() {
+        use lt_core::pyramid::TileKey;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        let pixel = [200, 120, 60, 255];
+        tagged_png(&path, 4000, 3000, &pixel);
+        let book = scheduled_book(&path);
+        let limits = Limits::default();
+        let job = |quality, hint, urgency| book.job(0, quality, hint, urgency, limits);
+        let run = |job: DecodeJob| {
+            (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap()
+        };
+        let hint = run(job(Quality::Preview, None, DecodeUrgency::Visible).unwrap())
+            .detail
+            .unwrap();
+
+        // The detail reserves the frame and what converting it holds beside
+        // it: the pyramid, one chunk and a few rows of linear light, not the
+        // 48 bytes a pixel a whole-frame conversion took.
+        let frame = 4000 * 3000 * 4;
+        let pipeline = display_p3();
+        assert!(!pipeline.is_srgb_passthrough(lt_format_api::PixelFormat::Rgba8));
+        let workspace =
+            pipeline.level_sprites_workspace(4000, 3000, lt_format_api::PixelFormat::Rgba8, 0);
+        assert!(workspace > lt_core::pyramid::TileGrid::DEFAULT.sprite_bytes());
+        assert!(workspace < frame / 2, "{workspace}");
+        assert_eq!(hint.peak_output, frame + workspace);
+
+        // It opens as visible detail, and its prefetch is admitted too.
+        let prefetch = job(Quality::Detail, Some(hint), DecodeUrgency::Prefetch).unwrap();
+        assert_eq!(prefetch.work.bytes.output, hint.peak_output);
+        assert!(limits.admits(prefetch.work.bytes, prefetch.work.cpu, Group::Imminent));
+        let visible = job(Quality::Detail, Some(hint), DecodeUrgency::Visible).unwrap();
+        assert_eq!(visible.work.bytes.output, hint.peak_output);
+        assert!(admitted(&visible, limits));
+        let detail = run(visible);
+        let pyramid = detail.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (4000, 3000));
+        let sprite = detail.page.sprites.sprite(TileKey {
+            level: 0,
+            col: 0,
+            row: 0,
+        });
+        let expected = pipeline
+            .convert_to_oriented_bgra(1, 1, lt_format_api::PixelFormat::Rgba8, pixel.to_vec(), 0)
+            .unwrap();
+        assert_eq!(&sprite.as_bytes()[..4], expected.as_bytes());
+        assert_ne!(&sprite.as_bytes()[..4], &[60, 120, 200, 255]);
+    }
+
+    #[test]
+    fn a_preview_whose_conversion_outgrows_its_lease_asks_for_more_scratch() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        // 1024x1024 Rgba16 fills the preview frame, and its pyramid and the
+        // conversion's chunk take more than 2 MiB of scratch beside it.
+        tagged_png(&path, 1024, 1024, &[0, 200, 0, 120, 0, 60, 255, 255]);
+        let mut book = open(
+            &path,
+            &OpenOptions::default(),
+            stills(StillPolicy::default()),
+        )
+        .unwrap();
+        let request = book.order().request(0).unwrap();
+        let decode = |book: &mut Book| book.decode_request(request).unwrap();
+        let workspace =
+            display_p3().level_sprites_workspace(1024, 1024, lt_format_api::PixelFormat::Rgba16, 0);
+        let needed = 1024 * 1024 * 8 + workspace;
+        assert!(needed > PREVIEW_OUTPUT + STAGING_BYTES);
+
+        // As a speculative preview leases it when little credit is left.
+        let lease = Bytes {
+            input: MIB,
+            scratch: STAGING_BYTES,
+            output: PREVIEW_OUTPUT,
+        };
+        let failure = display_page(
+            decode(&mut book),
+            "page.png".into(),
+            DecodeQuality::Preview,
+            lease,
+            None,
+        )
+        .err()
+        .unwrap();
+        let DecodeFailure::Credit { bytes, error } = failure else {
+            panic!("expected a credit, got {failure:?}");
+        };
+        let shortfall = needed - PREVIEW_OUTPUT - STAGING_BYTES;
+        let beyond = format!("{} MiB beyond its decode lease", shortfall.div_ceil(MIB));
+        assert!(error.contains(&beyond), "{error}");
+        assert_eq!(bytes.input, MIB);
+        assert_eq!(bytes.scratch, Some(needed - PREVIEW_OUTPUT));
+
+        // The retry's lease is enough.
+        let lease = Bytes {
+            scratch: bytes.scratch.unwrap(),
+            ..lease
+        };
+        let page = display_page(
+            decode(&mut book),
+            "page.png".into(),
+            DecodeQuality::Preview,
+            lease,
+            None,
+        )
+        .unwrap()
+        .page;
+        let pyramid = page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (1024, 1024));
+    }
+
+    #[test]
+    fn a_16_bit_png_previews_and_details_within_its_rgba16_frame_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        deep_png(&path, 2048, 1536);
+        let book = scheduled_book(&path);
+        let limits = Limits::default();
+        let job = |quality, hint| book.job(0, quality, hint, DecodeUrgency::Visible, limits);
+        let run = |job: &DecodeJob| {
+            (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap()
+        };
+        let preview = job(Quality::Preview, None).unwrap();
+        assert!(preview.work.bytes.output >= 1024 * 768 * 8);
+        let frame = run(&preview);
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (1024, 768));
+        let hint = frame.detail.unwrap();
+        assert_eq!(hint.frame_bytes, 2048 * 1536 * 8);
+        assert_eq!(
+            hint.frame_limit,
+            frame_limit(lt_format_api::PixelFormat::Rgba16)
+        );
+        // Unfitted, the frame narrows in place: nothing else outweighs it.
+        assert_eq!(hint.peak_output, hint.frame_bytes);
+        let refused = job(
+            Quality::Detail,
+            Some(DetailHint {
+                frame_limit: hint.frame_bytes - 1,
+                ..hint
+            }),
+        );
+        assert!(
+            matches!(&refused, Err(message) if message.starts_with("Full-resolution decode exceeds")),
+            "{:?}",
+            refused.err()
+        );
+        let frame = run(&job(Quality::Detail, Some(hint)).unwrap());
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (2048, 1536));
+        assert!(frame.detail.is_none());
+    }
+
+    #[test]
+    fn a_fitted_16_bit_detail_reserves_its_resize_at_full_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        deep_png(&path, 2048, 1536);
+        let mut book = scheduled_book(&path);
+        book.policy.maximum_source_size =
+            Some((1200.try_into().unwrap(), 1200.try_into().unwrap()));
+        book.provider = still_version(&book.policy);
+        let preview = book
+            .job(
+                0,
+                Quality::Preview,
+                None,
+                DecodeUrgency::Visible,
+                Limits::default(),
+            )
+            .unwrap();
+        let output =
+            (preview.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap();
+        let hint = output.detail.unwrap();
+        assert_eq!(hint.oriented_size, (1200, 900));
+        assert_eq!(hint.peak_output, hint.frame_bytes + 1200 * 900 * 8);
+    }
+
+    /// Whether the scheduler takes `job` as visible detail under `limits`,
+    /// where it would otherwise fail the page as over the decode budget.
+    fn admitted(job: &DecodeJob, limits: Limits) -> bool {
+        limits.admits(job.work.bytes, job.work.cpu, Group::VisibleRefinement)
+    }
+
+    #[test]
+    fn a_16_bit_png_too_deep_for_its_reserve_details_as_rgba8() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        // 14.7 Mpx: 112 MiB as Rgba16, past the low-memory 96 MiB decoded
+        // cache and, with its scratch, the default 112 MiB prefetch credit.
+        deep_png(&path, 4096, 3584);
+        let book = scheduled_book(&path);
+        let job = |quality, hint, urgency, limits| book.job(0, quality, hint, urgency, limits);
+        let run = |job: DecodeJob| {
+            (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default()).unwrap()
+        };
+        let low = Limits::low_memory();
+        let preview = job(Quality::Preview, None, DecodeUrgency::Visible, low).unwrap();
+        let hint = run(preview).detail.unwrap();
+        assert_eq!(hint.frame_bytes, 4096 * 3584 * 8);
+        assert!(hint.peak_output > low.decoded);
+        let narrowed = hint.narrowed.expect("an Rgba16 page can narrow");
+        assert_eq!(narrowed.frame_bytes, 4096 * 3584 * 4);
+
+        // On the low-memory profile the visible detail narrows.
+        let detail = job(Quality::Detail, Some(hint), DecodeUrgency::Visible, low).unwrap();
+        assert_eq!(detail.work.bytes.output, narrowed.peak_output);
+        assert!(admitted(&detail, low));
+        let frame = run(detail);
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (4096, 3584));
+        assert!(frame.detail.is_none());
+        let sprite = frame.page.sprites.sprite(lt_core::pyramid::TileKey {
+            level: 0,
+            col: 0,
+            row: 0,
+        });
+        // 0x00ff of 0xffff rounds to 1 of 255 in the narrowed frame too.
+        assert_eq!(&sprite.as_bytes()[..4], &[1, 1, 1, 255]);
+
+        // By default the visible detail keeps its depth, and its prefetch,
+        // held to the prefetch credit, narrows instead of being refused.
+        let limits = Limits::default();
+        let visible = job(Quality::Detail, Some(hint), DecodeUrgency::Visible, limits).unwrap();
+        assert_eq!(visible.work.bytes.output, hint.peak_output);
+        let prefetch = job(Quality::Detail, Some(hint), DecodeUrgency::Prefetch, limits).unwrap();
+        assert_eq!(prefetch.work.bytes.output, narrowed.peak_output);
+        assert!(limits.admits(prefetch.work.bytes, prefetch.work.cpu, Group::Imminent));
+        let deep = Bytes {
+            output: hint.peak_output,
+            ..prefetch.work.bytes
+        };
+        assert!(!limits.admits(deep, prefetch.work.cpu, Group::Imminent));
+    }
+
+    #[test]
+    fn a_16_bit_tiled_tiff_too_deep_for_its_reserve_details_as_rgba8() {
+        use std::io::Write as _;
+
+        // 14.7 Mpx of raw 16-bit RGB tiles: 112 MiB as Rgba16, past the
+        // low-memory 96 MiB decoded cache. Its directory and first rows
+        // are resident; the rest reads as zeros.
+        let fixture = tiled_fixture::GeneratedTiff::with_depth(4096, 3584, 512, 1, false, true);
+        let file = tempfile::Builder::new().suffix(".tiff").tempfile().unwrap();
+        let mut prefix = vec![0; 64 << 10];
+        fixture.read(0, &mut prefix);
+        file.as_file().write_all(&prefix).unwrap();
+        file.as_file().set_len(fixture.len()).unwrap();
+        let book = scheduled_book(file.path());
+        let job = |quality, hint, urgency, limits| book.job(0, quality, hint, urgency, limits);
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
+        let low = Limits::low_memory();
+        // The TIFF directory is funded on a retry.
+        let preview = job(Quality::Preview, None, DecodeUrgency::Visible, low).unwrap();
+        let output = match run(preview) {
+            Err(DecodeFailure::Credit { bytes, .. }) => {
+                run(job(Quality::Preview, None, DecodeUrgency::Retry(bytes), low).unwrap())
+            }
+            output => output,
+        };
+        let hint = output.unwrap().detail.unwrap();
+        assert_eq!(hint.frame_bytes, 4096 * 3584 * 8);
+        assert!(hint.peak_output > low.decoded);
+        // Tiles reach the sink a band at a time, so the scratch fits.
+        assert!(hint.scratch < 17 * MIB);
+        let narrowed = hint.narrowed.expect("an Rgba16 page can narrow");
+
+        let detail = job(Quality::Detail, Some(hint), DecodeUrgency::Visible, low).unwrap();
+        assert_eq!(detail.work.bytes.output, narrowed.peak_output);
+        assert!(admitted(&detail, low));
+        let frame = run(detail).unwrap();
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (4096, 3584));
+        let sprite = frame.page.sprites.sprite(lt_core::pyramid::TileKey {
+            level: 0,
+            col: 0,
+            row: 0,
+        });
+        // Pixel (3, 0), behind the sprite's 1-pixel gutter, is 777, 10 and
+        // 779 of 65535, which round to 3, 0 and 3.
+        assert_eq!(tiled_fixture::level_at(3, 0), [777, 10, 779]);
+        assert_eq!(&sprite.as_bytes()[16..20], &[3, 0, 3, 255]);
+
+        // By default the visible detail keeps its depth.
+        let limits = Limits::default();
+        let visible = job(Quality::Detail, Some(hint), DecodeUrgency::Visible, limits).unwrap();
+        assert_eq!(visible.work.bytes.output, hint.peak_output);
+    }
+
+    #[test]
+    fn a_16_bit_png_that_fits_the_low_memory_cache_details_at_full_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        deep_png(&path, 2048, 1536);
+        let book = scheduled_book(&path);
+        let limits = Limits::low_memory();
+        let job = |quality, hint| book.job(0, quality, hint, DecodeUrgency::Visible, limits);
+        let preview = job(Quality::Preview, None).unwrap();
+        let hint = (preview.work.data)(Arc::new(AtomicBool::new(false)), Default::default())
+            .unwrap()
+            .detail
+            .unwrap();
+        assert!(hint.narrowed.is_some());
+        let detail = job(Quality::Detail, Some(hint)).unwrap();
+        assert_eq!(detail.work.bytes.output, hint.peak_output);
+        assert!(admitted(&detail, limits));
+    }
+
+    #[test]
+    fn an_8_bit_page_has_no_narrowed_detail() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        image::RgbaImage::from_pixel(2048, 1536, image::Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .unwrap();
+        let book = scheduled_book(&path);
+        let preview = book
+            .job(
+                0,
+                Quality::Preview,
+                None,
+                DecodeUrgency::Visible,
+                Limits::default(),
+            )
+            .unwrap();
+        let hint = (preview.work.data)(Arc::new(AtomicBool::new(false)), Default::default())
+            .unwrap()
+            .detail
+            .unwrap();
+        assert!(hint.narrowed.is_none());
+    }
+
+    #[test]
+    fn a_deep_detail_narrows_only_where_its_own_reserve_is_refused() {
+        let pixels = 4096 * 3584;
+        let hint = DetailHint {
+            input: MIB,
+            oriented_size: (4096, 3584),
+            frame_bytes: pixels * 8,
+            frame_limit: frame_limit(lt_format_api::PixelFormat::Rgba16),
+            peak_output: pixels * 8,
+            scratch: MIB,
+            narrowed: Some(NarrowedDetail {
+                frame_bytes: pixels * 4,
+                peak_output: pixels * 16 / 3,
+            }),
+        };
+        let limits = Limits::default();
+        let reserve = |urgency| detail_reserve(&hint, MIB, urgency, limits);
+        // Visible detail has the decoded cache; 112 MiB of Rgba16 fits it.
+        let visible = reserve(DecodeUrgency::Visible);
+        assert!(!visible.narrow);
+        assert_eq!(
+            (visible.frame, visible.output),
+            (hint.frame_bytes, hint.peak_output)
+        );
+        // Speculation has only the prefetch credit, which the 8-bit frame fits.
+        for urgency in [
+            DecodeUrgency::Prefetch,
+            DecodeUrgency::PrefetchRetry(DecodeCredit {
+                input: MIB,
+                scratch: None,
+            }),
+        ] {
+            let prefetch = reserve(urgency);
+            assert!(prefetch.narrow);
+            assert_eq!(
+                (prefetch.frame, prefetch.output),
+                (pixels * 4, pixels * 16 / 3)
+            );
+        }
+        // An 8-bit page has nothing to narrow to.
+        let shallow = DetailHint {
+            narrowed: None,
+            ..hint
+        };
+        assert!(!detail_reserve(&shallow, MIB, DecodeUrgency::Prefetch, limits).narrow);
+        // Nor does a page whose scratch alone passes the prefetch credit:
+        // narrowing would not admit it, and its carried detail would lose
+        // depth the visible detail has room for.
+        let busy = DetailHint {
+            scratch: limits.prefetch,
+            ..hint
+        };
+        assert!(!detail_reserve(&busy, MIB, DecodeUrgency::Prefetch, limits).narrow);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_reader_registers_svg_as_a_worker() {
+        let mut registry = stills(StillPolicy::default());
+        let registration = registry.provider_mut(lt_image::SvgProvider::ID).unwrap();
+        assert_eq!(registration.executor, Executor::Worker);
+    }
+
     #[test]
     fn an_svg_page_is_charged_its_open_credit_and_renders_at_its_size() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("page.svg");
-        std::fs::write(
-            &path,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="red"/></svg>"#,
-        )
-        .unwrap();
+        let mut page = br#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="red"/></svg>"#.to_vec();
+        page.resize(896 << 10, b' ');
+        std::fs::write(&path, page).unwrap();
         let encoded = std::fs::metadata(&path).unwrap().len();
         let credit = codec_input_credit(lt_image::SvgProvider::ID, b"<svg", encoded, false);
         let probe = u64::try_from(lt_format_api::MAX_PROBE_HEAD).unwrap();
-        assert_eq!(credit, probe + lt_image::SvgProvider::input_credit(encoded));
+        let open_credit = lt_image::SvgProvider::input_credit(encoded);
+        #[cfg(target_os = "linux")]
+        let open_credit = encoded + open_credit.max(u64::from(lt_format_api::MAX_READ_BYTES));
+        assert_eq!(credit, probe + open_credit);
         let limits = Limits::low_memory();
         assert!(credit <= limits.input);
         let book = scheduled_book(&path);
@@ -2539,13 +3436,53 @@ mod tests {
             book.job(0, Quality::Preview, None, urgency, limits)
                 .unwrap()
         };
-        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
-        let Err(DecodeFailure::Credit { bytes, .. }) = run(make(DecodeUrgency::Visible)) else {
+        let run =
+            |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
+        let Err(DecodeFailure::Credit {
+            bytes: page_credit, ..
+        }) = run(make(DecodeUrgency::Visible))
+        else {
             panic!("an unfunded SVG was opened");
         };
-        assert_eq!(bytes.input, credit);
-        let output = run(make(DecodeUrgency::Retry(bytes))).unwrap();
-        assert_eq!(output.display_size, (300.0, 200.0));
+        assert_eq!(page_credit.input, credit);
+        let output = run(make(DecodeUrgency::Retry(page_credit))).unwrap();
+        assert_eq!(output.display_size, (300.0, 300.0));
+        #[cfg(target_os = "linux")]
+        {
+            // A 64 MiB zoom can use the low-memory profile's 48 MiB scratch
+            // pool because the worker publishes one bounded chunk at a time.
+            let vector = output.page.vector.unwrap();
+            let edge = 4096;
+            let zoom = vector
+                .job(
+                    edge,
+                    Some(DecodeCredit {
+                        scratch: Some(STAGING_BYTES),
+                        ..page_credit
+                    }),
+                    limits,
+                )
+                .unwrap();
+            let Err(DecodeFailure::Credit {
+                bytes: zoom_credit, ..
+            }) = run(zoom)
+            else {
+                panic!("zoom rendered without credit for the shared pixels");
+            };
+            assert!(
+                zoom_credit.scratch.unwrap() > lt_image::MAX_SVG_TRANSFER_BYTES + STAGING_BYTES
+            );
+            let zoom = vector.job(edge, Some(zoom_credit), limits).unwrap();
+            assert!(zoom.work.bytes.scratch <= limits.scratch);
+            assert!(zoom.work.bytes.output <= limits.decoded);
+            assert!(
+                zoom.work.bytes.input + zoom.work.bytes.scratch + zoom.work.bytes.output
+                    <= limits.bytes
+            );
+            let zoomed = run(zoom).unwrap();
+            let pyramid = zoomed.page.sprites.pyramid();
+            assert_eq!((pyramid.width(), pyramid.height()), (edge, edge));
+        }
     }
 
     #[test]
@@ -2563,7 +3500,8 @@ mod tests {
         let preview = book
             .job(0, Quality::Preview, None, DecodeUrgency::Visible, limits)
             .unwrap();
-        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let run =
+            |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)), Default::default());
         let Err(DecodeFailure::Credit { bytes, .. }) = run(&preview) else {
             panic!("the SVG preview must request its provider input");
         };
@@ -2669,7 +3607,274 @@ mod tests {
         let window = app
             .update(|cx| open_window(fixture("sample.cbz"), ReaderLaunch::default(), cx))
             .unwrap();
-        app.update(|cx| window.read_with(cx, |_, _| ()).unwrap());
+        app.update(|cx| {
+            window.read(cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn the_profile_reader_opens_with_workspace_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            executable_directory: Some(dir.path().to_owned()),
+            ..Environment::from_process()
+        };
+        let profile = Profile::resolve(ProfileMode::Portable, &environment).unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let mut app = gpui_kit::TestApp::new();
+        let window = app
+            .update(|cx| open_window(fixture("sample.cbz"), launch, cx))
+            .unwrap();
+        app.update(|cx| {
+            let window: gpui_kit::AnyWindowHandle = window.into();
+            window
+                .read::<gpui_kit::base::Root, _, _>(cx, |root, cx| {
+                    assert!(
+                        root.read(cx)
+                            .view()
+                            .clone()
+                            .downcast::<lt_ui::dock::DockWindow>()
+                            .is_ok()
+                    );
+                })
+                .expect("the profile reader has a docking root");
+        });
+    }
+
+    #[test]
+    fn a_new_workspace_opens_at_the_size_of_a_standalone_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(
+            ProfileMode::Portable,
+            &Environment {
+                executable_directory: Some(dir.path().to_owned()),
+                ..Environment::from_process()
+            },
+        )
+        .unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let mut app = gpui_kit::TestApp::new();
+        app.update(|cx| {
+            let docked = open_window(fixture("sample.cbz"), launch, cx).unwrap();
+            assert!(docked.dock_host(cx).is_some());
+            let standalone =
+                open_window(fixture("sample.cbz"), ReaderLaunch::default(), cx).unwrap();
+            assert!(standalone.direct().is_some());
+            let extent = |reader: reader_window::ReaderWindow, cx: &mut gpui_kit::App| {
+                gpui_kit::AnyWindowHandle::from(reader)
+                    .update(cx, |_, window, _| window.bounds().size)
+                    .unwrap()
+            };
+            let new = lt_layout::workspace::DEFAULT_WINDOW_SIZE;
+            assert_eq!(extent(standalone, cx), size(px(new.width), px(new.height)));
+            assert_eq!(extent(docked, cx), extent(standalone, cx));
+        });
+    }
+
+    #[test]
+    fn the_workspace_controls_slider_auto_hide_while_windowed() {
+        use lt_command::{Argument, CommandId, ToggleMode};
+        use lt_layout::Preset;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(
+            ProfileMode::Portable,
+            &Environment {
+                executable_directory: Some(dir.path().to_owned()),
+                ..Environment::from_process()
+            },
+        )
+        .unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let mut app = gpui_kit::TestApp::new();
+        app.update(|cx| {
+            let window = open_window(fixture("sample.cbz"), launch, cx).unwrap();
+            let host = window.dock_host(cx).unwrap().clone();
+            let hide = || {
+                CommandId::TogglePageSlider
+                    .spec()
+                    .invocation(Some(Argument::Toggle(ToggleMode::Off)))
+                    .unwrap()
+            };
+            assert_eq!(host.read(cx).preset(), Preset::Reader);
+            assert!(
+                window
+                    .update(cx, |reader, window, cx| {
+                        assert!(!window.is_fullscreen());
+                        assert!(reader.dispatch_page_slider(hide(), window, cx));
+                        reader.window_state().slider_visible
+                    })
+                    .unwrap()
+            );
+
+            host.update(cx, |host, cx| {
+                host.switch_workspace(Preset::NeeViewClassic, cx)
+            });
+            assert!(
+                !window
+                    .update(cx, |reader, window, cx| {
+                        assert!(reader.dispatch_page_slider(hide(), window, cx));
+                        reader.window_state().slider_visible
+                    })
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn an_unsaved_dock_edit_survives_application_quit() {
+        use lt_layout::{BarId, Edge, LayoutStore, Preset, WindowState};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(
+            ProfileMode::Portable,
+            &Environment {
+                executable_directory: Some(dir.path().to_owned()),
+                ..Environment::from_process()
+            },
+        )
+        .unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let store = LayoutStore::new(import::profile_target(&profile).layouts_dir());
+        let app = gpui_kit::TestAppContext::single();
+        let menu = BarId::new("menu").unwrap();
+        let id = app.update(|cx| {
+            let reader = open_window_for(Opening::empty(), launch, cx).unwrap();
+            let host = reader.dock_host(cx).unwrap().clone();
+            let id = host.read(cx).main_window().unwrap().clone();
+            host.update(cx, |host, cx| host.move_bar(&id, &menu, Edge::Bottom, cx));
+            cx.shutdown();
+            id
+        });
+        let saved = store.load(Preset::Reader, WindowState::Normal, || {
+            panic!("the quit hook must save the latest edit")
+        });
+        assert_eq!(
+            saved.value.layout.reader(&id).unwrap().bars.edge_of(&menu),
+            Some(Edge::Bottom)
+        );
+    }
+
+    #[test]
+    fn the_profile_workspace_survives_a_book_change_and_native_close() {
+        use gpui_kit::{Focusable as _, TestAppContext, VisualTestContext};
+        use lt_layout::{LayoutStore, PanelKind, Preset, WindowState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(
+            ProfileMode::Portable,
+            &Environment {
+                executable_directory: Some(dir.path().to_owned()),
+                ..Environment::from_process()
+            },
+        )
+        .unwrap();
+        let store = LayoutStore::new(import::profile_target(&profile).layouts_dir());
+        store.set_active(Preset::NeeViewClassic).unwrap();
+        let alternate = dir.path().join("second.cbz");
+        std::fs::copy(fixture("sample.cbz"), &alternate).unwrap();
+        let args = arguments().try_get_matches_from(["lt-app"]).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap();
+        let mut app = TestAppContext::single();
+        let main = app.update(|cx| {
+            launch.bind_open(cx);
+            open_window(fixture("sample.cbz"), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        let history = PanelKind::History.id();
+        let (host, first, floating) = app.update(|cx| {
+            let host = main.dock_host(cx).unwrap().clone();
+            assert_eq!(host.read(cx).preset(), Preset::NeeViewClassic);
+            let first = main.root(cx).unwrap().entity_id();
+            let floating = host.update(cx, |host, cx| {
+                host.detach_panel(&history, None, cx);
+                let (id, _) = host.layout().locate(&history).unwrap();
+                host.window_handle(id).unwrap()
+            });
+            (host, first, floating)
+        });
+        let second = app.update(|cx| {
+            let reader = open_window(fixture("sample.cbz"), launch.clone(), cx).unwrap();
+            assert!(reader.direct().is_some());
+            reader
+        });
+        app.update_window(second.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        app.run_until_parked();
+        app.update_window(floating, |_, window, _| window.activate_window())
+            .unwrap();
+        app.run_until_parked();
+
+        let request = OpenRequest::new(
+            lt_platform::OpenSource::Shell,
+            ActivationQueue::from_paths([alternate], Path::new("")),
+            false,
+        );
+        app.update(|cx| {
+            assert_eq!(cx.active_window(), Some(floating));
+            let other_book = second.root(cx).unwrap().entity_id();
+            launch
+                .open_request(&request, routing::Target::Selected, cx)
+                .unwrap();
+            assert_ne!(main.root(cx).unwrap().entity_id(), first);
+            assert_eq!(second.root(cx).unwrap().entity_id(), other_book);
+            assert_eq!(main.dock_host(cx), Some(&host));
+            assert!(cx.windows().contains(&floating));
+            second
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        });
+        app.run_until_parked();
+        for handle in [main.into(), floating] {
+            app.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+
+        // F6 leaves the floating panel for the replacement reader.
+        app.update_window(floating, |_, window, cx| {
+            host.read(cx)
+                .panel(&history)
+                .unwrap()
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        })
+        .unwrap();
+        app.simulate_keystrokes(floating, "f6");
+        app.run_until_parked();
+        app.update_window(main.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        app.simulate_keystrokes(main.into(), "f6");
+        app.update(|cx| {
+            assert!(
+                main.update(cx, |reader, window, _| reader
+                    .page_focus()
+                    .is_focused(window))
+                    .unwrap()
+            );
+        });
+
+        assert!(!VisualTestContext::from_window(main.into(), &app).simulate_close());
+        app.run_until_parked();
+        app.update(|cx| assert!(cx.windows().is_empty()));
+        assert!(
+            store
+                .path(Preset::NeeViewClassic, WindowState::Normal)
+                .exists()
+        );
+
+        let fresh = TestAppContext::single();
+        fresh.update(|cx| {
+            let main = open_window(fixture("sample.cbz"), launch, cx).unwrap();
+            let host = main.dock_host(cx).unwrap().read(cx);
+            assert_eq!(host.preset(), Preset::NeeViewClassic);
+            let (id, _) = host.layout().locate(&history).unwrap();
+            assert!(host.is_floating(&history));
+            assert!(cx.windows().contains(&host.window_handle(id).unwrap()));
+        });
     }
 
     #[test]
@@ -2857,23 +4062,52 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_media_pack_is_optional_and_a_broken_one_leaves_videos_out() {
+        const MEDIA: &str = "lt-media-format";
         let path = std::env::current_exe().unwrap();
         assert_eq!(
-            media_program(Some(path.clone().into_os_string()), Ok(PathBuf::new())),
+            sidecar_program(
+                Some(path.clone().into_os_string()),
+                Ok(PathBuf::new()),
+                MEDIA
+            ),
             Some(path.canonicalize().unwrap())
         );
-        assert_eq!(media_program(None, Ok(fixture("lt-app"))), None);
+        assert_eq!(sidecar_program(None, Ok(fixture("lt-app")), MEDIA), None);
         assert_eq!(
-            media_program(None, Err(std::io::Error::other("no executable path"))),
+            sidecar_program(
+                None,
+                Err(std::io::Error::other("no executable path")),
+                MEDIA
+            ),
             None
+        );
+        // Without a variable, the program beside this one.
+        let beside = path.with_file_name("lt-app-sibling");
+        assert_eq!(
+            sidecar_program(
+                None,
+                Ok(beside),
+                path.file_name().unwrap().to_str().unwrap()
+            ),
+            Some(path.canonicalize().unwrap())
         );
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
         assert_eq!(
-            media_program(Some(directory.into_os_string()), Ok(PathBuf::new())),
+            sidecar_program(Some(directory.into_os_string()), Ok(PathBuf::new()), MEDIA),
             None
         );
         // A program that is not a worker never says hello.
         assert!(start_video_pages(PathBuf::from("/bin/true")).is_none());
+        // Pages play through the stream worker beside the page worker.
+        let pack = tempfile::tempdir().unwrap();
+        let page_worker = pack.path().join("lt-media-format");
+        assert_eq!(stream_program(&page_worker), None);
+        std::fs::write(pack.path().join("lt-media-worker"), b"").unwrap();
+        assert_eq!(
+            stream_program(&page_worker),
+            Some(pack.path().join("lt-media-worker"))
+        );
+        assert_eq!(video_stream_program(), None, "no pack beside the tests");
         // Without a pack beside the test binary, stills have no video provider.
         assert!(
             !stills(StillPolicy::default())
@@ -2881,7 +4115,12 @@ mod tests {
         );
     }
 
-    fn portable_launch(program: &Path) -> (ReaderLaunch, clap::ArgMatches) {
+    /// The portable profile beside `program`, and a launch of it with
+    /// `extra` arguments.
+    fn portable_launch(
+        program: &Path,
+        extra: &[&str],
+    ) -> (lt_settings::neeview::apply::ProfileTarget, clap::ArgMatches) {
         let environment = Environment {
             os: lt_platform::profile::Os::current(),
             home: None,
@@ -2892,30 +4131,125 @@ mod tests {
         };
         let profile = Profile::resolve(ProfileMode::Portable, &environment).unwrap();
         let args = arguments()
-            .try_get_matches_from(["lt-app", "--portable", "--blank"])
+            .try_get_matches_from(["lt-app", "--portable", "--blank"].iter().chain(extra))
             .unwrap();
-        (
-            ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap(),
-            args,
-        )
+        (import::profile_target(&profile), args)
+    }
+
+    /// Starts a launch of `target` with `args` from `base`, as `main` does.
+    fn start(
+        target: &lt_settings::neeview::apply::ProfileTarget,
+        args: &clap::ArgMatches,
+        base: &Path,
+        probing: bool,
+    ) -> Result<Session, ExitCode> {
+        let request = command_line_request(args, base);
+        match launch_start(args, request, true, base, probing, Some(target), false)? {
+            Start::Ready(_, session) => Ok(session),
+            Start::AfterShell(_) => panic!("the launch knew its books"),
+        }
     }
 
     #[test]
     fn a_second_launch_hands_over_and_a_blank_one_asks_for_an_empty_window() {
         let directory = tempfile::tempdir().unwrap();
-        let (launch, args) = portable_launch(directory.path());
-        let request = command_line_request(&args, directory.path());
-        assert!(request.is_empty());
-        let Some(Some(primary)) = single_instance(&launch, &args, &request, true, directory.path())
+        let (target, args) = portable_launch(directory.path(), &[]);
+        let Ok(Session {
+            primary: Some(Primary { server, lock }),
+            profile: None,
+        }) = start(&target, &args, directory.path(), false)
         else {
             panic!("nothing was running");
         };
-        let Primary { server, lock } = primary;
+        // The running program holds the profile.
+        assert!(import::session_lock(&target).is_err());
         let waiting = std::thread::spawn(move || server.wait().unwrap());
-        assert!(single_instance(&launch, &args, &request, true, directory.path()).is_none());
+        assert_eq!(
+            start(&target, &args, directory.path(), false).unwrap_err(),
+            ExitCode::SUCCESS
+        );
         let handoff = waiting.join().unwrap();
         assert!(handoff.arguments.is_empty() && handoff.new_window);
         drop(lock);
+        assert!(import::session_lock(&target).is_ok());
+    }
+
+    #[test]
+    fn a_launch_with_its_own_plugins_runs_the_profile_and_takes_later_launches() {
+        let directory = tempfile::tempdir().unwrap();
+        let plugins = directory.path().to_str().unwrap();
+        let (target, own) = portable_launch(directory.path(), &["--plugin-dir", plugins]);
+        let (_, plain) = portable_launch(directory.path(), &[]);
+        let Ok(Session {
+            primary: Some(Primary { server, lock }),
+            profile: None,
+        }) = start(&target, &own, directory.path(), false)
+        else {
+            panic!("nothing was running");
+        };
+        // Another launch with its own plugins does not hand its books over.
+        assert_eq!(
+            start(&target, &own, directory.path(), false).unwrap_err(),
+            ExitCode::FAILURE
+        );
+        // A plain launch does.
+        let waiting = std::thread::spawn(move || server.wait().unwrap());
+        assert_eq!(
+            start(&target, &plain, directory.path(), false).unwrap_err(),
+            ExitCode::SUCCESS
+        );
+        waiting.join().unwrap();
+        drop(lock);
+    }
+
+    #[test]
+    fn a_launch_fails_while_another_session_holds_the_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let (target, args) = portable_launch(directory.path(), &[]);
+        let command = import::session_lock(&target).unwrap();
+        assert_eq!(
+            start(&target, &args, directory.path(), false).unwrap_err(),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            start(&target, &args, directory.path(), true).unwrap_err(),
+            ExitCode::FAILURE
+        );
+        drop(command);
+        // A probe takes the profile, but publishes nothing.
+        let Ok(Session {
+            primary: None,
+            profile: Some(_profile),
+        }) = start(&target, &args, directory.path(), true)
+        else {
+            panic!("the probe did not take the profile");
+        };
+        assert!(!target.config_dir.join("instance.lock").exists());
+    }
+
+    /// A link planted at the profile lock stops every kind of launch, and
+    /// none creates the file it points to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launch_refuses_a_symlink_at_the_profile_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let (target, args) = portable_launch(directory.path(), &[]);
+        let plugins = directory.path().to_str().unwrap();
+        let (_, alone) = portable_launch(directory.path(), &["--plugin-dir", plugins]);
+        let elsewhere = directory.path().join("elsewhere");
+        std::os::unix::fs::symlink(
+            &elsewhere,
+            target.config_dir.join("neeview-import-session.lock"),
+        )
+        .unwrap();
+        for (args, probing) in [(&args, false), (&alone, false), (&args, true)] {
+            assert_eq!(
+                start(&target, args, directory.path(), probing).unwrap_err(),
+                ExitCode::FAILURE
+            );
+        }
+        assert!(!elsewhere.exists());
+        assert!(!target.config_dir.join("instance.lock").exists());
     }
 
     #[test]
@@ -2925,24 +4259,58 @@ mod tests {
         let args = arguments()
             .try_get_matches_from(["lt-app", "--blank"])
             .unwrap();
-        let alone = ReaderLaunch::from_args_with(&args, None).unwrap();
         let request = command_line_request(&args, directory.path());
         assert!(matches!(
-            single_instance(&alone, &args, &request, true, directory.path()),
-            Some(None)
+            start_session(&args, &request, true, directory.path(), false, None, &[]),
+            Ok(Session {
+                primary: None,
+                profile: None,
+            })
         ));
-        // An instance directory that cannot be used is reported, not fatal.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let locked = directory.path().join("locked");
-            std::fs::create_dir(&locked).unwrap();
-            let (launch, args) = portable_launch(&locked);
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-            let outcome = single_instance(&launch, &args, &request, true, directory.path());
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(matches!(outcome, Some(None)));
-        }
+        // An instance directory that cannot be used is reported, not fatal:
+        // the launch runs alone, holding the profile.
+        let (target, args) = portable_launch(directory.path(), &[]);
+        std::fs::create_dir_all(target.config_dir.join("instance.guard")).unwrap();
+        let alone = start(&target, &args, directory.path(), false);
+        assert!(
+            matches!(
+                alone,
+                Ok(Session {
+                    primary: None,
+                    profile: Some(_),
+                })
+            ),
+            "{alone:?}"
+        );
+        assert!(import::session_lock(&target).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_link_runs_alone_when_the_profile_is_free_and_fails_when_held() {
+        let directory = tempfile::tempdir().unwrap();
+        let (target, args) = portable_launch(directory.path(), &[]);
+        std::fs::create_dir_all(&target.config_dir).unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, target.config_dir.join("instance.guard")).unwrap();
+        // When the profile is free, the launch runs alone with the recovery notice.
+        let alone = start(&target, &args, directory.path(), false);
+        assert!(
+            matches!(
+                alone,
+                Ok(Session {
+                    primary: None,
+                    profile: Some(_),
+                })
+            ),
+            "{alone:?}"
+        );
+        // While the profile is held, both the guard refusal and lock failure stop the launch.
+        assert_eq!(
+            start(&target, &args, directory.path(), false).unwrap_err(),
+            ExitCode::FAILURE
+        );
+        assert!(!elsewhere.exists());
     }
 }
 
@@ -3000,6 +4368,17 @@ mod profile_routing_tests {
         assert_eq!(
             select(&["--import-wizard"], None, None),
             Some(native.clone())
+        );
+        let no_exe = Environment {
+            executable_directory: None,
+            ..environment.clone()
+        };
+        let portable_args = arguments()
+            .try_get_matches_from(["lt-app", "--portable", "--blank"])
+            .unwrap();
+        assert_eq!(
+            selected_profile_in(&portable_args, &no_exe),
+            Err(ExitCode::from(2))
         );
 
         #[cfg(unix)]
@@ -3064,7 +4443,9 @@ mod profile_routing_tests {
         let job = book
             .job(0, Quality::Preview, None, DecodeUrgency::Visible, limits)
             .unwrap();
-        let page = (job.work.data)(Arc::clone(&cancelled)).unwrap().page;
+        let page = (job.work.data)(Arc::clone(&cancelled), Default::default())
+            .unwrap()
+            .page;
         let still = page.sprites.sprite(TileKey {
             level: 0,
             col: 0,
@@ -3076,6 +4457,12 @@ mod profile_routing_tests {
             .open(limits.scratch, &cancelled)
             .unwrap();
         let animated = animation.frame(0).unwrap();
+        // A frame converts over its own bytes, as a still's does, with one
+        // chunk of linear light beside it.
+        assert_eq!(
+            animation.conversion_workspace(),
+            lt_raster::color::CONVERSION_CHUNK_BYTES
+        );
         assert_ne!(
             &still.as_bytes()[..4],
             &[pixel[2], pixel[1], pixel[0], pixel[3]]
@@ -3128,7 +4515,7 @@ mod profile_routing_tests {
         let no_svg = open(
             dir.path(),
             &OpenOptions::default(),
-            stills_with_svg(StillPolicy::default(), false),
+            stills_with(StillPolicy::default(), &StillProviders::builtin(false)),
         )
         .unwrap();
         assert_eq!(no_svg.count(), 3);
@@ -3149,7 +4536,7 @@ mod profile_routing_tests {
                 let job = book
                     .job(index, Quality::Preview, None, urgency, limits)
                     .unwrap();
-                match (job.work.data)(Arc::clone(&cancelled)) {
+                match (job.work.data)(Arc::clone(&cancelled), Default::default()) {
                     Ok(output) => return output,
                     Err(DecodeFailure::Credit { bytes, .. }) => {
                         urgency = DecodeUrgency::Retry(bytes);
@@ -3209,7 +4596,7 @@ mod profile_routing_tests {
             let mut credit = None;
             for _ in 0..3 {
                 let job = vector.job(edge, credit, limits).unwrap();
-                match (job.work.data)(Arc::clone(&cancelled)) {
+                match (job.work.data)(Arc::clone(&cancelled), Default::default()) {
                     Ok(output) => return output.page.sprites,
                     Err(DecodeFailure::Credit { bytes, .. }) => credit = Some(bytes),
                     Err(other) => panic!("SVG failed: {other:?}"),

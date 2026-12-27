@@ -245,6 +245,7 @@ mod pack {
     ) -> Result<WorkerProvider, ProviderError> {
         let mut spec = WorkerSpec::new(program.to_owned());
         spec.arena_bytes = u64::from(MEMBER_BYTES);
+        spec.archive_checkpoints = matches!(kind, ArchiveKind::SevenZip | ArchiveKind::Rar);
         if let Some(argument) = kind.worker_argument() {
             spec.args.push(argument.into());
         }

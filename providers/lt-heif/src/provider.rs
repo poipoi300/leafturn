@@ -2,9 +2,9 @@ use std::io;
 use std::sync::Arc;
 
 use libheif_rs::{
-    ColorPrimaries, ColorProfileNCLX, ColorSpace, FileTypeResult, HeifContext, HeifError,
-    HeifErrorCode, LibHeif, Reader, ReaderGrowStatus, RgbChroma, TransferCharacteristics,
-    check_file_type,
+    Chroma, ColorPrimaries, ColorProfileNCLX, ColorSpace, CompressionFormat, FileTypeResult,
+    HeifContext, HeifError, HeifErrorCode, LibHeif, Reader, ReaderGrowStatus, RgbChroma,
+    TransferCharacteristics, check_file_type,
 };
 use lt_format_api::{
     AccessClass, AlphaMode, ByteSource, Cicp, ColorInfo, ColorModel, DecodeModes, DecodeRequest,
@@ -21,6 +21,8 @@ const WRITE_BATCH: usize = 256 << 10;
 pub struct HeifProvider {
     info: ProviderInfo,
     heif: Arc<LibHeif>,
+    /// Whether the loaded libheif has an AV1 decoder.
+    av1: bool,
 }
 
 impl std::fmt::Debug for HeifProvider {
@@ -36,6 +38,9 @@ impl Default for HeifProvider {
     fn default() -> Self {
         let heif = LibHeif::new();
         let [major, minor, patch] = heif.version();
+        let av1 = !heif
+            .decoder_descriptors(1, Some(CompressionFormat::Av1))
+            .is_empty();
         Self {
             info: ProviderInfo {
                 id: "org.leafturn.heif".into(),
@@ -44,11 +49,28 @@ impl Default for HeifProvider {
                     env!("CARGO_PKG_VERSION")
                 ),
                 media: vec![MediaClass::Still],
-                extensions: ["heic", "heif", "hif", "avif"].map(String::from).to_vec(),
+                extensions: extensions(av1),
             },
             heif: Arc::new(heif),
+            av1,
         }
     }
+}
+
+/// The file extensions this build opens: AVIF only when libheif can decode
+/// AV1, so a build without one leaves `.avif` pages to another provider.
+fn extensions(av1: bool) -> Vec<String> {
+    let mut extensions = vec!["heic", "heif", "hif"];
+    if av1 {
+        extensions.push("avif");
+    }
+    extensions.into_iter().map(String::from).collect()
+}
+
+/// Whether the `ftyp` major brand is `avif`, the one AVIF brand libheif
+/// reports as supported; its images need an AV1 decoder.
+fn is_avif_brand(head: &[u8]) -> bool {
+    head.get(4..8) == Some(b"ftyp") && head.get(8..12) == Some(b"avif")
 }
 
 /// libheif's reader callbacks over bounded `read_at` calls.
@@ -113,13 +135,77 @@ impl Reader for SourceReader {
     }
 }
 
-struct IccScan {
+struct BoxScan {
     /// Offsets of the 4-byte `colr` box type for every `rICC`/`prof` box whose
     /// payload exceeds the cap.
     oversized_colr_type_offsets: Vec<u64>,
     /// True when the primary item's ICC profile exceeded the cap (or when an
     /// oversized `rICC`/`prof` box exists and primary-item mapping is absent).
     primary_icc_oversized: bool,
+    /// Bytes of every item's data as `iloc` locates them, which bounds the
+    /// coded data a decode reads; the source's length when `iloc` is missing,
+    /// over [`MAX_ILOC_BYTES`] or malformed.
+    item_bytes: u64,
+}
+
+/// The largest `iloc` box payload the scan reads.
+const MAX_ILOC_BYTES: u64 = 64 << 10;
+
+/// The most `iloc` extents the scan adds up.
+const MAX_ILOC_EXTENTS: u32 = 1 << 16;
+
+/// Bytes of item data an `iloc` payload locates, clamped to the source's
+/// `len`; an extent of length 0 runs to the end of the source. `None` for
+/// a version or field size the box cannot have, a truncated table, or more
+/// than [`MAX_ILOC_EXTENTS`] extents.
+fn iloc_item_bytes(iloc: &[u8], len: u64) -> Option<u64> {
+    let (&[version, _, _, _, sizes, more], mut rest) = iloc.split_first_chunk()?;
+    let offset_size = sizes >> 4;
+    let length_size = sizes & 15;
+    let base_size = more >> 4;
+    let index_size = if version == 0 { 0 } else { more & 15 };
+    if version > 2
+        || [offset_size, length_size, base_size, index_size]
+            .iter()
+            .any(|size| ![0, 4, 8].contains(size))
+    {
+        return None;
+    }
+    // Reads the next big-endian field of `size` bytes.
+    let mut field = |size: u8| -> Option<u64> {
+        let (bytes, tail) = rest.split_at_checked(usize::from(size))?;
+        rest = tail;
+        Some(
+            bytes
+                .iter()
+                .fold(0, |value, &byte| value << 8 | u64::from(byte)),
+        )
+    };
+    let id_size = if version == 2 { 4 } else { 2 };
+    let mut extents = 0;
+    let mut bytes = 0u64;
+    for _ in 0..field(id_size)? {
+        field(id_size)?;
+        if version > 0 {
+            field(2)?; // construction method
+        }
+        field(2)?; // data reference index
+        let base = field(base_size)?;
+        for _ in 0..field(2)? {
+            extents += 1;
+            if extents > MAX_ILOC_EXTENTS {
+                return None;
+            }
+            field(index_size)?;
+            let offset = base.saturating_add(field(offset_size)?);
+            let length = match field(length_size)? {
+                0 => len.saturating_sub(offset),
+                length => length,
+            };
+            bytes = bytes.saturating_add(length);
+        }
+    }
+    Some(bytes.min(len))
 }
 
 fn read_exact_at(source: &dyn ByteSource, mut offset: u64, buf: &mut [u8]) -> Option<()> {
@@ -137,7 +223,8 @@ fn read_exact_at(source: &dyn ByteSource, mut offset: u64, buf: &mut [u8]) -> Op
 
 /// Bounded ISOBMFF box header walk (`meta -> iprp -> ipco/ipma` + `pitm`) that
 /// inspects `colr` (`rICC`/`prof`) payload lengths before libheif allocates
-/// them. Reads only box headers and tiny property-association tables.
+/// them. Reads only box headers and tiny property-association tables, and
+/// `iloc` to count the item data a decode may read.
 ///
 /// Counts children per container up to `MAX_CHILDREN_PER_BOX` (above libheif's
 /// 100-child default limit) plus a total header cap, and fails closed with
@@ -145,18 +232,15 @@ fn read_exact_at(source: &dyn ByteSource, mut offset: u64, buf: &mut [u8]) -> Op
 /// scanned container exceeds the cap. This keeps the crate compatible with
 /// `libheif` 1.17 (which lacks `heif_security_limits`) while preventing
 /// box-padded `colr` payloads from slipping past the pre-scan on any version.
-fn scan_oversized_icc_boxes(
-    source: &dyn ByteSource,
-    len: u64,
-    cap: usize,
-) -> Result<IccScan, ProviderError> {
+fn scan_boxes(source: &dyn ByteSource, len: u64, cap: usize) -> Result<BoxScan, ProviderError> {
     const MAX_CHILDREN_PER_BOX: usize = 256;
     const MAX_TOTAL_BOXES: usize = 4096;
     const MAX_IPMA_BYTES: usize = 64 << 10;
 
-    let mut scan = IccScan {
+    let mut scan = BoxScan {
         oversized_colr_type_offsets: Vec::new(),
         primary_icc_oversized: false,
+        item_bytes: len,
     };
     let cap_u64 = cap as u64;
     let mut visited = 0usize;
@@ -198,6 +282,14 @@ fn scan_oversized_icc_boxes(
         (box_end <= end && box_end >= pos + hdr_len).then_some((kind, hdr_len, box_end))
     };
 
+    // libheif reads the first `iloc` of a `meta` box, and 1.23 the last
+    // top-level `meta`. The item data counts only when the walk saw every box
+    // and found one of each, so a decoy `iloc` can't stand in for the one
+    // libheif decodes.
+    let mut iloc_span: Option<(u64, u64)> = None;
+    let mut metas = 0u32;
+    let mut ilocs = 0u32;
+    let mut walked_whole = true;
     let mut primary_item: Option<u32> = None;
     let mut oversized_props: Vec<u16> = Vec::new();
     let mut ipma_spans: Vec<(u64, u64)> = Vec::new();
@@ -207,14 +299,17 @@ fn scan_oversized_icc_boxes(
     while pos < len {
         step_budget(&mut top_children, &mut visited)?;
         let Some((kind, hdr_len, box_end)) = read_box_header(pos, len) else {
+            walked_whole = false;
             break;
         };
         if &kind == b"meta" {
+            metas += 1;
             let mut mpos = pos.saturating_add(hdr_len).saturating_add(4);
             let mut meta_children = 0usize;
             while mpos < box_end {
                 step_budget(&mut meta_children, &mut visited)?;
                 let Some((mkind, mhdr, mend)) = read_box_header(mpos, box_end) else {
+                    walked_whole = false;
                     break;
                 };
                 if &mkind == b"pitm" {
@@ -233,6 +328,9 @@ fn scan_oversized_icc_boxes(
                             };
                         }
                     }
+                } else if &mkind == b"iloc" {
+                    ilocs += 1;
+                    iloc_span = Some((mpos + mhdr, mend));
                 } else if &mkind == b"iprp" {
                     let mut rpos = mpos + mhdr;
                     let mut iprp_children = 0usize;
@@ -282,6 +380,20 @@ fn scan_oversized_icc_boxes(
             }
         }
         pos = box_end;
+    }
+
+    if let Some((start, end)) = iloc_span
+        && walked_whole
+        && metas == 1
+        && ilocs == 1
+        && end - start <= MAX_ILOC_BYTES
+    {
+        let mut iloc = vec![0; usize::try_from(end - start).expect("a bounded iloc box")];
+        if read_exact_at(source, start, &mut iloc).is_some()
+            && let Some(bytes) = iloc_item_bytes(&iloc, len)
+        {
+            scan.item_bytes = bytes;
+        }
     }
 
     if oversized_props.is_empty() {
@@ -365,7 +477,7 @@ fn scan_oversized_icc_boxes(
     Ok(scan)
 }
 
-/// Maps NCLX metadata fields into the CICP metadata of the decoded RGBA8 pixels
+/// Maps NCLX metadata fields into the CICP metadata of the decoded RGBA pixels
 /// produced by [`HeifSession::decode`].
 ///
 /// `libheif` (`v1_17`–`v1_23`) decodes YCbCr into full-range RGB using the
@@ -373,7 +485,7 @@ fn scan_oversized_icc_boxes(
 /// `color_primaries` and `transfer_characteristics` unconverted. On `v1_17`,
 /// `preferred_decoding_colorspace()` also reports `ColorSpace::Rgb(_)` for
 /// identity-matrix (`matrix_coefficients == 0`) YCbCr where `Op_YCbCr_to_RGB`
-/// still expands limited range, so decoded `Rgba8` output always reports
+/// still expands limited range, so decoded RGBA output always reports
 /// `matrix = 0` and `full_range = true` to avoid double range expansion.
 fn cicp_from_nclx_fields(primaries: ColorPrimaries, transfer: TransferCharacteristics) -> Cicp {
     let primaries = match primaries {
@@ -418,6 +530,10 @@ impl FormatProvider for HeifProvider {
         head: &[u8],
         _name_hint: Option<&str>,
     ) -> Result<ProbeResult, ProviderError> {
+        // libheif says AVIF is supported whether or not it has an AV1 decoder.
+        if !self.av1 && is_avif_brand(head) {
+            return Ok(ProbeResult::NOT_MINE);
+        }
         Ok(match check_file_type(head) {
             FileTypeResult::Supported => ProbeResult {
                 score: 90,
@@ -432,12 +548,12 @@ impl FormatProvider for HeifProvider {
 
     fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
         let len = source.len().ok_or(ProviderError::Unsupported)?;
-        let icc_scan = scan_oversized_icc_boxes(&*source, len, MAX_ICC_PROFILE_BYTES)?;
+        let scan = scan_boxes(&*source, len, MAX_ICC_PROFILE_BYTES)?;
         let reader = SourceReader {
             source,
             position: 0,
             len,
-            masked_colr_offsets: icc_scan.oversized_colr_type_offsets,
+            masked_colr_offsets: scan.oversized_colr_type_offsets,
         };
         let context =
             HeifContext::read_from_reader(Box::new(reader)).map_err(|error| map_error(&error))?;
@@ -450,7 +566,7 @@ impl FormatProvider for HeifProvider {
             (true, true) => AlphaMode::Premultiplied,
         };
         let (width, height) = (handle.width(), handle.height());
-        let (icc_profile, icc_oversized) = if icc_scan.primary_icc_oversized {
+        let (icc_profile, icc_oversized) = if scan.primary_icc_oversized {
             (None, true)
         } else {
             match handle.color_profile_raw() {
@@ -463,10 +579,29 @@ impl FormatProvider for HeifProvider {
             .color_profile_nclx()
             .map(|nclx| nclx_to_decoded_rgb_cicp(&nclx));
         let bit_depth = handle.luma_bits_per_pixel();
+        // libheif reports -1, read here as 255, when it cannot tell, as for
+        // an overlay it composes at 8 bits.
+        let deep = [bit_depth, handle.chroma_bits_per_pixel()]
+            .iter()
+            .any(|bits| (9..=16).contains(bits));
+        let peak_working_set = peak_working_set(
+            self.heif.version(),
+            Decode {
+                deep,
+                alpha: alpha != AlphaMode::Opaque,
+                planes: handle.preferred_decoding_colorspace().ok(),
+            },
+            u64::from(width) * u64::from(height),
+            scan.item_bytes,
+        );
         let description = Description {
             width,
             height,
-            format: PixelFormat::Rgba8,
+            format: if deep {
+                PixelFormat::Rgba16
+            } else {
+                PixelFormat::Rgba8
+            },
             alpha,
             frames: Vec::new(),
             plays: lt_format_api::PlayCount::ONCE,
@@ -488,7 +623,7 @@ impl FormatProvider for HeifProvider {
                 region: true,
             },
             vector: false,
-            peak_working_set: peak_working_set(width, height),
+            peak_working_set,
         };
         Ok(Box::new(HeifSession {
             heif: Arc::clone(&self.heif),
@@ -498,13 +633,117 @@ impl FormatProvider for HeifProvider {
     }
 }
 
-/// The decoded RGBA image plus libheif's YCbCr planes, which every decode
-/// makes whole, a region's too. The host refuses a decode whose working set
-/// exceeds its budget, so a canvas too large to count stays undecoded.
-fn peak_working_set(width: u32, height: u32) -> u64 {
-    u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(6)
+/// What a decode asks of libheif, which sets its peak memory.
+#[derive(Clone, Copy, Debug)]
+struct Decode {
+    /// 16-bit output: RGB for an opaque image, RGBA with alpha. Otherwise
+    /// 8-bit RGBA.
+    deep: bool,
+    alpha: bool,
+    /// The coded planes, as libheif prefers to decode them.
+    planes: Option<ColorSpace>,
+}
+
+/// libheif's peak decode memory in bytes a pixel, for an opaque image and
+/// for one with alpha.
+#[derive(Clone, Copy, Debug)]
+struct Peak {
+    opaque: u64,
+    alpha: u64,
+}
+
+const fn peak(opaque: u64, alpha: u64) -> Peak {
+    Peak { opaque, alpha }
+}
+
+/// libheif's peak decode memory by coded planes.
+#[derive(Debug)]
+struct PeakTable {
+    monochrome: Peak,
+    c420: Peak,
+    c422: Peak,
+    c444: Peak,
+}
+
+impl PeakTable {
+    /// Bytes a pixel for `planes` and `alpha`. Planes libheif can't name, as
+    /// for an overlay, or reports as RGB count as the costliest entry.
+    fn per_pixel(&self, planes: Option<ColorSpace>, alpha: bool) -> u64 {
+        let peak = match planes {
+            Some(ColorSpace::Monochrome) => self.monochrome,
+            Some(ColorSpace::YCbCr(Chroma::C420)) => self.c420,
+            Some(ColorSpace::YCbCr(Chroma::C422)) => self.c422,
+            Some(ColorSpace::YCbCr(Chroma::C444)) => self.c444,
+            _ => {
+                return [self.monochrome, self.c420, self.c422, self.c444]
+                    .iter()
+                    .flat_map(|peak| [peak.opaque, peak.alpha])
+                    .fold(0, u64::max);
+            }
+        };
+        if alpha { peak.alpha } else { peak.opaque }
+    }
+}
+
+/// 8-bit RGBA from an 8-bit image, libheif 1.23 and later.
+const RGBA8: PeakTable = PeakTable {
+    monochrome: peak(6, 8),
+    c420: peak(7, 9),
+    c422: peak(10, 13),
+    c444: peak(11, 13),
+};
+
+/// 16-bit output from a deeper image, libheif 1.23 and later.
+const DEEP: PeakTable = PeakTable {
+    monochrome: peak(12, 18),
+    c420: peak(10, 17),
+    c422: peak(17, 26),
+    c444: peak(21, 25),
+};
+
+/// 8-bit RGBA before libheif 1.23.
+const RGBA8_BEFORE_1_23: PeakTable = PeakTable {
+    monochrome: peak(11, 12),
+    c420: peak(10, 11),
+    c422: peak(11, 13),
+    c444: peak(11, 13),
+};
+
+/// 16-bit output before libheif 1.23.
+const DEEP_BEFORE_1_23: PeakTable = PeakTable {
+    monochrome: peak(24, 30),
+    c420: peak(22, 28),
+    c422: peak(23, 29),
+    c444: peak(25, 29),
+};
+
+/// Bytes of libheif's working set for each byte of item data: its copies of
+/// the coded data.
+const CODED_COPIES: u64 = 5;
+
+/// The decoded image plus libheif's planes and its copies of the coded data,
+/// which every decode makes whole, a region's too. The host refuses a decode
+/// whose working set exceeds its budget, so a canvas too large to count
+/// stays undecoded.
+///
+/// Each table entry is the largest growth of the peak resident set measured
+/// around decoding a 4032x3024 HEVC image with little coded data, plus a
+/// quarter byte, rounded up. Busier images peaked higher, by up to 4.5 times
+/// their extra coded bytes a pixel, which five copies of the item data
+/// cover. libheif before 1.23 takes the larger of 1.17.6's and 1.23.7's
+/// readings; 1.23.1, and 1.17.6 on libde265 1.0.15, stay within the same
+/// tables. AVIF images count the same, unmeasured. `docs/heif-working-set/`
+/// has the method and every reading.
+fn peak_working_set(libheif: [u8; 3], decode: Decode, pixels: u64, item_bytes: u64) -> u64 {
+    let table = match (decode.deep, libheif >= [1, 23, 0]) {
+        (false, true) => &RGBA8,
+        (true, true) => &DEEP,
+        (false, false) => &RGBA8_BEFORE_1_23,
+        (true, false) => &DEEP_BEFORE_1_23,
+    };
+    pixels
+        .saturating_mul(table.per_pixel(decode.planes, decode.alpha))
+        .saturating_add(item_bytes.saturating_mul(CODED_COPIES))
 }
 
 struct HeifSession {
@@ -541,29 +780,48 @@ impl Session for HeifSession {
             .context
             .primary_image_handle()
             .map_err(|error| map_error(&error))?;
+        let format = self.description.format;
+        let opaque = self.description.alpha == AlphaMode::Opaque;
+        // An opaque deep image skips libheif's alpha plane; the sink fills it.
+        let (chroma, storage) = match (format, opaque) {
+            (PixelFormat::Rgba16, true) => (RgbChroma::HdrRgbLe, 48),
+            (PixelFormat::Rgba16, false) => (RgbChroma::HdrRgbaLe, 64),
+            _ => (RgbChroma::Rgba, 32),
+        };
         let image = self
             .heif
-            .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
+            .decode(&handle, ColorSpace::Rgb(chroma), None)
             .map_err(|error| map_error(&error))?;
         let planes = image.planes();
         let plane = planes.interleaved.ok_or_else(|| {
             ProviderError::Corrupt("libheif returned no interleaved plane".into())
         })?;
-        if (plane.width, plane.height) != (width, height) || plane.storage_bits_per_pixel != 32 {
+        let bits = plane.bits_per_pixel;
+        let depth_matches = if format == PixelFormat::Rgba16 {
+            (9..=16).contains(&bits)
+        } else {
+            bits == 8
+        };
+        if (plane.width, plane.height) != (width, height)
+            || plane.storage_bits_per_pixel != storage
+            || !depth_matches
+        {
             return Err(ProviderError::Corrupt(format!(
-                "decoded {}x{} at {} bits, described {width}x{height}",
+                "decoded {}x{} at {bits} of {} bits, described {width}x{height} {format:?}",
                 plane.width, plane.height, plane.storage_bits_per_pixel
             )));
         }
         sink.reserve(FrameShape {
             width: region.width,
             height: region.height,
-            format: PixelFormat::Rgba8,
+            format,
             alpha: self.description.alpha,
         })?;
-        let row_bytes = region.width as usize * 4;
+        let pixel_bytes = usize::from(storage / 8);
+        let row_bytes = region.width as usize * format.bytes_per_pixel() as usize;
         let batch_rows = (WRITE_BATCH / row_bytes).max(1);
-        let columns = region.x as usize * 4..region.x as usize * 4 + row_bytes;
+        let columns =
+            region.x as usize * pixel_bytes..(region.x + region.width) as usize * pixel_bytes;
         let mut rows = Vec::with_capacity(batch_rows * row_bytes);
         for first in (0..region.height).step_by(batch_rows) {
             rows.clear();
@@ -572,11 +830,39 @@ impl Session for HeifSession {
                 .min(first + u32::try_from(batch_rows).unwrap_or(u32::MAX));
             for y in first..last {
                 let start = (region.y + y) as usize * plane.stride;
-                rows.extend_from_slice(&plane.data[start + columns.start..start + columns.end]);
+                let decoded = &plane.data[start + columns.start..start + columns.end];
+                if format == PixelFormat::Rgba16 {
+                    widen_row(decoded, bits, opaque, &mut rows);
+                } else {
+                    rows.extend_from_slice(decoded);
+                }
             }
             sink.write_rows(first, &rows)?;
         }
         sink.commit()
+    }
+}
+
+/// Appends libheif's little-endian `bits`-deep RGB or RGBA samples to `out`
+/// as full-scale 16-bit RGBA, repeating the top bits below so that the
+/// deepest level becomes 65535, and opaque alpha when `opaque`.
+fn widen_row(decoded: &[u8], bits: u8, opaque: bool, out: &mut Vec<u8>) {
+    let mask = u16::MAX >> (16 - bits);
+    let widen = |pair: &[u8; 2]| {
+        let sample = u16::from_le_bytes(*pair) & mask;
+        let wide = (u32::from(sample) << (16 - bits)) | (u32::from(sample) >> (2 * bits - 16));
+        u16::try_from(wide)
+            .expect("a widened sample fits 16 bits")
+            .to_le_bytes()
+    };
+    let channels = if opaque { 3 } else { 4 };
+    for pixel in decoded.chunks_exact(channels * 2) {
+        for pair in pixel.as_chunks::<2>().0 {
+            out.extend_from_slice(&widen(pair));
+        }
+        if opaque {
+            out.extend_from_slice(&[0xff, 0xff]);
+        }
     }
 }
 
@@ -586,11 +872,172 @@ mod tests {
 
     use super::*;
 
+    /// Bytes a pixel the working set counts for `planes`, without the source.
+    fn per_pixel(libheif: [u8; 3], deep: bool, planes: Option<ColorSpace>) -> [u64; 2] {
+        [false, true].map(|alpha| {
+            let decode = Decode {
+                deep,
+                alpha,
+                planes,
+            };
+            peak_working_set(libheif, decode, 1, 0)
+        })
+    }
+
     #[test]
-    fn the_working_set_of_any_canvas_is_counted_without_overflow() {
-        assert_eq!(peak_working_set(16, 12), 16 * 12 * 6);
-        assert_eq!(peak_working_set(32_768, 32_768), 6 << 30);
-        assert_eq!(peak_working_set(u32::MAX, u32::MAX), u64::MAX);
+    fn the_working_set_follows_the_measured_peaks() {
+        let planes = [
+            Some(ColorSpace::Monochrome),
+            Some(ColorSpace::YCbCr(Chroma::C420)),
+            Some(ColorSpace::YCbCr(Chroma::C422)),
+            Some(ColorSpace::YCbCr(Chroma::C444)),
+        ];
+        let table = |libheif, deep| planes.map(|planes| per_pixel(libheif, deep, planes));
+        for libheif in [[1, 23, 0], [1, 23, 7], [2, 0, 0]] {
+            assert_eq!(table(libheif, false), [[6, 8], [7, 9], [10, 13], [11, 13]]);
+            assert_eq!(
+                table(libheif, true),
+                [[12, 18], [10, 17], [17, 26], [21, 25]]
+            );
+        }
+        for libheif in [[1, 17, 6], [1, 22, 9]] {
+            assert_eq!(
+                table(libheif, false),
+                [[11, 12], [10, 11], [11, 13], [11, 13]]
+            );
+            assert_eq!(
+                table(libheif, true),
+                [[24, 30], [22, 28], [23, 29], [25, 29]]
+            );
+        }
+        // An overlay's planes, or RGB ones, count as the costliest.
+        for unknown in [None, Some(ColorSpace::Rgb(RgbChroma::C444))] {
+            assert_eq!(per_pixel([1, 23, 7], false, unknown), [13, 13]);
+            assert_eq!(per_pixel([1, 23, 7], true, unknown), [26, 26]);
+            assert_eq!(per_pixel([1, 17, 6], true, unknown), [30, 30]);
+        }
+    }
+
+    #[test]
+    fn the_working_set_counts_the_item_data_and_never_overflows() {
+        let decode = Decode {
+            deep: true,
+            alpha: false,
+            planes: Some(ColorSpace::YCbCr(Chroma::C420)),
+        };
+        let photo = 4032 * 3024;
+        assert_eq!(
+            peak_working_set([1, 23, 7], decode, photo, 3 << 20),
+            photo * 10 + (15 << 20)
+        );
+        assert!(
+            peak_working_set([1, 23, 7], decode, photo, 1 << 20) < 128 << 20,
+            "an opaque 12 Mpx 10-bit photo fits the host's workspace"
+        );
+        assert!(peak_working_set([1, 17, 6], decode, photo, 0) > 128 << 20);
+        assert_eq!(peak_working_set([1, 23, 7], decode, u64::MAX, 0), u64::MAX);
+        assert_eq!(peak_working_set([1, 23, 7], decode, 0, u64::MAX), u64::MAX);
+        assert_eq!(
+            peak_working_set([1, 23, 7], decode, u64::MAX / 2, u64::MAX / 2),
+            u64::MAX
+        );
+    }
+
+    /// An `iloc` payload of `version`, with 4-byte offsets and lengths, no
+    /// base offsets and 4-byte extent indexes from version 1, holding one
+    /// item per entry of `items`, each with those (offset, length) extents.
+    fn iloc(version: u8, items: &[&[(u32, u32)]]) -> Vec<u8> {
+        let mut out = vec![version, 0, 0, 0, 0x44, if version == 0 { 0 } else { 4 }];
+        let id = |out: &mut Vec<u8>, value: u32| {
+            if version == 2 {
+                out.extend_from_slice(&value.to_be_bytes());
+            } else {
+                out.extend_from_slice(&u16::try_from(value).unwrap().to_be_bytes());
+            }
+        };
+        id(&mut out, u32::try_from(items.len()).unwrap());
+        for (item, extents) in (1..).zip(items) {
+            id(&mut out, item);
+            if version > 0 {
+                out.extend_from_slice(&[0, 0]);
+            }
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&u16::try_from(extents.len()).unwrap().to_be_bytes());
+            for &(offset, length) in *extents {
+                if version > 0 {
+                    out.extend_from_slice(&7u32.to_be_bytes());
+                }
+                out.extend_from_slice(&offset.to_be_bytes());
+                out.extend_from_slice(&length.to_be_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn iloc_sums_the_extents_of_every_item() {
+        let items: &[&[(u32, u32)]] = &[&[(100, 40), (200, 60)], &[(300, 5)]];
+        for version in 0..=2 {
+            assert_eq!(iloc_item_bytes(&iloc(version, items), 1000), Some(105));
+        }
+        // Length 0 runs to the end of the source; the sum never passes it.
+        assert_eq!(iloc_item_bytes(&iloc(1, &[&[(900, 0)]]), 1000), Some(100));
+        assert_eq!(
+            iloc_item_bytes(&iloc(1, &[&[(10, 900), (20, 900)]]), 1000),
+            Some(1000)
+        );
+        assert_eq!(iloc_item_bytes(&iloc(1, &[]), 1000), Some(0));
+        // 8-byte base offsets, offsets and lengths, and 0-byte ones.
+        let mut wide = vec![0, 0, 0, 0, 0x88, 0x80, 0, 1, 0, 1, 0, 0];
+        wide.extend_from_slice(&1u64.to_be_bytes());
+        wide.extend_from_slice(&[0, 1]);
+        wide.extend_from_slice(&2u64.to_be_bytes());
+        wide.extend_from_slice(&30u64.to_be_bytes());
+        assert_eq!(iloc_item_bytes(&wide, 1000), Some(30));
+        let bare = [0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1];
+        assert_eq!(iloc_item_bytes(&bare, 1000), Some(1000));
+    }
+
+    #[test]
+    fn a_malformed_iloc_is_not_read() {
+        let good = iloc(1, &[&[(100, 40)]]);
+        for cut in 0..good.len() {
+            assert_eq!(iloc_item_bytes(&good[..cut], 1000), None, "cut at {cut}");
+        }
+        let mut bad_version = good.clone();
+        bad_version[0] = 3;
+        let mut bad_size = good.clone();
+        bad_size[4] = 0x34;
+        let mut bad_index = good;
+        bad_index[5] = 2;
+        for bad in [bad_version, bad_size, bad_index] {
+            assert_eq!(iloc_item_bytes(&bad, 1000), None);
+        }
+        // Extents without fields cost nothing to read, so their number is capped.
+        let mut empty = vec![1, 0, 0, 0, 0, 0, 0, 2];
+        for item in 1..=2u8 {
+            empty.extend_from_slice(&[0, item, 0, 0, 0, 0, 0xff, 0xff]);
+        }
+        assert_eq!(iloc_item_bytes(&empty, 1000), None);
+    }
+
+    #[test]
+    fn deep_samples_widen_to_full_scale_16_bits() {
+        let le = |samples: &[u16]| -> Vec<u8> {
+            samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect()
+        };
+        let mut out = Vec::new();
+        widen_row(&le(&[0, 1023, 512, 0xfc00 | 513]), 10, false, &mut out);
+        assert_eq!(out, le(&[0, 0xffff, 0x8020, 0x8060]));
+        out.clear();
+        widen_row(&le(&[4095, 1, 2048]), 12, true, &mut out);
+        assert_eq!(out, le(&[0xffff, 0x0010, 0x8008, 0xffff]));
+        out.clear();
+        widen_row(&le(&[0xabcd, 0, 1, 0xffff]), 16, false, &mut out);
+        assert_eq!(out, le(&[0xabcd, 0, 1, 0xffff]));
     }
 
     struct Bytes(Vec<u8>);
@@ -697,6 +1144,26 @@ mod tests {
     }
 
     #[test]
+    fn avif_is_claimed_only_with_an_av1_decoder() {
+        assert_eq!(extensions(false), ["heic", "heif", "hif"]);
+        assert_eq!(extensions(true), ["heic", "heif", "hif", "avif"]);
+        let avif = b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf";
+        let heic = b"\0\0\0\x1cftypheic\0\0\0\0heicmif1miaf";
+        assert!(is_avif_brand(avif));
+        assert!(!is_avif_brand(heic) && !is_avif_brand(b"\0\0\0\x1cftyp"));
+        assert!(!is_avif_brand(b"\0\0\0\x1cmoovavif"));
+
+        let mut provider = HeifProvider {
+            av1: false,
+            ..HeifProvider::default()
+        };
+        assert_eq!(provider.probe(avif, None).unwrap(), ProbeResult::NOT_MINE);
+        assert_eq!(provider.probe(heic, None).unwrap().score, 90);
+        provider.av1 = true;
+        assert_eq!(provider.probe(avif, None).unwrap().score, 90);
+    }
+
+    #[test]
     fn nclx_maps_primaries_and_transfer_to_full_range_decoded_rgb() {
         let p3 = cicp_from_nclx_fields(
             ColorPrimaries::SMPTE_EG_432_1,
@@ -774,7 +1241,7 @@ mod tests {
         meta.extend_from_slice(&iprp);
 
         let source = Bytes(meta);
-        let scan = scan_oversized_icc_boxes(&source, source.len().unwrap(), 32).unwrap();
+        let scan = scan_boxes(&source, source.len().unwrap(), 32).unwrap();
         assert_eq!(scan.oversized_colr_type_offsets.len(), 1);
         assert!(scan.primary_icc_oversized);
 
@@ -785,9 +1252,7 @@ mod tests {
         let mut meta_no_pitm = vec![0, 0, 0, 0];
         meta_no_pitm.extend_from_slice(&iprp_only);
         let box_no_pitm = make_box(b"meta", &meta_no_pitm);
-        let scan2 =
-            scan_oversized_icc_boxes(&Bytes(box_no_pitm.clone()), box_no_pitm.len() as u64, 2)
-                .unwrap();
+        let scan2 = scan_boxes(&Bytes(box_no_pitm.clone()), box_no_pitm.len() as u64, 2).unwrap();
         assert!(scan2.primary_icc_oversized);
 
         // 3. Oversized colr with ipma that does NOT list the primary item -> saw_primary=false.
@@ -802,8 +1267,7 @@ mod tests {
         meta_other.extend_from_slice(&make_box(b"pitm", &[0, 0, 0, 0, 0, 1])); // primary = 1
         meta_other.extend_from_slice(&make_box(b"iprp", &iprp_other_p));
         let box_other = make_box(b"meta", &meta_other);
-        let scan3 =
-            scan_oversized_icc_boxes(&Bytes(box_other.clone()), box_other.len() as u64, 2).unwrap();
+        let scan3 = scan_boxes(&Bytes(box_other.clone()), box_other.len() as u64, 2).unwrap();
         assert!(scan3.primary_icc_oversized);
 
         // 4. Truncated / malformed headers (size < 8, largesize < 16, truncated pitm/ipma, EOF).
@@ -814,8 +1278,7 @@ mod tests {
             vec![0, 0, 0, 1, b'f', b'r', b'e', b'e', 0, 0], // truncated largesize
             vec![0, 0, 0, 1],                         // truncated header < 8
         ] {
-            let s = scan_oversized_icc_boxes(&Bytes(malformed.clone()), malformed.len() as u64, 16)
-                .unwrap();
+            let s = scan_boxes(&Bytes(malformed.clone()), malformed.len() as u64, 16).unwrap();
             assert!(!s.primary_icc_oversized);
         }
 
@@ -834,7 +1297,7 @@ mod tests {
             m.extend_from_slice(&make_box(b"pitm", &[0, 0, 0, 0, 0, 1]));
             m.extend_from_slice(&make_box(b"iprp", &r));
             let b = make_box(b"meta", &m);
-            let _ = scan_oversized_icc_boxes(&Bytes(b.clone()), b.len() as u64, 2).unwrap();
+            let _ = scan_boxes(&Bytes(b.clone()), b.len() as u64, 2).unwrap();
         }
         // Truncated child inside meta/iprp/ipco and pitm v1 short payload.
         let mut m_trunc = vec![0, 0, 0, 0];
@@ -849,8 +1312,81 @@ mod tests {
         ));
         m2.extend_from_slice(&[0, 0, 0, 4, b'b', b'a', b'd', b'!']);
         for payload in [make_box(b"meta", &m_trunc), make_box(b"meta", &m2)] {
-            let _ =
-                scan_oversized_icc_boxes(&Bytes(payload.clone()), payload.len() as u64, 2).unwrap();
+            let _ = scan_boxes(&Bytes(payload.clone()), payload.len() as u64, 2).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_box_scan_counts_item_data_from_iloc_or_else_the_whole_source() {
+        let make_box = |kind: &[u8; 4], payload: &[u8]| {
+            let mut out = u32::try_from(8 + payload.len())
+                .unwrap()
+                .to_be_bytes()
+                .to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        };
+        // The item data a scan counts, and the source's length.
+        let item_bytes = |iloc_payload: Option<&[u8]>| {
+            let mut meta = vec![0, 0, 0, 0];
+            if let Some(payload) = iloc_payload {
+                meta.extend_from_slice(&make_box(b"iloc", payload));
+            }
+            let mut file = make_box(b"meta", &meta);
+            file.extend_from_slice(&make_box(b"mdat", &[0; 5000]));
+            let len = file.len() as u64;
+            (scan_boxes(&Bytes(file), len, 16).unwrap().item_bytes, len)
+        };
+        assert_eq!(item_bytes(Some(&iloc(1, &[&[(100, 40)]]))).0, 40);
+        for unknown in [None, Some(&[3, 0, 0, 0, 0x44, 0][..])] {
+            let (bytes, len) = item_bytes(unknown);
+            assert_eq!(bytes, len);
+        }
+        let mut oversized = iloc(1, &[&[(100, 40)]]);
+        oversized.resize(usize::try_from(MAX_ILOC_BYTES).unwrap() + 1, 0);
+        let (bytes, len) = item_bytes(Some(&oversized));
+        assert!(len > MAX_ILOC_BYTES && bytes == len);
+        let mut largest = iloc(1, &[&[(100, 40)]]);
+        largest.resize(usize::try_from(MAX_ILOC_BYTES).unwrap(), 0);
+        assert_eq!(item_bytes(Some(&largest)).0, 40);
+    }
+
+    #[test]
+    fn a_second_iloc_or_meta_or_an_unread_box_counts_the_whole_source() {
+        let make_box = |kind: &[u8; 4], payload: &[u8]| {
+            let mut out = u32::try_from(8 + payload.len())
+                .unwrap()
+                .to_be_bytes()
+                .to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        };
+        let meta = |children: &[&[u8]]| {
+            let mut payload = vec![0, 0, 0, 0];
+            payload.extend(children.concat());
+            make_box(b"meta", &payload)
+        };
+        let decoy = make_box(b"iloc", &iloc(1, &[&[(100, 1)]]));
+        let real = make_box(b"iloc", &iloc(1, &[&[(100, 4000)]]));
+        let mdat = make_box(b"mdat", &[0; 5000]);
+        // A box header whose size is below its own 8 bytes stops the walk.
+        let broken = vec![0, 0, 0, 3, b'f', b'r', b'e', b'e'];
+        let scan = |file: Vec<u8>| {
+            let len = file.len() as u64;
+            (scan_boxes(&Bytes(file), len, 16).unwrap().item_bytes, len)
+        };
+        assert_eq!(scan([meta(&[&real]), mdat.clone()].concat()).0, 4000);
+        for file in [
+            [meta(&[&decoy, &real]), mdat.clone()].concat(),
+            [meta(&[&real, &decoy]), mdat.clone()].concat(),
+            [meta(&[&real]), meta(&[&decoy]), mdat.clone()].concat(),
+            [meta(&[&decoy, &broken]), mdat.clone()].concat(),
+            [meta(&[&decoy]), broken, mdat].concat(),
+        ] {
+            let (bytes, len) = scan(file);
+            assert_eq!(bytes, len);
         }
     }
 
@@ -870,7 +1406,7 @@ mod tests {
 
         let source = Bytes(meta);
         assert_eq!(
-            scan_oversized_icc_boxes(&source, source.len().unwrap(), MAX_ICC_PROFILE_BYTES).err(),
+            scan_boxes(&source, source.len().unwrap(), MAX_ICC_PROFILE_BYTES).err(),
             Some(ProviderError::LimitExceeded(Limit::Memory))
         );
     }

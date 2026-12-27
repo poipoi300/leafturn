@@ -29,8 +29,10 @@ const HINT: DetailHint = DetailHint {
     input: 4 * MIB,
     oriented_size: (48, 64),
     frame_bytes: 24 * MIB,
+    frame_limit: u64::MAX,
     peak_output: 32 * MIB,
     scratch: 24 * MIB,
+    narrowed: None,
 };
 
 /// A read the test holds until it opens the gate, on a real thread of its
@@ -142,7 +144,7 @@ impl ScheduledBook for SpreadBook {
                 } else {
                     Device::Local(1)
                 },
-                data: Arc::new(move |_| {
+                data: Arc::new(move |_, _| {
                     if let Some(gate) = &gate {
                         gate.pass();
                     }

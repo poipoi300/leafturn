@@ -14,27 +14,21 @@ use lt_platform::{
 };
 use lt_ui::reader::ReaderView;
 
-use crate::{ReaderLaunch, open_window_with, routing::Target};
+use crate::{ReaderLaunch, open_probe_window, routing::Target};
 
 /// Forwards each hand-off the running program receives to `sender`, on a
 /// thread of its own. The thread ends when the program stops listening to
-/// `sender`, or when the socket fails, which it reports.
+/// `sender`, whose hand-off is then refused, or when the socket fails, which
+/// it reports. Either way, or if the thread cannot start, the server drops
+/// and withdraws the program's address, so later launches fail on the
+/// profile at once instead of waiting on a socket no one reads.
 pub(super) fn listen(server: Server, sender: Sender<OpenRequest>) -> io::Result<()> {
     thread::Builder::new()
         .name("lt-instance".to_owned())
         .spawn(move || {
-            loop {
-                match server.wait().map(Handoff::into_request) {
-                    Ok(request) => {
-                        if sender.send_blocking(request).is_err() {
-                            return;
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("The single-instance hand-off stopped — {error}");
-                        return;
-                    }
-                }
+            let forward = |handoff: Handoff| sender.send_blocking(handoff.into_request()).is_ok();
+            if let Err(error) = server.serve(forward) {
+                eprintln!("The single-instance hand-off stopped — {error}");
             }
         })
         .map(drop)
@@ -62,7 +56,7 @@ pub(super) fn start(
     if let Some(windows) = probing {
         let path = request.paths()[0].clone();
         return (0..windows)
-            .map(|_| open_window_with(path.clone(), launch.clone(), true, cx))
+            .map(|_| open_probe_window(path.clone(), launch.clone(), cx))
             .collect();
     }
     if request.is_empty() {
@@ -93,7 +87,9 @@ mod tests {
     use std::path::PathBuf;
 
     use gpui_kit::TestAppContext;
-    use lt_platform::instance::{Claim, claim};
+    use std::time::{Duration, Instant};
+
+    use lt_platform::instance::{Claim, InstanceError, ProfileLock, ProfileLockError, claim};
 
     use super::*;
     use crate::adjacent::{ActiveBooks, Status};
@@ -108,11 +104,11 @@ mod tests {
         OpenRequest::new(OpenSource::CommandLine, queue, new_window)
     }
 
-    fn windows(app: &TestAppContext) -> Vec<WindowHandle<ReaderView>> {
+    fn windows(app: &TestAppContext) -> Vec<crate::reader_window::ReaderWindow> {
         app.update(|cx| {
             cx.windows()
                 .into_iter()
-                .filter_map(|handle| handle.downcast::<ReaderView>())
+                .filter_map(|handle| crate::reader_window::ReaderWindow::from_window(handle, cx))
                 .collect()
         })
     }
@@ -226,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_off_with_no_one_listening_ends_the_listener_and_a_closed_channel_is_reported() {
+    fn a_hand_off_with_no_one_listening_is_refused_and_the_program_withdraws_its_address() {
         let directory = tempfile::tempdir().unwrap();
         let handoff = Handoff {
             directory: directory.path().to_path_buf(),
@@ -238,12 +234,45 @@ mod tests {
         };
         let (sender, incoming) = async_channel::unbounded();
         drop(incoming);
-        listen(running.server, sender.clone()).unwrap();
-        // The listener reads this one, finds no one to give it to and ends.
+        listen(running.server, sender).unwrap();
+        // The listener reads this one, finds no one to give it to, and tells
+        // its sender so instead of accepting it.
+        let refused = claim(directory.path(), &handoff);
+        assert!(
+            matches!(refused, Err(InstanceError::Unresponsive(_))),
+            "{refused:?}"
+        );
+        // Then it stops listening and withdraws its address, but keeps the
+        // profile, so the next launch fails at once.
+        let lock = directory.path().join("instance.lock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock.exists() {
+            assert!(Instant::now() < deadline, "the address was not withdrawn");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(matches!(
-            claim(directory.path(), &handoff).unwrap(),
-            Claim::Delivered
+            ProfileLock::take(directory.path()),
+            Err(ProfileLockError::Busy { .. })
         ));
+        let started = Instant::now();
+        let busy = claim(directory.path(), &handoff);
+        assert!(
+            matches!(
+                busy,
+                Err(InstanceError::Profile(ProfileLockError::Busy { .. }))
+            ),
+            "{busy:?}"
+        );
+        // Not after the 5 s a sender waits for an answer.
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(running.lock);
+        drop(ProfileLock::take(directory.path()).unwrap());
+    }
+
+    #[test]
+    fn a_shell_request_with_no_one_listening_is_not_fatal() {
+        let (sender, incoming) = async_channel::unbounded();
+        drop(incoming);
         open_urls(&["file:///a.cbz".to_owned()], &sender);
     }
 }

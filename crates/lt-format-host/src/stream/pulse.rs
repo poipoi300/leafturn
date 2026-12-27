@@ -1,12 +1,13 @@
-//! Audio output through a PulseAudio server (which PipeWire also speaks),
-//! always to a named sink.
+//! Audio output through a PulseAudio server (which PipeWire also speaks).
 //!
-//! There is no default device: [`PulseSink::open`] refuses an empty name and
-//! a name the server does not know. The second check matters: asked to play
+//! [`PulseSink::open`] plays to a named sink and refuses an empty name and a
+//! name the server does not know. The second check matters: asked to play
 //! to a sink that does not exist, PipeWire's server quietly plays to its
 //! default sink instead (measured in spike E), so naming a device does not by
 //! itself keep a stream off the user's speakers. Tests and measurements name
-//! a null sink; a player names the user's chosen output.
+//! a null sink. The reader's video player has no output setting yet, so it
+//! plays to the server's default output through [`PulseSink::open_default`],
+//! as any desktop player does; a chosen output needs a setting (and its RFC).
 
 use std::io;
 use std::time::Duration;
@@ -158,16 +159,70 @@ impl PulseSink {
         format: AudioFormat,
         target: Duration,
     ) -> io::Result<Self> {
-        if server == Some("") || sink.is_empty() || format.channels == 0 || format.sample_rate == 0
-        {
+        if server == Some("") || sink.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a pulse stream needs an explicit sink and a format",
+                "a pulse stream needs an explicit sink and server",
+            ));
+        }
+        Self::open_playback(server, Some(sink), stream_name, format, target)
+    }
+
+    /// Opens playback on the default server's default output: the user's
+    /// own speakers. Only the reader's player calls it; nothing a test runs
+    /// may.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an invalid format, and the server's error when it
+    /// is unreachable.
+    pub fn open_default(
+        stream_name: &str,
+        format: AudioFormat,
+        target: Duration,
+    ) -> io::Result<Self> {
+        Self::open_default_on(None, stream_name, format, target)
+    }
+
+    /// Opens playback on the default output of `server` (or the default
+    /// server when `None`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_default`], and `InvalidInput` for an empty address.
+    pub fn open_default_on(
+        server: Option<&str>,
+        stream_name: &str,
+        format: AudioFormat,
+        target: Duration,
+    ) -> io::Result<Self> {
+        if server == Some("") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a pulse server address cannot be empty",
+            ));
+        }
+        Self::open_playback(server, None, stream_name, format, target)
+    }
+
+    fn open_playback(
+        server: Option<&str>,
+        sink: Option<&str>,
+        stream_name: &str,
+        format: AudioFormat,
+        target: Duration,
+    ) -> io::Result<Self> {
+        if format.channels == 0 || format.sample_rate == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a pulse stream needs a format with channels and a rate",
             ));
         }
         let channels = u8::try_from(format.channels)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many channels"))?;
-        if !sink_exists_on(server, sink)? {
+        if let Some(sink) = sink
+            && !sink_exists_on(server, sink)?
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("the audio server has no sink named {sink}"),
@@ -183,7 +238,7 @@ impl PulseSink {
             server,
             "leafturn",
             Direction::Playback,
-            Some(sink),
+            sink,
             stream_name,
             &spec,
             None,
@@ -683,6 +738,21 @@ mod tests {
             sink_exists_on(Some(""), "agent-test").unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+        for (server, format) in [
+            (Some(""), FORMAT),
+            (
+                Some("unix:/nonexistent"),
+                AudioFormat {
+                    channels: 0,
+                    ..FORMAT
+                },
+            ),
+        ] {
+            let error =
+                PulseSink::open_default_on(server, "test", format, Duration::from_millis(100))
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{server:?}");
+        }
         for bad_sink in ["", "bad name", "bad\"quote", "bad/slash"] {
             assert_eq!(
                 PrivateAudioServer::start(bad_sink).unwrap_err().kind(),
@@ -747,6 +817,13 @@ mod tests {
         let _ = sink.latency().unwrap();
         sink.flush().unwrap();
 
+        // The player's default output on this server is its only sink.
+        let mut player =
+            PulseSink::open_default_on(Some(&addr), "player", FORMAT, Duration::from_millis(100))
+                .unwrap();
+        player.write(&pcm).unwrap();
+
+        drop(player);
         drop(sink);
         drop(server);
 

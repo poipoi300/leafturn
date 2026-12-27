@@ -389,7 +389,7 @@ copying and scheduling, which a debug build, coverage instrumentation or a
 busy machine stretch whatever the GPU does. So
 `effect_passes_meet_the_1440p_budget`, which holds that time to the budget,
 is ignored by default and run as a release benchmark:
-`cargo test --release -p lt-fx --test effect_gpu -- --ignored --nocapture`.
+`cargo test --release -p lt-fx --test integration -- effect_gpu:: --ignored --nocapture`.
 A software adapter runs the same passes at 160 × 90 and records nothing.
 
 ### Measurements

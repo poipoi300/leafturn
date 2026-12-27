@@ -216,9 +216,53 @@ unsigned and the banner names it.
 A signature by a key Leafturn does not trust, whatever its form, leaves the
 plugin at its unsigned level and says so. A signature by a trusted key that
 does not verify or is legacy (not prehashed), an unreadable signature file,
-or a trusted signature over a manifest without `sha256` blocks the plugin. Until the Wasm worker can confine itself (#174),
-user-wasm components run in process like signed ones; Spike D measured every
-runaway case survived there.
+or a trusted signature over a manifest without `sha256` blocks the plugin.
+Where the system allows it, Wasm components, user-wasm or signed, run in
+the confined Linux Wasm worker (RFC 174): a separate process under
+Landlock and seccomp. Each instance's linear memory is still capped at the
+grant. Where the systemd user manager grants one, the worker runs in a
+transient scope whose `memory.max` is the grant plus the 256 MiB output
+arena, four times the component's size and 256 MiB for the helper,
+Wasmtime and the compiler, with swap off. Elsewhere, as in the Flatpak,
+which must not reach the user manager, the reader starts the helper as its
+own child under an address-space limit (`RLIMIT_AS`, soft and hard) of the
+grant, the arena, four times the component's size and 512 MiB for the
+helper's code, stacks and allocator, the guard regions around linear memory,
+Wasmtime and the compiler; there each linear memory reserves only its grant,
+and the component compiles on one thread. Such a worker shares the reader's cgroup, so it
+is the kernel's first choice when memory runs out (`oom_score_adj` 1000),
+and, like an installed native worker, its kernel memory (thread stacks
+in the kernel, page tables) is not counted against the limit (#423). The reader
+decides at each start, from the system alone, whether and how the worker
+runs plugins: `lt-wasm-worker` must sit beside the reader, and a probe asks
+at once for a capped scope from the user manager and for the helper under
+the smallest address-space limit any plugin gets; the helper must confine
+itself in either, and the scope wins when both pass. A plugin whose worker
+then fails to start does not run; it never falls back to the reader's
+process. Where the worker cannot run either way (a kernel without Landlock
+or seccomp, a missing helper, macOS and Windows), Wasm components run in the
+reader's process within their memory grant, as before; Spike D measured
+every runaway case survived there. The reader then says why on standard
+error, and the banner says which unsigned plugins run inside Leafturn.
+
+Only definite answers both ways let Wasm components run in the reader's
+process: the helper is missing, or `systemd-run` or the helper in its scope
+exits with a failure and so does the helper under the address-space limit.
+A probe that runs out of time, is killed by a signal, cannot start
+`systemd-run` or the helper for want of processes, descriptors or memory,
+or whose helper runs short of them while it checks its bound (it then
+exits 75) got no answer, and a loaded machine or a user manager too slow
+to answer must not decide confinement. A user manager that does not answer
+while the helper confines itself under the address-space limit leaves the
+worker there for the session. When neither way passes and one got no
+answer, Wasm plugins stay off, with the reason on
+standard error and the banner saying so, while the reader asks four more
+times in the background, for up to about three minutes. If the worker
+answers, they start in it for books opened from then on, and every open
+window's banner changes. Otherwise they stay off until the reader
+restarts, even if a later probe gets a refusal, since that can still be
+about timing. A user manager that refuses outright, as when it is not yet
+listening, is a definite answer.
 
 ## Review and updates
 
@@ -322,8 +366,8 @@ A field that does not belong to the type fails. The host renders each
 setting, checks every edit against its type and bounds, and stores values in
 `plugins.toml`. A stored value the schema no longer accepts is ignored and
 reported, and the default applies. Handing values to a running provider
-needs an `lt:format` addition, tracked with the pre-freeze WIT updates in
-#174.
+needs an `lt:format` addition, which the frozen `lt:format@1` lacks
+(#335).
 
 ## "Open with"
 
@@ -368,24 +412,90 @@ detached minisign signature:
 ```
 
 - The signature is checked first, offline, against the keys the application
-  bundles; a key the user pinned for plugins cannot sign the index. Only
-  then is the JSON parsed, at most 4 MiB of it.
-- `serial` only grows, up to 2^53 - 1. An index older than the last one
-  accepted is refused, so an old signed index cannot be replayed.
-- Entries follow the manifest's rules; `url` must be `https`, and `size` is
-  at most 512 MiB. An entry for another API is listed and not installable.
+  bundles as index keys; a key bundled only to sign plugins, or one the user
+  pinned, cannot sign the index. Only then is the JSON parsed, at most 4 MiB
+  of it.
+- `serial` only grows, up to 2^53 - 1, and keeps growing across a change of
+  key. An index older than the last one accepted is refused, so an old
+  signed index cannot be replayed.
+- Each bundled index key carries a floor: the serial of the newest index
+  published when its release was cut. An index older than the highest
+  floor among the bundled index keys is refused, whichever of them signed
+  it, so a profile that has never accepted an index, or one an older
+  release fetched with, cannot be handed an index older than its release.
+  The floor is not saved; the next index accepted saves a serial at least
+  as high.
+- Entries follow the manifest's rules; `url` must be `https`, name a host
+  and carry no user name, password or fragment, and `size` is at most
+  512 MiB. An entry for another API is listed and not installable.
 - A staged download is installed only if its manifest's ID, version, kind
   and API, its payload's hash and size, and its request all equal the
-  entry's. The copy being installed is what is checked, not the staging
-  folder, which could change in between. It is then an ordinary installed
-  plugin: disabled until reviewed.
+  entry's, and only as the plugin it was asked for. The copy being
+  installed is what is checked, not the staging folder, which could change
+  in between. It is then an ordinary installed plugin: disabled until
+  reviewed. An update of an enabled plugin waits for review while the
+  approved copy keeps serving, as any other update does.
+- The index pins the payload and the request, not the rest of the package:
+  the manifest's name, description and extensions, the license and the
+  manifest's own signature are whatever the download holds, and the review
+  shows them as such.
+
+A release sets every index key's floor to the serial of the newest
+published index when it is cut, and never above a published serial: a
+floor ahead of the live index refuses every fetch until the index catches
+up. The first official index carries serial 1, so a release cut before any
+index is published sets the floor to 1, and `lt-app` refuses a floor of 0. A retired key is dropped from the release: while bundled, it could
+still sign a new index with any serial above the floor.
 
 The index is fetched only when the user asks, or on an interval of 1 to 90
 days the user opts into; the default is manual. A fetch requests the index
 and its signature and sends nothing else: no account, identifier, cookie or
-usage data. This RFC defines the fetch policy and verification; an index
-already on disk, such as one the user downloaded, is verified exactly as a
-fetched one.
+usage data. An index already on disk, such as one the user downloaded, is
+verified exactly as a fetched one.
+
+The application names one index: its URL, the index keys that alone may
+sign it, each with its floor, and any keys that sign only plugins. Every
+key it bundles, index keys included, also signs plugins, so a plugin such a
+key signs is `signed` and may use the `org.leafturn` IDs. Where the
+official index is hosted and who keeps its key are not decided yet (#368):
+until they are, `lt-app` names no index and bundles no key, so no index can
+be fetched or trusted. Naming them later adds one URL and at least one
+index key to `lt-app`; a URL without an index key is refused by a test.
+
+### Fetching over HTTPS
+
+`lt-plugin-fetch` fetches the index, its signature (by default the index URL
+with `.minisig` added to its path) and the packages entries list. It is a
+crate of its own, so the format host and the workers that link it carry no
+network code.
+
+- A request is a `GET` with a `Host` header and nothing else: no user agent,
+  accepted types or encodings, cookie, credentials or body. A host name is
+  sent in the TLS handshake (SNI). The proxy environment is ignored. Each
+  request uses a client of its own, so no connection, cookie or TLS session
+  links one request to the next.
+- The server must prove its name to the system's root certificates, or to
+  roots the application gives instead. Redirects are followed only to
+  `https` URLs, to any host, at most five times.
+- The index is read up to 4 MiB and its signature up to 4 KiB, and the
+  signature must be UTF-8. Resolving the host and connecting may take 30
+  seconds each, and fetching the index or its signature two minutes in all.
+  A download has no overall deadline, but is dropped once the server stalls
+  for a minute, and is refused once it passes its limit: the entry's
+  `size`, plus 1/1024 of it for compression that does not shrink the
+  payload, plus the other package files at their caps and 64 KiB of
+  archive headers. The plugin manager enforces the limit too, whatever the
+  source does.
+
+A **package** is a ZIP archive, stored or deflated, whose root holds the
+plugin directory's files. The manifest, the payload it names, `LICENSE` and
+the optional signature are written into a hidden folder beside the install
+target, each as a new file private to the user, within its cap; the payload
+must be exactly the entry's `size`. Each member is read to its end, so its
+CRC-32 and length are checked. A name twice, or a missing manifest, payload
+or license, refuses the package. Everything else in the archive, such as a
+folder or a README, is ignored. The download and the folder are removed
+when the install ends, whether it succeeded or not.
 
 ## The SDK
 
@@ -410,14 +520,100 @@ apply to a third party: identity, pure probes, deterministic decodes that
 match pinned frame hashes, and typed failures on truncated and empty input
 that leave the provider working.
 
+## The reader
+
+A reader launch with a profile searches each `--plugin-dir`, then
+`plugins/` in the profile's data directory (beside the program in portable
+mode, where no user directory is searched), then the system directory. The
+store is `plugin-store/` in the data directory and `plugins.toml` sits beside
+`settings.toml`. A launch without a profile, whose `--settings` and
+`--library` name files of their own, finds and runs no plugin.
+
+A launch only reads the plugin directories, so that the books named on its
+command line may be a plugin's type. It starts plugins only once it is the
+program that will run and holds the profile lock: a launch that hands its
+books to a running program, or is refused, runs no plugin. A launch given
+`--plugin-dir` never hands off, since the running program would open its
+books without those plugins: it takes the profile lock first, so it is
+refused while another reader holds the profile, and otherwise becomes the
+program that later launches hand their books to.
+
+Each active plugin whose grant is still images alone starts once, and every
+registry the reader builds shares that instance, after the built-in
+providers; the reader starts no other plugin (#333). On an equal score a
+first-party provider outranks a plugin, including the SVG, scene and video
+page providers that run as workers on Linux, so a plugin takes a page from
+them only by scoring strictly higher or by an "Open with" choice.
+A registry keeps each provider's identity beside it, so asking what a registry handles never waits
+for a plugin call in progress, and a plugin that panics is not called again.
+Because the instance is shared, a trap or deadline that restarts a Wasm
+plugin ends the open session of every page it serves, not only the one that
+failed. Decoded pages are cached under the started plugins' IDs and payload
+hashes, so a page is not reused from another set of plugins. While an
+unsigned plugin runs, each reader window shows a banner under its toolbar
+naming each one's name, ID and level, and "inside Leafturn" for one that
+runs in the reader's process rather than the confined worker; the ID is
+always shown because the name is the plugin's own text. Wherever a front end shows text from a
+plugin's files, its folder name or its own answers, such as an error or the
+ID it reports, control, bidirectional and invisible formatting characters
+are written as `\u{…}` escapes. If `plugins.toml` does not load, the reader
+reports it, starts no plugin and leaves the file as it is. A plugin that fails to start is reported and
+skipped. Native workers run on 64-bit x86 and Arm Linux, confined before
+exec; elsewhere they are blocked (#175).
+
+`lt-app plugins (--profile DIR | --native | --portable) [--plugin-dir DIR]...`
+manages plugins without the reader:
+
+- `list` prints each plugin's ID, version, level and whether it runs, and
+  each approval whose plugin is no longer found;
+- `show ID` prints what the plugin manager window shows: ID, version, level,
+  signature, payload kind and size, SHA-256, license, folder and root, the
+  request, for an update what changed since approval, and the problems that
+  block it. Unless the plugin already runs as shown, it ends with a review
+  code: 32 hexadecimal digits of the SHA-256 of the ID, payload hash and
+  grant;
+- `enable ID --review CODE` enables the plugin, or accepts its update, only
+  if the code matches the plugin as it is now, so a plugin that changed after
+  `show` is refused;
+- `disable ID` turns it off and keeps its approval, and `forget ID` drops it;
+- `fetch` fetches and verifies the index, records its serial and the time,
+  and prints each entry's ID, version, kind, whether it is installable here,
+  not installable here (a kind this host does not run) or for another
+  Leafturn API, and its summary;
+- `install ID` fetches the index and installs the package it lists for
+  `ID`, then prints its status: a new plugin is off until it is reviewed
+  and enabled, and an update waits for review while the approved version
+  keeps running, as any other update does;
+- `interval DAYS` lets the reader fetch the index once the last fetch is
+  `DAYS` old, 1 to 90, and `interval manual` turns that off; `interval`
+  alone prints the setting.
+
+The changing commands, including `fetch`, take the profile lock, so they
+never write `plugins.toml` while a reader runs, and take effect from the
+reader's next start.
+
+A reader that holds its profile and is not a measurement run checks the
+interval once its plugins start. When a fetch is due, it runs on a thread of
+its own, so the reader never waits for it. The thread downloads the index
+and its signature first, and only then reads `plugins.toml`, verifies the
+index and saves its serial and the time. A save therefore cannot undo a
+change made while the download ran. That holds while nothing else in the
+reader writes `plugins.toml` after its plugins start; the plugin manager
+window (#333) must fetch through the reader's own manager. A failed fetch is
+one line on standard error and saves nothing, so the next start tries
+again. The reader does not show what a background fetch finds yet;
+`fetch` lists it. The plugin manager window, "Open with" pins, other media
+classes and changes without a restart are #333.
+
 ## Not in this RFC
 
-- Wiring the manager into `lt-app`: the `--plugin-dir` option, startup
-  discovery, and sharing loaded providers across the registries a reader
-  builds.
-- Enabling native workers by default after confinement is available on the
-  other supported platforms (#175).
-- An HTTPS index source and download staging.
-- Delivering setting values to providers (#174).
-- Confined Wasm workers (#174) and native workers on macOS and Windows
-  (#175).
+- The plugin manager window in the reader, applying "Open with" pins, plugins
+  for other media classes and stopping a revoked plugin without a restart
+  (#333).
+- Native workers on macOS and Windows (#175).
+- The official index's URL and key, and who holds the key (#368).
+- An index that stops changing: a source may keep serving the newest index
+  it holds that is no older than the floor (#369).
+- Delivering setting values to providers (#335).
+- The per-page cost of probing every enabled plugin, and thumbnail keys
+  without the provider set (#336).

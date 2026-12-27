@@ -18,7 +18,7 @@ use lt_format_api::{
 use serde_reflection::{
     ContainerFormat, Format, Named, Registry, Tracer, TracerConfig, VariantFormat,
 };
-use wit_parser::{Resolve, Type, TypeDefKind, TypeOwner};
+use wit_parser::{Handle, Resolve, Type, TypeDefKind, TypeOwner};
 
 fn rust_registry() -> Registry {
     let mut tracer = Tracer::new(TracerConfig::default());
@@ -173,6 +173,18 @@ fn every_wit_function_has_a_rust_mirror() {
         ),
         ("provider/[method]session.list", stringify!(Session::list)),
         (
+            "provider/[method]session.open-member",
+            stringify!(Session::read_member),
+        ),
+        (
+            "provider/[method]member-byte-source.len",
+            stringify!(ByteSource::len),
+        ),
+        (
+            "provider/[method]member-byte-source.read-at",
+            stringify!(ByteSource::read_at),
+        ),
+        (
             "source/[method]byte-source.len",
             stringify!(ByteSource::len),
         ),
@@ -202,6 +214,7 @@ fn every_wit_function_has_a_rust_mirror() {
         <dyn Session>::describe,
         <dyn Session>::decode,
         <dyn Session>::list,
+        <dyn Session>::read_member,
         <dyn ByteSource>::len,
         <dyn ByteSource>::read_at,
         <dyn FrameSink>::reserve,
@@ -248,8 +261,35 @@ fn resources_are_owned_by_the_interfaces_the_traits_mirror() {
         resources,
         [
             "output/frame-sink",
+            "provider/member-byte-source",
             "provider/session",
             "source/byte-source"
         ]
+    );
+}
+
+#[test]
+fn the_sdk_matches_and_open_member_returns_an_owned_child() {
+    assert_eq!(WIT, include_str!("../../../sdk/wit/lt-format@1/format.wit"));
+    let resolve = resolve();
+    let (_, provider) = resolve
+        .interfaces
+        .iter()
+        .find(|(_, interface)| interface.name.as_deref() == Some("provider"))
+        .unwrap();
+    let open = &provider.functions["[method]session.open-member"];
+    let Some(Type::Id(result)) = open.result else {
+        panic!("open-member must return a result")
+    };
+    let TypeDefKind::Result(result) = &resolve.types[result].kind else {
+        panic!("open-member must return a result")
+    };
+    let Some(Type::Id(child)) = result.ok else {
+        panic!("open-member must return a child")
+    };
+    let resource = provider.types["member-byte-source"];
+    assert!(
+        child == resource
+            || matches!(resolve.types[child].kind, TypeDefKind::Handle(Handle::Own(id)) if id == resource)
     );
 }

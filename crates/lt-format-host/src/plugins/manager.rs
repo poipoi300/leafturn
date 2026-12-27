@@ -265,6 +265,39 @@ pub struct Review {
     pub grant: Grant,
 }
 
+impl Review {
+    /// A short code for exactly this review: its provider ID, payload hash
+    /// and grant. A tool that shows a review in one step and applies it in
+    /// another asks for the code back, so the user accepts what was shown
+    /// even if the plugin's files changed in between.
+    #[must_use]
+    pub fn code(&self) -> String {
+        let media: Vec<_> = self
+            .grant
+            .media()
+            .iter()
+            .map(|class| super::capability::media_name(*class))
+            .collect();
+        let capabilities: Vec<_> = self
+            .grant
+            .capabilities()
+            .iter()
+            .map(|capability| capability.name())
+            .collect();
+        let text = format!(
+            "leafturn-plugin-review-v1\n{}\n{}\n{}\n{}\n{}",
+            self.id,
+            self.hash,
+            media.join(","),
+            capabilities.join(","),
+            self.grant.memory_mib()
+        );
+        let mut code = PayloadHash::of(text.as_bytes()).to_string();
+        code.truncate(32);
+        code
+    }
+}
+
 /// A provider "Open with" may choose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenWithChoice {
@@ -336,6 +369,9 @@ pub enum ManagerError {
     /// The index does not list the plugin, or lists another one.
     #[error("{0}")]
     NotInIndex(String),
+    /// A plugin package could not be downloaded or unpacked.
+    #[error("the download failed: {0}")]
+    Download(String),
 }
 
 /// Where the manager keeps its files and what the application provides.
@@ -347,7 +383,9 @@ pub struct ManagerConfig {
     pub store: Store,
     /// `plugins.toml`; without one, choices last for the session.
     pub state_path: Option<PathBuf>,
-    /// The keys the application ships, which alone may sign the index.
+    /// The keys the application ships. Those added with
+    /// [`TrustStore::add_index_key`] alone may sign the index, and their
+    /// highest floor is the oldest index any profile accepts.
     pub bundled_keys: TrustStore,
     /// The built-in providers, which the manager lists and whose IDs no
     /// plugin may take over.
@@ -597,10 +635,29 @@ impl PluginManager {
         self.state.approvals.get(id)
     }
 
-    /// Active plugins below `signed`, which a banner keeps on screen, each
-    /// with the trust level of the payload that runs.
+    /// Every recorded approval by provider ID, including those whose plugin
+    /// is no longer found.
+    pub fn approvals(&self) -> impl Iterator<Item = (&str, &Approval)> {
+        self.state
+            .approvals
+            .iter()
+            .map(|(id, approval)| (id.as_str(), approval))
+    }
+
+    /// What the payload that runs for `id` may do: its grant while it is
+    /// enabled, or the approved grant while an update waits. `None` when
+    /// nothing runs for it.
     #[must_use]
-    pub fn banner(&self) -> Vec<(&PluginStatus, TrustLevel)> {
+    pub fn active_grant(&self, id: &str) -> Option<Grant> {
+        self.status(id)
+            .and_then(|status| self.active(status))
+            .map(|active| active.grant)
+    }
+
+    /// Active plugins below `signed`, which a banner keeps on screen, each
+    /// with the trust level and kind of the payload that runs.
+    #[must_use]
+    pub fn banner(&self) -> Vec<(&PluginStatus, TrustLevel, PluginKind)> {
         self.statuses
             .iter()
             .filter_map(|status| {
@@ -608,7 +665,7 @@ impl PluginManager {
                 active
                     .trust
                     .shows_banner()
-                    .then_some((status, active.trust))
+                    .then_some((status, active.trust, active.kind))
             })
             .collect()
     }
@@ -1066,31 +1123,6 @@ impl PluginManager {
         self.install_checked(from, |_| Ok(()))
     }
 
-    /// Installs a staged download of a plugin the index lists, after
-    /// checking the copy about to be installed against the index entry.
-    ///
-    /// # Errors
-    ///
-    /// [`ManagerError::NoIndex`], [`ManagerError::NotInIndex`], or the
-    /// install failure.
-    pub fn install_from_index(&mut self, staged: &Path) -> Result<PathBuf, ManagerError> {
-        let index = self.index.clone().ok_or(ManagerError::NoIndex)?;
-        // The copy is checked, not the staging folder, which could change
-        // between a check and the copy.
-        self.install_checked(staged, move |copy| {
-            let id = &copy.manifest.id;
-            let entry = index
-                .entry(id)
-                .ok_or_else(|| ManagerError::NotInIndex(format!("the index does not list {id}")))?;
-            if !entry.loads_here() {
-                return Err(ManagerError::NotInIndex(format!(
-                    "the index lists {id} for another Leafturn API"
-                )));
-            }
-            entry.matches(copy).map_err(ManagerError::NotInIndex)
-        })
-    }
-
     /// Copies the plugin folder `from` beside its target, checks the copy as
     /// discovery would and with `check`, and swaps it in.
     fn install_checked(
@@ -1173,7 +1205,7 @@ impl PluginManager {
     }
 
     /// Fetches the index from `source` and keeps it once its signature, by a
-    /// bundled key, and its serial check out.
+    /// bundled index key, and its serial check out.
     ///
     /// # Errors
     ///
@@ -1416,5 +1448,6 @@ fn copy_plugin(staged: &Discovered, into: &Path) -> Result<(), ManagerError> {
     Ok(())
 }
 
+mod indexed;
 #[cfg(test)]
 mod tests;
