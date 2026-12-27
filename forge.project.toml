@@ -181,6 +181,12 @@ stage = "commit"
 argv = ["uv", "run", "--locked", "pre-commit", "run", "gate-registry", "--hook-stage", "pre-commit", "--all-files"]
 
 [[checks]]
+id = "semgrep"
+label = "Semgrep (static analysis)"
+stage = "push"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "semgrep", "--hook-stage", "pre-push", "--all-files"]
+
+[[checks]]
 id = "cargo-deny"
 label = "Audit dependency policy"
 stage = "push"

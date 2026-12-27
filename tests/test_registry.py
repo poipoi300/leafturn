@@ -59,6 +59,30 @@ def test_hooks_and_ci_pin_the_same_forge_commit():
     assert gates["uses"] == f"{FORGE_WORKFLOW}@{rev}"
 
 
+def forge_pins(text):
+    """Every forge revision a file names, in a workflow's `uses:` or `forge-ref:`, a link or a git URL."""
+    return re.findall(r"(?:poipoi300/forge(?:\.git)?(?:/\.github/[\w./-]+)?(?:@|/blob/)|forge-ref:\s*)([\w.-]+)", text)
+
+
+def test_every_forge_reference_names_the_pinned_commit():
+    rev = forge_rev(load_config())
+    documents = [ROOT / "AGENTS.md", ROOT / "forge.project.toml", *(ROOT / ".github/workflows").glob("*.y*ml")]
+    pins = {path.name: set(forge_pins(path.read_text(encoding="utf-8"))) for path in documents}
+    assert pins["AGENTS.md"] == pins["ci.yml"] == {rev}
+    assert {pin for found in pins.values() for pin in found} == {rev}
+
+
+def test_forge_pins_are_found_in_each_form():
+    old, new = "0" * 40, "main"
+    for form in [
+        f"uses: poipoi300/forge/.github/workflows/screenshots.yml@{old}",
+        f"forge-ref: {old}",
+        f"https://github.com/poipoi300/forge/blob/{old}/AGENTS.md#taste",
+        f'"git+https://github.com/poipoi300/forge@{old}"',
+    ]:
+        assert forge_pins(f"{form}\n{form.replace(old, new)}") == [old, new]
+
+
 GATE_COMMANDS = (
     "pre-commit",
     "cargo deny",
@@ -106,6 +130,8 @@ def check_ci(workflow):
     assert "ffmpeg" in inputs["brew-packages"].split()
     assert "ffmpeg" in inputs["choco-packages"].split()
     assert inputs["rust"] == "true"
+    # The Semgrep hook needs the scanner on every lane.
+    assert inputs.get("scanners") == "true"
     # Every gate runs in forge's workflow; this file adds no gate steps of its own.
     for name, job in workflow["jobs"].items():
         if name == "gates":
@@ -137,6 +163,10 @@ def dropping(package, package_input="apt-packages"):
     return bypass
 
 
+def drop_scanners(workflow):
+    del workflow["jobs"]["gates"]["with"]["scanners"]
+
+
 def pass_secret(workflow):
     workflow["jobs"]["gates"]["secrets"] = {"forge-token": "${{ secrets.FORGE_TOKEN }}"}
 
@@ -163,6 +193,7 @@ def cancel_main(workflow):
         ),
         linux_only,
         drop_vulkan,
+        drop_scanners,
         dropping("sway"),
         dropping("xwayland"),
         dropping("wl-clipboard"),
@@ -188,6 +219,7 @@ def cancel_main(workflow):
         "local-deny-gate",
         "linux-only",
         "no-vulkan",
+        "no-scanners",
         "no-sway",
         "no-xwayland",
         "no-wl-clipboard",
