@@ -818,6 +818,9 @@ fn plan(source: &Verified, operation: &FileOperation) -> Result<Plan, FileError>
             .expect("a path with a stamp ends in a name");
         // A link is moved itself, so only the folders above it are resolved.
         let real_into = fs::canonicalize(into).map_err(io_at(into))?;
+        if !fs::metadata(&real_into).map_err(io_at(into))?.is_dir() {
+            return Err(io_at(into)(io::ErrorKind::NotADirectory.into()));
+        }
         let folder = parent(&source.path);
         let real_source = fs::canonicalize(folder).map_err(io_at(folder))?.join(name);
         if real_into.starts_with(&real_source) {
@@ -924,7 +927,13 @@ fn stage(source: &Path, staging: &Path) -> Result<Option<String>, Failure> {
     match copy_tree(source, staging) {
         Ok(unflushed) => Ok(unflushed
             .map(|error| format!("the folders of the copy were not flushed to disk: {error}"))),
-        Err(CopyFailure::Unmade(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+        Err(CopyFailure::Unmade(error))
+            if error.kind() == io::ErrorKind::AlreadyExists
+                // Windows can report ACCESS_DENIED for CREATE_NEW on a directory.
+                || (cfg!(windows)
+                    && error.kind() == io::ErrorKind::PermissionDenied
+                    && fs::symlink_metadata(staging).is_ok()) =>
+        {
             Err(FileError::Exists(staging.to_owned()).into())
         }
         Err(CopyFailure::Unmade(error)) => Err(io_at(source)(error).into()),
