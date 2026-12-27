@@ -325,6 +325,23 @@ fn concurrent_uncached_loads_share_one_artifact() {
     );
 }
 
+/// A load that just placed the artifact can still hold it open for writing
+/// when the next load finds it.
+#[test]
+fn an_artifact_still_open_for_writing_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = WasmRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+    runtime.load(PNG_GUEST, WasmConfig::default()).unwrap();
+    let artifact = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
+    let writer = std::fs::File::options()
+        .write(true)
+        .open(artifact.unwrap().path())
+        .unwrap();
+    let again = runtime.load(PNG_GUEST, WasmConfig::default()).unwrap();
+    assert!(again.load_report().cache_hit);
+    drop(writer);
+}
+
 #[test]
 fn guest_limits_too_tight_for_the_component_fail_at_load() {
     let runtime = runtime();
