@@ -25,26 +25,33 @@ def test_palette_latency_test_runs_alone_and_first_in_nextest():
     assert re.search(rf"\bfn\s+{re.escape(PALETTE_TEST_NAME)}\s*\(", source)
 
 
-QUICK_OPEN_BUDGETS = (
+WALL_CLOCK_BUDGETS = (
     (
+        "lt-image",
+        "svg::survey::tests::what_inherit_resolves_to_in_place_is_found_once_for_each_ancestor",
+        "providers/lt-image/src/svg/survey/tests.rs",
+    ),
+    (
+        "lt-ui",
         "reader::quick_open::tests::a_keystroke_over_thousands_of_entries_answers_inside_the_budget",
         "crates/lt-ui/src/reader/quick_open/tests.rs",
     ),
     (
+        "lt-ui",
         "reader::quick_open::search::tests::a_query_over_a_large_library_answers_inside_the_budget",
         "crates/lt-ui/src/reader/quick_open/search/tests.rs",
     ),
 )
 
 
-def test_quick_open_latency_tests_run_alone_in_nextest():
+def test_wall_clock_budget_tests_run_alone_in_nextest():
     config = tomllib.loads((ROOT / ".config/nextest.toml").read_text(encoding="utf-8"))
     overrides = config["profile"]["default"]["overrides"]
-    for path, source_file in QUICK_OPEN_BUDGETS:
+    for package, path, source_file in WALL_CLOCK_BUDGETS:
         (entry,) = (
             entry
             for entry in overrides
-            if entry.get("filter") == f"package(lt-ui) & test(={path})"
+            if entry.get("filter") == f"package({package}) & test(={path})"
         )
         assert entry["test-group"] == "wall-clock-budget"
         assert entry["threads-required"] == "num-test-threads"

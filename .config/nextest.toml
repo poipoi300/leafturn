@@ -45,3 +45,9 @@ filter = 'package(lt-scene-worker) & binary(=integration) & test(=pages::hostile
 priority = 100
 test-group = "wall-clock-budget"
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = 'package(lt-image) & test(=svg::survey::tests::what_inherit_resolves_to_in_place_is_found_once_for_each_ancestor)'
+priority = 100
+test-group = "wall-clock-budget"
+threads-required = "num-test-threads"
