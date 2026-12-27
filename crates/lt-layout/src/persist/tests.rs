@@ -345,6 +345,19 @@ fn an_unreadable_path_falls_back_without_touching_it() {
 }
 
 #[test]
+fn a_file_in_place_of_the_layout_directory_is_reported_unreadable() {
+    let (_dir, store) = store();
+    let path = store.path(Preset::Browser, WindowState::Normal);
+    write_file(path.parent().unwrap(), b"not a directory");
+    let restored = store.load(Preset::Browser, WindowState::Normal, preset_layout);
+    assert!(matches!(restored.origin, Origin::Unreadable { .. }));
+    assert_eq!(
+        fs::read(path.parent().unwrap()).unwrap(),
+        b"not a directory"
+    );
+}
+
+#[test]
 fn saving_over_a_corrupt_file_keeps_it_as_bak_first() {
     let (_dir, store) = store();
     let path = store.path(Preset::Browser, WindowState::Normal);
