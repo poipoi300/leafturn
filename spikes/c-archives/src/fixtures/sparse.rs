@@ -4,7 +4,7 @@
 //! XFS, btrfs and APFS, and on Windows NTFS once `FSCTL_SET_SPARSE` is set on
 //! the handle. Volumes without sparse-file support (such as Linux `ntfs3`,
 //! FAT32 or exFAT) materialise every zero byte instead. [`supports_sparse_files`]
-//! probes a directory with a small hole so generators can refuse to materialise
+//! probes a directory with a bounded hole so generators can refuse to materialise
 //! gigabytes of zeros on such volumes.
 
 use super::hostname;
@@ -15,10 +15,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Length of the hole written by [`supports_sparse_files`] to test a volume.
 ///
-/// 4 MiB is small enough to write quickly even on a non-sparse volume while
-/// keeping `PROBE_HOLE_LEN / 2` (2 MiB) well above large allocation units such
-/// as NTFS 64 KiB sparse units or ZFS 1 MiB records.
-pub const PROBE_HOLE_LEN: u64 = 4 << 20;
+/// APFS may allocate a 4 MiB gap densely while keeping a larger hole sparse.
+/// The probe stays well above allocation units such as NTFS's 64 KiB sparse
+/// units or ZFS's 1 MiB records.
+pub const PROBE_HOLE_LEN: u64 = if cfg!(target_os = "macos") {
+    32 << 20
+} else {
+    4 << 20
+};
 
 /// Upper bound on disk bytes a sparse multi-GiB fixture may allocate on a
 /// sparse-capable volume. Real member data plus ZIP headers are ~65 KiB; 4 MiB
@@ -30,7 +34,7 @@ pub const MAX_SPARSE_ALLOCATED_BYTES: u64 = 4 << 20;
 /// Whether a file with a `hole_len`-byte hole kept it sparse on disk.
 ///
 /// A sparse-capable filesystem allocates at most a few blocks for a single
-/// trailing byte after a 4 MiB hole, whereas a non-sparse volume materialises
+/// trailing byte after a large hole, whereas a non-sparse volume materialises
 /// at least `hole_len` bytes.
 pub fn is_sparse_allocation(allocated: u64, hole_len: u64) -> bool {
     hole_len > 0 && allocated < hole_len / 2
