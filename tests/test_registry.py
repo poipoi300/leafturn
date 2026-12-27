@@ -52,6 +52,33 @@ def test_dashboard_can_run_every_hook_at_its_configured_stage():
         ]
 
 
+# forge's security scanners, and the ones Leafturn leaves off with the reason.
+FORGE_SCANNERS = {"gitleaks", "osv-scanner", "semgrep"}
+SCANNERS_OFF = {
+    # Ten locked packages have advisories without a fixed version, so the gate cannot pass yet:
+    # https://github.com/poipoi300/leafturn/issues/464
+    "osv-scanner",
+}
+
+
+def test_every_forge_scanner_runs_except_the_recorded_exception():
+    (forge,) = (repo for repo in load_config()["repos"] if repo["repo"] == FORGE)
+    hooks = {hook["id"]: hook for hook in forge["hooks"]}
+    assert FORGE_SCANNERS - set(hooks) == SCANNERS_OFF
+    for scanner in FORGE_SCANNERS - SCANNERS_OFF:
+        # forge owns the command: no arguments or file filters narrow a scan here.
+        assert hooks[scanner] == {"id": scanner, "stages": ["pre-push"]}
+
+
+def test_gitleaks_ignores_only_the_example_public_key():
+    lines = (ROOT / ".gitleaksignore").read_text(encoding="utf-8").splitlines()
+    fingerprints = [line for line in lines if line and not line.startswith("#")]
+    assert fingerprints and len(fingerprints) == len(set(fingerprints))
+    for fingerprint in fingerprints:
+        # One finding in one commit; a fingerprint without its commit would ignore later secrets too.
+        assert re.fullmatch(r"[0-9a-f]{40}:docs/rfcs/0176-plugin-distribution\.md:generic-api-key:\d+", fingerprint)
+
+
 def test_hooks_and_ci_pin_the_same_forge_commit():
     rev = forge_rev(load_config())
     assert re.fullmatch(r"[0-9a-f]{40}", rev)
@@ -130,7 +157,7 @@ def check_ci(workflow):
     assert "ffmpeg" in inputs["brew-packages"].split()
     assert "ffmpeg" in inputs["choco-packages"].split()
     assert inputs["rust"] == "true"
-    # The Semgrep hook needs the scanner on every lane.
+    # The Gitleaks and Semgrep hooks need their scanners on every lane.
     assert inputs.get("scanners") == "true"
     # Every gate runs in forge's workflow; this file adds no gate steps of its own.
     for name, job in workflow["jobs"].items():

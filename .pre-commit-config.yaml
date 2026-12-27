@@ -5,7 +5,7 @@ repos:
   # forge's gates at a pinned forge commit. Move this rev and the `uses:` pin
   # in .github/workflows/ci.yml together; tests/test_registry.py checks they match.
   - repo: https://github.com/poipoi300/forge
-    rev: 1e295c2b47d65a2274388cd154866626ec6f404a
+    rev: 86ab166cd359485d1e31c41ec09e243cd0685ffe
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
@@ -18,6 +18,8 @@ repos:
       - id: debug-statements
       - id: detect-private-key
       - id: no-todo
+      - id: gitleaks
+        stages: [pre-push]
       - id: semgrep
         stages: [pre-push]
       # Spike binaries are thin entry points over tested library modules, so

@@ -145,7 +145,7 @@ use `pactl`, available in `pulseaudio-utils` on Debian and Ubuntu. The Wayland c
 clipboard back with `wl-paste`, so they need `sway` and `wl-clipboard` installed. The X11
 tests in `crates/lt-app/tests/integration/x11.rs` run the reader under a private headless sway with
 Xwayland (`sway` and `xwayland` on Debian and Ubuntu); without them they skip, except under
-CI, where they fail. The push gates run `semgrep`, so install it on `PATH`. Run these commands from the
+CI, where they fail. The push gates run `gitleaks` and `semgrep`, so install both on `PATH`. Run these commands from the
 repository root.
 
 ```sh

@@ -16,7 +16,7 @@ jobs:
   # Every gate comes from forge at the commit .pre-commit-config.yaml pins;
   # this file passes only Leafturn's inputs.
   gates:
-    uses: poipoi300/forge/.github/workflows/gates.yml@1e295c2b47d65a2274388cd154866626ec6f404a
+    uses: poipoi300/forge/.github/workflows/gates.yml@86ab166cd359485d1e31c41ec09e243cd0685ffe
     with:
       os: '["ubuntu-26.04", "macos-15", "windows-2025"]'
       apt-packages: >-
