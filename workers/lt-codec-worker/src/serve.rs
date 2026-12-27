@@ -566,7 +566,15 @@ fn worker_channel() -> Result<Channel, WireError> {
 
 #[cfg(windows)]
 fn worker_channel() -> Result<Channel, WireError> {
-    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    };
+    // Windows runs its error reporter with a crashed worker's own restricted
+    // token and error mode. The reporter cannot initialize under that token, and
+    // without SEM_FAILCRITICALERRORS it raises a dialog about it, which keeps
+    // the dead worker, and the connection its host waits on, open.
+    // SAFETY: changes only this process's error mode.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     let bootstrap = std::env::var(WORKER_BOOTSTRAP_ENV)
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -584,11 +592,8 @@ fn worker_channel() -> Result<Channel, WireError> {
         .filter(|&value| value != 0 && value != usize::MAX)
         .ok_or(WireError::Protocol("invalid worker connection"))?;
     // SAFETY: the trusted host duplicated this endpoint into our process
-    // and published it exactly once. Disable fault-report dialogs here.
-    unsafe {
-        SetErrorMode(SEM_NOGPFAULTERRORBOX);
-        Ok(Channel::worker(OwnedHandle::from_raw_handle(pipe as _))?)
-    }
+    // and published it exactly once.
+    unsafe { Ok(Channel::worker(OwnedHandle::from_raw_handle(pipe as _))?) }
 }
 
 #[cfg(all(test, target_os = "linux"))]
