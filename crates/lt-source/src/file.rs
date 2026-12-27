@@ -69,9 +69,19 @@ impl FileSource {
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty());
-        let directory =
-            Dir::open_ambient_dir(parent.unwrap_or(Path::new(".")), ambient_authority())?;
-        Ok(metadata_stamp(&directory.metadata(name)?))
+        let opened = Dir::open_ambient_dir(parent.unwrap_or(Path::new(".")), ambient_authority());
+        #[cfg(target_os = "macos")]
+        if let Err(error) = &opened
+            && error.kind() == io::ErrorKind::PermissionDenied
+        {
+            // macOS requires read permission to open a directory. Its search
+            // permission still permits stat, without following the final link.
+            let meta = std::fs::symlink_metadata(path)?;
+            if !meta.file_type().is_symlink() {
+                return Ok(metadata_stamp(&Metadata::from_just_metadata(meta)));
+            }
+        }
+        Ok(metadata_stamp(&opened?.metadata(name)?))
     }
 
     /// Wraps an already open file.
