@@ -209,3 +209,16 @@ id = "tests-and-diff-coverage"
 label = "tests under coverage + diff-cover (>=90% on changed lines)"
 stage = "push"
 argv = ["uv", "run", "--locked", "pre-commit", "run", "tests-and-diff-coverage", "--hook-stage", "pre-push", "--all-files"]
+
+# Search metadata lives in forge.seo.toml; these follow whether it works.
+[[metrics]]
+id = "searches-found"
+label = "Searches that find this repo"
+interval_s = 43200
+source = { kind = "command", timeout_s = 300, argv = ["uvx", "--from", "git+https://github.com/poipoi300/forge@1e295c2b47d65a2274388cd154866626ec6f404a", "forge", "seo", "metric", "searches-found"] }
+
+[[metrics]]
+id = "visitors"
+label = "Visitors"
+interval_s = 43200
+source = { kind = "command", timeout_s = 300, argv = ["uvx", "--from", "git+https://github.com/poipoi300/forge@1e295c2b47d65a2274388cd154866626ec6f404a", "forge", "seo", "metric", "visitors"] }
