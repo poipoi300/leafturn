@@ -390,6 +390,9 @@ fn open_nofollow_for_lock(path: &Path) -> Result<File, ZipWriteError> {
             }
             Ok(file)
         }
+        // On Unix, flock(LOCK_EX) works on read-only descriptors too.
+        #[cfg(unix)]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => open_nofollow_regular(path),
         Err(err) => Err(classify_open_error(path, err)),
     }
 }
@@ -1723,6 +1726,38 @@ mod tests {
             .filter(|e| e.file_name() != "manga.cbz")
             .collect();
         assert!(leftovers.is_empty(), "leftover files: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_archive_is_edited_and_stays_read_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new("read-only");
+        let archive = dir.path().join("book.cbz");
+        make_archive(
+            &archive,
+            &[
+                (b"001.png", Storage::Stored, b"one"),
+                (b"002.png", Storage::Stored, b"two"),
+            ],
+            b"",
+        );
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o444)).unwrap();
+
+        apply_edits(
+            &archive,
+            &[ZipEdit::Delete { ordinal: 0 }],
+            ZipWritePolicy::enabled(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_all_members(&archive),
+            [("002.png".to_owned(), b"two".to_vec())]
+        );
+        let mode = fs::metadata(&archive).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o444);
     }
 
     #[test]
