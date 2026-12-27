@@ -563,13 +563,11 @@ fn open_container(
     // SAFETY: the format context is valid for as long as `input` is.
     let (start_us, container_duration, seekable) = unsafe {
         let raw = input.as_ptr();
-        let start = (*raw).start_time;
+        // Some demuxers include negative codec preroll in the start time.
+        // It may be needed to decode, but it does not move the playback clock.
+        let start = (*raw).start_time.max(0);
         let seekable = !(*raw).pb.is_null() && (*(*raw).pb).seekable != 0;
-        (
-            if start == units::NO_PTS { 0 } else { start },
-            (*raw).duration,
-            seekable,
-        )
+        (start, (*raw).duration, seekable)
     };
     if tracks.is_empty() {
         return Err(ProviderError::Unsupported);
