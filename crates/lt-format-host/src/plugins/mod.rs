@@ -117,14 +117,15 @@ impl Durable {
     /// of a bare file name is. A directory that cannot be opened fails
     /// here, before anything has changed.
     fn open(dir: &Path) -> std::io::Result<Self> {
-        #[cfg(unix)]
         let dir = if dir.as_os_str().is_empty() {
             Path::new(".")
         } else {
             dir
         };
         #[cfg(not(unix))]
-        let _ = dir;
+        if !std::fs::metadata(dir)?.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
         Ok(Self {
             #[cfg(unix)]
             dir: std::fs::File::open(dir)?,
