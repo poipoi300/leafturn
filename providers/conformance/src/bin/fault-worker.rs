@@ -1,5 +1,7 @@
 //! The fault-injection provider as a native worker.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn main() -> std::process::ExitCode {
     if let Some(directory) = std::env::var_os("LT_FAULT_WORKER_RESTART_GATE") {

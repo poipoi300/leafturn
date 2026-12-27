@@ -1,5 +1,8 @@
 //! The PNG provider as a native worker, for measuring the process boundary.
 
+// The restricted Windows launcher passes pipes explicitly and cannot start a console.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn main() -> std::process::ExitCode {
     #[cfg(any(target_os = "macos", windows))]
