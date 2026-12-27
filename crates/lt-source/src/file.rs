@@ -76,7 +76,8 @@ impl FileSource {
         {
             // macOS requires read permission to open a directory. Its search
             // permission still permits stat, without following the final link.
-            let meta = std::fs::symlink_metadata(path)?;
+            // Joining drops a trailing slash, which would follow that link.
+            let meta = std::fs::symlink_metadata(parent.unwrap_or(Path::new(".")).join(name))?;
             if !meta.file_type().is_symlink() {
                 return Ok(metadata_stamp(&Metadata::from_just_metadata(meta)));
             }
@@ -186,6 +187,25 @@ mod tests {
                 let _ = std::fs::remove_file(&self.0);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trailing_slash_names_the_same_file_in_a_folder_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("locked");
+        std::fs::create_dir(&folder).unwrap();
+        let book = folder.join("book.cbz");
+        std::fs::write(&book, b"x").unwrap();
+        let searchable = std::fs::Permissions::from_mode(0o111);
+        std::fs::set_permissions(&folder, searchable).unwrap();
+
+        let plain = FileSource::path_stamp(&book);
+        let slashed = FileSource::path_stamp(&folder.join("book.cbz/"));
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(slashed.unwrap(), plain.unwrap());
     }
 
     #[test]
