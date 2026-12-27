@@ -128,8 +128,13 @@ fn a_book_draws_the_pages_its_entries_were_pinned_to_and_no_other_books() {
     // A library that cannot be read leaves the book unmarked.
     let broken = directory.path().join("broken");
     std::fs::create_dir(&broken).unwrap();
-    let unreadable = Library::open(&broken.join("library.sqlite"), true).unwrap();
-    std::fs::remove_file(broken.join("library.sqlite")).unwrap();
+    let broken_path = broken.join("library.sqlite");
+    let unreadable = Library::open(&broken_path, true).unwrap();
+    // Keep the database open while making its playlist queries fail.
+    rusqlite::Connection::open(&broken_path)
+        .unwrap()
+        .execute_batch("ALTER TABLE playlist RENAME TO unavailable_playlist")
+        .unwrap();
     let lost = playlist(&unreadable);
     lost.resolve(&reopened);
     assert!(marked(&lost).is_empty());
