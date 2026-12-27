@@ -940,17 +940,17 @@ mod tests {
         );
         let mut left: Vec<_> = pending
             .iter()
-            .map(|(path, waiting)| (path.to_str().unwrap(), waiting.at.0))
+            .map(|(path, waiting)| (path.as_path(), waiting.at.0))
             .collect();
         left.sort_unstable();
         assert_eq!(
             left,
             [
-                ("/books/series-two/x.zip", 6),
-                ("/shelf/series", 2),
-                ("/shelf/series/vol1.zip", 5),
-                ("/shelf/series/vol2.zip", 9),
-                ("/shelf/series/vol3.zip", 4),
+                (Path::new("/books/series-two/x.zip"), 6),
+                (Path::new("/shelf/series"), 2),
+                (Path::new("/shelf/series/vol1.zip"), 5),
+                (Path::new("/shelf/series/vol2.zip"), 9),
+                (Path::new("/shelf/series/vol3.zip"), 4),
             ]
         );
     }

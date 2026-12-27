@@ -311,13 +311,14 @@ fn look_pack_files_cannot_leave_the_pack() {
     let pack = tempfile::tempdir().unwrap();
     let root = pack.path();
     write(root, "theme.json", THEME.as_bytes());
+    #[cfg(unix)]
     let secret = outside.path().join("secret.svg");
     write(
         root,
         "icons/icons.json",
         serde_json::to_string(&json!({"icons": {
             "loading": "../../secret.svg",
-            "settings": {"file": secret.to_string_lossy(), "tint": "osd.foreground"},
+            "settings": {"file": "/secret.svg", "tint": "osd.foreground"},
             "system": {"file": "linked.svg"},
             "light": {"file": "nested/ok.svg", "tint": "list.focus.border"},
             "dark": {"file": "nested/ok.svg", "tint": "not.a.token"},

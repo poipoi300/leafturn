@@ -211,7 +211,10 @@ mod tests {
         // `Path::new("plugins.toml").parent()` is the empty path.
         let parent = Path::new("plugins.toml").parent().unwrap();
         assert!(Durable::open(parent).is_ok());
-        assert!(Durable::open(Path::new("/nonexistent/leafturn")).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(Durable::open(&file.join("leafturn")).is_err());
     }
 
     #[test]

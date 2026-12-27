@@ -313,15 +313,14 @@ fn a_cache_directory_beside_the_library_never_touches_it() {
     let dir = tempfile::tempdir().unwrap();
     let library_path = dir.path().join("library.sqlite3");
     let mut library = crate::store::Catalog::open(&library_path).unwrap();
-    let book = library
-        .write(|w| w.native_book(Path::new("/books/a.cbz")))
-        .unwrap();
+    let book_path = dir.path().join("books/a.cbz");
+    let book = library.write(|w| w.native_book(&book_path)).unwrap();
     let before = fs::read(&library_path).unwrap();
 
     let cache = open(dir.path(), GIB);
     cache
         .put(
-            &ThumbnailId::of(&locator("/books/a.cbz", 1, "a"), 1, PROVIDERS),
+            &ThumbnailId::of(&locator(book_path.to_str().unwrap(), 1, "a"), 1, PROVIDERS),
             b"x",
         )
         .unwrap();
