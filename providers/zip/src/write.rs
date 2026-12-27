@@ -334,6 +334,18 @@ impl SourceRevision {
     }
 }
 
+fn classify_open_error(path: &Path, error: io::Error) -> ZipWriteError {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return ZipWriteError::SymlinkNotAllowed(path.to_path_buf());
+        }
+        if !meta.is_file() {
+            return ZipWriteError::NotRegularFile(path.to_path_buf());
+        }
+    }
+    ZipWriteError::Io(error)
+}
+
 /// Opens `path` without following symlinks on Unix (`O_NOFOLLOW`) and requires
 /// that the resulting file descriptor refers to a regular file.
 fn open_nofollow_regular(path: &Path) -> Result<File, ZipWriteError> {
@@ -344,15 +356,9 @@ fn open_nofollow_regular(path: &Path) -> Result<File, ZipWriteError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(O_NOFOLLOW);
     }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(err) => {
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
-            }
-            return Err(ZipWriteError::Io(err));
-        }
-    };
+    let file = options
+        .open(path)
+        .map_err(|err| classify_open_error(path, err))?;
     #[cfg(not(unix))]
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
@@ -384,17 +390,7 @@ fn open_nofollow_for_lock(path: &Path) -> Result<File, ZipWriteError> {
             }
             Ok(file)
         }
-        Err(err) => {
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
-            }
-            // On Unix, flock(LOCK_EX) works on read-only descriptors too.
-            #[cfg(unix)]
-            if err.kind() == io::ErrorKind::PermissionDenied {
-                return open_nofollow_regular(path);
-            }
-            Err(ZipWriteError::Io(err))
-        }
+        Err(err) => Err(classify_open_error(path, err)),
     }
 }
 
