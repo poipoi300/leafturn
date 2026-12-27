@@ -125,7 +125,8 @@ impl Channel {
         } else {
             SEND_FLAGS
         };
-        // Darwin can block a Unix stream send despite MSG_DONTWAIT.
+        // Darwin can block a Unix stream send despite MSG_DONTWAIT. Clones of
+        // the stream share this flag, so none may be in use during the send.
         #[cfg(target_os = "macos")]
         let restore_blocking = deadline.is_some()
             && !rustix::fs::fcntl_getfl(&self.stream)
@@ -137,10 +138,14 @@ impl Channel {
         }
         let written = self.socket_io(deadline, PollFlags::OUT, || send(flags));
         #[cfg(target_os = "macos")]
-        if restore_blocking {
-            self.stream.set_nonblocking(false)?;
-        }
+        let restored = if restore_blocking {
+            self.stream.set_nonblocking(false)
+        } else {
+            Ok(())
+        };
         let bytes = written?;
+        #[cfg(target_os = "macos")]
+        restored?;
         if bytes == 0 {
             return Err(WireError::Closed);
         }
