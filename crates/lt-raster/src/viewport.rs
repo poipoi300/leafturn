@@ -790,12 +790,13 @@ mod tests {
     #[test]
     fn a_rotated_view_wants_only_the_tiles_it_covers() {
         let doc = PatchedDoc::new(4096, 4, []);
-        // Level 1 at 1:1, turned 45 degrees about the view's centre.
+        // Choose level 1 away from a level boundary, then turn the image
+        // 45 degrees about the view's centre.
         let view = Rect::from_size(1200.0, 1200.0);
-        let turn = Affine::translate(-1024.0, -1024.0)
+        let turn = Affine::translate(-960.0, -960.0)
             .then(Affine::rotate(std::f64::consts::FRAC_PI_4))
             .then(Affine::translate(600.0, 600.0));
-        let doc = layer(doc, Affine::scale(0.5, 0.5).then(turn));
+        let doc = layer(doc, Affine::scale(0.46875, 0.46875).then(turn));
         let wanted = document_tiles(&doc, view, Filter::Bilinear, 256 << 20, None).unwrap();
         assert_eq!(wanted.level, 1);
         let visible = doc
