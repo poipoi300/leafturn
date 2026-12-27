@@ -480,6 +480,7 @@ fn open_container(
     let mut tracks = Vec::new();
     let mut infos = Vec::new();
     let mut subtitles = Vec::new();
+    let mut picture_starts = Vec::new();
     for stream in input.streams() {
         let parameters = stream.parameters();
         let Some(kind) = kind_of(parameters.medium()) else {
@@ -501,6 +502,13 @@ fn open_container(
                 time_base.denominator(),
             ),
         };
+        if kind == TrackKind::Video {
+            picture_starts.extend(units::to_us(
+                stream.start_time(),
+                time_base.numerator(),
+                time_base.denominator(),
+            ));
+        }
         let metadata = stream.metadata();
         let id = u32::try_from(stream.index()).unwrap_or(u32::MAX);
         if kind == TrackKind::Subtitle {
@@ -563,9 +571,7 @@ fn open_container(
     // SAFETY: the format context is valid for as long as `input` is.
     let (start_us, container_duration, seekable) = unsafe {
         let raw = input.as_ptr();
-        // Some demuxers include negative codec preroll in the start time.
-        // It may be needed to decode, but it does not move the playback clock.
-        let start = (*raw).start_time.max(0);
+        let start = units::playback_start_us((*raw).start_time, picture_starts);
         let seekable = !(*raw).pb.is_null() && (*(*raw).pb).seekable != 0;
         (start, (*raw).duration, seekable)
     };
