@@ -266,7 +266,7 @@ fn loose_files_use_the_same_input_limit_and_reject_changed_bytes() {
     fs::write(&path, PNG).unwrap();
     let mut book = Book::open(&path, &mut archives(), stills()).unwrap();
     fs::OpenOptions::new()
-        .append(true)
+        .write(true)
         .open(&path)
         .unwrap()
         .set_len(u64::from(MEMBER_BYTES) + 1)
