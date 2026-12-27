@@ -1,5 +1,6 @@
 """The dashboard registry names executable hooks, and CI runs them through forge's workflow."""
 
+import hashlib
 import re
 import subprocess
 import tomllib
@@ -70,13 +71,36 @@ def test_every_forge_scanner_runs_except_the_recorded_exception():
         assert hooks[scanner] == {"id": scanner, "stages": ["pre-push"]}
 
 
+def tracked_files():
+    return subprocess.run(
+        ["git", "ls-files"], cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8"
+    ).stdout.splitlines()
+
+
+def test_no_project_file_reconfigures_a_forge_scanner():
+    # Each of these would narrow a scan without touching its hook. `.gitleaksignore` has its own test.
+    config_names = {".gitleaks.toml", ".semgrepignore", "osv-scanner.toml"}
+    assert [path for path in tracked_files() if Path(path).name in config_names] == []
+
+
+# The example's line, hashed because quoting it here would itself be a finding.
+EXAMPLE_LINE_DIGEST = "f9a84320d045b5d08f9d635e072309a5c38784b68207df401f3f3b5f4d373b04"
+
+
 def test_gitleaks_ignores_only_the_example_public_key():
     lines = (ROOT / ".gitleaksignore").read_text(encoding="utf-8").splitlines()
     fingerprints = [line for line in lines if line and not line.startswith("#")]
     assert fingerprints and len(fingerprints) == len(set(fingerprints))
     for fingerprint in fingerprints:
-        # One finding in one commit; a fingerprint without its commit would ignore later secrets too.
-        assert re.fullmatch(r"[0-9a-f]{40}:docs/rfcs/0176-plugin-distribution\.md:generic-api-key:\d+", fingerprint)
+        # A fingerprint without its commit would ignore later secrets too.
+        found = re.fullmatch(r"([0-9a-f]{40}):(docs/rfcs/0176-plugin-distribution\.md):generic-api-key:(\d+)", fingerprint)
+        assert found, fingerprint
+        commit, path, number = found.groups()
+        shown = subprocess.run(
+            ["git", "show", f"{commit}:{path}"], cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8"
+        ).stdout
+        line = shown.splitlines()[int(number) - 1]
+        assert hashlib.sha256(line.encode()).hexdigest() == EXAMPLE_LINE_DIGEST, fingerprint
 
 
 def test_hooks_and_ci_pin_the_same_forge_commit():
