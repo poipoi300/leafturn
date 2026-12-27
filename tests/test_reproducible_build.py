@@ -59,7 +59,7 @@ def test_workspace_builds_use_the_same_linux_image_as_the_gates():
     images = yaml.safe_load(ci["jobs"]["gates"]["with"]["os"])
     (linux_image,) = (image for image in images if image.startswith("ubuntu-"))
     assert load_workflow()["jobs"]["repro-check"]["runs-on"] == linux_image
-    canary = yaml.load((ROOT / ".github/workflows/kit-canary.yml").read_text(), Loader=yaml.BaseLoader)
+    canary = yaml.load((ROOT / ".github/workflows/kit-canary.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     assert canary["jobs"]["canary"]["runs-on"] == linux_image
 
 

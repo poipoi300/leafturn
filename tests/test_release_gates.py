@@ -117,6 +117,7 @@ def portable_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         if argv[-1] == "--help":
             *wrapper, staged, flag = argv
             assert Path(staged).name == payload.name
+            assert os.access(staged, os.X_OK)
             return run_command([*wrapper, sys.executable, staged, flag], env)
         return run_command(argv, env)
 
@@ -358,13 +359,13 @@ def test_upgrade_rejection_and_archive_edges(tmp_path: Path, portable_script: Pa
         )
     assert not prefix.exists()
 
-    invalid_members = ["../evil", "/tmp/evil"]
-    if os.name == "nt":
-        invalid_members.append("C:evil")
     hostile = tmp_path / "hostile.zip"
-    for member in invalid_members:
+    # Every host refuses the names that any host would resolve outside the prefix.
+    for member in ("../evil", "/tmp/evil", "C:evil", "C:/evil", "//server/share/evil", "sub/..@x"):
         with zipfile.ZipFile(hostile, "w") as archive:
             archive.writestr(member, b"x")
+        # ZipInfo drops everything from a NUL on, so put it in the raw headers.
+        hostile.write_bytes(hostile.read_bytes().replace(b"..@x", b"..\0x"))
         with pytest.raises(GateError, match="escapes"):
             extract_portable_zip(hostile, tmp_path / "out")
     empty = tmp_path / "empty.zip"

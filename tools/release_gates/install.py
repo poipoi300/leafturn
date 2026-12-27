@@ -8,7 +8,7 @@ import sys
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from tools.release_gates import GateError
 
@@ -254,12 +254,14 @@ def require_activation(path: Path, binary: Path, system: str) -> None:
 
 
 def _reject_member(info: zipfile.ZipInfo) -> None:
-    # zipfile normalizes backslashes on Windows before storing filename.
+    # filename is already cut at a NUL and, on Windows, has its backslashes replaced.
     name = info.orig_filename
-    path = Path(name)
+    # Windows rules also cover every absolute POSIX path.
+    path = PureWindowsPath(name)
     mode = info.external_attr >> 16
     if (
         "\\" in name
+        or "\0" in name
         or path.anchor
         or ".." in path.parts
         or stat.S_ISLNK(mode)
