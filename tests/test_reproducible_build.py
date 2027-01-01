@@ -54,6 +54,15 @@ def test_workflow_pins_every_action_to_a_commit_ci_already_trusts():
             assert step["uses"] in ci, step["uses"]
 
 
+def test_workspace_builds_use_the_same_linux_image_as_the_gates():
+    ci = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+    images = yaml.safe_load(ci["jobs"]["gates"]["with"]["os"])
+    (linux_image,) = (image for image in images if image.startswith("ubuntu-"))
+    assert load_workflow()["jobs"]["repro-check"]["runs-on"] == linux_image
+    canary = yaml.load((ROOT / ".github/workflows/kit-canary.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert canary["jobs"]["canary"]["runs-on"] == linux_image
+
+
 def test_workflow_runs_on_main_and_on_changes_that_can_alter_the_bytes():
     on = load_workflow()["on"]
     assert on["push"]["branches"] == ["main"]
@@ -121,7 +130,7 @@ def test_cargo_config_seeds_build_time_randomness_and_names_no_path_or_flag():
 def test_workspace_has_one_build_script_and_it_builds_test_guests_only():
     # Audit pin: a new build.rs must be reviewed for paths, timestamps and iteration order.
     scripts = sorted(
-        str(path.relative_to(ROOT))
+        path.relative_to(ROOT).as_posix()
         for path in ROOT.rglob("build.rs")
         if not set(path.relative_to(ROOT).parts).intersection({"target", ".git", ".claude"})
     )
@@ -160,7 +169,7 @@ def release_paths_to(metadata, packages, target="conformance"):
 
 def cargo_metadata(root, *extra):
     command = ["cargo", "metadata", "--format-version", "1", "--all-features", *extra]
-    result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
+    result = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8", check=False)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 

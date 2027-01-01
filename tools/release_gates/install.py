@@ -8,7 +8,7 @@ import sys
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from tools.release_gates import GateError
 
@@ -44,7 +44,7 @@ Runner = Callable[[list[str], Mapping[str, str]], CommandResult]
 def isolated_env(home: Path, runtime: Path, base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Environment for a headless launch that cannot see the user's session.
 
-    `XDG_RUNTIME_DIR` is mode `0700`. Display, niri, Pulse and PipeWire point
+    On POSIX, `XDG_RUNTIME_DIR` is mode `0700`. Display, niri, Pulse and PipeWire point
     nowhere. The caller still has to avoid opening a window.
     """
 
@@ -52,7 +52,8 @@ def isolated_env(home: Path, runtime: Path, base: Mapping[str, str] | None = Non
     for name in LEAKED_ENV:
         env.pop(name, None)
     runtime.mkdir(parents=True, exist_ok=True)
-    runtime.chmod(0o700)
+    if os.name == "posix":
+        runtime.chmod(0o700)
     home.mkdir(parents=True, exist_ok=True)
     env["XDG_RUNTIME_DIR"] = str(runtime)
     env["HOME"] = str(home)
@@ -112,7 +113,7 @@ def run_command(argv: list[str], env: Mapping[str, str], timeout: float = 60) ->
         argv,
         env=dict(env),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=timeout,
         check=False,
     )
@@ -253,12 +254,15 @@ def require_activation(path: Path, binary: Path, system: str) -> None:
 
 
 def _reject_member(info: zipfile.ZipInfo) -> None:
-    name = info.filename
-    path = Path(name)
+    # filename is already cut at a NUL and, on Windows, has its backslashes replaced.
+    name = info.orig_filename
+    # Windows rules also cover every absolute POSIX path.
+    path = PureWindowsPath(name)
     mode = info.external_attr >> 16
     if (
         "\\" in name
-        or path.is_absolute()
+        or "\0" in name
+        or path.anchor
         or ".." in path.parts
         or stat.S_ISLNK(mode)
     ):
@@ -407,7 +411,7 @@ def run_rust_upgrade(
 
 
 def _cargo_runner(argv: list[str], root: Path | None = None) -> CommandResult:
-    completed = subprocess.run(argv, cwd=root, capture_output=True, text=True, check=False)
+    completed = subprocess.run(argv, cwd=root, capture_output=True, encoding="utf-8", check=False)
     return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 
 

@@ -568,10 +568,13 @@ fn a_failed_swap_puts_back_every_file_it_moved() {
     fs::write(profile.path("settings.toml.pre-restore/blocker"), "x").unwrap();
     let before = untouched(&profile);
 
-    assert!(matches!(
-        restore(&profile, &backup),
-        Err(BackupError::Io { .. })
-    ));
+    let result = restore(&profile, &backup);
+    assert!(
+        matches!(&result, Err(BackupError::Io { path, source })
+            if path == &profile.path("settings.toml.pre-restore")
+                && source.kind() == std::io::ErrorKind::IsADirectory),
+        "{result:?}"
+    );
     assert_eq!(untouched(&profile), before);
     assert_eq!(fs::read(profile.library()).unwrap(), library_before);
     assert_eq!(
@@ -797,10 +800,13 @@ fn a_set_aside_library_that_crashed_mid_write_goes_back_rolled_back_when_the_swa
     fs::create_dir(profile.path("settings.toml.pre-restore")).unwrap();
     fs::write(profile.path("settings.toml.pre-restore/blocker"), "x").unwrap();
 
-    assert!(matches!(
-        restore(&profile, &backup),
-        Err(BackupError::Io { .. })
-    ));
+    let result = restore(&profile, &backup);
+    assert!(
+        matches!(&result, Err(BackupError::Io { path, source })
+            if path == &profile.path("settings.toml.pre-restore")
+                && source.kind() == std::io::ErrorKind::IsADirectory),
+        "{result:?}"
+    );
     assert_eq!(fs::read(profile.library()).unwrap(), library);
     assert!(!profile.path("library.sqlite.pre-restore-journal").exists());
     assert_eq!(

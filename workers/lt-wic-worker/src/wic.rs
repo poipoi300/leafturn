@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
@@ -13,15 +13,12 @@ use windows::Win32::Graphics::Imaging::{
     IWICBitmapDecoder, IWICBitmapFrameDecode, IWICFormatConverter, WICBitmapDitherTypeNone,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IClassFactory, STREAM_SEEK_SET,
-    StructuredStorage::CreateStreamOnHGlobal,
-};
+use windows::Win32::System::Com::{CoIncrementMTAUsage, IClassFactory, IStream, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows::core::{GUID, HRESULT, Interface, PCWSTR, s};
+use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR};
 
 use crate::bounds::{frame_shape, probe, read_encoded};
 
@@ -137,18 +134,22 @@ impl Session for WicSession {
     }
 }
 
-// The session is Send. COM interfaces stay within one operation in its
-// apartment, and the stream, decoder and frame are dropped before COM exits.
+// The session is Send. COM interfaces stay within one operation, in the
+// process's multithreaded apartment.
 fn with_frame<T>(
     encoded: &[u8],
     use_frame: impl FnOnce(&IWICBitmapFrameDecode) -> Result<T, ProviderError>,
 ) -> Result<T, ProviderError> {
-    let _com = Apartment::enter()?;
+    let com = Com::get()?;
     let byte_count = u32::try_from(encoded.len()).expect("bounded encoded source");
     // SAFETY: the memory stream owns its storage. Write reads only the
     // given slice and the stream stays live throughout decoder and frame use.
     let stream = unsafe {
-        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(dependency)?;
+        let mut raw = null_mut();
+        (com.create_stream)(HGLOBAL::default(), true.into(), &raw mut raw)
+            .ok()
+            .map_err(dependency)?;
+        let stream = IStream::from_raw(raw);
         let mut written = 0;
         stream
             .Write(encoded.as_ptr().cast(), byte_count, Some(&raw mut written))
@@ -176,22 +177,35 @@ fn with_frame<T>(
     use_frame(&frame)
 }
 
-struct Apartment;
+type CreateStream = unsafe extern "system" fn(HGLOBAL, BOOL, *mut *mut c_void) -> HRESULT;
 
-impl Apartment {
-    fn enter() -> Result<Self, ProviderError> {
-        // SAFETY: initializes COM on this thread with no reserved parameter.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(dependency)?;
-        Ok(Self)
-    }
+/// COM for the life of the process.
+struct Com {
+    /// combase.dll's `CreateStreamOnHGlobal`, bound when first used. The
+    /// `windows` crate imports it from ole32.dll, which needs user32.dll. The
+    /// host denies workers win32k, so that import ends the process before
+    /// `main`.
+    create_stream: CreateStream,
 }
 
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: the matching initialization succeeded on this thread.
-        unsafe { CoUninitialize() };
+impl Com {
+    /// Joins the process to COM's multithreaded apartment for good.
+    ///
+    /// Leaving it after an image made the next one crash: WMPhoto.dll then read
+    /// through a pointer into memory that was no longer mapped.
+    fn get() -> Result<&'static Self, ProviderError> {
+        static COM: OnceLock<Result<Com, ProviderError>> = OnceLock::new();
+        COM.get_or_init(|| {
+            // SAFETY: the usage is never released.
+            unsafe { CoIncrementMTAUsage() }.map_err(dependency)?;
+            let entry = system_export("combase.dll", c"CreateStreamOnHGlobal")?;
+            // SAFETY: GetProcAddress erases the function signature. This is the
+            // one combaseapi.h declares for the export.
+            let create_stream = unsafe { std::mem::transmute::<Export, CreateStream>(entry) };
+            Ok(Self { create_stream })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
     }
 }
 
@@ -244,7 +258,16 @@ impl SystemClass {
     }
 }
 
+type Export = unsafe extern "system" fn() -> isize;
+
 fn load_factory(filename: &str) -> Result<ClassFactory, ProviderError> {
+    let entry = system_export(filename, c"DllGetClassObject")?;
+    // SAFETY: GetProcAddress erases the function signature. The system
+    // DllGetClassObject export has the signature of ClassFactory.
+    Ok(unsafe { std::mem::transmute::<Export, ClassFactory>(entry) })
+}
+
+fn system_export(filename: &str, name: &CStr) -> Result<Export, ProviderError> {
     let mut directory = [0; 260];
     // SAFETY: directory is a writable UTF-16 buffer for the result.
     let len = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
@@ -258,16 +281,13 @@ fn load_factory(filename: &str) -> Result<ClassFactory, ProviderError> {
     path.extend(filename.encode_utf16());
     path.push(0);
     // SAFETY: path is an absolute, NUL-terminated system path. The module
-    // stays loaded for this helper's lifetime, including COM cleanup.
+    // stays loaded for this helper's lifetime.
     let module =
         unsafe { LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
             .map_err(dependency)?;
-    // SAFETY: the system COM DLL exports this name with the DllGetClassObject ABI.
-    let entry = unsafe { GetProcAddress(module, s!("DllGetClassObject")) }
-        .ok_or_else(|| ProviderError::DependencyMissing(format!("{filename} class factory")))?;
-    // SAFETY: GetProcAddress erases the function signature. The system
-    // DllGetClassObject export has the signature of ClassFactory.
-    Ok(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, ClassFactory>(entry) })
+    // SAFETY: the module stays loaded and the name is NUL-terminated.
+    unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }
+        .ok_or_else(|| ProviderError::DependencyMissing(format!("{filename} export")))
 }
 
 fn dependency(error: windows::core::Error) -> ProviderError {

@@ -179,7 +179,7 @@ def _load_cargo_metadata(manifest_path: Path, metadata_path: Path | None) -> dic
             ],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
         )
         if result.returncode != 0:
             stderr = result.stderr.strip() or f"exit status {result.returncode}"

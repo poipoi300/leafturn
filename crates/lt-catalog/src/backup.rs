@@ -996,16 +996,24 @@ impl SetAside {
         present: &[(&PathBuf, &PathBuf)],
     ) -> Result<(), BackupError> {
         for (_, previous) in unit {
-            if exists(previous)? {
-                let directory = parent(previous);
-                let held = tempfile::Builder::new()
-                    .prefix(".leafturn-earlier-")
-                    .tempfile_in(directory)
-                    .map_err(io_at(directory))?
-                    .into_temp_path();
-                fs::rename(previous, &held).map_err(io_at(previous))?;
-                self.earlier.push((previous.clone(), held));
+            let metadata = match fs::symlink_metadata(previous) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_at(previous)(error)),
+            };
+            // Windows can move the directory over the temporary file. Such a
+            // directory is not a previous backup and must stay put.
+            if metadata.is_dir() {
+                return Err(io_at(previous)(io::ErrorKind::IsADirectory.into()));
             }
+            let directory = parent(previous);
+            let held = tempfile::Builder::new()
+                .prefix(".leafturn-earlier-")
+                .tempfile_in(directory)
+                .map_err(io_at(directory))?
+                .into_temp_path();
+            fs::rename(previous, &held).map_err(io_at(previous))?;
+            self.earlier.push((previous.clone(), held));
         }
         for &(path, previous) in present {
             fs::rename(path, previous).map_err(io_at(path))?;

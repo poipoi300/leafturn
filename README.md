@@ -132,15 +132,21 @@ appearance with no transitions.
 
 ## Setup
 
-Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace build also
+Install rustup, uv and Bash (Git Bash works on Windows). Install the `ffmpeg` executable
+for the media fixture tests on every platform. On Linux, the workspace build also
 requires the libarchive development package (`libarchive-dev` on Debian and Ubuntu) for the
-separate archive worker. The isolated audio tests in `lt-format-host` start a private
-PipeWire graph, so install `pipewire` and `wireplumber` as well (the same names on
-Debian and Ubuntu). The Wayland clipboard tests start a private headless sway and read the
+separate archive worker and FFmpeg 8.0 or newer development headers for the media worker.
+The Linux CI job uses Ubuntu 26.04 to get those headers from the distribution.
+The GStreamer probe tests also need a software AV1 decoder on machines without AV1
+hardware decoding. On Ubuntu, install `gstreamer1.0-plugins-bad`.
+The isolated audio tests in `lt-format-host` start a private
+PipeWire graph, so install `pipewire` and `wireplumber` as well. The audio probe tests
+use `pactl`, available in `pulseaudio-utils` on Debian and Ubuntu. The Wayland clipboard tests start a private headless sway and read the
 clipboard back with `wl-paste`, so they need `sway` and `wl-clipboard` installed. The X11
 tests in `crates/lt-app/tests/integration/x11.rs` run the reader under a private headless sway with
 Xwayland (`sway` and `xwayland` on Debian and Ubuntu); without them they skip, except under
-CI, where they fail. Run these commands from the repository root.
+CI, where they fail. The push gates run `gitleaks` and `semgrep`, so install both on `PATH`. Run these commands from the
+repository root.
 
 ```sh
 rustup component add llvm-tools-preview

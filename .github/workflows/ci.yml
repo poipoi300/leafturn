@@ -1,6 +1,9 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
@@ -13,8 +16,9 @@ jobs:
   # Every gate comes from forge at the commit .pre-commit-config.yaml pins;
   # this file passes only Leafturn's inputs.
   gates:
-    uses: poipoi300/forge/.github/workflows/gates.yml@a47512d3105319c5521e6a657ec31c1db6cbd80d
+    uses: poipoi300/forge/.github/workflows/gates.yml@86ab166cd359485d1e31c41ec09e243cd0685ffe
     with:
+      os: '["ubuntu-26.04", "macos-15", "windows-2025"]'
       apt-packages: >-
         libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev
         libwayland-dev libfontconfig-dev libfreetype-dev mesa-vulkan-drivers libvulkan1
@@ -22,11 +26,14 @@ jobs:
         libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev
         libswresample-dev libswscale-dev libmpv-dev libpulse-dev
         libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-        gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
-        pipewire wireplumber sway wl-clipboard xwayland
+        gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
+        pipewire wireplumber pulseaudio-utils sway wl-clipboard xwayland
+      brew-packages: ffmpeg
+      choco-packages: ffmpeg
       rust: true
       cargo-tools: cargo-nextest@0.9.151,cargo-deny@0.22.3,cargo-llvm-cov@0.9.1
       uv-version: "0.13.8"
+      scanners: true
       free-disk-space: true
       prune-paths: target/debug
       env: CARGO_INCREMENTAL=0
@@ -35,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-26.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Free runner disk space

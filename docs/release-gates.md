@@ -106,9 +106,9 @@ that is not a Leafturn library is an error.
 
 `verify-linux --upgrader rust` seeds with `cargo run -p xtask -- gates seed`
 and migrates with `gates upgrade`. Both run with `cargo`'s working directory
-set to `--root`, including on macOS and Windows, so those hosts never call
-the POSIX-only Python seeder. `--upgrader python` applies the same SQL
-in-process and is what the unit tests use for the portable ZIP. The seeded
+set to `--root` on every platform. `--upgrader python` applies the same SQL
+in-process and is what the unit tests use for the portable ZIP. With that
+option Python seeds on POSIX and xtask seeds on Windows. The seeded
 `mapped_path` is the catalog's native path key: absolute, `.` and `..`
 collapsed, then `serde_json` of that `OsStr`. On Unix that is
 `{"Unix":[<path bytes>]}`, not a JSON string. After the migration, xtask
@@ -120,6 +120,7 @@ requires `Catalog::find_native` of `--book` to return the history book's id.
 `workflow_dispatch`. A prepare job writes the matrix. A schedule always
 includes `kit-main` and `gpui-fast`. A dispatch includes `gpui-fast` only when
 `include_gpui_fast` is true. The canary job reads that matrix with `fromJSON`.
+It uses `ubuntu-26.04` for the same FFmpeg packages as the workspace gates.
 It has no job-level `if` that mentions `matrix`, which `actionlint` rejects.
 Inputs `kit_ref` and `fast_ref` default to `main` and are passed through the
 environment, not interpolated into the shell script.

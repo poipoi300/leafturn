@@ -1048,10 +1048,13 @@ pub fn private_fixture_dir() -> std::io::Result<PathBuf> {
             .build_hasher()
             .finish();
         let dir = std::env::temp_dir().join(format!("spike-a-{random:016x}"));
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        match builder.create(&dir) {
+        let created =
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+                .create(&dir);
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&dir);
+        match created {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),

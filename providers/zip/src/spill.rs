@@ -99,7 +99,7 @@ fn writer(dir: &Path) -> Result<BufWriter<File>, ZipError> {
 struct Region {
     /// `None` for an empty file, which cannot be mapped.
     map: Option<Mmap>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     mode: u32,
 }
 
@@ -112,8 +112,6 @@ impl Region {
         let mode = std::os::unix::fs::PermissionsExt::mode(
             &file.metadata().map_err(spill_io)?.permissions(),
         );
-        #[cfg(all(test, not(unix)))]
-        let mode = 0;
         // A write that fails later, on writeback, would fault as SIGBUS when
         // a trimmed page is read back; syncing reports it here instead.
         file.sync_data().map_err(spill_io)?;
@@ -126,7 +124,7 @@ impl Region {
         };
         Ok(Self {
             map,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             mode,
         })
     }
@@ -259,7 +257,7 @@ impl<const N: usize> Paged<N> {
         self.touched.lock().expect("page cache lock poisoned").count
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn modes(&self) -> [u32; N] {
         std::array::from_fn(|region| self.regions[region].mode)
     }

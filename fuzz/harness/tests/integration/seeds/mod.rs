@@ -125,11 +125,10 @@ const CHECKED_IN: [(&str, &str, Option<Verdict>); 8] = [
 
 /// Whether the harness for `target` does its work on this build.
 fn runs_here(target: &str) -> bool {
-    match target {
-        "pcm_ring" => cfg!(target_os = "linux"),
-        "probe_heif" => cfg!(all(target_os = "linux", feature = "heif")),
-        _ => true,
+    if target == "pcm_ring" {
+        return cfg!(target_os = "linux");
     }
+    target != "probe_heif" || cfg!(all(target_os = "linux", feature = "heif"))
 }
 
 fn run(target: &str, bytes: &[u8]) -> Verdict {

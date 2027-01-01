@@ -292,7 +292,6 @@ fn a_dropped_plugin_starts_off_shows_its_hash_and_request_and_runs_nothing() {
         &format!("Payload: Wasm component, {} bytes", STARTER_GUEST.len()),
         &format!("SHA-256: {hash}"),
         "License: MIT",
-        &format!("Folder: {} (User)", home.folder().display()),
         "Status: Off",
         "Asks for:",
         "  Opens: still",
@@ -303,6 +302,13 @@ fn a_dropped_plugin_starts_off_shows_its_hash_and_request_and_runs_nothing() {
             "{line} in {shown}"
         );
     }
+
+    let folder = shown.lines().find_map(|line| {
+        line.strip_prefix("Folder: ")?
+            .strip_suffix(" (User)")
+            .map(Path::new)
+    });
+    assert_eq!(folder, Some(home.folder().as_path()));
 
     // The reader finds it and runs nothing: no Wasm runtime is made, no
     // page opens with it, and no banner shows.

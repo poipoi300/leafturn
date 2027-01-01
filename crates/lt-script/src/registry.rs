@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -137,7 +137,7 @@ fn open_regular(path: &Path) -> io::Result<Option<File>> {
 
     let flags = rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY;
     let flags = i32::try_from(flags.bits()).expect("open flags fit an int");
-    let file = OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(flags)
         .open(path)?;

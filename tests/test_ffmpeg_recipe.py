@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 import shlex
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -108,20 +107,26 @@ def test_the_script_runs_on_macos_and_the_bsds_too():
         assert source in text, source
 
 
-def test_the_checksum_step_works_from_an_awkward_cache(tmp_path):
+def test_the_checksum_step_works_from_an_awkward_cache(tmp_path, bash):
     """Runs the hash step the script uses, from a cache path with a
     backslash and a space, with whichever tool is installed."""
     cache = tmp_path / "a\\b c"
-    cache.mkdir()
+    cache.mkdir(parents=True)
     (cache / "ffmpeg-9.0.2.tar.xz").write_bytes(b"leafturn")
     expected = hashlib.sha256(b"leafturn").hexdigest()
     step = re.search(r'^actual="\$\((.*)\)"$', SCRIPT.read_text(), re.MULTILINE)
     assert step, "the script hashes into $actual"
+    tools = 'for tool in sha256sum shasum; do if command -v "$tool" >/dev/null; then echo "$tool"; fi; done'
+    installed = subprocess.check_output([bash, "-c", tools], encoding="utf-8").splitlines()
+    assert installed, "Bash must be able to run a SHA-256 tool"
     for tool in (["sha256sum"], ["shasum", "-a", "256"]):
-        if shutil.which(tool[0]) is None:
+        if tool[0] not in installed:
             continue
         script = f'sha=({" ".join(tool)}); cache="$1"; VERSION=9.0.2; printf %s "$({step.group(1)})"'
         out = subprocess.run(
-            ["bash", "-c", script, "bash", str(cache)], capture_output=True, text=True, check=True
+            [bash, "-c", script, "bash", cache.as_posix()],
+            capture_output=True,
+            encoding="utf-8",
+            check=True,
         )
         assert out.stdout == expected, tool

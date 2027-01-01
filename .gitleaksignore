@@ -1,0 +1,19 @@
+# The example minisign public key ("Example Co") in the plugin distribution RFC.
+# It is public by design and signs nothing. Each line is one commit that shows the
+# line as added; forge's hook reads merges against every parent, so the merges count too.
+0c18a0762efe2673d050413ef519f8945385e707:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+0d2a24f6ab355ca7cdbecfb1879ddfb5febed08b:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+1b5134e1ef24357f1e7f62b3b63b078af848db1c:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+1c3bdf7679f5c5d4032a1473f29957f8be3f936d:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+3fe4129c172a2729932625ebd1df9db6331012aa:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+41cc424277760697242e608a22cb4ffc95cda8f1:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+4ddcd5159f8b35f332903e9b7ef8f3839a03ce82:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+560987ba40952e531e3c6c56f240b324892b5466:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+68ff2199e924c9140c3963428ef6300f54b139f8:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+6ab1fc22a1ab48c0a27c996fab50d80de1f78473:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+8877a29237c1dbba2f0e665e399cb0da0f7ad9d6:docs/rfcs/0176-plugin-distribution.md:generic-api-key:297
+8e2576adc9c409d845de8f3a2a088f12a091115b:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+9cc98b54b985dc653e0497e90f7705b80df9d7f6:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+b622767d0d040c4dbd6086c3229fde364ba03c07:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+c06d4dc4803809651eca0d460ee7bc49e3f57608:docs/rfcs/0176-plugin-distribution.md:generic-api-key:287
+edf2bbcbfe69a00aaf3603445fda01bb5c4173f3:docs/rfcs/0176-plugin-distribution.md:generic-api-key:270

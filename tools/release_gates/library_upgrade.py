@@ -3,7 +3,7 @@
 import json
 import os
 import sqlite3
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath
 
 from tools.release_gates import GateError
 
@@ -19,7 +19,7 @@ def catalog_sql(root: Path) -> Path:
     return root / "crates" / "lt-catalog" / "src" / "store"
 
 
-def native_path_key(book: Path) -> str:
+def native_path_key(book: PurePath) -> str:
     """JSON `lt-catalog` stores for an absolute native path on Unix.
 
     Matches `native_path_key` in `crates/lt-catalog` when `OsStr` serializes
@@ -29,7 +29,7 @@ def native_path_key(book: Path) -> str:
     `xtask gates seed`.
     """
 
-    if os.name != "posix":
+    if not isinstance(book, PurePosixPath):
         raise GateError("native path keys are seeded by xtask off POSIX")
     if not book.is_absolute():
         raise GateError(f"book path must be absolute: {book}")
@@ -46,7 +46,7 @@ def native_path_key(book: Path) -> str:
     return json.dumps({"Unix": list(os.fsencode(normalized))}, separators=(",", ":"))
 
 
-def seed_v1(library: Path, book: Path, sql_dir: Path) -> None:
+def seed_v1(library: Path, book: PurePath, sql_dir: Path) -> None:
     """Create a version-1 library with one native book and one history row.
 
     `mapped_path` is the catalog's Unix `OsStr` key for an absolute path.

@@ -261,6 +261,36 @@ fn a_crash_restarts_the_worker_and_open_sessions_reopen_without_host_state_loss(
     assert_eq!(worker.stats().spawns, 2);
 }
 
+fn restart_gate() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        // Only these temporary markers are meant to be writable by the worker's
+        // Restricted Code SID. The other conformance fixtures retain their ACLs.
+        let icacls = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"))
+            .join("System32")
+            .join("icacls.exe");
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = Command::new(icacls)
+            .arg(dir.path())
+            .args(["/grant", "*S-1-5-12:(OI)(CI)M"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("grant access to the restart gate");
+        assert!(
+            output.status.success(),
+            "could not grant access to the restart gate: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    dir
+}
+
 /// A fault worker whose replacements wait on, or fail through, files in `gate`.
 fn gated_fault_worker(
     gate: &std::path::Path,
@@ -278,7 +308,7 @@ fn gated_fault_worker(
 
 #[test]
 fn a_probe_fails_fast_while_the_replacement_is_waiting_to_send_hello() {
-    let gate = tempfile::tempdir().unwrap();
+    let gate = restart_gate();
     std::fs::write(gate.path().join("fail-next"), []).unwrap();
     let mut worker = gated_fault_worker(gate.path(), |spec| spec.spool_bytes = 256);
     let mut survivor = worker.open(memory(Mode::Tile.source())).unwrap();
@@ -314,7 +344,7 @@ fn a_probe_fails_fast_while_the_replacement_is_waiting_to_send_hello() {
 
 #[test]
 fn a_replacement_that_fails_after_the_last_backoff_disables_the_worker() {
-    let gate = tempfile::tempdir().unwrap();
+    let gate = restart_gate();
     std::fs::write(gate.path().join("fail-next"), []).unwrap();
     let mut worker = gated_fault_worker(gate.path(), |spec| spec.backoff = vec![Duration::ZERO]);
     assert_eq!(
@@ -336,7 +366,7 @@ fn a_replacement_that_fails_after_the_last_backoff_disables_the_worker() {
 
 #[test]
 fn dropping_the_provider_cancels_its_pending_restart() {
-    let gate = tempfile::tempdir().unwrap();
+    let gate = restart_gate();
     let mut worker = gated_fault_worker(gate.path(), |spec| spec.backoff = vec![BACKOFF]);
     assert_eq!(
         decode(&mut worker, memory(Mode::Crash.source()), FULL, u64::MAX).err(),

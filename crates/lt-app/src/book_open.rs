@@ -2413,12 +2413,20 @@ PresetPageReadOrder = "LeftToRight"
             ReaderLaunch::from_args(&args).unwrap()
         };
 
-        // Session 1: open book_a, toggle spread.shift on, verify persisted in SQLite.
-        let launch_a = make_launch(&book_a);
+        // A pathname used to open a book can differ from its canonical library key.
+        #[cfg(unix)]
+        let first_open = {
+            let alias = directory.path().join("alias.cbz");
+            std::os::unix::fs::symlink(&book_a, &alias).unwrap();
+            alias
+        };
+        #[cfg(not(unix))]
+        let first_open = book_a.clone();
+        let launch_a = make_launch(&first_open);
         let mut app = gpui_kit::TestAppContext::single();
         let window = app.update(|cx| {
             launch_a.bind_open(cx);
-            super::super::open_window(book_a.clone(), launch_a.clone(), cx).unwrap()
+            super::super::open_window(first_open.clone(), launch_a.clone(), cx).unwrap()
         });
         app.run_until_parked();
         app.update_window(window.into(), |_, window, cx| {
@@ -2453,7 +2461,10 @@ PresetPageReadOrder = "LeftToRight"
         assert!(after);
         app.update(|cx| cx.shutdown());
         assert_eq!(
-            launch_a.library().unwrap().spread_shift(&book_a),
+            launch_a
+                .library()
+                .unwrap()
+                .spread_shift(&book_a.canonicalize().unwrap()),
             Some(true)
         );
         drop(launch_a);

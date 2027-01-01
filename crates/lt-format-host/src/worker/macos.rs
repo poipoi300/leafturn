@@ -24,6 +24,9 @@ shift
 exec "$@"
 "#;
 
+/// Beyond its own image and the system libraries, a worker needs two reads
+/// to reach `main`: dyld opens the root directory, which shows only its entry
+/// names, and Rust's startup asks the page size to place the stack guard.
 const PROFILE: &str = r#"
 (version 1)
 (deny default)
@@ -32,6 +35,8 @@ const PROFILE: &str = r#"
     (literal (param "WORKER"))
     (subpath "/usr/lib")
     (subpath "/System/Library"))
+(allow file-read-data (literal "/"))
+(allow sysctl-read (sysctl-name "hw.pagesize_compat"))
 (allow ipc-posix-shm-read* ipc-posix-shm-write-data (ipc-posix-name (param "ARENA")))
 "#;
 

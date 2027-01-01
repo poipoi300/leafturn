@@ -673,7 +673,7 @@ fn main() -> ExitCode {
     // Finder starts a launch with an empty command line and sends its books
     // once the program runs.
     let waits = shell_launch::waits(
-        cfg!(target_os = "macos"),
+        cfg!(target_os = "macos") && std::env::args_os().len() == 1,
         &request,
         blank,
         probe.is_some(),

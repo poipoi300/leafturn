@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -24,6 +25,12 @@ def load(name):
 
 summarize = load("summarize")
 treewatch = load("treewatch")
+
+
+def test_treewatch_import_does_not_require_posix_clock_configuration(monkeypatch):
+    monkeypatch.delitem(sys.modules, "reader_benchmark_treewatch")
+    monkeypatch.delattr(os, "sysconf", raising=False)
+    assert load("treewatch") is not treewatch
 
 
 def write_lines(path, lines):
@@ -128,6 +135,7 @@ def test_a_missing_open_and_a_never_full_open_miss_their_gates(tmp_path):
     summarize.main(["summarize.py", str(out)])
     written = json.loads((out / "summary.json").read_text())
     assert written["opens"]["default/app"]["open_to_full_ms"]["p95"] == "never"
+    assert (out / "summary.md").read_text(encoding="utf-8").splitlines() == md
 
 
 def test_verdicts_compare_finite_values_against_their_budget():
@@ -162,8 +170,9 @@ def test_deltas_are_per_thread_with_exited_threads_adding_nothing():
     end = {(1, 1): (150, 12), (1, 3): (1_000, 95), (1, 4): (30, 3)}
     change = treewatch.deltas(begin, end)
     assert change == {"cpu_ns": 50 + 100 + 30, "switches": 2 + 5 + 3, "exited": 1, "started": 1, "threads": 3}
-    record = treewatch.rest(begin, end, ticks=0, seconds=2.0)
+    record = treewatch.rest(begin, end, ticks=3, seconds=2.0, ticks_per_second=100)
     assert record["cpu_percent"] == pytest.approx(100 * 180 / 1e9 / 2)
+    assert record["tick_cpu_percent"] == pytest.approx(1.5)
     assert record["switches_per_s"] == pytest.approx(5.0)
 
 

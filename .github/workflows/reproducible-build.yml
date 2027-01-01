@@ -26,10 +26,8 @@ concurrency:
 jobs:
   repro-check:
     name: Two checkouts, one hash
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
-    env:
-      REPRO_WORK_DIR: ${{ runner.temp }}/lt-repro
     steps:
       - name: Free runner disk space
         run: |
@@ -49,6 +47,8 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - run: rustup show active-toolchain
       - name: Build both checkouts and compare the hashes
+        env:
+          REPRO_WORK_DIR: ${{ runner.temp }}/lt-repro
         run: |
           set -euo pipefail
           mkdir -p "$REPRO_WORK_DIR"

@@ -336,7 +336,7 @@ def cargo_metadata(workspace: Path, runner: subprocess.CompletedProcess[str] | N
             ["cargo", "metadata", "--format-version", "1"],
             cwd=workspace,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=False,
         )
     if runner.returncode != 0:

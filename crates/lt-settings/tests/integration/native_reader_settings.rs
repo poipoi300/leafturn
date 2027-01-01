@@ -506,8 +506,6 @@ fn native_theme_type_keeps_the_neeview_default_and_spellings() {
 
     // Without a previous copy, a rejected value fails the load.
     fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
-    // A Windows path makes `LoadError` larger than the lint allows.
-    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let theme = |body: &str| {
         fs::write(
             &path,
@@ -655,8 +653,6 @@ fn native_film_strip_size_is_sparse_and_reads_the_retired_thumbnail_size() {
         assert_eq!(file.load().unwrap().settings(), &settings);
     }
 
-    // A Windows path makes `LoadError` larger than the lint allows.
-    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let load = |table: &str| {
         fs::write(
             &path,
@@ -861,8 +857,6 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
     }
 
     // An integer thickness loads like a float, at both ends of the range.
-    // A Windows path makes `LoadError` larger than the lint allows.
-    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let load = |table: &str| {
         fs::write(
             &path,

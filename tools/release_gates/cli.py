@@ -88,7 +88,7 @@ def _verify(args: argparse.Namespace) -> int:
     binary = Path(args.binary)
 
     def prepare(library: Path, book: Path) -> None:
-        if args.upgrader == "rust":
+        if args.upgrader == "rust" or os.name == "nt":
             run_rust_seed(library, book, root=root)
             return
         seed_v1(library, book, sql)

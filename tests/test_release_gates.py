@@ -3,12 +3,15 @@
 import builtins
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
 import types
 import zipfile
-from pathlib import Path
+from collections.abc import Mapping
+from contextlib import closing
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -96,6 +99,7 @@ from tools.release_gates.soak import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SQL = catalog_sql(ROOT)
+SQL_BOOK = PurePosixPath("/test books/café.cbz")
 PINS = (
     "d23441a48e516b6c34aea4fa41551a30e30af803",
     "d1527c8f67ef9af357290475d4af4b0fab8f12e0",
@@ -103,9 +107,22 @@ PINS = (
 )
 
 
-def _script(path: Path, body: str) -> None:
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+@pytest.fixture
+def portable_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Run the staged test payload through Python on every host."""
+
+    payload = tmp_path / ("lt-app.exe" if os.name == "nt" else "lt-app")
+
+    def launch(argv: list[str], env: Mapping[str, str]) -> CommandResult:
+        if argv[-1] == "--help":
+            *wrapper, staged, flag = argv
+            assert Path(staged).name == payload.name
+            assert os.access(staged, os.X_OK)
+            return run_command([*wrapper, sys.executable, staged, flag], env)
+        return run_command(argv, env)
+
+    monkeypatch.setattr("tools.release_gates.install.run_command", launch)
+    return payload
 
 
 def _row(**overrides: object) -> dict[str, object]:
@@ -176,16 +193,15 @@ def test_every_channel_plans_the_five_release_steps():
 
 def test_version_one_library_keeps_history_and_gains_a_bookmark(tmp_path: Path):
     library = tmp_path / "nested" / "library.sqlite"
-    book = tmp_path / "book.cbz"
-    book.write_bytes(b"cbz")
-    seed_v1(library, book, SQL)
+    seed_v1(library, SQL_BOOK, SQL)
     before = read_membership(library)
     assert before["schema"] == 1
     assert before["application_id"] == APPLICATION_ID
     assert before["history"] == [(1, HISTORY_ACCESS)]
     assert before["bookmarks"] == []
-    stored = __import__("sqlite3").connect(library).execute("SELECT mapped_path FROM book").fetchone()[0]
-    assert json.loads(stored) == {"Unix": list(os.fsencode(os.fspath(book)))}
+    with closing(sqlite3.connect(library)) as connection:
+        stored = connection.execute("SELECT mapped_path FROM book").fetchone()[0]
+    assert json.loads(stored) == {"Unix": list(os.fsencode(SQL_BOOK))}
 
     upgraded = upgrade_v1(library, SQL)
     assert upgraded["preserved"] is True
@@ -199,11 +215,9 @@ def test_version_one_library_keeps_history_and_gains_a_bookmark(tmp_path: Path):
 def test_seed_and_upgrade_reject_a_library_with_nothing_to_carry(tmp_path: Path):
     library = tmp_path / "library.sqlite"
     with pytest.raises(GateError, match="absolute"):
-        seed_v1(library, Path("book.cbz"), SQL)
-    book = tmp_path / "book.cbz"
-    book.write_bytes(b"cbz")
-    seed_v1(library, book, SQL)
-    connection = __import__("sqlite3").connect(library)
+        seed_v1(library, PurePosixPath("book.cbz"), SQL)
+    seed_v1(library, SQL_BOOK, SQL)
+    connection = sqlite3.connect(library)
     connection.execute("DELETE FROM history")
     connection.commit()
     connection.close()
@@ -213,9 +227,7 @@ def test_seed_and_upgrade_reject_a_library_with_nothing_to_carry(tmp_path: Path)
 
 def test_sql_upgrade_fails_when_history_does_not_survive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     library = tmp_path / "library.sqlite"
-    book = tmp_path / "book.cbz"
-    book.write_bytes(b"cbz")
-    seed_v1(library, book, SQL)
+    seed_v1(library, SQL_BOOK, SQL)
     real = read_membership
 
     def hide_history(path: Path) -> dict[str, object]:
@@ -229,15 +241,16 @@ def test_sql_upgrade_fails_when_history_does_not_survive(tmp_path: Path, monkeyp
         upgrade_v1(library, SQL)
 
 
-def test_portable_install_upgrades_offline_and_leaves_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    binary = tmp_path / "lt-app"
+def test_portable_install_upgrades_offline_and_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, portable_script: Path
+):
     out = tmp_path / "child-env.json"
-    _script(
-        binary,
+    portable_script.write_text(
         "import json, os, sys\n"
-        f"from pathlib import Path\n"
+        "from pathlib import Path\n"
         f"Path({str(out)!r}).write_text(json.dumps(dict(os.environ)))\n"
         "raise SystemExit(0)\n",
+        encoding="utf-8",
     )
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-user")
     monkeypatch.setenv("DISPLAY", ":9")
@@ -248,7 +261,7 @@ def test_portable_install_upgrades_offline_and_leaves_nothing(tmp_path: Path, mo
         [
             "verify-linux",
             "--binary",
-            str(binary),
+            str(portable_script),
             "--prefix",
             str(prefix),
             "--work",
@@ -270,7 +283,7 @@ def test_portable_install_upgrades_offline_and_leaves_nothing(tmp_path: Path, mo
     assert report["leftovers"] == []
     assert not prefix.exists()
     child = json.loads(out.read_text(encoding="utf-8"))
-    assert child["http_proxy"] == "http://127.0.0.1:9"
+    assert child["HTTP_PROXY" if os.name == "nt" else "http_proxy"] == "http://127.0.0.1:9"
     assert child["HTTPS_PROXY"] == "http://127.0.0.1:9"
     assert "WAYLAND_DISPLAY" not in child
     assert "DISPLAY" not in child
@@ -279,19 +292,19 @@ def test_portable_install_upgrades_offline_and_leaves_nothing(tmp_path: Path, mo
     assert child["PIPEWIRE_REMOTE"].endswith("no-pipewire")
     runtime = Path(child["XDG_RUNTIME_DIR"])
     assert runtime == work / "runtime"
-    assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
 
 
-def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    binary = tmp_path / "lt-app"
-    _script(binary, "raise SystemExit(1)\n")
+def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, portable_script: Path
+):
+    portable_script.write_text("raise SystemExit(1)\n", encoding="utf-8")
     prefix = tmp_path / "prefix"
     code, _stdout, stderr = _capture(
         main,
         [
             "verify-linux",
             "--binary",
-            str(binary),
+            str(portable_script),
             "--prefix",
             str(prefix),
             "--work",
@@ -308,7 +321,7 @@ def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(tmp_path: P
     assert "offline open failed" in stderr
     assert not prefix.exists()
 
-    _script(binary, "raise SystemExit(0)\n")
+    portable_script.write_text("raise SystemExit(0)\n", encoding="utf-8")
     real_extract = extract_portable_zip
     calls = {"n": 0}
 
@@ -322,23 +335,22 @@ def test_failed_open_and_a_rewritten_library_still_remove_the_prefix(tmp_path: P
     monkeypatch.setattr("tools.release_gates.install.extract_portable_zip", clobber)
     with pytest.raises(GateError, match="rewrote library.sqlite"):
         verify_portable(
-            binary=binary,
+            binary=portable_script,
             prefix=prefix,
             work=tmp_path / "rewrite",
-            prepare=lambda library, book: seed_v1(library, book, SQL),
+            prepare=lambda library, _book: seed_v1(library, SQL_BOOK, SQL),
             upgrader=lambda library, book: upgrade_v1(library, SQL),
             offline_mode="proxy",
         )
     assert not prefix.exists()
 
 
-def test_upgrade_rejection_and_archive_edges(tmp_path: Path):
-    binary = tmp_path / "lt-app"
-    _script(binary, "raise SystemExit(0)\n")
+def test_upgrade_rejection_and_archive_edges(tmp_path: Path, portable_script: Path):
+    portable_script.write_text("raise SystemExit(0)\n", encoding="utf-8")
     prefix = tmp_path / "prefix"
     with pytest.raises(GateError, match="did not preserve"):
         verify_portable(
-            binary=binary,
+            binary=portable_script,
             prefix=prefix,
             work=tmp_path / "work",
             prepare=lambda library, _book: library.write_bytes(b"v1"),
@@ -348,15 +360,14 @@ def test_upgrade_rejection_and_archive_edges(tmp_path: Path):
     assert not prefix.exists()
 
     hostile = tmp_path / "hostile.zip"
-    with zipfile.ZipFile(hostile, "w") as archive:
-        archive.writestr("../evil", b"x")
-    with pytest.raises(GateError, match="escapes"):
-        extract_portable_zip(hostile, tmp_path / "out")
-    absolute = tmp_path / "absolute.zip"
-    with zipfile.ZipFile(absolute, "w") as archive:
-        archive.writestr("/tmp/evil", b"x")
-    with pytest.raises(GateError, match="escapes"):
-        extract_portable_zip(absolute, tmp_path / "out2")
+    # Every host refuses the names that any host would resolve outside the prefix.
+    for member in ("../evil", "/tmp/evil", "C:evil", "C:/evil", "//server/share/evil", "sub/..@x"):
+        with zipfile.ZipFile(hostile, "w") as archive:
+            archive.writestr(member, b"x")
+        # ZipInfo drops everything from a NUL on, so put it in the raw headers.
+        hostile.write_bytes(hostile.read_bytes().replace(b"..@x", b"..\0x"))
+        with pytest.raises(GateError, match="escapes"):
+            extract_portable_zip(hostile, tmp_path / "out")
     empty = tmp_path / "empty.zip"
     with zipfile.ZipFile(empty, "w") as archive:
         archive.writestr("readme.txt", b"x")
@@ -366,7 +377,7 @@ def test_upgrade_rejection_and_archive_edges(tmp_path: Path):
 
 def test_auto_offline_uses_the_selected_mode(tmp_path: Path):
     binary = tmp_path / "lt-app"
-    _script(binary, "raise SystemExit(0)\n")
+    binary.write_bytes(b"test binary")
 
     def runner(argv: list[str], env: dict[str, str]) -> CommandResult:
         if "1.1.1.1" in " ".join(argv):
@@ -446,30 +457,47 @@ def test_desktop_offline_and_uninstall_checks(tmp_path: Path, monkeypatch: pytes
     assert "WAYLAND_DISPLAY" not in isolated
     assert "NIRI_SOCKET" not in isolated
     assert isolated["HOME"] == str(home)
-    assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
 
     prefix = tmp_path / "gone"
     assert uninstall_prefix(prefix) == []
     prefix.mkdir()
     (prefix / "lt-app").write_bytes(b"x")
-    (prefix / "alias").symlink_to(prefix / "lt-app")
-    assert any(path.name == "alias" for path in unexpected_leftovers(prefix))
     monkeypatch.setattr("tools.release_gates.install.shutil.rmtree", lambda *_args, **_kwargs: None)
     with pytest.raises(GateError, match="uninstall left"):
         uninstall_prefix(prefix)
     assert prefix.exists()
 
 
-def test_rust_upgrade_report_is_parsed_and_rejected():
-    seed = rust_seed_command(Path("/library.sqlite"), Path("/book.cbz"))
+@pytest.mark.skipif(os.name != "posix", reason="Windows uses ACLs instead of POSIX mode bits")
+def test_isolated_runtime_is_owner_only(tmp_path: Path):
+    runtime = tmp_path / "runtime"
+    isolated_env(tmp_path / "home", runtime)
+    assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
+
+
+def test_uninstall_detects_dangling_symlinks(tmp_path: Path):
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(tmp_path / "missing")
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows account lacks the privilege to create a symbolic link")
+        raise
+    assert unexpected_leftovers(tmp_path) == [alias]
+
+
+def test_rust_upgrade_report_is_parsed_and_rejected(tmp_path: Path):
+    library = tmp_path / "library.sqlite"
+    book = tmp_path / "book.cbz"
+    seed = rust_seed_command(library, book)
     assert seed[seed.index("--") :] == [
         "--",
         "gates",
         "seed",
         "--library",
-        "/library.sqlite",
+        os.fspath(library),
         "--book",
-        "/book.cbz",
+        os.fspath(book),
     ]
 
     def accept_seed(_argv: list[str]) -> CommandResult:
@@ -481,15 +509,15 @@ def test_rust_upgrade_report_is_parsed_and_rejected():
     with pytest.raises(GateError, match="xtask gates seed failed"):
         run_rust_seed(Path("library"), Path("book"), lambda _argv: CommandResult(2, "", "  "))
 
-    command = rust_upgrade_command(Path("/library.sqlite"), Path("/book.cbz"))
+    command = rust_upgrade_command(library, book)
     assert command[command.index("--"):] == [
         "--",
         "gates",
         "upgrade",
         "--library",
-        "/library.sqlite",
+        os.fspath(library),
         "--book",
-        "/book.cbz",
+        os.fspath(book),
     ]
 
     def accept(_argv: list[str]) -> CommandResult:
@@ -825,7 +853,7 @@ def test_host_counters_fall_back_when_proc_is_missing(tmp_path: Path, monkeypatc
     status_path = tmp_path / "status"
     statm.write_text("7 8 9\n", encoding="utf-8")
     status_path.write_text(status, encoding="utf-8")
-    monkeypatch.setattr(os, "sysconf", lambda name: 4096)
+    monkeypatch.setattr(os, "sysconf", lambda _name: 4096, raising=False)
     assert counters_from(statm, status_path) == (8 * 4096, 42)
     missing = counters_from(tmp_path / "absent-statm", tmp_path / "absent-status")
     assert missing[1] is None
@@ -999,9 +1027,10 @@ def test_cli_plans_soaks_and_judges(tmp_path: Path, capsys: pytest.CaptureFixtur
     )
 
 
-def test_rust_upgrader_is_selected_from_the_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    binary = tmp_path / "lt-app"
-    _script(binary, "raise SystemExit(0)\n")
+def test_rust_upgrader_is_selected_from_the_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, portable_script: Path
+):
+    portable_script.write_text("raise SystemExit(0)\n", encoding="utf-8")
 
     def upgrade(library: Path, book: Path, *, root: Path | None = None) -> dict[str, object]:
         assert library.is_file()
@@ -1026,7 +1055,7 @@ def test_rust_upgrader_is_selected_from_the_cli(tmp_path: Path, monkeypatch: pyt
         [
             "verify-linux",
             "--binary",
-            str(binary),
+            str(portable_script),
             "--prefix",
             str(tmp_path / "prefix"),
             "--work",
@@ -1262,20 +1291,18 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
     assert run_rust_upgrade(Path("library"), Path("book"), root=root)["preserved"] is True
     assert seen["cwd"] == root
 
-    assert json.loads(native_path_key(Path("/tmp/a/../b/./c"))) == {
+    assert json.loads(native_path_key(PurePosixPath("/tmp/a/../b/./c"))) == {
         "Unix": list(os.fsencode("/tmp/b/c"))
     }
-    assert json.loads(native_path_key(Path("/../leafturn.cbz"))) == {
+    assert json.loads(native_path_key(PurePosixPath("/../leafturn.cbz"))) == {
         "Unix": list(os.fsencode("/leafturn.cbz"))
     }
     assert exec_token('Exec="unterminated') == "unterminated"
-    encoded = native_path_key(Path("/tmp/café.cbz"))
+    encoded = native_path_key(PurePosixPath("/tmp/café.cbz"))
     assert "\\u" not in encoded
     assert json.loads(encoded) == {"Unix": list(os.fsencode("/tmp/café.cbz"))}
-    monkeypatch.setattr(os, "name", "nt")
     with pytest.raises(GateError, match="xtask"):
-        native_path_key(Path("/tmp/book.cbz"))
-    monkeypatch.setattr(os, "name", "posix")
+        native_path_key(PureWindowsPath("C:/book.cbz"))
 
     for value in (float("nan"), float("inf"), True, "12"):
         with pytest.raises(GateError, match="finite"):
@@ -1500,24 +1527,6 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
     assert "harness_hash_ms" not in saved[0]
     assert "first_preview_ms" in saved[0]
 
-    opened: list[str] = []
-    real_open = os.open
-
-    def spy(path: object, flags: int, *args: object, **kwargs: object) -> int:
-        opened.append(os.fspath(path))
-        return real_open(path, flags, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", spy)
-    snap = tmp_path / "snap.jsonl"
-    snap.write_text("{}\n", encoding="utf-8")
-    write_snapshot(snap, tmp_path / "snap.jsonl.checkpoint", True)
-    assert os.fspath(tmp_path) in opened
-    opened.clear()
-    monkeypatch.setattr(os, "name", "nt")
-    write_snapshot(snap, tmp_path / "snap.jsonl.checkpoint", False)
-    assert os.fspath(tmp_path) not in opened
-    monkeypatch.setattr(os, "name", "posix")
-
     spaced = tmp_path / "My Books" / "lt-app"
     spaced.parent.mkdir()
     spaced.write_bytes(b"x")
@@ -1566,7 +1575,9 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
         extract_portable_zip(linked, tmp_path / "link-out")
     slashed = tmp_path / "slash.zip"
     with zipfile.ZipFile(slashed, "w") as archive:
-        archive.writestr("sub\\lt-app", b"x")
+        archive.writestr("sub/lt-app", b"x")
+    # Write the original member spelling into both ZIP headers on every host.
+    slashed.write_bytes(slashed.read_bytes().replace(b"sub/lt-app", b"sub\\lt-app"))
     with pytest.raises(GateError, match="escapes"):
         extract_portable_zip(slashed, tmp_path / "slash-out")
 
@@ -1624,23 +1635,50 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
     assert planned["windows-msi-msix"][0]["alternate"][0] == "Add-AppxPackage"
 
 
-def test_python_and_xtask_seeds_both_upgrade_through_the_catalog(tmp_path: Path):
-    """Unmocked: a Python seed and `xtask gates seed` both survive `gates upgrade`."""
+@pytest.mark.parametrize("final", [False, True])
+def test_snapshot_syncs_the_directory_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, final: bool
+):
+    opened: list[str] = []
+    real_open = os.open
 
-    book = tmp_path / "book.cbz"
+    def spy(path: str | os.PathLike[str], flags: int, *args: object, **kwargs: object) -> int:
+        opened.append(os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    trace = tmp_path / "trace.jsonl"
+    checkpoint = tmp_path / "trace.jsonl.checkpoint"
+    trace.write_bytes(b"{}\n")
+    write_snapshot(trace, checkpoint, final)
+    assert checkpoint.read_bytes() == trace.read_bytes()
+    assert opened == ([os.fspath(tmp_path)] if os.name == "posix" else [])
+
+
+@pytest.mark.parametrize(
+    "seeder",
+    [
+        "rust",
+        pytest.param(
+            "python",
+            marks=pytest.mark.skipif(
+                os.name != "posix",
+                reason="The Windows catalog cannot resolve the Python seeder's Unix path key",
+            ),
+        ),
+    ],
+)
+def test_seed_upgrades_through_the_catalog(tmp_path: Path, seeder: str):
+    book = tmp_path / "café.cbz"
     book.write_bytes(b"cbz")
-
-    python_library = tmp_path / "python" / "library.sqlite"
-    seed_v1(python_library, book, SQL)
-    python_report = run_rust_upgrade(python_library, book, root=ROOT)
-    assert python_report["preserved"] is True
-    assert python_report["resolved_book"] == 1
-
-    rust_library = tmp_path / "rust" / "library.sqlite"
-    run_rust_seed(rust_library, book, root=ROOT)
-    rust_report = run_rust_upgrade(rust_library, book, root=ROOT)
-    assert rust_report["preserved"] is True
-    assert rust_report["resolved_book"] == 1
+    library = tmp_path / seeder / "library.sqlite"
+    if seeder == "python":
+        seed_v1(library, book, SQL)
+    else:
+        run_rust_seed(library, book, root=ROOT)
+    report = run_rust_upgrade(library, book, root=ROOT)
+    assert report["preserved"] is True
+    assert report["resolved_book"] == 1
 
 
 def _job_level_ifs(text: str) -> list[str]:

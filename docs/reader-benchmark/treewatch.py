@@ -29,7 +29,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 PROC = Path("/proc")
-TICK = os.sysconf("SC_CLK_TCK")
 
 type Threads = dict[tuple[int, int], tuple[int, int]]
 
@@ -149,13 +148,15 @@ def deltas(begin: Mapping[tuple[int, int], tuple[int, int]], end: Threads) -> di
     }
 
 
-def rest(begin: Threads, end: Threads, ticks: int, seconds: float) -> dict[str, float | int]:
+def rest(
+    begin: Threads, end: Threads, ticks: int, seconds: float, *, ticks_per_second: int
+) -> dict[str, float | int]:
     """The idle record of a window of `seconds`."""
     change = deltas(begin, end)
     return {
         "seconds": round(seconds, 3),
         "cpu_percent": 100 * change["cpu_ns"] / 1e9 / seconds,
-        "tick_cpu_percent": 100 * ticks / TICK / seconds,
+        "tick_cpu_percent": 100 * ticks / ticks_per_second / seconds,
         "switches_per_s": change["switches"] / seconds,
         "threads": change["threads"],
         "exited": change["exited"],
@@ -174,6 +175,7 @@ def idle_seen(probe: Path | None) -> bool:
 
 def main(argv: Sequence[str]) -> None:
     pid, out = int(argv[1]), Path(argv[2])
+    ticks_per_second = os.sysconf("SC_CLK_TCK")
     interval = float(argv[3]) if len(argv) > 3 else 0.5
     probe = Path(os.environ["PROBE_OUT"]) if os.environ.get("PROBE_OUT") else None
     skip = float(os.environ.get("IDLE_SKIP", "2"))
@@ -195,7 +197,10 @@ def main(argv: Sequence[str]) -> None:
                 window = (now, threads(pids), group_ticks(pids))
             if window is not None and result is None and now >= window[0] + span:
                 at, begin, ticks = window
-                result = rest(begin, threads(pids), group_ticks(pids) - ticks, now - at)
+                result = rest(
+                    begin, threads(pids), group_ticks(pids) - ticks, now - at,
+                    ticks_per_second=ticks_per_second,
+                )
             time.sleep(interval)
         sink.write(json.dumps({"idle": result}) + "\n")
 

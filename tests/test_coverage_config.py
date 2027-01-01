@@ -25,4 +25,4 @@ def test_a_script_no_test_imports_still_appears_in_the_report(tmp_path):
     run = [sys.executable, "-m", "coverage"]
     subprocess.run([*run, "run", "ran.py"], cwd=tmp_path, check=True, capture_output=True)
     report = subprocess.run([*run, "report"], cwd=tmp_path, check=True, capture_output=True, text=True)
-    assert "spikes/a-b/scripts/never_imported.py" in report.stdout
+    assert str(Path("spikes/a-b/scripts/never_imported.py")) in report.stdout
