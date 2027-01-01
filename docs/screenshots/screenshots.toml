@@ -19,10 +19,16 @@ scale = 2
 argv = ["cargo", "build", "--release", "--locked", "--bin", "lt-app", "--bin", "lt-archive-worker"]
 env = { CARGO_TARGET_DIR = "{cache}/target" }
 
+# The default workspace hides the slider and filmstrip until the pointer reaches the
+# bottom edge. Each shot's settings dock them below the page instead.
+
 # The facing-page spread in the dark theme, with the page list and filmstrip open.
 [[shots]]
 name = "hero"
-files = [{ path = "{home}/.local/share/leafturn/neeview-import-skipped" }]
+files = [
+  { path = "{home}/.local/share/leafturn/neeview-import-skipped" },
+  { path = "{home}/.config/leafturn/settings.toml", content = "schema_version = 1\n[Slider]\ndefault_source = \"neeview-46.3-slider-config\"\nIsHidePageSliderInAutoHideMode = false\n" },
+]
 app = { argv = ["{cache}/target/release/lt-app", "{fixtures}/books/Hiroshige — Views of Edo", "--theme", "dark"], env = { GPUI_X11_SCALE_FACTOR = "{scale}" }, window = "Leafturn" }
 steps = [
   { key = "ctrl+2" },
@@ -36,7 +42,10 @@ steps = [
 [[shots]]
 name = "single-page"
 height = 1796
-files = [{ path = "{home}/.local/share/leafturn/neeview-import-skipped" }]
+files = [
+  { path = "{home}/.local/share/leafturn/neeview-import-skipped" },
+  { path = "{home}/.config/leafturn/settings.toml", content = "schema_version = 1\n[Slider]\ndefault_source = \"neeview-46.3-slider-config\"\nIsHidePageSliderInAutoHideMode = false\n" },
+]
 app = { argv = ["{cache}/target/release/lt-app", "{fixtures}/books/Hokusai — Views of Mount Fuji", "--theme", "light"], env = { GPUI_X11_SCALE_FACTOR = "{scale}" }, window = "Leafturn" }
 steps = [
   { wait = 1 },
@@ -49,12 +58,12 @@ steps = [
 
 [[fixtures]]  # Reflections on Lake Misaka, Met object 54868 (public domain)
 url = "https://images.metmuseum.org/CRDImages/as/original/DP141064.jpg"
-sha256 = "986cd416db2b9a764b8084d83d6cf554a70c7d7f7401f61dcc0e70e1ab4e6851"
+sha256 = "495fc30f79af2564e605106a2ccc2d963aecf93d98b441c057d4840d31cef551"
 dest = "books/Hokusai — Views of Mount Fuji/01  Reflections on Lake Misaka.jpg"
 
 [[fixtures]]  # Fujimigahara, Met object 56787 (public domain)
 url = "https://images.metmuseum.org/CRDImages/as/original/DP141033.jpg"
-sha256 = "926928061d5300f0efe80717519e05f1109bd6c7f830c34aa0192a9421a48a9d"
+sha256 = "e3312d5ab0081bad00dca2d514cdd96e2645e37af32dd577b542b41e234d432c"
 dest = "books/Hokusai — Views of Mount Fuji/02  Fujimigahara.jpg"
 
 [[fixtures]]  # Tsukudajima, Met object 55741 (public domain)
@@ -79,12 +88,12 @@ dest = "books/Hokusai — Views of Mount Fuji/06  Mishima Pass.jpg"
 
 [[fixtures]]  # Storm below Mount Fuji, Met object 36492 (public domain)
 url = "https://images.metmuseum.org/CRDImages/as/original/DP140976.jpg"
-sha256 = "5eecfe6970d0cc223a67e4f9dffc25fcd08053e2a0e310cf8fe5538a793d16d5"
+sha256 = "12e3cf15901eadb3ee486c0dedf8463d2d88321f4a9aebb16c13114a23e6e5fd"
 dest = "books/Hokusai — Views of Mount Fuji/07  Storm below Mount Fuji.jpg"
 
-[[fixtures]]  # The Great Wave, Met object 45434 (public domain)
-url = "https://images.metmuseum.org/CRDImages/as/original/DP130155.jpg"
-sha256 = "cbb9988f2f18b9180a1cc0cf5dbb0e3bbf8f2e85d17930cf6ca9ab36fac36303"
+[[fixtures]]  # The Great Wave, Met object 56353 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141067.jpg"
+sha256 = "6f358832f0493c1c36a41b1e848cfca342608b55a59a1984a9f967e9b44256d6"
 dest = "books/Hokusai — Views of Mount Fuji/08  The Great Wave.jpg"
 
 [[fixtures]]  # Ejiri, Met object 55735 (public domain)
@@ -109,7 +118,7 @@ dest = "books/Hokusai — Views of Mount Fuji/12  Totomi Mountains.jpg"
 
 [[fixtures]]  # Mountain Pass, Met object 56217 (public domain)
 url = "https://images.metmuseum.org/CRDImages/as/original/DP141052.jpg"
-sha256 = "1bcf2493d81499351bfac5da86f37d3960203209e5830e71dee87739be721387"
+sha256 = "59efde184aab9b3b5dfbc72877df3bdb1e6d00a3c7fc36ab74d3d96b024fc42b"
 dest = "books/Hokusai — Views of Mount Fuji/13  Mountain Pass.jpg"
 
 [[fixtures]]  # Nihonbashi, Met object 55237 (public domain)
