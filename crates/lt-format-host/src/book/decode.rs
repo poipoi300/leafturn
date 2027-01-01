@@ -22,6 +22,8 @@ pub const LOCAL_STILL_BYTES: u64 = 8 << 30;
 const FRAME_BYTES: u64 = 64 << 20;
 const WORKING_BYTES: u64 = 128 << 20;
 const PREVIEW_EDGE: u32 = 1024;
+/// The longest edge of a full-size decode.
+const FULL_EDGE: u32 = 16_384;
 /// Pixels in the largest frame the host accepts: 64 MiB of `Rgba8`.
 const FRAME_PIXELS: u64 = FRAME_BYTES / 4;
 
@@ -1155,7 +1157,25 @@ fn decode_image(
         }
         _ => None,
     };
-    let scaled = preview && native.0.max(native.1) > PREVIEW_EDGE && description.modes.scaled;
+    let scratch = |target| {
+        still
+            .working_set(target)
+            .unwrap_or(description.peak_working_set)
+    };
+    let scratch_bytes = scratch(DecodeTarget::Full);
+    let full_fits = native.0.max(native.1) <= FULL_EDGE
+        && native_bytes <= frame_cap
+        && description.modes.full
+        && scratch_bytes <= WORKING_BYTES
+        // A CMYK JPEG's full decoder holds more than it declares.
+        && description.format != PixelFormat::Cmyk8;
+    // A scaled decode can hold more than a full one: a progressive JPEG's
+    // scaled decoder keeps wider coefficients. The preview then shrinks the
+    // full decode's rows instead.
+    let scaled = preview
+        && native.0.max(native.1) > PREVIEW_EDGE
+        && description.modes.scaled
+        && (!full_fits || scratch(DecodeTarget::Scaled(PREVIEW_EDGE)) <= WORKING_BYTES);
     let target = if let Some(edge) = vector_scaled {
         DecodeTarget::Scaled(edge)
     } else if scaled {
@@ -1164,16 +1184,12 @@ fn decode_image(
         DecodeTarget::Full
     };
     if target == DecodeTarget::Full
-        && (native.0.max(native.1) > 16_384 || native_bytes > frame_cap || !description.modes.full)
+        && (native.0.max(native.1) > FULL_EDGE
+            || native_bytes > frame_cap
+            || !description.modes.full)
     {
         return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
     }
-    let scratch = |target| {
-        still
-            .working_set(target)
-            .unwrap_or(description.peak_working_set)
-    };
-    let scratch_bytes = scratch(DecodeTarget::Full);
     check_workspace(scratch(target), budget)?;
     let regions = preview
         .then(|| RegionDecode::describe(&opened.candidate, still, &description))

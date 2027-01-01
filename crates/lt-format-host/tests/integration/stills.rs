@@ -336,6 +336,60 @@ fn large_jpeg_preview_is_readable_before_full_refinement() {
     }
 }
 
+/// A scaled decode of this image keeps more coefficients than the host's
+/// working memory allows, but its full decode fits, so the preview must come
+/// from that instead of refusing the page.
+#[test]
+fn a_progressive_jpeg_too_large_to_scale_previews_from_its_full_decode() {
+    use lt_format_host::book::{DecodeBudget, DecodeQuality};
+
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/progressive-jpeg/10mp-444.jpg");
+    let book = Book::open(
+        &path,
+        &mut Registry::default(),
+        stills(StillPolicy::default()),
+    )
+    .unwrap();
+    let decode = |quality| {
+        book.page_decode(book.order().request(0).unwrap())
+            .unwrap()
+            .decode(
+                &mut stills(StillPolicy::default()),
+                quality,
+                DecodeBudget::default(),
+                Arc::default(),
+            )
+            .unwrap()
+    };
+    for (quality, size) in [
+        (DecodeQuality::Preview, (1024, 688)),
+        (DecodeQuality::Detail, (3859, 2594)),
+    ] {
+        let page = decode(quality);
+        let shape = page.frame.shape;
+        assert_eq!((shape.width, shape.height), size);
+        assert_eq!(page.display_size, (3859.0, 2594.0));
+        let pixel = |x: u32| {
+            let at = ((shape.height / 2 * shape.width + x) * 4) as usize;
+            &page.frame.pixels[at..at + 4]
+        };
+        for (x, expected) in [
+            (shape.width / 4, [40, 120, 200, 255]),
+            (shape.width * 3 / 4, [200, 80, 40, 255]),
+        ] {
+            assert!(
+                pixel(x)
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 3),
+                "{quality:?} at {x}: {:?}",
+                pixel(x)
+            );
+        }
+    }
+}
+
 fn jpeg_cold_runs(path: &Path, read_preview: impl Fn()) {
     use std::{process::Command, time::Instant};
 
