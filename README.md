@@ -6,6 +6,14 @@ on [GPUI Kit](https://github.com/longbridge/gpui-kit). "Leafturn" is a working n
 
 The [first reader build](docs/kill-test/README.md) opens CBZ and CBR comics on Linux.
 
+![Leafturn in the dark theme: two facing pages from Hiroshige's One Hundred Famous Views of Edo, with the page list and filmstrip open](docs/screenshots/hero.webp)
+
+![Leafturn in the light theme: Hokusai's The Great Wave as a single page, with the page list and filmstrip open](docs/screenshots/single-page.webp)
+
+The screenshots regenerate after every merge to `main` from
+[`docs/screenshots/screenshots.toml`](docs/screenshots/screenshots.toml). The sample pages are
+public-domain prints from [The Met's Open Access collection](https://www.metmuseum.org/hubs/open-access).
+
 - [GitHub issues](https://github.com/poipoi300/leafturn/issues) and the
   [Leafturn project board](https://github.com/users/poipoi300/projects/2): the roadmap, milestones
   and open work.

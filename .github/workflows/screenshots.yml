@@ -1,0 +1,24 @@
+# Regenerates docs/screenshots after every merge to main and commits the images that
+# changed (forge's screenshots harness on the self-hosted GPU runner). A newer merge
+# cancels the run in progress, so the latest merge's images win.
+name: screenshots
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  screenshots:
+    permissions:
+      contents: write
+    uses: poipoi300/forge/.github/workflows/screenshots.yml@86ab166cd359485d1e31c41ec09e243cd0685ffe
+    with:
+      forge-ref: 86ab166cd359485d1e31c41ec09e243cd0685ffe

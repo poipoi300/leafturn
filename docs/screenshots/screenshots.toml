@@ -1,0 +1,198 @@
+# README screenshots, regenerated after every merge to main by
+# .github/workflows/screenshots.yml (forge's screenshots harness).
+# Run locally: uvx --from "forge[screenshots] @ git+https://github.com/poipoi300/forge@<sha>" forge screenshots run
+#
+# The sample books are prints from The Met's Open Access collection (public domain),
+# laid out as image folders. Coordinates and window sizes are output pixels at scale 2.
+
+output_dir = "docs/screenshots"
+# Lossy WebP keeps the photographic captures under the 2 MB large-file gate.
+format = "webp"
+quality = 90
+
+[desk]
+width = 2580
+height = 1720
+scale = 2
+
+[[setup]]
+argv = ["cargo", "build", "--release", "--locked", "--bin", "lt-app", "--bin", "lt-archive-worker"]
+env = { CARGO_TARGET_DIR = "{cache}/target" }
+
+# The facing-page spread in the dark theme, with the page list and filmstrip open.
+[[shots]]
+name = "hero"
+files = [{ path = "{home}/.local/share/leafturn/neeview-import-skipped" }]
+app = { argv = ["{cache}/target/release/lt-app", "{fixtures}/books/Hiroshige — Views of Edo", "--theme", "dark"], env = { GPUI_X11_SCALE_FACTOR = "{scale}" }, window = "Leafturn" }
+steps = [
+  { key = "ctrl+2" },
+  { key = "p" },
+  { key = "ctrl+shift+p" }, { type = "filmstrip" }, { wait = 0.5 }, { key = "Return" },
+  { keys = ["Left", "Left"] },
+  { wait = 2 },
+]
+
+# A single page in the light theme. Pages advance with Left: the sample books read right to left.
+[[shots]]
+name = "single-page"
+height = 1796
+files = [{ path = "{home}/.local/share/leafturn/neeview-import-skipped" }]
+app = { argv = ["{cache}/target/release/lt-app", "{fixtures}/books/Hokusai — Views of Mount Fuji", "--theme", "light"], env = { GPUI_X11_SCALE_FACTOR = "{scale}" }, window = "Leafturn" }
+steps = [
+  { wait = 1 },
+  { key = "ctrl+1" },
+  { key = "p" },
+  { key = "ctrl+shift+p" }, { type = "filmstrip" }, { wait = 0.5 }, { key = "Return" },
+  { keys = ["Left", "Left", "Left", "Left", "Left", "Left", "Left"] },
+  { wait = 2 },
+]
+
+[[fixtures]]  # Reflections on Lake Misaka, Met object 54868 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141064.jpg"
+sha256 = "986cd416db2b9a764b8084d83d6cf554a70c7d7f7401f61dcc0e70e1ab4e6851"
+dest = "books/Hokusai — Views of Mount Fuji/01  Reflections on Lake Misaka.jpg"
+
+[[fixtures]]  # Fujimigahara, Met object 56787 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141033.jpg"
+sha256 = "926928061d5300f0efe80717519e05f1109bd6c7f830c34aa0192a9421a48a9d"
+dest = "books/Hokusai — Views of Mount Fuji/02  Fujimigahara.jpg"
+
+[[fixtures]]  # Tsukudajima, Met object 55741 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141089.jpg"
+sha256 = "8b69e080dbdb42d2ca2e43fc95b58b008e5853c23ee9ee837bec1a9ba5f702e3"
+dest = "books/Hokusai — Views of Mount Fuji/03  Tsukudajima.jpg"
+
+[[fixtures]]  # South Wind, Clear Sky, Met object 36490 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141062.jpg"
+sha256 = "93bfb76167159d101f3cba62c3dda63e0668faca3e91f5f62afcb74e735afbb3"
+dest = "books/Hokusai — Views of Mount Fuji/04  South Wind, Clear Sky.jpg"
+
+[[fixtures]]  # Kajikazawa, Met object 56727 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP140973.jpg"
+sha256 = "d1446f7b48a2d685e1456fca5a2e3e484d9b658db53d8c338dcf0d8e0bbd34ed"
+dest = "books/Hokusai — Views of Mount Fuji/05  Kajikazawa.jpg"
+
+[[fixtures]]  # Mishima Pass, Met object 56346 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141065.jpg"
+sha256 = "86a53032ec32d69d88ed320fbe43ebdf01c64a63f14e7861d2b40cab82a21443"
+dest = "books/Hokusai — Views of Mount Fuji/06  Mishima Pass.jpg"
+
+[[fixtures]]  # Storm below Mount Fuji, Met object 36492 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP140976.jpg"
+sha256 = "5eecfe6970d0cc223a67e4f9dffc25fcd08053e2a0e310cf8fe5538a793d16d5"
+dest = "books/Hokusai — Views of Mount Fuji/07  Storm below Mount Fuji.jpg"
+
+[[fixtures]]  # The Great Wave, Met object 45434 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP130155.jpg"
+sha256 = "cbb9988f2f18b9180a1cc0cf5dbb0e3bbf8f2e85d17930cf6ca9ab36fac36303"
+dest = "books/Hokusai — Views of Mount Fuji/08  The Great Wave.jpg"
+
+[[fixtures]]  # Ejiri, Met object 55735 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141046.jpg"
+sha256 = "92e3782a762229159d0276faa8e31008f8cc43ee3da37ae0580a4c91806ff5c5"
+dest = "books/Hokusai — Views of Mount Fuji/09  Ejiri.jpg"
+
+[[fixtures]]  # Noboto Bay, Met object 56216 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141051.jpg"
+sha256 = "d258ddf1657a70da3ae6127e974c2e3ac9c95518b29ac5e3e115eddad4f8bdcf"
+dest = "books/Hokusai — Views of Mount Fuji/10  Noboto Bay.jpg"
+
+[[fixtures]]  # The Tokaido Road, Met object 55458 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141025.jpg"
+sha256 = "b79262bb56435abbc9a5891ba140de8e5255581744f4423e4dcf6a49a1205851"
+dest = "books/Hokusai — Views of Mount Fuji/11  The Tokaido Road.jpg"
+
+[[fixtures]]  # Totomi Mountains, Met object 36506 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP140988.jpg"
+sha256 = "1639d46cd74cba857723ae4f4657d0f743434ea93d94594f27fa4526042962e1"
+dest = "books/Hokusai — Views of Mount Fuji/12  Totomi Mountains.jpg"
+
+[[fixtures]]  # Mountain Pass, Met object 56217 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141052.jpg"
+sha256 = "1bcf2493d81499351bfac5da86f37d3960203209e5830e71dee87739be721387"
+dest = "books/Hokusai — Views of Mount Fuji/13  Mountain Pass.jpg"
+
+[[fixtures]]  # Nihonbashi, Met object 55237 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141003.jpg"
+sha256 = "2c2018a877d804e245d31e881b5062b470540a4acaa6cbc109b8a8a554105455"
+dest = "books/Hokusai — Views of Mount Fuji/14  Nihonbashi.jpg"
+
+[[fixtures]]  # Tama River, Met object 56686 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP140975.jpg"
+sha256 = "1936e6f5d7c2f85abef459d3aa29d28c20c88adf02177c154995a088860e6d6a"
+dest = "books/Hokusai — Views of Mount Fuji/15  Tama River.jpg"
+
+[[fixtures]]  # Tatekawa, Met object 56386 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141077.jpg"
+sha256 = "ae9030e0718e3bd364b78183a6895d095901a2aff5934e502cf6fa501d234702"
+dest = "books/Hokusai — Views of Mount Fuji/16  Tatekawa.jpg"
+
+[[fixtures]]  # Ushibori, Met object 56132 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141010.jpg"
+sha256 = "eafa5b5bc0bb101c7a58f92f7df0723a93178b4dd900bb4e43e41a5323029558"
+dest = "books/Hokusai — Views of Mount Fuji/17  Ushibori.jpg"
+
+[[fixtures]]  # Yoshida, Met object 55283 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP141007.jpg"
+sha256 = "8ec624570e69fa410e291f449c3964d3457421c5aebaa170f0f837422635e289"
+dest = "books/Hokusai — Views of Mount Fuji/18  Yoshida.jpg"
+
+[[fixtures]]  # Asakusa, Met object 36539 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121510.jpg"
+sha256 = "b674cf36c4f7c7b6bbeca226302a99da211d92df755a3122faa0a06acfd601f9"
+dest = "books/Hiroshige — Views of Edo/01  Asakusa.jpg"
+
+[[fixtures]]  # The Tanabata Festival, Met object 36541 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121512.jpg"
+sha256 = "3b798e160a137a2f4e21a956652065c3c52f95925c65e97101f9cc6297509bfb"
+dest = "books/Hiroshige — Views of Edo/02  The Tanabata Festival.jpg"
+
+[[fixtures]]  # Minowa, Met object 36542 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121662.jpg"
+sha256 = "08adb08715d05f56d7c564015f9b6ac76403e26eb36964c59ac97e28b4523004"
+dest = "books/Hiroshige — Views of Edo/03  Minowa.jpg"
+
+[[fixtures]]  # Fireworks at Ryogoku, Met object 37093 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121524.jpg"
+sha256 = "84bf671b8378b577c19b6fa7a8b19ac4d68ad3712e8be4d0492e34f17d09d773"
+dest = "books/Hiroshige — Views of Edo/04  Fireworks at Ryogoku.jpg"
+
+[[fixtures]]  # Sudden Shower, Met object 55433 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP130156.jpg"
+sha256 = "17c1ee8bd3a8089d11bd83a6728351b1609a523887d693f81c9a6aee36134a31"
+dest = "books/Hiroshige — Views of Edo/05  Sudden Shower.jpg"
+
+[[fixtures]]  # Jumantsubo, Met object 55733 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121668.jpg"
+sha256 = "9fe235b567f44d8f09414c4419ae20391590cf98b65ff438630339fa870ea0f9"
+dest = "books/Hiroshige — Views of Edo/06  Jumantsubo.jpg"
+
+[[fixtures]]  # Plum Garden, Met object 53681 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP130157.jpg"
+sha256 = "b6d17528328385c863d1928e36b4d059cac085be8c3c7571c4b51bbc6ee62778"
+dest = "books/Hiroshige — Views of Edo/07  Plum Garden.jpg"
+
+[[fixtures]]  # Kinryusan Temple, Met object 56689 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121552.jpg"
+sha256 = "6ed32dcb004f76b8cb3bb79229bb41888bc535a0078462c455de14c8fb27a641"
+dest = "books/Hiroshige — Views of Edo/08  Kinryusan Temple.jpg"
+
+[[fixtures]]  # Maples at Mama, Met object 37096 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121529.jpg"
+sha256 = "ae30a78ab495dea2e7bc4293073cbd6fae714a2f8958b52b85486e5d5190025f"
+dest = "books/Hiroshige — Views of Edo/09  Maples at Mama.jpg"
+
+[[fixtures]]  # Azuma Bridge, Met object 37282 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121530.jpg"
+sha256 = "d35154723165b31db0637c1ef9008182f7b55997510551c2b7aafc345d771600"
+dest = "books/Hiroshige — Views of Edo/10  Azuma Bridge.jpg"
+
+[[fixtures]]  # Moon Viewing, Met object 55095 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121535.jpg"
+sha256 = "3f1bdf6c2d2c5c10efe6f0a76d33ee3c1ac35a95ea77f2f89f3443518e1fb464"
+dest = "books/Hiroshige — Views of Edo/11  Moon Viewing.jpg"
+
+[[fixtures]]  # Embankment at Yoshiwara, Met object 56931 (public domain)
+url = "https://images.metmuseum.org/CRDImages/as/original/DP121473.jpg"
+sha256 = "1737d94823c090bb037e35eb27fade4b5bd2794b048d95c8f6b40b6b20d07428"
+dest = "books/Hiroshige — Views of Edo/12  Embankment at Yoshiwara.jpg"
